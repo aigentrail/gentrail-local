@@ -397,7 +397,7 @@ fn mouse_targets_follow_tabs_list_offsets_and_launcher_scroll()
 
 #[test]
 fn hook_controls_stay_local_and_do_not_scan() -> Result<(), Box<dyn std::error::Error>> {
-    let home = tempfile::tempdir()?;
+    let home = tempfile::tempdir_in(std::env::temp_dir().canonicalize()?)?;
     let mut app = App::new(Configuration {
         home: home.path().to_owned(),
         ..app(Theme::Light).configuration
@@ -490,7 +490,7 @@ fn navigation_and_scan_workers_remain_bounded() -> Result<(), Box<dyn std::error
 #[test]
 fn home_actions_confirm_mutations_and_keep_previews_local() -> Result<(), Box<dyn std::error::Error>>
 {
-    let directory = tempfile::tempdir()?;
+    let directory = tempfile::tempdir_in(std::env::temp_dir().canonicalize()?)?;
     let mut app = App::new(Configuration {
         home: directory.path().to_owned(),
         ..app(Theme::Dark).configuration

@@ -47,7 +47,7 @@ fn scoped_install_update_remove_preserves_unrelated_settings_and_pins_policy()
         .find(|path| path.is_file())
         .ok_or("test needs the pinned shell")?;
     for scope in ["user", "repo", "dir"] {
-        let temp = TempDir::new()?;
+        let temp = TempDir::new_in(std::env::temp_dir().canonicalize()?)?;
         let home = temp.path().join("home with ' quotes");
         let project = temp.path().join("project with ' quotes");
         let nested = project.join("nested");
@@ -171,7 +171,7 @@ fn scoped_install_update_remove_preserves_unrelated_settings_and_pins_policy()
 #[test]
 fn malformed_or_unsafe_targets_never_overwrite_other_settings()
 -> Result<(), Box<dyn std::error::Error>> {
-    let temp = TempDir::new()?;
+    let temp = TempDir::new_in(std::env::temp_dir().canonicalize()?)?;
     let home = temp.path();
     let claude = home.join(".claude/settings.json");
     let codex = home.join(".codex/hooks.json");
@@ -320,7 +320,7 @@ fn pii_commands_accept_files_and_stdin_but_never_emit_partial_results()
 #[test]
 fn status_is_read_only_custom_homes_are_explicit_and_bad_flags_never_install()
 -> Result<(), Box<dyn std::error::Error>> {
-    let temp = TempDir::new()?;
+    let temp = TempDir::new_in(std::env::temp_dir().canonicalize()?)?;
     let home = temp.path().join("home");
     fs::create_dir(&home)?;
     let status = hooks(&home, &home, "status", "user", "observe")?;

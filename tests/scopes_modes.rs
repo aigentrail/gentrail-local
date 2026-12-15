@@ -24,7 +24,7 @@ fn result(output: Output) -> Value {
 
 #[test]
 fn scopes_select_session_directories_not_transcript_names() -> TestResult {
-    let directory = TempDir::new()?;
+    let directory = TempDir::new_in(std::env::temp_dir().canonicalize()?)?;
     let home = directory.path().join("home");
     let repo = directory.path().join("repo");
     let child = repo.join("child");
