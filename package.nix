@@ -14,7 +14,7 @@ let
 in
 pkgs.rustPlatform.buildRustPackage {
   pname = "gentrail-local";
-  version = "0.1.0";
+  version = (builtins.fromTOML (builtins.readFile ./Cargo.toml)).package.version;
   src = source;
   sourceRoot = source.name;
   cargoLock.lockFile = ./Cargo.lock;
