@@ -16,11 +16,11 @@ cargo test --locked -j 8
 For reproducible builds on Nix, use a clean checkout and the pinned development shell:
 
 ```sh
-nix develop "path:$PWD" -c check
-nix build "path:$PWD"
+nix develop . -c check
+nix build .
 ```
 
-Use `path:` because libgit2 cannot read this repository's SHA-256 Git format. Start from a clean working tree and keep local binaries, logs, and other build artifacts outside the source tree, since a path flake can include untracked files. The flake allows the ELv2 license only for Gentrail Local. Build tools may download dependencies. Building from source does not assume a published release exists.
+The flake allows the ELv2 license only for Gentrail Local. Build tools may download dependencies. Building from source does not assume a published release exists.
 
 ## Use
 

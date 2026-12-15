@@ -9,11 +9,11 @@ For a bug report, include the commit or version, operating system, exact command
 Install Rust 1.99.1, Cargo, rustfmt, Clippy, and a native C compiler. On Nix:
 
 ```sh
-nix develop "path:$PWD" -c check
-nix build "path:$PWD"
+nix develop . -c check
+nix build .
 ```
 
-The explicit `path:` avoids libgit2's lack of support for SHA-256 Git repositories. Keep local artifacts outside the source tree, since path flakes can include untracked files. Without Nix, run these Cargo checks from the repository root:
+Without Nix, run these Cargo checks from the repository root:
 
 ```sh
 cargo fmt --all -- --check
