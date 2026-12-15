@@ -15,7 +15,7 @@ There is no published supported-release matrix. Report the exact revision involv
 - Hooks fail open on operational errors. Observe mode does not block actions, and enforce mode depends on explicitly supplied rules. Neither mode is an agent sandbox.
 - PII detection and redaction cover a limited set of patterns. No matches, or masked output, do not establish that content is safe to share.
 - Scans read local agent data. Protect transcript files, local audit records, saved summaries, and terminal output. Aggregate counters and timestamps may also be sensitive.
-- Summary upload requires an explicit HTTPS destination and consent. Review the payload and receiver before sending. Update commands and confirmed TUI update checks contact GitHub. See [networking and privacy](README.md#networking-and-privacy).
+- Summary upload requires an explicit HTTPS destination and consent. Review the payload and receiver before sending. Update commands and confirmed TUI update checks contact GitHub. See [networking and privacy](README.md#what-leaves-your-machine).
 - Update checksums come from the same release source as the archive. They are not an independent signature or guarantee of publisher identity.
 
 Build tools may fetch dependencies independently of the application's network controls. Review dependencies and source before building or running untrusted changes.

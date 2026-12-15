@@ -34,4 +34,4 @@ Apply formatting with `cargo fmt --all` before rerunning the checks. CI runs loc
 - Update user documentation for changed flags, privacy behavior, or detection limits. Do not add telemetry, automatic network calls, or broader security guarantees implicitly.
 - Stage only intended files. This repository uses a default-deny ignore policy, so a new source or documentation path may need maintainer allowlisting. Do not broadly disable ignore rules to include generated artifacts.
 
-Submit a pull request with a concise summary and verification results. Keep build outputs and local logs out of the patch. Contributions are to an ELv2 source-available project, not an OSI-licensed open-source project. See the [license summary](README.md#security-contributions-and-license).
+Submit a pull request with a concise summary and verification results. Keep build outputs and local logs out of the patch. Contributions are to an ELv2 source-available project, not an OSI-licensed open-source project. See the [license terms](LICENSE).

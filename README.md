@@ -1,43 +1,34 @@
 # Gentrail Local
 
+[![CI](https://github.com/aigentrail/gentrail-local/actions/workflows/ci.yml/badge.svg)](https://github.com/aigentrail/gentrail-local/actions/workflows/ci.yml) [![Latest release](https://img.shields.io/github/v/release/aigentrail/gentrail-local)](https://github.com/aigentrail/gentrail-local/releases/latest)
+
 See where your coding agents get stuck. Gentrail scans the last 30 days of Claude Code, Codex, pi, omp, and Antigravity sessions for failed tool calls, retry loops, and signs of sensitive data in tool output.
 
 **Scans stay on your machine.** No account is required. Gentrail reads your logs without changing them or sending telemetry.
 
-## What a scan looks like
+![Gentrail scanning sample sessions and showing failed tool calls, retry loops, and scan coverage](https://raw.githubusercontent.com/aigentrail/gentrail-local/main/docs/gentrail.gif)
 
-```text
-$ gentrail scan --text
+## Install
 
-gentrail / local scan
-2026-01-02 — 2026-02-01 · UTC, end exclusive
-Scope: user · last 30 days · read-only
-
-Agent        Tasks  Calls  Failed  Loops  Risky  PII
-───────────  ─────  ─────  ──────  ─────  ─────  ───
-Claude Code      1      4       3      1      3    2
-Codex            1      1       1      0      0    2
-pi               0      0       0      0      0    0
-omp              0      0       0      0      0    0
-Antigravity      0      0       0      0      0    0
-
-Total            2      5       4      1      3    4
-```
-
-In this sample, Claude Code made four tool calls in one task. Three calls failed and Gentrail detected one retry loop. The counts don’t tell you whether the task eventually succeeded. Check the coverage lines below the table for missing or unreadable logs.
-
-## Try it
-
-With Rust 1.99.1, Cargo, and a C compiler installed:
+On macOS or Linux with [Homebrew](https://brew.sh):
 
 ```sh
-git clone https://github.com/aigentrail/gentrail-local.git
-cd gentrail-local
-cargo install --locked --path .
-gentrail scan --text
+brew install aigentrail/tap/gentrail
 ```
 
-Run **`gentrail`** in a terminal to explore the results interactively. Press `r` to scan, `Tab` to switch views, and `q` to quit.
+Homebrew checks the download against the SHA-256 digest for your platform. To update, use `brew upgrade gentrail`.
+
+Without Homebrew, [install a verified binary](https://github.com/aigentrail/gentrail-local/blob/main/INSTALL.md) for Apple Silicon, Intel Mac, Linux ARM64, or Linux x86-64. You can also [build from source](https://github.com/aigentrail/gentrail-local/blob/main/CONTRIBUTING.md).
+
+## Your first scan
+
+```sh
+gentrail
+```
+
+Press `r` to scan, `Tab` to switch views, and `q` to quit. For a plain-text report, run `gentrail scan --text`.
+
+In the demo, Claude Code made four tool calls in one task. Three calls failed and Gentrail detected one retry loop. That doesn’t tell you whether the task eventually succeeded. Check **Coverage** for missing or unreadable logs.
 
 | Task                                                  | Command                            |
 | ----------------------------------------------------- | ---------------------------------- |

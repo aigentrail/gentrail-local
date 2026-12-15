@@ -14,6 +14,8 @@
 !/SECURITY.md
 !/CONTRIBUTING.md
 !/README.md
+!/INSTALL.md
+!/docs/gentrail.gif
 !/package.nix
 !/src/*.rs
 !/src/snapshots/*.snap
