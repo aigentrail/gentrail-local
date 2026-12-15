@@ -56,7 +56,7 @@ pub fn run(
 ) -> Result<Vec<Status>, String> {
     #[cfg(unix)]
     {
-        run_unix(action, selection, scope, mode, home)
+        run_unix(action, selection, scope, mode, home, None, || Ok(()))
     }
     #[cfg(not(unix))]
     {
@@ -65,6 +65,61 @@ pub fn run(
     }
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Activation {
+    Keep,
+    Install(Mode),
+    Promote,
+}
+impl Activation {
+    pub fn plan(
+        agent: Agent,
+        scope: &Scope,
+        home: Option<&Path>,
+        required: Mode,
+    ) -> Result<Self, String> {
+        let rows = run(Action::Status, Selection::One(agent), scope, required, home)?;
+        match rows.first().map(|row| (row.state, row.mode)) {
+            Some((State::Absent, _)) => Ok(Self::Install(required)),
+            Some((State::Configured, Some(Mode::Observe))) if required == Mode::Enforce => {
+                Ok(Self::Promote)
+            }
+            Some((State::Configured, Some(_))) => Ok(Self::Keep),
+            _ => Err("Review modified settings in Agent hooks before activating this rule.".into()),
+        }
+    }
+    pub fn apply(
+        self,
+        agent: Agent,
+        scope: &Scope,
+        home: Option<&Path>,
+        finish: impl FnOnce() -> Result<(), String>,
+    ) -> Result<(), String> {
+        let (mode, previous) = match self {
+            Self::Keep => return finish(),
+            Self::Install(mode) => (mode, None),
+            Self::Promote => (Mode::Enforce, Some(Mode::Observe)),
+        };
+        #[cfg(unix)]
+        {
+            run_unix(
+                Action::Install,
+                Selection::One(agent),
+                scope,
+                mode,
+                home,
+                Some(previous),
+                finish,
+            )
+            .map(drop)
+        }
+        #[cfg(not(unix))]
+        {
+            let _ = (agent, scope, home, mode, previous);
+            Err("Hook installation requires Unix".into())
+        }
+    }
+}
 #[cfg(unix)]
 fn run_unix(
     action: Action,
@@ -72,6 +127,8 @@ fn run_unix(
     scope: &Scope,
     mode: Mode,
     home_override: Option<&Path>,
+    expected: Option<Option<Mode>>,
+    finish: impl FnOnce() -> Result<(), String>,
 ) -> Result<Vec<Status>, String> {
     let home = home_override
         .map(Path::to_owned)
@@ -166,6 +223,11 @@ fn run_unix(
                 &marker,
             )?
         };
+        if let Some(previous) = expected
+            && (update.state == State::Modified || previous != update.mode)
+        {
+            return Err("Hook changed. Review this change again.".into());
+        }
         statuses.push(Status {
             agent,
             scope: scope.name(),
@@ -198,24 +260,30 @@ fn run_unix(
     if action != Action::Status {
         // Admit every document before changing any. Roll back only bytes still
         // equal to our update, never a concurrent writer's settings.
-        for (index, (target, before, after)) in plans.iter().enumerate() {
-            if let Err(error) = target.replace(before, after) {
-                let mut restored = true;
-                for (target, before, after) in plans[..=index].iter().rev() {
-                    match target.read() {
-                        Ok(current) if &current == after => {
-                            restored &= target.replace(after, before).is_ok();
-                        }
-                        Ok(current) if &current == before => {}
-                        _ => restored = false,
+        let mut changed = 0;
+        let result = plans
+            .iter()
+            .try_for_each(|(target, before, after)| {
+                changed += 1;
+                target.replace(before, after)
+            })
+            .and_then(|()| finish());
+        if let Err(error) = result {
+            let mut restored = true;
+            for (target, before, after) in plans[..changed].iter().rev() {
+                match target.read() {
+                    Ok(current) if &current == after => {
+                        restored &= target.replace(after, before).is_ok();
                     }
+                    Ok(current) if &current == before => {}
+                    _ => restored = false,
                 }
-                return Err(if restored {
-                    error
-                } else {
-                    "hook update incomplete. Run hooks status before retrying".into()
-                });
             }
+            return Err(if restored {
+                error
+            } else {
+                "hook update incomplete. Run hooks status before retrying".into()
+            });
         }
     }
     Ok(statuses)
@@ -274,9 +342,18 @@ fn target(agent: Agent, scope: &Scope, root: &Path, custom_home: bool) -> Result
 
 fn pi_mode(bytes: &[u8], scope: &Scope, root: &Path, home: &Path, marker: &str) -> Option<Mode> {
     let text = std::str::from_utf8(bytes).ok()?;
+    let original = PI_ADAPTER.replace("(event, context)", "(event)").replace(
+        "session_id: context?.sessionManager?.getSessionId?.(), ",
+        "",
+    );
+    let adapter = if text.ends_with(PI_ADAPTER) {
+        PI_ADAPTER
+    } else {
+        &original
+    };
     let configuration = text
         .strip_prefix(&format!("// {marker}\nconst configuration = "))?
-        .strip_suffix(PI_ADAPTER)?
+        .strip_suffix(adapter)?
         .strip_suffix(";\n")?;
     let configuration: Value = serde_json::from_str(configuration).ok()?;
     let executable = Path::new(configuration["executable"].as_str()?);
@@ -288,6 +365,7 @@ fn pi_mode(bytes: &[u8], scope: &Scope, root: &Path, home: &Path, marker: &str) 
     };
     (binding(Agent::Pi, scope, mode, executable, root, home, marker)
         .ok()?
+        .replace(PI_ADAPTER, adapter)
         .as_bytes()
         == bytes)
         .then_some(mode)
@@ -328,9 +406,9 @@ fn binding(
 // Policy, PII analysis, mode semantics and audit storage remain in Rust.
 const PI_ADAPTER: &str = r#"import { spawnSync } from "node:child_process";
 export default function (pi) {
-  pi.on("tool_call", (event) => {
+  pi.on("tool_call", (event, context) => {
     try {
-      const input = JSON.stringify({ hook_event_name: "PreToolUse", tool_name: event.toolName, tool_input: event.input });
+      const input = JSON.stringify({ session_id: context?.sessionManager?.getSessionId?.(), hook_event_name: "PreToolUse", tool_name: event.toolName, tool_input: event.input });
       if (Buffer.byteLength(input) > 1048576) return;
       const result = spawnSync(configuration.executable, configuration.arguments, {
         cwd: configuration.root, input, encoding: "utf8", timeout: 1500,

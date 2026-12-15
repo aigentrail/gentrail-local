@@ -1,3 +1,7 @@
+#[cfg(all(test, unix))]
+#[path = "tui_actions_tests.rs"]
+mod tests;
+
 use super::*;
 use crate::{hooks, pii, update};
 
@@ -6,11 +10,14 @@ pub(super) enum Page {
     Hooks,
     Pii,
     Connect,
+    Agent,
 }
 
 #[derive(Clone, Copy)]
 enum Command {
     Scope,
+    ChooseAgent,
+    Send(fix::Agent),
     Mode,
     Install,
     Remove,
@@ -24,11 +31,27 @@ enum Command {
     Back,
 }
 
-#[derive(Clone, Copy)]
 enum Confirmation {
     Install(Mode),
+    Send(fix::Handoff),
     Remove,
     Update,
+}
+
+pub(super) enum ScreenAction {
+    Quit,
+    Continue,
+    ChooseAgent,
+    Back,
+    Launch(fix::Handoff),
+}
+
+pub(super) enum Implementation {
+    Single(usize),
+    Batch {
+        indices: Vec<usize>,
+        missing: Vec<usize>,
+    },
 }
 
 enum UpdateState {
@@ -50,6 +73,9 @@ pub(super) struct Screen {
     update: UpdateState,
     output: String,
     targets: Vec<(Rect, usize, Command)>,
+    agents: Vec<fix::InstalledAgent>,
+    review: Option<String>,
+    pub(super) implementation: Option<Implementation>,
 }
 
 impl Screen {
@@ -67,7 +93,7 @@ impl Screen {
                     hooks::Selection::All,
                     &configuration.scope,
                     configuration.mode,
-                    Some(&configuration.home),
+                    configuration.hook_home(),
                 )
             } else {
                 Ok(Vec::new())
@@ -78,32 +104,96 @@ impl Screen {
             update: UpdateState::Idle,
             output: String::new(),
             targets: Vec::new(),
+            review: None,
+            implementation: None,
+            agents: if page == Page::Agent {
+                fix::detect(std::env::var_os("PATH").as_deref())
+            } else {
+                Vec::new()
+            },
         }
     }
 
+    pub(super) fn for_review(
+        prompt: String,
+        configuration: &Configuration,
+        preferred: Option<fix::Agent>,
+    ) -> Self {
+        let mut screen = Self::new(Page::Agent, configuration);
+        screen
+            .agents
+            .retain(|installed| installed.agent == fix::Agent::Pi);
+        screen.review = Some(prompt);
+        if let Some(agent) = preferred {
+            screen.agents.retain(|installed| installed.agent == agent);
+            screen.activate(Command::Send(agent), configuration, &ScanState::Idle);
+            if screen.confirmation.is_some() {
+                screen.selected = 1;
+            } else {
+                screen
+                    .output
+                    .push_str(". Change the scan agent in Settings.");
+            }
+        }
+        screen
+    }
+
     fn commands(&self) -> Vec<(&'static str, Command)> {
-        if self.confirmation.is_some() {
-            return vec![("Confirm", Command::Confirm), ("Cancel", Command::Cancel)];
+        if let Some(confirmation) = &self.confirmation {
+            let label = match confirmation {
+                Confirmation::Install(_) => "Apply hooks",
+                Confirmation::Remove => "Confirm removal",
+                Confirmation::Send(_) => "Start agent",
+                Confirmation::Update => "Check for updates",
+            };
+            return vec![(label, Command::Confirm), ("Cancel", Command::Cancel)];
         }
         let mut commands = match self.page {
             Page::Hooks => vec![
                 ("Scope", Command::Scope),
                 ("Mode", Command::Mode),
-                ("Install / Apply", Command::Install),
-                ("Remove", Command::Remove),
+                ("Apply hooks…", Command::Install),
+                ("Remove hooks…", Command::Remove),
             ],
             Page::Pii => vec![
-                ("Enter / paste text", Command::Edit),
+                ("Enter or paste text", Command::Edit),
                 ("Check PII", Command::Detect),
                 ("Preview masked text", Command::Redact),
             ],
             Page::Connect => vec![
                 ("Preview sync summary locally", Command::Preview),
-                ("Check for updates", Command::Update),
+                ("Check for updates…", Command::Update),
+                ("Choose an agent…", Command::ChooseAgent),
             ],
+            Page::Agent => self
+                .agents
+                .iter()
+                .map(|installed| (installed.agent.label(), Command::Send(installed.agent)))
+                .collect(),
         };
-        commands.push(("Back to Home", Command::Back));
+        commands.push((
+            if self.page == Page::Agent {
+                "Back"
+            } else {
+                "Back to Home"
+            },
+            Command::Back,
+        ));
         commands
+    }
+
+    pub(super) fn take_local_implementation(&mut self) -> Option<Vec<usize>> {
+        if !self.agents.is_empty() {
+            return None;
+        }
+        self.take_indices()
+    }
+
+    pub(super) fn take_indices(&mut self) -> Option<Vec<usize>> {
+        Some(match self.implementation.take()? {
+            Implementation::Single(index) => vec![index],
+            Implementation::Batch { indices, .. } => indices,
+        })
     }
 
     pub(super) fn poll(&mut self) {
@@ -128,9 +218,14 @@ impl Screen {
         event: Event,
         configuration: &Configuration,
         scan: &ScanState,
-    ) -> bool {
+    ) -> ScreenAction {
         let command = match event {
             Event::Key(key) if key.kind == KeyEventKind::Press => {
+                if matches!(key.code, KeyCode::Tab | KeyCode::BackTab) {
+                    self.editing = false;
+                    self.selected = next_focus(self.selected, self.commands().len(), key.code);
+                    return ScreenAction::Continue;
+                }
                 if self.editing {
                     match key.code {
                         KeyCode::Esc | KeyCode::Enter => self.editing = false,
@@ -144,41 +239,49 @@ impl Screen {
                         }
                         _ => {}
                     }
-                    return false;
+                    return ScreenAction::Continue;
                 }
                 match key.code {
+                    KeyCode::Char('q') => return ScreenAction::Quit,
                     KeyCode::Esc => {
-                        if self.confirmation.take().is_none() {
-                            return true;
+                        if self.confirmation.take().is_none() || self.review.is_some() {
+                            return ScreenAction::Back;
                         }
                         self.selected = 0;
-                        return false;
+                        return ScreenAction::Continue;
+                    }
+                    KeyCode::PageUp | KeyCode::PageDown => {
+                        let page = self.height.saturating_sub(1).max(1);
+                        self.scroll = if key.code == KeyCode::PageUp {
+                            self.scroll.saturating_sub(page)
+                        } else {
+                            self.scroll.saturating_add(page)
+                        };
+                        return ScreenAction::Continue;
                     }
                     KeyCode::Down | KeyCode::Char('j') => {
                         self.selected = (self.selected + 1).min(self.commands().len() - 1);
-                        self.reveal_selection();
-                        return false;
+                        return ScreenAction::Continue;
                     }
                     KeyCode::Up | KeyCode::Char('k') => {
                         self.selected = self.selected.saturating_sub(1);
-                        self.reveal_selection();
-                        return false;
+                        return ScreenAction::Continue;
                     }
                     KeyCode::Enter => self.commands()[self.selected].1,
-                    KeyCode::Char(number @ '1'..='5') => {
+                    KeyCode::Char(number @ '1'..='9') => {
                         let index = number as usize - '1' as usize;
                         let Some(&(_, command)) = self.commands().get(index) else {
-                            return false;
+                            return ScreenAction::Continue;
                         };
                         self.selected = index;
                         command
                     }
-                    _ => return false,
+                    _ => return ScreenAction::Continue,
                 }
             }
             Event::Paste(text) if self.editing => {
                 self.append(&text);
-                return false;
+                return ScreenAction::Continue;
             }
             Event::Mouse(mouse) => match mouse.kind {
                 MouseEventKind::Down(MouseButton::Left) => {
@@ -188,40 +291,26 @@ impl Screen {
                         .iter()
                         .find(|(area, _, _)| area.contains(position))
                     else {
-                        return false;
+                        return ScreenAction::Continue;
                     };
                     self.selected = index;
-                    self.reveal_selection();
                     command
                 }
                 MouseEventKind::ScrollDown => {
                     self.scroll = self.scroll.saturating_add(1);
-                    return false;
+                    return ScreenAction::Continue;
                 }
                 MouseEventKind::ScrollUp => {
                     self.scroll = self.scroll.saturating_sub(1);
-                    return false;
+                    return ScreenAction::Continue;
                 }
-                _ => return false,
+                _ => return ScreenAction::Continue,
             },
-            _ => return false,
+            _ => return ScreenAction::Continue,
         };
+        self.targets.clear();
+        self.scroll = 0;
         self.activate(command, configuration, scan)
-    }
-
-    fn reveal_selection(&mut self) {
-        let row = if self.page == Page::Hooks && self.confirmation.is_none() {
-            match self.selected {
-                0 | 1 => 0,
-                index => index as u16 * 2 + 6,
-            }
-        } else {
-            self.selected as u16 * 2 + u16::from(self.confirmation.is_some())
-        };
-        self.scroll = self.scroll.min(row);
-        if row >= self.scroll.saturating_add(self.height) {
-            self.scroll = row + 1 - self.height;
-        }
     }
 
     fn append(&mut self, text: &str) {
@@ -242,13 +331,46 @@ impl Screen {
         command: Command,
         configuration: &Configuration,
         scan: &ScanState,
-    ) -> bool {
+    ) -> ScreenAction {
         let result = match command {
-            Command::Back => return true,
+            Command::Back => return ScreenAction::Back,
+            Command::ChooseAgent => {
+                return ScreenAction::ChooseAgent;
+            }
+            Command::Send(agent) => {
+                let handoff = fix::select(&self.agents, Some(agent)).and_then(|installed| {
+                    match (&self.review, scan) {
+                        (Some(prompt), _) => Ok(fix::Handoff::with_prompt(
+                            installed,
+                            prompt.clone(),
+                            &configuration.scope,
+                        )),
+                        (None, ScanState::Ready(report)) => Ok(fix::Handoff::with_prompt(
+                            installed,
+                            fix::workflow_prompt(report, &configuration.scope),
+                            &configuration.scope,
+                        )),
+                        _ => Err("Scan local sessions first. No agent was started.".into()),
+                    }
+                });
+                match handoff {
+                    Ok(handoff) => {
+                        self.output.clear();
+                        self.confirmation = Some(Confirmation::Send(handoff));
+                        self.selected = 0;
+                        self.scroll = 0;
+                    }
+                    Err(error) => self.output = error,
+                }
+                return ScreenAction::Continue;
+            }
             Command::Cancel => {
                 self.confirmation = None;
                 self.selected = 0;
-                return false;
+                if self.review.is_some() {
+                    return ScreenAction::Back;
+                }
+                return ScreenAction::Continue;
             }
             Command::Scope => {
                 let name = match &self.scope {
@@ -264,7 +386,7 @@ impl Screen {
                             hooks::Selection::All,
                             &self.scope,
                             self.mode,
-                            Some(&configuration.home),
+                            configuration.hook_home(),
                         );
                         self.output.clear();
                     }
@@ -275,45 +397,46 @@ impl Screen {
                             hooks::Selection::All,
                             &self.scope,
                             self.mode,
-                            Some(&configuration.home),
+                            configuration.hook_home(),
                         );
                         self.output = format!("{error}. User scope selected.");
                     }
                 }
-                return false;
+                return ScreenAction::Continue;
             }
             Command::Mode => {
                 self.mode = match self.mode {
                     Mode::Observe => Mode::Enforce,
                     Mode::Enforce => Mode::Observe,
                 };
-                return false;
+                return ScreenAction::Continue;
             }
             Command::Install => {
                 self.confirmation = Some(Confirmation::Install(self.mode));
                 self.selected = 0;
-                return false;
+                return ScreenAction::Continue;
             }
             Command::Remove => {
                 self.confirmation = Some(Confirmation::Remove);
                 self.selected = 0;
-                return false;
+                return ScreenAction::Continue;
             }
             Command::Update => {
                 if !matches!(self.update, UpdateState::Loading(_)) {
                     self.confirmation = Some(Confirmation::Update);
                     self.selected = 0;
                 }
-                return false;
+                return ScreenAction::Continue;
             }
             Command::Edit => {
                 self.editing = true;
-                return false;
+                return ScreenAction::Continue;
             }
             Command::Confirm => {
                 let confirmation = self.confirmation.take();
                 self.selected = 0;
                 match confirmation {
+                    Some(Confirmation::Send(handoff)) => return ScreenAction::Launch(handoff),
                     Some(Confirmation::Install(mode)) => {
                         self.hooks(hooks::Action::Install, mode, configuration)
                     }
@@ -339,7 +462,7 @@ impl Screen {
                             Err(_) => Err("Cannot start update check.".into()),
                         }
                     }
-                    None => return false,
+                    None => return ScreenAction::Continue,
                 }
             }
             Command::Detect => pii::detect(&self.input).and_then(|findings| {
@@ -348,14 +471,22 @@ impl Screen {
             }),
             Command::Redact => pii::redact(&self.input),
             Command::Preview => match scan {
-                ScanState::Ready(report) => serde_json::to_string_pretty(report)
+                ScanState::Ready(report) => serde_json::to_string_pretty(&report.report)
                     .map_err(|_| "Cannot format summary.".into()),
                 _ => Err("Scan local sessions on Home first. No summary was sent or saved.".into()),
             },
         };
         self.output = result.unwrap_or_else(|error| error);
         self.scroll = 0;
-        false
+        ScreenAction::Continue
+    }
+
+    pub(super) fn handoff_finished(&mut self, result: Result<(), String>) {
+        self.output = result
+            .map(|()| "Agent session finished.".to_owned())
+            .unwrap_or_else(|error| error);
+        self.selected = 0;
+        self.scroll = 0;
     }
 
     fn hooks(
@@ -369,7 +500,7 @@ impl Screen {
             hooks::Selection::All,
             &self.scope,
             mode,
-            Some(&configuration.home),
+            configuration.hook_home(),
         )?;
         self.hook_status = Ok(statuses);
         Ok(if action == hooks::Action::Remove {
@@ -380,11 +511,22 @@ impl Screen {
         .into())
     }
 
+    pub(super) fn inline_height(&self) -> u16 {
+        if self.page != Page::Agent {
+            return 20;
+        }
+        14 + self.agents.len() as u16
+    }
+
     pub(super) fn title(&self) -> &'static str {
         match self.page {
-            Page::Hooks => "AGENT HOOKS",
-            Page::Pii => "CHECK / REDACT PII",
-            Page::Connect => "CONNECT / UPDATE",
+            Page::Hooks => "gentrail / Agent hooks",
+            Page::Pii => "gentrail / Check or redact PII",
+            Page::Connect => "gentrail / Connect and update",
+            Page::Agent if self.implementation.is_some() => "gentrail / Implement suggestions",
+            Page::Agent if self.confirmation.is_some() => "gentrail / Agent review",
+            Page::Agent if self.agents.is_empty() => "gentrail / Agent unavailable",
+            Page::Agent => "gentrail / Choose an agent",
         }
     }
 
@@ -396,133 +538,125 @@ impl Screen {
         configuration: &Configuration,
     ) {
         self.targets.clear();
-        self.height = area.height.max(1);
+        let commands = self.commands();
+        let (content, controls) = action_layout(area, commands.len() as u16);
         let mut lines = Vec::new();
-        let mut button_rows = Vec::new();
+        let bold = Style::default()
+            .fg(palette.text)
+            .add_modifier(Modifier::BOLD);
+        let muted = Style::default().fg(palette.muted);
         if self.confirmation.is_some() {
-            let question = match self.confirmation {
-                Some(Confirmation::Install(mode)) => format!("Apply {} hooks?", mode_label(mode)),
+            let question = match &self.confirmation {
+                Some(Confirmation::Send(handoff)) => format!("Start {}?", handoff.agent().label()),
+                Some(Confirmation::Install(mode)) => format!("Apply {} hooks?", mode_label(*mode)),
                 Some(Confirmation::Remove) => "Remove Gentrail hooks?".into(),
                 Some(Confirmation::Update) => "Check release metadata on api.github.com?".into(),
                 None => unreachable!("pending confirmation"),
             };
-            lines.push(Line::styled(question, Style::default().fg(palette.warning)));
-            if self.page == Page::Hooks {
-                // Keep the selected scope visible before a confirmed write.
-                lines[0] = Line::styled(
-                    format!("{} · {}", lines[0], self.scope.name()),
-                    Style::default().fg(palette.warning),
-                );
+            lines.push(Line::styled(question, bold));
+            if content.height >= 5 {
+                lines.push(Line::default());
             }
         }
-        for (index, (label, command)) in self.commands().into_iter().enumerate() {
-            if index > 0 && !(self.page == Page::Hooks && self.confirmation.is_none() && index == 1)
-            {
-                lines.push(Line::raw(""));
+        if self.page == Page::Hooks && self.confirmation.is_none() {
+            let mut rows: Vec<Vec<(String, Color)>> = Vec::new();
+            for agent in [hooks::Agent::Claude, hooks::Agent::Codex, hooks::Agent::Pi] {
+                let name = match agent {
+                    hooks::Agent::Claude => "Claude Code",
+                    hooks::Agent::Codex => "Codex",
+                    hooks::Agent::Pi => "pi",
+                };
+                let status = self
+                    .hook_status
+                    .as_ref()
+                    .ok()
+                    .and_then(|statuses| statuses.iter().find(|status| status.agent == agent));
+                let (state, mode, color) = match status {
+                    Some(status) => (
+                        match status.state {
+                            hooks::State::Absent => "Not installed",
+                            hooks::State::Configured => "Installed",
+                            hooks::State::Modified => "Modified",
+                        },
+                        status.mode.map(mode_label).unwrap_or("—"),
+                        match status.state {
+                            hooks::State::Absent => palette.muted,
+                            hooks::State::Configured => palette.success,
+                            hooks::State::Modified => palette.warning,
+                        },
+                    ),
+                    None => ("Unavailable", "—", palette.warning),
+                };
+                rows.push(vec![
+                    (name.into(), palette.text),
+                    (state.into(), color),
+                    (mode.into(), color),
+                ]);
             }
-            if self.page == Page::Hooks && self.confirmation.is_none() && index == 2 {
-                let mut rows = Vec::new();
-                for agent in [hooks::Agent::Claude, hooks::Agent::Codex, hooks::Agent::Pi] {
-                    let name = match agent {
-                        hooks::Agent::Claude => "Claude Code",
-                        hooks::Agent::Codex => "Codex",
-                        hooks::Agent::Pi => "pi",
-                    };
-                    let status =
-                        self.hook_status.as_ref().ok().and_then(|statuses| {
-                            statuses.iter().find(|status| status.agent == agent)
-                        });
-                    let (state, mode, color) = match status {
-                        Some(status) => (
-                            match status.state {
-                                hooks::State::Absent => "Not installed",
-                                hooks::State::Configured => "Installed",
-                                hooks::State::Modified => "Modified",
-                            },
-                            status.mode.map(mode_label).unwrap_or("—"),
-                            match status.state {
-                                hooks::State::Absent => palette.muted,
-                                hooks::State::Configured => palette.success,
-                                hooks::State::Modified => palette.warning,
-                            },
-                        ),
-                        None => ("Unavailable", "—", palette.warning),
-                    };
-                    rows.push(vec![
-                        (name.into(), palette.text),
-                        (state.into(), color),
-                        (mode.into(), color),
-                    ]);
+            if content.height < 7 {
+                for row in rows {
+                    lines.push(Line::from(vec![
+                        Span::styled(format!("{:<14}", row[0].0), bold),
+                        Span::styled(format!("{:<16}", row[1].0), Style::default().fg(row[1].1)),
+                        Span::styled(row[2].0.clone(), muted),
+                    ]));
                 }
+            } else {
                 lines.extend(table_lines(
                     palette,
                     &["AGENT", "STATUS", "MODE"],
                     &rows,
-                    Alignment::Left,
+                    TableLayout::Labels,
                 ));
-                lines.push(Line::raw(""));
-            }
-            let label = if self.page == Page::Hooks && self.confirmation.is_none() {
-                match command {
-                    Command::Scope => format!("Scope: {}", self.scope.name()),
-                    Command::Mode => format!("Mode: {}", mode_label(self.mode)),
-                    _ => label.into(),
-                }
-            } else {
-                label.into()
-            };
-            let text = format!("[{} {label}]", index + 1);
-            let inline = self.page == Page::Hooks && self.confirmation.is_none() && index == 1;
-            let row = if inline { 0 } else { lines.len() as u16 };
-            let column = if inline {
-                lines[0].width() as u16 + 2
-            } else {
-                0
-            };
-            button_rows.push((row, column, text.len() as u16, index, command));
-            let button = Line::styled(
-                text,
-                Style::default()
-                    .fg(if index == self.selected {
-                        palette.success
-                    } else {
-                        palette.accent
-                    })
-                    .add_modifier(if index == self.selected {
-                        Modifier::BOLD | Modifier::UNDERLINED
-                    } else {
-                        Modifier::empty()
-                    }),
-            );
-            if inline {
-                lines[0].spans.push(Span::raw("  "));
-                lines[0].spans.extend(button.spans);
-            } else {
-                lines.push(button);
             }
         }
         let details = match self.page {
             Page::Hooks => Vec::new(),
+            Page::Agent if self.agents.is_empty() => vec![Line::raw(
+                "No agent available. You can still review changes locally.",
+            )],
+            Page::Agent => vec![
+                Line::raw(
+                    if self.implementation.is_some() && self.confirmation.is_some() {
+                        "Review the proposal here. Approve edits separately."
+                    } else if self.review.is_some() && self.confirmation.is_some() {
+                        "Review the scan summary here, without opening another terminal."
+                    } else if self.implementation.is_some() {
+                        "Choose pi to discuss your selection before approving it."
+                    } else {
+                        "Choose an agent to review your scan."
+                    },
+                ),
+                Line::raw(if self.review.is_some() {
+                    "pi sends the review to its provider. Tools are disabled."
+                } else {
+                    "The agent can use its own permissions, tools and provider."
+                }),
+            ],
             Page::Pii => vec![
                 Line::raw("Enter text locally. Input is hidden. Esc / Enter finishes editing."),
                 Line::raw(format!(
                     "Input: {} bytes{}",
                     self.input.len(),
-                    if self.editing { " · Editing" } else { "" }
+                    if self.editing { "    Editing" } else { "" }
                 )),
-                Line::raw("Checks email, dashed SSNs, Luhn cards and typed placeholders."),
-                Line::raw("Not a full secret detector. Zero hits do not prove safety."),
-                Line::raw("Masked preview only. No files are changed or text uploaded."),
+                Line::raw("Checks email, SSNs, cards, phones, IBANs and placeholders."),
             ],
+            Page::Connect if self.confirmation.is_some() => Vec::new(),
             Page::Connect => vec![
-                Line::raw("Sync preview contains only counters and dates from your last scan."),
-                Line::raw("Preview stays local. No upload, saved file or automatic sync."),
-                Line::raw("Update check contacts GitHub only after confirmation."),
-                Line::raw("Checks version metadata only. Does not download or install a binary."),
+                Line::raw("Preview your last scan or check for updates."),
+                Line::raw("  The preview stays local. It contains only counts and dates."),
+                Line::raw("  Update checks contact GitHub only after confirmation."),
             ],
         };
-        lines.push(Line::raw(""));
-        lines.extend(details);
+        for (index, line) in details.into_iter().enumerate() {
+            let style = if index == 0 && self.confirmation.is_none() {
+                bold
+            } else {
+                muted
+            };
+            lines.push(line.style(style));
+        }
         if self.page == Page::Hooks {
             if let Err(error) = &self.hook_status {
                 lines.push(Line::styled(
@@ -536,7 +670,8 @@ impl Screen {
                     Scope::Repo(root) | Scope::Dir(root) => root,
                 };
                 lines.push(Line::raw(format!(
-                    "Root: {}",
+                    "Scope: {} · {}",
+                    self.scope.name(),
                     root.to_string_lossy()
                         .chars()
                         .filter(|character| !character.is_control())
@@ -544,7 +679,7 @@ impl Screen {
                 )));
             }
         }
-        if let Some(Confirmation::Install(mode)) = self.confirmation {
+        if let Some(Confirmation::Install(mode)) = &self.confirmation {
             lines.push(Line::raw(match mode {
                 Mode::Observe => "Record only logs locally. Restart agents after applying.",
                 Mode::Enforce => {
@@ -552,13 +687,13 @@ impl Screen {
                 }
             }));
         }
-        if let Some(Confirmation::Update) = self.confirmation {
+        if let Some(Confirmation::Update) = &self.confirmation {
             lines.push(Line::styled(
                 "No session data is sent. No binary is installed.",
                 Style::default().fg(palette.warning),
             ));
         }
-        if !self.output.is_empty() {
+        if self.confirmation.is_none() && !self.output.is_empty() {
             lines.push(Line::raw(""));
             lines.extend(self.output.lines().map(|line| {
                 Line::raw(
@@ -568,20 +703,38 @@ impl Screen {
                 )
             }));
         }
-        draw_scrolled(palette, frame, area, lines, &mut self.scroll);
-        for (row, column, width, index, command) in button_rows {
-            if row >= self.scroll && row - self.scroll < area.height {
-                self.targets.push((
-                    Rect::new(
-                        area.x + column,
-                        area.y + row - self.scroll,
-                        width.min(area.width.saturating_sub(column)),
-                        1,
-                    ),
-                    index,
-                    command,
-                ));
-            }
+        let content = if self.confirmation.is_some() && content.height >= 9 {
+            let border = panel(palette, "Confirmation");
+            let inner = border.inner(content);
+            let height = wrapped_height(&lines, inner.width).min(inner.height);
+            let content = Rect {
+                height: height + (content.height - inner.height),
+                ..content
+            };
+            frame.render_widget(border, content);
+            Rect { height, ..inner }
+        } else {
+            content
+        };
+        self.height = content.height;
+        draw_scrolled(palette, frame, content, lines, &mut self.scroll);
+        for (index, (label, command)) in commands.into_iter().enumerate() {
+            let label = match command {
+                Command::Scope => format!("Scope: {}", self.scope.name()),
+                Command::Mode => format!("Mode: {}", mode_label(self.mode)),
+                _ => label.into(),
+            };
+            let line =
+                palette.action_line(index == self.selected, &format!("{}. {label}", index + 1));
+            let target = Rect::new(
+                controls.x,
+                controls.y + index as u16,
+                line.width() as u16,
+                1,
+            )
+            .intersection(controls);
+            frame.render_widget(line, target);
+            self.targets.push((target, index, command));
         }
     }
 }

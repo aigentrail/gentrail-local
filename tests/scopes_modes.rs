@@ -205,14 +205,14 @@ fn status_is_read_only_and_invalid_options_never_scan() -> TestResult {
         vec!["status", "--mode", "observe", "--mode", "enforce"],
         vec!["scan", "--mode", "enforce"],
         vec!["scan", "--scope"],
-        vec!["update"],
-        vec!["connect"],
+        vec!["update", "--scope", "repo"],
+        vec!["connect", "--mode", "enforce"],
     ] {
         let output = gentrail(directory.path())
-            .args(arguments)
+            .args(&arguments)
             .env("HOME", "/private-canary-missing")
             .output()?;
-        assert_eq!(output.status.code(), Some(2));
+        assert_eq!(output.status.code(), Some(2), "{arguments:?}");
         assert!(output.stdout.is_empty());
         assert!(!String::from_utf8_lossy(&output.stderr).contains("private-canary"));
     }

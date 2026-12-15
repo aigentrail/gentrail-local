@@ -1,8 +1,9 @@
 use chrono::{DateTime, Utc};
 use gentrail_local::{
+    analysis,
     cel::Condition,
     cel::Matcher,
-    connect, hook, hooks, pii, scan,
+    connect, fix, hook, hooks, pii, presidio, scan,
     scope::{Mode, Scope},
     tui, update,
 };
@@ -33,24 +34,26 @@ const HELP: &str = "Gentrail local edition. Offline by default. No account or se
 Usage:
   gentrail hooks install|remove|status [--agent claude|codex|pi|all] [--scope repo|dir|user] [--mode observe|enforce] [--home DIRECTORY]
   gentrail hook [--scope repo|dir|user] [--mode observe|enforce] [--home DIRECTORY]
-  gentrail pii [FILE|-]
-  gentrail redact [FILE|-]
-  gentrail scan [--scope repo|dir|user] [--mode observe] [--home DIRECTORY] [--as-of RFC3339] [--text|--json]
+  gentrail pii [FILE|-] [--presidio-url LOOPBACK_ORIGIN]
+  gentrail redact [FILE|-] [--presidio-url LOOPBACK_ORIGIN]
+  gentrail fix [--recommendation ID] [--agent claude|codex|pi|omp|agy] [--dry-run] [--scope repo|dir|user] [--home DIRECTORY] [--as-of RFC3339]
+  gentrail scan [--scope repo|dir|user] [--mode observe] [--home DIRECTORY] [--as-of RFC3339] [--text|--json] [--recommendations]
   gentrail eval --condition FILE --event FILE [--mode observe|enforce]
   gentrail eval --expression CEL --event FILE [--mode observe|enforce]
   gentrail status [--scope repo|dir|user] [--mode observe|enforce]
   gentrail tui [--scope repo|dir|user] [--mode observe|enforce] [--home DIRECTORY] [--as-of RFC3339] [--theme auto|dark|light]
-  gentrail connect [--scope repo|dir|user] [--home DIRECTORY] [--as-of RFC3339] [--output FILE] [--endpoint HTTPS_URL] [--dry-run|--yes]
+  gentrail connect [--scope repo|dir|user] [--home DIRECTORY] [--as-of RFC3339] [--output FILE] [--history-target TARGET | --endpoint HTTPS_URL] [--dry-run|--yes]
   gentrail update [--check]
   gentrail --help
   gentrail --version
 
 scan reads the last 30 days of local Claude Code, Codex, pi, omp and Antigravity sessions.
-Only aggregate counters are printed. Nothing is uploaded or modified.
-scan prints a plain-text table to terminals and JSON to pipes. --text or --json overrides output.
-PII counters cover email, dashed SSNs, payment cards and typed placeholders only.
+scan shows recommendations and activity in terminals. Pipes default to aggregate JSON.
+--recommendations includes ranked suggestions and hashed session references in JSON.
+fix --recommendation ID reviews one open suggestion. --dry-run prints the exact prompt without launching an agent.
+PII counters cover normalized email, SSNs, cards, IBANs, phones and typed placeholders.
 --as-of fixes the exclusive window end for deterministic comparisons.
-Scope defaults to user. repo selects the nearest Git worktree, dir the current subtree.
+The TUI defaults to the nearest Git worktree or current directory. Other commands default to user.
 Mode defaults to observe: record-only, never block, warn, redact, or modify an agent.
 eval binds a JSON event object to e. Evaluation errors are non-matches.
 Explicit eval --mode enforce exits 1 for a match, 0 for a non-match.
@@ -62,7 +65,10 @@ TUI: Home 1-4 actions, Enter activate, Tab views, arrows select, r scan, q quit.
 TUI theme defaults to auto: COLORFGBG hint, otherwise dark. Canvas inherits terminal background.
 hooks install defaults to observe. Restart agents and review their native hook/project trust prompts.
 pii prints types and byte offsets, never matched values. redact writes masked text, never edits files.
-Both accept UTF-8 stdin or one regular file within one MiB. Supported: ASCII email, dashed SSN, Luhn cards, typed placeholders.
+--presidio-url explicitly sends this input to a trusted local Presidio /analyze service (English). No network otherwise.
+Both accept UTF-8 stdin or one regular file within one MiB. Supported: normalized email, SSNs, Luhn cards, IBANs, phones and placeholders.
+connect --history-target TARGET exports new redacted session summaries locally and advances that target's export cursor after saving.
+It cannot upload. --dry-run leaves the export cursor unchanged.
 connect saves and prints an aggregate-only JSON summary. Without --endpoint, it stays local.
 Upload requires an explicit HTTPS endpoint and confirmation (or --yes). --dry-run never connects.
 update explicitly checks aigentrail/gentrail-local releases and installs only a newer binary verified against SHA256SUMS.
@@ -79,6 +85,7 @@ enum Command {
         end: Option<String>,
         scope: Scope,
         format: Option<ScanFormat>,
+        recommendations: bool,
     },
     Hooks {
         action: hooks::Action,
@@ -90,15 +97,25 @@ enum Command {
     Pii {
         action: PiiAction,
         input: Option<PathBuf>,
+        presidio: Option<presidio::Client>,
     },
     Connect {
         home: Option<PathBuf>,
         end: Option<String>,
         scope: Scope,
         options: connect::Options,
+        history_target: Option<String>,
     },
     Update {
         check_only: bool,
+    },
+    Fix {
+        home: Option<PathBuf>,
+        end: Option<String>,
+        scope: Scope,
+        agent: Option<fix::Agent>,
+        dry_run: bool,
+        recommendation: Option<String>,
     },
     Hook {
         home: Option<PathBuf>,
@@ -144,7 +161,7 @@ fn run(arguments: impl Iterator<Item = OsString>) -> Result<ExitCode, String> {
         Command::Tui {
             home: None,
             end: None,
-            scope: Scope::User,
+            scope: Scope::tui_default()?,
             mode: Mode::Observe,
             theme: tui::Theme::Auto,
         }
@@ -161,9 +178,10 @@ fn run(arguments: impl Iterator<Item = OsString>) -> Result<ExitCode, String> {
             end,
             scope,
             format,
+            recommendations,
         } => {
             let (home, end) = scan_inputs(home, end)?;
-            let report = scan::scan_scoped(&home, scan::window_end(end)?, &scope)?;
+            let end = scan::window_end(end)?;
             let format = format.unwrap_or_else(|| {
                 if std::io::stdout().is_terminal() {
                     ScanFormat::Text
@@ -172,27 +190,78 @@ fn run(arguments: impl Iterator<Item = OsString>) -> Result<ExitCode, String> {
                 }
             });
             match format {
-                ScanFormat::Text => write_output(report.plain_text(&scope).as_bytes())?,
-                ScanFormat::Json => write_json(&report)?,
+                ScanFormat::Text => write_output(
+                    analysis::scan(&home, end, &scope)?
+                        .plain_text(&scope)
+                        .as_bytes(),
+                )?,
+                ScanFormat::Json if recommendations => {
+                    write_json(&analysis::scan(&home, end, &scope)?)?
+                }
+                ScanFormat::Json => write_json(&scan::scan_cached(&home, end, &scope)?)?,
             }
+        }
+        Command::Fix {
+            home,
+            end,
+            scope,
+            agent,
+            dry_run,
+            recommendation,
+        } => {
+            // The preview path never detects, probes, or spawns a harness.
+            let installed = if dry_run {
+                None
+            } else {
+                Some(fix::select(
+                    &fix::detect(std::env::var_os("PATH").as_deref()),
+                    agent,
+                )?)
+            };
+            let (home, end) = scan_inputs(home, end)?;
+            let end = scan::window_end(end)?;
+            let handoff = if let Some(id) = recommendation {
+                let result = analysis::scan(&home, end, &scope)?;
+                let item = result
+                    .recommendations
+                    .iter()
+                    .find(|item| item.id == id && item.state == analysis::State::Open)
+                    .ok_or("No open recommendation with that ID in this scope.")?;
+                let Some(agent) = installed else {
+                    write_output(fix::recommendation_prompt(item).as_bytes())?;
+                    return Ok(ExitCode::SUCCESS);
+                };
+                fix::Handoff::for_recommendation(agent, item, &scope)
+            } else {
+                let report = scan::scan_cached(&home, end, &scope)?;
+                let Some(agent) = installed else {
+                    write_output(fix::prompt(&report, &scope).as_bytes())?;
+                    return Ok(ExitCode::SUCCESS);
+                };
+                fix::Handoff::new(agent, &report, &scope)
+            };
+            writeln!(std::io::stderr().lock(), "Starting {} with an aggregate-only prompt. The agent can use its own permissions, tools and provider.", handoff.agent().name()).map_err(|_| "cannot write agent notice")?;
+            fix::launch(&handoff)?;
         }
         Command::Connect {
             home,
             end,
             scope,
             options,
+            history_target,
         } => {
             let (home, end) = scan_inputs(home, end)?;
-            let report = scan::scan_scoped(&home, scan::window_end(end)?, &scope)?;
-            connect::run(
-                &report,
-                options,
-                &mut connect::Console {
-                    input: &mut std::io::stdin().lock(),
-                    preview: &mut std::io::stdout().lock(),
-                    notice: &mut std::io::stderr().lock(),
-                },
-            )?;
+            let report = scan::scan_cached(&home, scan::window_end(end)?, &scope)?;
+            let mut console = connect::Console {
+                input: &mut std::io::stdin().lock(),
+                preview: &mut std::io::stdout().lock(),
+                notice: &mut std::io::stderr().lock(),
+            };
+            if let Some(target) = history_target {
+                connect::export_history(&home, &target, options, &mut console)?;
+            } else {
+                connect::run(&report, options, &mut console)?;
+            }
         }
         Command::Update { check_only } => {
             let result = update::run(check_only)?;
@@ -205,8 +274,10 @@ fn run(arguments: impl Iterator<Item = OsString>) -> Result<ExitCode, String> {
             mode,
             theme,
         } => {
+            let use_agent_dirs = home.is_none();
             let (home, end) = scan_inputs(home, end)?;
             tui::run(tui::Configuration {
+                use_agent_dirs,
                 home,
                 end,
                 scope,
@@ -229,7 +300,11 @@ fn run(arguments: impl Iterator<Item = OsString>) -> Result<ExitCode, String> {
                 home.as_deref(),
             )?)?;
         }
-        Command::Pii { action, input } => {
+        Command::Pii {
+            action,
+            input,
+            presidio,
+        } => {
             let bytes = if let Some(path) = input {
                 read_file(&path)?
             } else {
@@ -246,12 +321,21 @@ fn run(arguments: impl Iterator<Item = OsString>) -> Result<ExitCode, String> {
             let text = std::str::from_utf8(&bytes).map_err(|_| "PII input must be UTF-8")?;
             match action {
                 PiiAction::Detect => {
-                    let findings = pii::detect(text)?;
+                    let findings = match &presidio {
+                        Some(client) => client.detect(text)?,
+                        None => pii::detect(text)?,
+                    };
                     write_json(
                         &serde_json::json!({"detected":!findings.is_empty(),"findings":findings}),
                     )?;
                 }
-                PiiAction::Redact => write_output(pii::redact(text)?.as_bytes())?,
+                PiiAction::Redact => {
+                    let output = match &presidio {
+                        Some(client) => client.redact(text)?,
+                        None => pii::redact(text)?,
+                    };
+                    write_output(output.as_bytes())?;
+                }
             }
         }
         Command::Hook { home, scope, mode } => {
@@ -341,18 +425,36 @@ fn parse(arguments: impl Iterator<Item = OsString>) -> Result<Command, String> {
         if arguments.len() == 2 && matches!(arguments[1].to_str(), Some("--help" | "-h")) {
             return Ok(Command::Help);
         }
-        if arguments.len() > 2 {
-            return Err("PII commands accept one file or stdin".into());
-        }
-        let input = arguments
-            .get(1)
-            .filter(|value| *value != "-")
-            .map(PathBuf::from);
-        if input
-            .as_ref()
-            .is_some_and(|path| path.as_os_str().as_encoded_bytes().starts_with(b"-"))
-        {
-            return Err("use a file path or - for stdin".into());
+        let mut input = None;
+        let mut has_input = false;
+        let mut presidio = None;
+        let mut values = arguments.iter().skip(1);
+        while let Some(value) = values.next() {
+            if value == "--presidio-url"
+                || value
+                    .to_str()
+                    .is_some_and(|value| value.starts_with("--presidio-url="))
+            {
+                if presidio.is_some() {
+                    return Err("duplicate --presidio-url".into());
+                }
+                let url = if value == "--presidio-url" {
+                    values.next().and_then(|value| value.to_str())
+                } else {
+                    value
+                        .to_str()
+                        .and_then(|value| value.strip_prefix("--presidio-url="))
+                }
+                .ok_or("--presidio-url requires a URL")?;
+                presidio = Some(presidio::Client::new(url)?);
+            } else if !has_input && (value == "-" || !value.as_encoded_bytes().starts_with(b"-")) {
+                has_input = true;
+                if value != "-" {
+                    input = Some(PathBuf::from(value));
+                }
+            } else {
+                return Err("PII commands accept one file or stdin and --presidio-url".into());
+            }
         }
         return Ok(Command::Pii {
             action: if command == "pii" {
@@ -361,6 +463,7 @@ fn parse(arguments: impl Iterator<Item = OsString>) -> Result<Command, String> {
                 PiiAction::Redact
             },
             input,
+            presidio,
         });
     }
     if command == "hooks"
@@ -390,17 +493,22 @@ fn parse(arguments: impl Iterator<Item = OsString>) -> Result<Command, String> {
     }
     if !matches!(
         command,
-        "hook" | "hooks" | "scan" | "eval" | "status" | "tui" | "connect"
+        "hook" | "hooks" | "scan" | "eval" | "status" | "tui" | "connect" | "fix"
     ) {
         return Err(
-            "expected hook, scan, eval, status, tui, connect, update, --help, or --version".into(),
+            "expected hook, scan, eval, status, tui, connect, fix, update, --help, or --version"
+                .into(),
         );
     }
+    let mut history_target = None;
     let mut connect_options = connect::Options::default();
     let mut dry_run = false;
     let mut yes = false;
     let mut scope = None;
     let mut selection = None;
+    let mut agent = None;
+    let mut recommendation = None;
+    let mut recommendations = false;
     let mut mode = None;
     let mut theme = None;
     let mut format = None;
@@ -423,6 +531,11 @@ fn parse(arguments: impl Iterator<Item = OsString>) -> Result<Command, String> {
         let (name, inline) = text
             .split_once('=')
             .map_or((text, None), |(name, value)| (name, Some(value)));
+        if command == "scan" && name == "--recommendations" && !recommendations && inline.is_none()
+        {
+            recommendations = true;
+            continue;
+        }
         if command == "scan" && matches!(name, "--text" | "--json") {
             if inline.is_some() || format.is_some() {
                 return Err("unknown, duplicate, or conflicting option".into());
@@ -434,7 +547,9 @@ fn parse(arguments: impl Iterator<Item = OsString>) -> Result<Command, String> {
             });
             continue;
         }
-        if command == "connect" && matches!(name, "--dry-run" | "--yes") {
+        if (command == "connect" && matches!(name, "--dry-run" | "--yes"))
+            || (command == "fix" && name == "--dry-run")
+        {
             let flag = if name == "--dry-run" {
                 &mut dry_run
             } else {
@@ -452,7 +567,7 @@ fn parse(arguments: impl Iterator<Item = OsString>) -> Result<Command, String> {
             .or_else(|| arguments.next())
             .ok_or("option requires a value")?;
         match (command, name) {
-            ("hook" | "hooks" | "scan" | "status" | "tui" | "connect", "--scope")
+            ("hook" | "hooks" | "scan" | "status" | "tui" | "connect" | "fix", "--scope")
                 if scope.is_none() =>
             {
                 scope = Some(
@@ -462,12 +577,25 @@ fn parse(arguments: impl Iterator<Item = OsString>) -> Result<Command, String> {
                         .to_owned(),
                 );
             }
-            (_, "--mode") if mode.is_none() => {
+            (command, "--mode") if command != "fix" && mode.is_none() => {
                 mode = Some(match value.to_str() {
                     Some("observe") => Mode::Observe,
                     Some("enforce") => Mode::Enforce,
                     _ => return Err("--mode must be observe or enforce".into()),
                 });
+            }
+            ("fix", "--recommendation") if recommendation.is_none() => {
+                recommendation = Some(
+                    value
+                        .to_str()
+                        .ok_or("expected a recommendation ID")?
+                        .to_owned(),
+                );
+            }
+            ("fix", "--agent") if agent.is_none() => {
+                agent = Some(fix::Agent::parse(
+                    value.to_str().ok_or("--agent must be UTF-8")?,
+                )?);
             }
             ("hooks", "--agent") if selection.is_none() => {
                 selection = Some(match value.to_str() {
@@ -486,11 +614,19 @@ fn parse(arguments: impl Iterator<Item = OsString>) -> Result<Command, String> {
                     _ => return Err("--theme must be auto, dark, or light".into()),
                 });
             }
-            ("hook" | "hooks" | "scan" | "tui" | "connect", "--home") if home.is_none() => {
+            ("hook" | "hooks" | "scan" | "tui" | "connect" | "fix", "--home") if home.is_none() => {
                 home = Some(PathBuf::from(value))
             }
-            ("scan" | "tui" | "connect", "--as-of") if end.is_none() => {
+            ("scan" | "tui" | "connect" | "fix", "--as-of") if end.is_none() => {
                 end = Some(value.to_str().ok_or("--as-of must be RFC3339")?.to_owned())
+            }
+            ("connect", "--history-target") if history_target.is_none() => {
+                history_target = Some(
+                    value
+                        .to_str()
+                        .ok_or("history target must be UTF-8")?
+                        .to_owned(),
+                );
             }
             ("connect", "--endpoint") if connect_options.endpoint.is_none() => {
                 connect_options.endpoint =
@@ -515,7 +651,16 @@ fn parse(arguments: impl Iterator<Item = OsString>) -> Result<Command, String> {
     if matches!(command, "scan" | "connect") && mode == Mode::Enforce {
         return Err("scan is record-only. Enforcement requires eval --mode enforce".into());
     }
-    if let Some(action) = hook_action {
+    if command == "fix" {
+        Ok(Command::Fix {
+            home,
+            end,
+            scope: Scope::resolve(scope.as_deref().unwrap_or("user"))?,
+            agent,
+            dry_run,
+            recommendation,
+        })
+    } else if let Some(action) = hook_action {
         Ok(Command::Hooks {
             action,
             selection: selection.unwrap_or(hooks::Selection::All),
@@ -524,6 +669,13 @@ fn parse(arguments: impl Iterator<Item = OsString>) -> Result<Command, String> {
             home,
         })
     } else if command == "connect" {
+        if history_target.is_some()
+            && (connect_options.endpoint.is_some()
+                || yes
+                || scope.as_deref().is_some_and(|s| s != "user"))
+        {
+            return Err("--history-target is a local-only user-scope export. It cannot use --endpoint or --yes".into());
+        }
         if yes && connect_options.endpoint.is_none() && !dry_run {
             return Err("--yes requires an explicit --endpoint".into());
         }
@@ -539,6 +691,7 @@ fn parse(arguments: impl Iterator<Item = OsString>) -> Result<Command, String> {
             end,
             scope: Scope::resolve(scope.as_deref().unwrap_or("user"))?,
             options: connect_options,
+            history_target,
         })
     } else if command == "hook" {
         Ok(Command::Hook {
@@ -555,7 +708,10 @@ fn parse(arguments: impl Iterator<Item = OsString>) -> Result<Command, String> {
         Ok(Command::Tui {
             home,
             end,
-            scope: Scope::resolve(scope.as_deref().unwrap_or("user"))?,
+            scope: match scope {
+                Some(name) => Scope::resolve(&name)?,
+                None => Scope::tui_default()?,
+            },
             mode,
             theme: theme.unwrap_or(tui::Theme::Auto),
         })
@@ -565,6 +721,7 @@ fn parse(arguments: impl Iterator<Item = OsString>) -> Result<Command, String> {
             end,
             scope: Scope::resolve(scope.as_deref().unwrap_or("user"))?,
             format,
+            recommendations,
         })
     } else {
         Ok(Command::Evaluate {

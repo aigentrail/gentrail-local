@@ -1,19 +1,37 @@
 mod agy;
 mod agy_database;
 mod agy_proto;
+pub mod analysis;
+mod artifact;
 pub mod cel;
 pub mod connect;
+pub mod fix;
+pub mod frustration;
 mod go_regex;
+pub mod history;
 pub mod hook;
 #[cfg(unix)]
 mod hook_files;
 pub mod hooks;
+mod impact;
 mod network;
 pub mod pii;
+mod pii_normalize;
+mod pii_numbers;
+mod preferences;
+pub mod presidio;
+mod recommendation_state;
 mod records;
 pub mod report;
 pub mod scan;
 pub mod scope;
 mod sqlite_snapshot;
+mod test_rule;
 pub mod tui;
 pub mod update;
+
+#[cfg(test)]
+fn test_home() -> std::io::Result<tempfile::TempDir> {
+    // The write guards reject symlinked ancestors, including macOS /var.
+    tempfile::tempdir_in(std::env::temp_dir().canonicalize()?)
+}

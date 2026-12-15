@@ -1,0 +1,173 @@
+use super::*;
+use crate::analysis::Goal;
+use crate::preferences::{GOALS, Work};
+use ratatui::{Terminal, backend::TestBackend};
+
+fn key(settings: &mut Settings, code: KeyCode) -> Outcome {
+    settings.event(&Event::Key(KeyEvent::new(code, KeyModifiers::NONE)))
+}
+
+fn fixture() -> Settings {
+    let profile = onboarding::Profile {
+        work: vec![Work::Development],
+        agent: Some(fix::Agent::Pi),
+        goals: GOALS.to_vec(),
+    };
+    let mut settings = Settings::new(profile);
+    settings.reviewers = vec![fix::Agent::Pi];
+    settings
+}
+
+#[test]
+fn old_saved_reviewers_load_as_local() -> Result<(), String> {
+    let home = tempfile::tempdir().map_err(|error| error.to_string())?;
+    let history = crate::history::History::open(home.path())?;
+    let _ = onboarding::Profile::load(&history)?;
+    for name in ["claude", "codex", "omp", "agy", "unknown", "pi"] {
+        history.connection.execute(
+            "INSERT INTO local_setup(id,agent) VALUES(1,?) ON CONFLICT(id) DO UPDATE SET agent=excluded.agent",
+            [name],
+        ).map_err(|error| error.to_string())?;
+        let profile = onboarding::Profile::load(&history)?.ok_or("missing profile")?;
+        assert_eq!(profile.agent, None);
+    }
+    drop(history);
+    let profile = onboarding::Profile {
+        agent: Some(fix::Agent::Pi),
+        ..Default::default()
+    };
+    profile.save(home.path())?;
+    let history = crate::history::History::open(home.path())?;
+    assert_eq!(onboarding::Profile::load(&history)?, Some(profile));
+    drop(history);
+    onboarding::Profile::default().save(home.path())?;
+    let history = crate::history::History::open(home.path())?;
+    assert_eq!(
+        onboarding::Profile::load(&history)?.and_then(|profile| profile.agent),
+        None
+    );
+    Ok(())
+}
+
+#[test]
+fn settings_snapshots_and_input_agreement() -> Result<(), Box<dyn std::error::Error>> {
+    for (theme, name) in [(Theme::Dark, "dark"), (Theme::Light, "light")] {
+        for (width, height) in [(70, 10), (100, 24)] {
+            let mut app = App::new(Configuration {
+                home: "/synthetic/home".into(),
+                use_agent_dirs: false,
+                scope: Scope::User,
+                mode: Mode::Observe,
+                theme,
+                end: None,
+            });
+            app.settings = Some(fixture());
+            let mut terminal = Terminal::new(TestBackend::new(width, height))?;
+            terminal.draw(|frame| app.draw(frame))?;
+            insta::assert_debug_snapshot!(
+                format!("settings_{name}_{width}_{height}"),
+                terminal.backend().buffer()
+            );
+            let settings = app.settings.as_mut().ok_or("missing settings")?;
+            key(settings, KeyCode::Down);
+            key(settings, KeyCode::Down);
+            key(settings, KeyCode::Enter);
+            terminal.draw(|frame| app.draw(frame))?;
+            insta::assert_debug_snapshot!(
+                format!("reviewer_{name}_{width}_{height}"),
+                terminal.backend().buffer()
+            );
+            let settings = app.settings.as_mut().ok_or("missing settings")?;
+            key(settings, KeyCode::Home);
+            key(settings, KeyCode::Down);
+            key(settings, KeyCode::Char(' '));
+            key(settings, KeyCode::Enter);
+            assert_eq!(settings.profile.agent, Some(fix::Agent::Pi));
+            assert_eq!(settings.original.agent, Some(fix::Agent::Pi));
+            key(settings, KeyCode::Up);
+            key(settings, KeyCode::Enter);
+            terminal.draw(|frame| app.draw(frame))?;
+            insta::assert_debug_snapshot!(
+                format!("priorities_{name}_{width}_{height}"),
+                terminal.backend().buffer()
+            );
+            let settings = app.settings.as_mut().ok_or("missing settings")?;
+            key(settings, KeyCode::Char(' '));
+            key(settings, KeyCode::Esc);
+            assert_eq!(settings.profile.goals, GOALS);
+            key(settings, KeyCode::Enter);
+            key(settings, KeyCode::Enter);
+            key(settings, KeyCode::Tab);
+            key(settings, KeyCode::Enter);
+            assert!(!settings.profile.goals.contains(&Goal::Corrections));
+            terminal.draw(|frame| app.draw(frame))?;
+            insta::assert_debug_snapshot!(
+                format!("unsaved_{name}_{width}_{height}"),
+                terminal.backend().buffer()
+            );
+            let settings = app.settings.as_mut().ok_or("missing settings")?;
+            key(settings, KeyCode::Down);
+            key(settings, KeyCode::Down);
+            let Outcome::Save(profile) = key(settings, KeyCode::Enter) else {
+                return Err("save missing".into());
+            };
+            assert_eq!(profile.agent, Some(fix::Agent::Pi));
+            assert!(!profile.goals.contains(&Goal::Corrections));
+            terminal.draw(|frame| app.draw(frame))?;
+            let settings = app.settings.as_mut().ok_or("missing settings")?;
+            let area = settings
+                .targets
+                .iter()
+                .find(|(_, index)| *index == 4)
+                .ok_or("cancel invisible")?
+                .0;
+            assert!(matches!(
+                settings.event(&Event::Mouse(MouseEvent {
+                    kind: MouseEventKind::Down(MouseButton::Left),
+                    column: area.x,
+                    row: area.y,
+                    modifiers: KeyModifiers::NONE,
+                })),
+                Outcome::Cancel
+            ));
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn reviewer_focus_does_not_change_selection_and_resize_invalidates_clicks()
+-> Result<(), Box<dyn std::error::Error>> {
+    let mut settings = fixture();
+    key(&mut settings, KeyCode::Down);
+    key(&mut settings, KeyCode::Down);
+    key(&mut settings, KeyCode::Enter);
+    key(&mut settings, KeyCode::Down);
+    assert_eq!(settings.profile.agent, Some(fix::Agent::Pi));
+    let mut terminal = Terminal::new(TestBackend::new(68, 6))?;
+    terminal.draw(|frame| settings.draw(&Palette::DARK, frame, frame.area(), Rect::default()))?;
+    let Page::Edit(_, picker) = &settings.page else {
+        return Err("missing editor".into());
+    };
+    let area = picker
+        .targets
+        .iter()
+        .find(|(_, index)| *index == 1)
+        .ok_or("reviewer invisible")?
+        .0;
+    let click = Event::Mouse(MouseEvent {
+        kind: MouseEventKind::Down(MouseButton::Left),
+        column: area.x,
+        row: area.y,
+        modifiers: KeyModifiers::NONE,
+    });
+    settings.event(&Event::Resize(70, 10));
+    settings.event(&click);
+    assert_eq!(settings.profile.agent, Some(fix::Agent::Pi));
+    terminal.draw(|frame| settings.draw(&Palette::DARK, frame, frame.area(), Rect::default()))?;
+    settings.event(&click);
+    key(&mut settings, KeyCode::Enter);
+    assert_eq!(settings.profile.agent, Some(fix::Agent::Pi));
+    assert!(matches!(key(&mut settings, KeyCode::Esc), Outcome::Cancel));
+    Ok(())
+}

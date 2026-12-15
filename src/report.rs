@@ -1,8 +1,9 @@
+use crate::frustration::FrustrationSignals;
 use crate::scope::Scope;
 use chrono::{DateTime, Utc};
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub enum Source {
     Claude,
     Codex,
@@ -11,8 +12,21 @@ pub enum Source {
     Agy,
 }
 
-#[derive(Clone, Default, Debug, PartialEq, Eq, Serialize)]
+impl Source {
+    pub(crate) fn identity(self) -> (&'static str, &'static str) {
+        match self {
+            Self::Claude => ("claude", "Claude Code"),
+            Self::Codex => ("codex", "Codex"),
+            Self::Pi => ("pi", "pi"),
+            Self::Omp => ("omp", "omp"),
+            Self::Agy => ("agy", "Antigravity"),
+        }
+    }
+}
+
+#[derive(Clone, Default, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Counts {
+    pub frustration: FrustrationSignals,
     pub tasks: u64,
     pub tool_calls: u64,
     pub failed_tool_calls: u64,
@@ -21,7 +35,7 @@ pub struct Counts {
     pub potential_pii_outputs: u64,
 }
 
-#[derive(Clone, Default, Debug, PartialEq, Eq, Serialize)]
+#[derive(Clone, Default, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Coverage {
     pub files: u32,
     pub missing_roots: u32,
@@ -37,7 +51,7 @@ pub struct Coverage {
     pub bounded: Option<ScanBounds>,
 }
 
-#[derive(Clone, Default, Debug, PartialEq, Eq, Serialize)]
+#[derive(Clone, Default, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ScanBounds {
     pub oversized_records: u64,
     pub skipped_files: u32,
@@ -45,12 +59,21 @@ pub struct ScanBounds {
 }
 
 impl Coverage {
+    pub(crate) fn has_read_gaps(&self) -> bool {
+        self.bounded.is_some()
+            || self.unreadable_entries > 0
+            || self.unsupported_files > 0
+            || self.invalid_records > 0
+            || self.unsupported_records > 0
+            || self.undated_records > 0
+    }
+
     pub(crate) fn bound(&mut self) -> &mut ScanBounds {
         self.bounded.get_or_insert_default()
     }
 }
 
-#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Report {
     pub schema_version: u32,
     #[serde(serialize_with = "serialize_timestamp")]
@@ -63,38 +86,52 @@ pub struct Report {
     pub omp: Counts,
     pub agy: Counts,
     pub coverage: Coverage,
+    #[serde(skip)]
+    pub diagnostics: crate::fix::Diagnostics,
 }
 
 pub(crate) const AGENT_COUNT: usize = 5;
 
+impl Counts {
+    pub(crate) fn merge(&mut self, other: &Self) {
+        self.frustration.merge(&other.frustration);
+        self.tasks += other.tasks;
+        self.tool_calls += other.tool_calls;
+        self.failed_tool_calls += other.failed_tool_calls;
+        self.retry_loops += other.retry_loops;
+        self.potentially_risky_actions += other.potentially_risky_actions;
+        self.potential_pii_outputs += other.potential_pii_outputs;
+    }
+}
+
 impl Report {
-    pub(crate) fn agents(&self) -> [(&'static str, &Counts); AGENT_COUNT] {
+    pub(crate) fn sources(&self) -> [(Source, &Counts); AGENT_COUNT] {
         [
-            ("Claude Code", &self.claude),
-            ("Codex", &self.codex),
-            ("pi", &self.pi),
-            ("omp", &self.omp),
-            ("Antigravity", &self.agy),
+            (Source::Claude, &self.claude),
+            (Source::Codex, &self.codex),
+            (Source::Pi, &self.pi),
+            (Source::Omp, &self.omp),
+            (Source::Agy, &self.agy),
         ]
+    }
+
+    fn agents(&self) -> [(&'static str, &Counts); AGENT_COUNT] {
+        self.sources()
+            .map(|(source, counts)| (source.identity().1, counts))
     }
 
     pub(crate) fn totals(&self) -> Counts {
         self.agents()
             .iter()
             .fold(Counts::default(), |mut total, (_, counts)| {
-                total.tasks += counts.tasks;
-                total.tool_calls += counts.tool_calls;
-                total.failed_tool_calls += counts.failed_tool_calls;
-                total.retry_loops += counts.retry_loops;
-                total.potentially_risky_actions += counts.potentially_risky_actions;
-                total.potential_pii_outputs += counts.potential_pii_outputs;
+                total.merge(counts);
                 total
             })
     }
 
     pub fn plain_text(&self, scope: &Scope) -> String {
         let mut output = format!(
-            "gentrail / local scan\n{} — {} · UTC, end exclusive\nScope: {} · last 30 days · read-only\n\n",
+            "gentrail / local scan\n{} — {} · UTC, end exclusive\nScope: {} · last 30 days · source logs read-only\n\n",
             self.window_start.format("%Y-%m-%d"),
             self.window_end_exclusive.format("%Y-%m-%d"),
             scope.name(),
@@ -147,6 +184,45 @@ impl Report {
                 output.push('\n');
             }
         }
+        output.push_str("\nSession friction\n");
+        let headers = [
+            "Agent",
+            "Correction turns",
+            "Repeated prompts",
+            "Rapid aborts",
+            "Tool failure streaks",
+        ];
+        let rows: Vec<_> = self
+            .agents()
+            .into_iter()
+            .chain([("Total", &total)])
+            .map(|(name, counts)| {
+                let signals = counts.frustration;
+                [
+                    name.to_owned(),
+                    format_count(signals.correction_turns),
+                    format_count(signals.repeated_prompts),
+                    format_count(signals.rapid_aborts),
+                    format_count(signals.tool_failure_streaks),
+                ]
+            })
+            .collect();
+        let mut widths = headers.map(str::len);
+        for row in &rows {
+            for (width, value) in widths.iter_mut().zip(row) {
+                *width = (*width).max(value.len());
+            }
+        }
+        for row in std::iter::once(headers.map(str::to_owned)).chain(rows) {
+            for (index, (value, width)) in row.iter().zip(widths).enumerate() {
+                if index == 0 {
+                    output.push_str(&format!("{value:<width$}"));
+                } else {
+                    output.push_str(&format!("  {value:>width$}"));
+                }
+            }
+            output.push('\n');
+        }
         let coverage = &self.coverage;
         output.push_str(&format!(
             "\nCoverage: {} files · {} missing roots · {} unreadable · {} unsupported files\nRecords: {} invalid · {} unsupported · {} undated\nOutcomes: {} unmatched · {} unknown · {} unresolved\n",
@@ -163,9 +239,6 @@ impl Report {
         if !matches!(scope, Scope::User) {
             output.push_str("Antigravity has no repo/dir attribution.\n");
         }
-        output.push_str(
-            "Aggregate signals only. Risky actions and PII outputs are potential matches.\n",
-        );
         output
     }
 }

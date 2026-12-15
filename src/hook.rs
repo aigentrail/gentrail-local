@@ -51,6 +51,7 @@ fn enabled() -> bool {
 
 #[derive(Deserialize)]
 struct Input {
+    session_id: Option<Value>,
     hook_event_name: String,
     tool_name: String,
     tool_input: Value,
@@ -63,9 +64,15 @@ struct Record {
     action: Action,
     pii_detected: bool,
     error: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    nix_test: Option<crate::test_rule::Decision>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    python3: Option<crate::test_rule::Decision>,
 }
 
 struct Evaluation {
+    python3: Option<crate::test_rule::Decision>,
+    nix_test: Option<crate::test_rule::Decision>,
     action: Action,
     reason: String,
     pii_detected: bool,
@@ -94,12 +101,14 @@ fn run_checked(
             }
             Err(_) => return Err("cannot open hook rules".into()),
         };
-        evaluate(&input, &rules)
+        evaluate(&input, &rules, mode)
     })();
     let (evaluation, error) = match evaluation {
         Ok(evaluation) => (evaluation, false),
         Err(_) => (
             Evaluation {
+                nix_test: None,
+                python3: None,
                 action: Action::Allow,
                 reason: String::new(),
                 pii_detected: false,
@@ -115,6 +124,8 @@ fn run_checked(
             action: evaluation.action,
             pii_detected: evaluation.pii_detected,
             error,
+            nix_test: evaluation.nix_test,
+            python3: evaluation.python3,
         },
     )?;
     Ok(match (mode, evaluation.action) {
@@ -147,7 +158,7 @@ fn read_bounded(input: &mut impl Read) -> Result<Vec<u8>, String> {
     Ok(bytes)
 }
 
-fn evaluate(input: &[u8], rules: &[u8]) -> Result<Evaluation, String> {
+fn evaluate(input: &[u8], rules: &[u8], mode: Mode) -> Result<Evaluation, String> {
     let input: Input = serde_json::from_slice(input).map_err(|_| "invalid hook input")?;
     if input.hook_event_name != "PreToolUse"
         || input.tool_name.is_empty()
@@ -158,7 +169,81 @@ fn evaluate(input: &[u8], rules: &[u8]) -> Result<Evaluation, String> {
     }
     let text = serde_json::to_string(&input.tool_input).map_err(|_| "cannot analyze tool input")?;
     let pii_detected = crate::pii::contains_pii(&text)?;
-    let event = json!({"event_type":"tool_call", "tool_name":input.tool_name, "tool_args":input.tool_input, "pii_detected":pii_detected});
+    let operation = crate::analysis::Operation::detect(
+        crate::fix::ToolClass::from_name(&input.tool_name),
+        Some(&input.tool_input),
+    );
+    let direct_test = crate::test_rule::direct(operation);
+    let exact = crate::test_rule::ExactTest::detect(operation, Some(&input.tool_input));
+    let mut event = json!({
+        "direct_python3": crate::test_rule::python3(Some(&input.tool_input)),
+        "direct_test": direct_test, "event_type":"tool_call", "tool_name":input.tool_name,
+        "tool_args":input.tool_input, "pii_detected":pii_detected
+    });
+    for test in crate::test_rule::ExactTest::ALL {
+        event[test.field()] = json!(exact == Some(test));
+    }
+    let compiled = compile(rules)?;
+    let mut result = Evaluation {
+        nix_test: None,
+        python3: None,
+        action: Action::Allow,
+        reason: String::new(),
+        pii_detected,
+    };
+    for (action, reason, matcher, tag) in compiled {
+        let matched = match matcher.evaluate(&event)? {
+            MatchResult::EvaluationError => return Err("hook CEL runtime error".into()),
+            MatchResult::Matched => true,
+            MatchResult::NotMatched => false,
+        };
+        if let Some(tag) = tag
+            && tag.tool.name() == input.tool_name
+        {
+            let decision = if tag.tool == crate::test_rule::Tool::PiPython {
+                &mut result.python3
+            } else {
+                &mut result.nix_test
+            };
+            *decision = Some(crate::test_rule::Decision {
+                revision: tag.revision,
+                warned: mode == Mode::Enforce
+                    && matched
+                    && action == Action::Warn
+                    && action > result.action,
+                attempt: if mode == Mode::Enforce && action == Action::Warn {
+                    tag.attempt(
+                        input.session_id.as_ref().and_then(Value::as_str),
+                        operation,
+                        &input.tool_input,
+                    )
+                } else {
+                    None
+                },
+                matched,
+            });
+        }
+        if matched && action > result.action {
+            result.action = action;
+            result.reason = reason;
+        }
+    }
+    if result.action == Action::Block {
+        for decision in [&mut result.nix_test, &mut result.python3]
+            .into_iter()
+            .flatten()
+        {
+            decision.warned = false;
+        }
+    }
+    Ok(result)
+}
+
+pub(crate) fn validate(rules: &[u8]) -> Result<(), String> {
+    compile(rules).map(drop)
+}
+type Compiled = (Action, String, Matcher, Option<crate::test_rule::Tag>);
+fn compile(rules: &[u8]) -> Result<Vec<Compiled>, String> {
     let rules: Rules = serde_json::from_slice(rules).map_err(|_| "invalid hook rules")?;
     if rules.rules.len() > RULES_MAX {
         return Err("hook rule limit exceeded".into());
@@ -197,6 +282,7 @@ fn evaluate(input: &[u8], rules: &[u8]) -> Result<Evaluation, String> {
         if !rule.enabled {
             continue;
         }
+        let tag = crate::test_rule::Tag::parse(&rule.name);
         let matcher = Matcher::new(&condition)?;
         let reason = if !rule.message.trim().is_empty() {
             rule.message
@@ -205,24 +291,9 @@ fn evaluate(input: &[u8], rules: &[u8]) -> Result<Evaluation, String> {
         } else {
             "Review the proposed tool call against the configured safety policy.".into()
         };
-        compiled.push((rule.action, reason, matcher));
+        compiled.push((rule.action, reason, matcher, tag));
     }
-    let mut result = Evaluation {
-        action: Action::Allow,
-        reason: String::new(),
-        pii_detected,
-    };
-    for (action, reason, matcher) in compiled {
-        match matcher.evaluate(&event)? {
-            MatchResult::EvaluationError => return Err("hook CEL runtime error".into()),
-            MatchResult::Matched if action > result.action => {
-                result.action = action;
-                result.reason = reason;
-            }
-            MatchResult::Matched | MatchResult::NotMatched => {}
-        }
-    }
-    Ok(result)
+    Ok(compiled)
 }
 
 #[cfg(unix)]
@@ -326,7 +397,11 @@ mod tests {
         let input = br#"{"hook_event_name":"PreToolUse","tool_name":"Bash","tool_input":{"command":"echo private@example.com"}}"#;
         for actions in [["LOG", "WARN", "BLOCK"], ["BLOCK", "WARN", "LOG"]] {
             let rules = json!({"rules":actions.map(|action| json!({"action":action,"condition":{"cel":"e.pii_detected == true && e.tool_name == 'Bash'"}}))});
-            let result = evaluate(input, &serde_json::to_vec(&rules).map_err(|_| "encode")?)?;
+            let result = evaluate(
+                input,
+                &serde_json::to_vec(&rules).map_err(|_| "encode")?,
+                Mode::Observe,
+            )?;
             assert!(result.action == Action::Block);
             assert!(result.pii_detected);
         }
@@ -342,7 +417,7 @@ mod tests {
             json!(null),
         ] {
             let rules = json!({"rules":[{"action":"BLOCK","condition":{"cel":"true"}},{"action":"WARN","condition":bad}]});
-            assert!(evaluate(input, rules.to_string().as_bytes()).is_err());
+            assert!(evaluate(input, rules.to_string().as_bytes(), Mode::Observe).is_err());
         }
     }
 }

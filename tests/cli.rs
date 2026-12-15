@@ -45,7 +45,15 @@ fn scan_matches_go_fixture_and_never_exposes_transcript_data()
     let second = succeeded(invoke()?);
     assert_eq!(first, second);
     let actual: Value = serde_json::from_slice(&first)?;
-    let go_reference: Value = serde_json::from_str(include_str!("fixtures/scan_extended.json"))?;
+    let mut go_reference: Value =
+        serde_json::from_str(include_str!("fixtures/scan_extended.json"))?;
+    // Preserve every Go field, with the additive Rust counters expected explicitly.
+    for agent in ["claude", "codex", "pi", "omp", "agy"] {
+        go_reference[agent]["frustration"] = serde_json::json!({
+            "correction_turns":0, "repeated_prompts":0, "rapid_aborts":0,
+            "tool_failure_streaks":u64::from(agent == "claude")
+        });
+    }
     assert_eq!(actual, go_reference);
     let json = succeeded(
         gentrail()

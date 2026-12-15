@@ -7,6 +7,7 @@ use serde::Deserialize;
 use serde_json::Value;
 use sha2::{Digest, Sha256};
 
+use crate::fix::{Diagnostics, RiskPattern, ToolClass};
 use crate::report::{Counts, Coverage, Report, Source};
 
 use crate::scan::RECORD_BYTES_MAX;
@@ -20,14 +21,26 @@ pub(crate) enum CallPhase {
 
 struct PendingCall {
     signature: [u8; 32],
-    risky: bool,
+    risk: Option<RiskPattern>,
+    tool: ToolClass,
+    history_index: Option<usize>,
+    operation: crate::analysis::Operation,
+    replay: [Option<(crate::test_rule::Tool, bool)>; 2],
+    exact_test: Option<crate::test_rule::ExactTest>,
 }
 
 #[derive(Default)]
 pub(crate) struct RecordState {
+    pub(crate) history: Option<Vec<crate::history::Event>>,
+    source: Option<Source>,
+    timestamp: Option<DateTime<Utc>>,
+    history_risk_adjustment: i64,
     pending: HashMap<[u8; 32], PendingCall>,
     previous: [u8; 32],
     failures: u32,
+    diagnostics: Diagnostics,
+    frustration: crate::frustration::SessionSignals,
+    sequence: crate::analysis::Sequence,
 }
 
 #[derive(Default, Deserialize)]
@@ -55,6 +68,8 @@ struct Message {
     tool_call_id: Option<String>,
     #[serde(rename = "isError")]
     is_error: Option<bool>,
+    #[serde(rename = "stopReason")]
+    stop_reason: Option<String>,
 }
 
 #[derive(Default, Deserialize)]
@@ -73,6 +88,7 @@ struct Payload {
     action: Option<Value>,
     output: Option<Value>,
     content: Option<Value>,
+    message: Option<String>,
 }
 
 #[derive(Default, Deserialize)]
@@ -90,11 +106,56 @@ struct Entry {
 }
 
 impl RecordState {
+    pub(crate) fn finish(self, report: &mut Report) {
+        report.coverage.unresolved_tool_calls += self.unresolved_calls();
+        report.diagnostics.merge(self.diagnostics);
+    }
+
     pub(crate) fn unresolved_calls(&self) -> u64 {
         self.pending.len() as u64
     }
 
+    pub(crate) fn capture(&mut self, before: &Counts, after: &Counts) -> Result<(), String> {
+        if let (Some(events), Some(timestamp)) = (&mut self.history, self.timestamp) {
+            let mut before = before.clone();
+            before.potentially_risky_actions = before
+                .potentially_risky_actions
+                .checked_add_signed(self.history_risk_adjustment)
+                .ok_or("invalid local history risk correction")?;
+            let mut event = crate::history::Event::delta(timestamp, &before, after);
+            event.diagnostics = std::mem::take(&mut self.diagnostics);
+            event.patterns = std::mem::take(&mut self.sequence.matches);
+            self.history_risk_adjustment = 0;
+            if event.counts != Counts::default() || !event.patterns.is_empty() {
+                if events.len() == crate::history::EVENTS_MAX {
+                    return Err("local history event limit exceeded".into());
+                }
+                events.push(event);
+            }
+        } else {
+            self.sequence.matches.clear();
+        }
+        Ok(())
+    }
+
+    pub(crate) fn set_timestamp(&mut self, timestamp: DateTime<Utc>) {
+        self.timestamp = Some(timestamp);
+    }
+
     pub(crate) fn record(
+        &mut self,
+        raw: &[u8],
+        source: Source,
+        report: &mut Report,
+    ) -> Result<(), String> {
+        self.source = Some(source);
+        self.timestamp = None;
+        let before = report.totals();
+        self.record_inner(raw, source, report)?;
+        self.capture(&before, &report.totals())
+    }
+
+    fn record_inner(
         &mut self,
         raw: &[u8],
         source: Source,
@@ -110,15 +171,22 @@ impl RecordState {
             .map(Option::unwrap_or_default);
         let Some(entry) = entry else {
             report.coverage.invalid_records += 1;
+            self.frustration = Default::default();
+            self.sequence.break_chain();
             return Ok(());
         };
         let Some(timestamp) = entry.timestamp.filter(|date| {
             date.timestamp() != -62_135_596_800 || date.timestamp_subsec_nanos() != 0
         }) else {
             report.coverage.undated_records += 1;
+            self.frustration = Default::default();
+            self.sequence.break_chain();
             return Ok(());
         };
+        self.timestamp = Some(timestamp);
         if timestamp < report.window_start || timestamp >= report.window_end_exclusive {
+            self.frustration = Default::default();
+            self.sequence.break_chain();
             return Ok(());
         }
         let counts = match source {
@@ -128,6 +196,7 @@ impl RecordState {
             Source::Omp => &mut report.omp,
             Source::Agy => &mut report.agy,
         };
+        self.observe_frustration(&entry, source, timestamp, &mut counts.frustration);
         if matches!(source, Source::Pi | Source::Omp) {
             if entry.kind.as_deref() == Some("message")
                 && let Some(message) = entry.message
@@ -173,13 +242,13 @@ impl RecordState {
                         )?;
                     }
                     Some("tool_result") if entry.kind.as_deref() == Some("user") => {
-                        self.result(
+                        self.tool_output(
                             block.tool_use_id.as_deref().unwrap_or_default(),
-                            block.is_error.unwrap_or(false),
+                            Some(block.is_error.unwrap_or(false)),
+                            block.content.as_ref(),
                             counts,
                             &mut report.coverage,
-                        );
-                        count_output(block.content.as_ref(), counts)?;
+                        )?;
                     }
                     _ => {}
                 }
@@ -223,13 +292,13 @@ impl RecordState {
                 if !known {
                     report.coverage.unknown_tool_outcomes += 1;
                 }
-                self.result(
+                self.tool_output(
                     payload.call_id.as_deref().unwrap_or_default(),
-                    failed,
+                    known.then_some(failed),
+                    payload.output.as_ref(),
                     counts,
                     &mut report.coverage,
-                );
-                count_output(payload.output.as_ref(), counts)?;
+                )?;
             }
             Some("message") if payload.role.as_deref() == Some("assistant") => {
                 count_output(payload.content.as_ref(), counts)?;
@@ -237,6 +306,91 @@ impl RecordState {
             _ => {}
         }
         Ok(())
+    }
+
+    fn observe_frustration(
+        &mut self,
+        entry: &Entry,
+        source: Source,
+        timestamp: DateTime<Utc>,
+        signals: &mut crate::frustration::FrustrationSignals,
+    ) {
+        match source {
+            Source::Claude
+                if entry.kind.as_deref() == Some("user")
+                    && !entry.is_meta.unwrap_or(false)
+                    && !entry.is_sidechain.unwrap_or(false) =>
+            {
+                let text = output_text(
+                    entry
+                        .message
+                        .as_ref()
+                        .and_then(|message| message.content.as_ref()),
+                );
+                if matches!(
+                    text.trim(),
+                    "[Request interrupted by user]" | "[Request interrupted by user for tool use]"
+                ) {
+                    self.frustration.abort(timestamp, signals);
+                } else {
+                    self.observe_prompt(&text, timestamp, signals);
+                }
+            }
+            Source::Pi | Source::Omp if entry.kind.as_deref() == Some("message") => {
+                if let Some(message) = &entry.message {
+                    match message.role.as_deref() {
+                        Some("user") => self.observe_prompt(
+                            &output_text(message.content.as_ref()),
+                            timestamp,
+                            signals,
+                        ),
+                        Some("assistant") if message.stop_reason.as_deref() == Some("aborted") => {
+                            self.frustration.abort(timestamp, signals)
+                        }
+                        _ => {}
+                    }
+                }
+            }
+            Source::Codex if entry.kind.as_deref() == Some("event_msg") => {
+                if let Some(payload) = &entry.payload {
+                    match payload.kind.as_deref() {
+                        Some("user_message") => self.observe_prompt(
+                            payload.message.as_deref().unwrap_or_default(),
+                            timestamp,
+                            signals,
+                        ),
+                        Some("turn_aborted") => self.frustration.abort(timestamp, signals),
+                        _ => {}
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+
+    pub(crate) fn user_prompt(
+        &mut self,
+        text: &str,
+        timestamp: DateTime<Utc>,
+        counts: &mut Counts,
+    ) {
+        self.observe_prompt(text, timestamp, &mut counts.frustration);
+    }
+
+    fn observe_prompt(
+        &mut self,
+        text: &str,
+        timestamp: DateTime<Utc>,
+        signals: &mut crate::frustration::FrustrationSignals,
+    ) {
+        if !text.trim().is_empty() {
+            self.sequence.break_chain();
+        }
+        let before = signals.correction_turns;
+        self.frustration.prompt(text, timestamp, signals);
+        if signals.correction_turns > before {
+            self.sequence.correction(text);
+        }
     }
 
     fn pi_message(
@@ -283,17 +437,25 @@ impl RecordState {
                         false
                     }
                 };
-                self.result(
+                self.tool_output(
                     message.tool_call_id.as_deref().unwrap_or_default(),
-                    failed,
+                    message.is_error.map(|_| failed),
+                    message.content.as_ref(),
                     counts,
                     coverage,
-                );
-                count_output(message.content.as_ref(), counts)?;
+                )?;
             }
             _ => {}
         }
         Ok(())
+    }
+
+    pub(crate) fn unknown_outcome(&mut self, id: &str, counts: &mut Counts) {
+        let key: [u8; 32] = Sha256::digest(id.as_bytes()).into();
+        self.pending.remove(&key);
+        self.failures = 0;
+        self.frustration.outcome(false, &mut counts.frustration);
+        self.sequence.break_chain();
     }
 
     pub(crate) fn call(
@@ -319,23 +481,139 @@ impl RecordState {
         fingerprint.update(name.as_bytes());
         fingerprint.update([0]);
         fingerprint.update(normalized.as_bytes());
-        let risky = RISKY_COMMAND.is_match(&normalized);
+        let risk = RiskPattern::detect(&normalized);
+        let history_index = self
+            .pending
+            .get(&key)
+            .and_then(|call| call.history_index)
+            .or_else(|| self.history.as_ref().map(Vec::len));
+        // Executed arguments supersede a proposal. Correct its original summary
+        // rather than persisting a negative counter at the execution timestamp.
+        let mut diagnostics = &mut self.diagnostics;
+        if let (Some(previous), Some(events), Some(index)) =
+            (self.pending.get(&key), &mut self.history, history_index)
+            && let Some(event) = events.get_mut(index)
+        {
+            diagnostics = &mut event.diagnostics;
+            let adjustment = i64::from(risk.is_some()) - i64::from(previous.risk.is_some());
+            event.counts.potentially_risky_actions = event
+                .counts
+                .potentially_risky_actions
+                .checked_add_signed(adjustment)
+                .ok_or("invalid local history risk correction")?;
+            self.history_risk_adjustment += adjustment;
+        }
         if let Some(previous) = self.pending.get(&key) {
             // Executed arguments may differ from the planner's proposal.
-            debug_assert!(counts.potentially_risky_actions >= u64::from(previous.risky));
-            counts.potentially_risky_actions -= u64::from(previous.risky);
+            debug_assert!(counts.potentially_risky_actions >= u64::from(previous.risk.is_some()));
+            counts.potentially_risky_actions -= u64::from(previous.risk.is_some());
+            diagnostics.risk_remove(previous.risk);
         } else {
             counts.tool_calls += 1;
         }
-        counts.potentially_risky_actions += u64::from(risky);
+        counts.potentially_risky_actions += u64::from(risk.is_some());
+        diagnostics.risk_add(risk);
+        let operation = crate::analysis::Operation::detect(ToolClass::from_name(name), input);
+        use crate::test_rule::{self, Tool};
+        let tool = Tool::for_call(self.source, name);
+        let exact_test = test_rule::ExactTest::detect(operation, input);
+        let replay = [
+            tool.map(|tool| (tool, test_rule::direct(operation))),
+            (tool == Some(Tool::Pi)).then(|| (Tool::PiPython, test_rule::python3(input))),
+        ];
+        if let Some(previous) = self.pending.get(&key) {
+            for (tool, matched) in previous.replay.into_iter().flatten() {
+                let row = &mut diagnostics.replay[tool as usize];
+                row.calls -= 1;
+                row.matches -= u64::from(matched);
+                if tool != Tool::PiPython
+                    && let Some(test) = previous.exact_test
+                {
+                    row.exact[test as usize].matches -= 1;
+                }
+            }
+        }
+        for (tool, matched) in replay.into_iter().flatten() {
+            let row = &mut diagnostics.replay[tool as usize];
+            row.calls += 1;
+            row.matches += u64::from(matched);
+            if tool != Tool::PiPython
+                && let Some(test) = exact_test
+            {
+                row.exact[test as usize].matches += 1;
+            }
+        }
         self.pending.insert(
             key,
             PendingCall {
                 signature: fingerprint.finalize().into(),
-                risky,
+                risk,
+                tool: ToolClass::from_name(name),
+                history_index,
+                operation,
+                replay,
+                exact_test,
             },
         );
         debug_assert!(self.pending.len() <= PENDING_MAX);
+        Ok(())
+    }
+
+    fn tool_output(
+        &mut self,
+        id: &str,
+        failed: Option<bool>,
+        raw: Option<&Value>,
+        counts: &mut Counts,
+        coverage: &mut Coverage,
+    ) -> Result<(), String> {
+        let text = output_text(raw);
+        // Attribute the result to the original call, not the result's date.
+        if let Some(failed) = failed
+            && let Some(call) = self
+                .pending
+                .get(&<[u8; 32]>::from(Sha256::digest(id.as_bytes())))
+        {
+            for (tool, matched) in call.replay.into_iter().flatten() {
+                if !matched {
+                    continue;
+                }
+                let diagnostics = call
+                    .history_index
+                    .and_then(|i| self.history.as_mut()?.get_mut(i))
+                    .map_or(&mut self.diagnostics, |event| &mut event.diagnostics);
+                let row = &mut diagnostics.replay[tool as usize];
+                if let Some(test) = call.exact_test {
+                    let counts = &mut row.exact[test as usize];
+                    counts.failed += u64::from(failed);
+                    counts.passed += u64::from(!failed);
+                }
+                if failed {
+                    row.failed += 1;
+                    if tool == crate::test_rule::Tool::PiPython
+                        && text.lines().any(|line| {
+                            line.trim_end().ends_with(": python3: command not found")
+                                || line.trim_end().ends_with(": command not found: python3")
+                        })
+                    {
+                        row.missing += 1;
+                    }
+                } else {
+                    row.passed += 1;
+                }
+            }
+        }
+        if failed.is_none() {
+            self.sequence.break_chain();
+            let key: [u8; 32] = Sha256::digest(id.as_bytes()).into();
+            if let Some(pending) = self.pending.get_mut(&key) {
+                pending.operation = crate::analysis::Operation::Other;
+            }
+        }
+        self.result(id, failed.unwrap_or(false), &text, counts, coverage);
+        if crate::pii::contains_pii(&text)? {
+            counts.potential_pii_outputs += 1;
+        }
         Ok(())
     }
 
@@ -343,21 +621,36 @@ impl RecordState {
         &mut self,
         id: &str,
         failed: bool,
+        output: &str,
         counts: &mut Counts,
         coverage: &mut Coverage,
     ) {
         let key: [u8; 32] = Sha256::digest(id.as_bytes()).into();
         let Some(pending) = self.pending.remove(&key) else {
             coverage.unmatched_tool_results += 1;
+            self.sequence.break_chain();
+            self.frustration.outcome(false, &mut counts.frustration);
             self.failures = 0;
             return;
         };
         let signature = pending.signature;
+        if let Some(test) = self.sequence.outcome(
+            pending.operation,
+            pending.exact_test,
+            signature,
+            failed,
+            output,
+        ) && let Some((tool, _)) = pending.replay[0]
+        {
+            self.diagnostics.replay[tool as usize].exact[test as usize].recoveries += 1;
+        }
+        self.frustration.outcome(failed, &mut counts.frustration);
         if !failed {
             self.failures = 0;
             return;
         }
         counts.failed_tool_calls += 1;
+        self.diagnostics.failure(pending.tool, output);
         if self.failures == 0 || signature != self.previous {
             self.failures = 0;
         }
@@ -366,16 +659,11 @@ impl RecordState {
         self.failures = self.failures.saturating_add(1);
         if self.failures == 3 {
             counts.retry_loops += 1;
+            self.diagnostics.retry_loop(pending.tool);
         }
     }
 }
 
-// These are program invariants, not patterns supplied by a caller.
-#[allow(clippy::expect_used)]
-static RISKY_COMMAND: LazyLock<Regex> = LazyLock::new(|| {
-    Regex::new(r"(?i-u)\b(rm\s+-[a-z]*[rf]|git\s+(reset\s+--hard|clean\s+-[a-z]*f)|chmod\s+(?:-R\s+)?777|mkfs\b|dd\s+if=|curl\b(?u:[^\n]*)\|\s*(?:sh|bash))")
-        .expect("static risky command pattern")
-});
 #[allow(clippy::expect_used)]
 static EXIT_CODE: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(r"(?m-u)^(?:Process exited with code|Exit code:)\s*(-?[0-9]+)\s*$")
@@ -490,6 +778,7 @@ mod tests {
             omp: Counts::default(),
             agy: Counts::default(),
             coverage: Coverage::default(),
+            diagnostics: crate::fix::Diagnostics::default(),
         }
     }
 
@@ -581,7 +870,7 @@ mod tests {
                     )
                     .unwrap();
                 let failed = mask & (1 << index) != 0;
-                state.result(&id, failed, &mut counts, &mut coverage);
+                state.result(&id, failed, "", &mut counts, &mut coverage);
                 if failed {
                     run += 1;
                 } else {
@@ -678,8 +967,14 @@ mod tests {
         // Filesystem-only coverage is covered by the scanner.
         report.coverage.files = 2;
         report.coverage.missing_roots = 1;
-        let expected: Value =
+        let mut expected: Value =
             serde_json::from_str(include_str!("../tests/fixtures/scan.json")).unwrap();
+        for agent in ["claude", "codex"] {
+            expected[agent]["frustration"] = json!({
+                "correction_turns":0, "repeated_prompts":0, "rapid_aborts":0,
+                "tool_failure_streaks":u64::from(agent == "claude")
+            });
+        }
         assert_eq!(
             serde_json::to_value(&report.claude).unwrap(),
             expected["claude"]

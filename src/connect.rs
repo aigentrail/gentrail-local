@@ -35,6 +35,46 @@ pub fn run(report: &Report, options: Options, console: &mut Console<'_>) -> Resu
     preview_and_send(&payload, &options, console, network::post)
 }
 
+/// Explicit local handoff only. Existing consented aggregate uploads are separate.
+pub fn export_history(
+    home: &Path,
+    target: &str,
+    options: Options,
+    console: &mut Console<'_>,
+) -> Result<(), String> {
+    if options.endpoint.is_some() || matches!(options.consent, Consent::Yes) {
+        return Err(
+            "history export is local-only. No endpoint or upload consent is accepted".into(),
+        );
+    }
+    let mut history = crate::history::History::open(home)?;
+    let batch = history.pending(target)?;
+    let mut payload =
+        serde_json::to_vec_pretty(&batch).map_err(|_| "cannot encode local history batch")?;
+    payload.push(b'\n');
+    let saved = save_summary(&payload, options.output.as_deref())?;
+    console
+        .preview
+        .write_all(&payload)
+        .and_then(|()| console.preview.flush())
+        .map_err(|_| "cannot preview local history batch. Cursor unchanged")?;
+    if !matches!(options.consent, Consent::DryRun) {
+        history.acknowledge(target, &batch)?;
+    }
+    writeln!(
+        console.notice,
+        "Local history batch: {}. Nothing sent.{}",
+        saved.display(),
+        if matches!(options.consent, Consent::DryRun) {
+            " Dry run. Cursor unchanged."
+        } else {
+            " Export cursor advanced after saving."
+        }
+    )
+    .map_err(|_| "cannot write history export notice")?;
+    Ok(())
+}
+
 fn save_summary(payload: &[u8], output: Option<&Path>) -> Result<PathBuf, String> {
     let directory = match output {
         Some(path) => path

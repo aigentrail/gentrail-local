@@ -1,0 +1,14 @@
+{"type":"message","timestamp":"2026-01-10T00:00:00Z","message":{"role":"user","content":"No, use the synthetic-private-canary instead"}}
+{"type":"message","timestamp":"2026-01-10T00:00:01Z","message":{"role":"assistant","content":[{"type":"text","text":"No, this is assistant text, not user pushback"}]}}
+{"type":"message","timestamp":"2026-01-10T00:00:02Z","message":{"role":"user","content":[{"type":"text","text":" NO,  use the synthetic-private-canary instead "}]}}
+{"type":"message","timestamp":"2026-01-10T00:00:06Z","message":{"role":"assistant","stopReason":"aborted","content":[]}}
+{"type":"message","timestamp":"2026-01-10T00:00:07Z","message":{"role":"assistant","stopReason":"aborted","content":[]}}
+{"type":"message","timestamp":"2026-01-10T00:00:08Z","message":{"role":"assistant","content":[{"type":"toolCall","id":"one","name":"read","arguments":{}}]}}
+{"type":"message","timestamp":"2026-01-10T00:00:09Z","message":{"role":"toolResult","toolCallId":"one","isError":true,"content":[]}}
+{"type":"message","timestamp":"2026-01-10T00:00:10Z","message":{"role":"assistant","content":[{"type":"toolCall","id":"two","name":"write","arguments":{}}]}}
+{"type":"message","timestamp":"2026-01-10T00:00:11Z","message":{"role":"toolResult","toolCallId":"two","isError":true,"content":[]}}
+{"type":"message","timestamp":"2026-01-10T00:00:12Z","message":{"role":"assistant","content":[{"type":"toolCall","id":"three","name":"bash","arguments":{}}]}}
+{"type":"message","timestamp":"2026-01-10T00:00:13Z","message":{"role":"toolResult","toolCallId":"three","isError":true,"content":[]}}
+{"type":"message","timestamp":"2026-01-10T00:00:14Z","message":{"role":"user","content":"Explain the result"}}
+{"type":"message","timestamp":"2026-01-10T00:00:25Z","message":{"role":"assistant","stopReason":"aborted","content":[]}}
+{"type":"message","timestamp":"2026-02-01T00:00:00Z","message":{"role":"user","content":"No, excluded at the end of the window"}}

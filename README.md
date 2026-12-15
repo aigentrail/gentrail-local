@@ -2,11 +2,11 @@
 
 [![CI](https://github.com/aigentrail/gentrail-local/actions/workflows/ci.yml/badge.svg)](https://github.com/aigentrail/gentrail-local/actions/workflows/ci.yml) [![Latest release](https://img.shields.io/github/v/release/aigentrail/gentrail-local)](https://github.com/aigentrail/gentrail-local/releases/latest)
 
-See where your coding agents get stuck. Gentrail scans the last 30 days of Claude Code, Codex, pi, omp, and Antigravity sessions for failed tool calls, retry loops, and signs of sensitive data in tool output.
+Find recurring problems in your coding-agent sessions and review changes to prevent them. Gentrail Local v0.2.0 scans the last 30 days of Claude Code, Codex, pi, omp, and Antigravity logs for failed tool calls, retry loops, repeated corrections, and potential sensitive data in tool output.
 
-**Scans stay on your machine.** No account is required. Gentrail reads your logs without changing them or sending telemetry.
+**Local analysis needs no account or AI provider.** Gentrail reads your logs without editing them and stores summaries and settings locally. There is no telemetry or background update check. Agent-assisted analysis is optional and may contact the agent’s provider.
 
-![Gentrail scanning sample sessions and showing failed tool calls, retry loops, and scan coverage](https://raw.githubusercontent.com/aigentrail/gentrail-local/main/docs/gentrail.gif)
+![Gentrail finds repeated failures in sample sessions and previews a change to Claude Code instructions](https://raw.githubusercontent.com/aigentrail/gentrail-local/main/docs/gentrail.gif)
 
 ## Install
 
@@ -16,46 +16,76 @@ On macOS or Linux with [Homebrew](https://brew.sh):
 brew install aigentrail/tap/gentrail
 ```
 
-Homebrew checks the download against the SHA-256 digest for your platform. To update, use `brew upgrade gentrail`.
+Update with `brew upgrade gentrail`. Without Homebrew, [install a verified binary](https://github.com/aigentrail/gentrail-local/blob/main/INSTALL.md) for Apple Silicon, Intel Mac, Linux ARM64, or Linux x86-64. You can also [build from source](https://github.com/aigentrail/gentrail-local/blob/main/CONTRIBUTING.md).
 
-Without Homebrew, [install a verified binary](https://github.com/aigentrail/gentrail-local/blob/main/INSTALL.md) for Apple Silicon, Intel Mac, Linux ARM64, or Linux x86-64. You can also [build from source](https://github.com/aigentrail/gentrail-local/blob/main/CONTRIBUTING.md).
-
-## Your first scan
+## Scan and review
 
 ```sh
 gentrail
 ```
 
-Press `r` to scan, `Tab` to switch views, and `q` to quit. For a plain-text report, run `gentrail scan --text`.
+On first launch, choose your work, priorities, and analysis method. **Local analysis** is the default and stays offline. Optional background review is available only with pi. Selecting it saves your choice and sends summaries to pi’s configured provider on subsequent scans too. **Scan later** saves your choices without scanning.
 
-In the demo, Claude Code made four tool calls in one task. Three calls failed and Gentrail detected one retry loop. That doesn’t tell you whether the task eventually succeeded. Check **Coverage** for missing or unreadable logs.
+The terminal interface defaults to the nearest Git worktree, or the current directory outside Git. Use `gentrail tui --scope user` to review all projects together.
 
-| Task                                                  | Command                            |
-| ----------------------------------------------------- | ---------------------------------- |
-| Scan just the current Git repository                  | `gentrail scan --scope repo`       |
-| Save the counts as JSON                               | `gentrail scan --json > scan.json` |
-| Mask supported personal data without editing the file | `gentrail redact notes.txt`        |
-| Check which hooks are installed                       | `gentrail hooks status`            |
+- **Home:** Select an action with ↑/↓ and Enter. **View suggestions** reopens saved results without rescanning. Press `r` for a fresh scan.
+- **Scan tabs:** Use ←/→ or `1` for **Suggestions**, `2` for **Scan details**, and `3` for **Tracked changes** when changes are tracked. Tab and Shift+Tab move focus between controls. Scan details includes counts and coverage gaps.
+- **Suggestions:** Press Enter to review a proposed change, or `Ctrl+D` for evidence and secondary actions. Space checks a suggestion, `a` selects or clears all open suggestions, and `i` reviews the checked items.
+- **Navigation:** Esc goes back. `?` or `Ctrl+K` opens commands on Home or a scan tab. `q` quits outside text entry.
 
-Gentrail supports a subset of Antigravity records and can’t attribute them to a repository, so they only appear in user-wide scans. Risk and PII flags are potential matches. Review redacted text before sharing it.
+Failed tool calls are not failed tasks. Risk and PII flags are potential matches, not proof of a violation or complete detection. Antigravity support covers a subset of records and is available only in user-wide scans. Check coverage before drawing conclusions.
 
-## Observe tool calls as they happen
+## Approve changes individually
 
-Optional hooks work with Claude Code, Codex, and pi. For example, to log Claude Code tool calls locally without blocking them:
+Gentrail previews an instructions update, a skill, or an eligible Gentrail rule. Direct instruction and skill changes support Claude Code, Codex, and pi. Review the destination and full diff with `Ctrl+D`, then scroll to the end before approving. **Approve change** applies only the displayed change. Each target in a batch needs separate approval. Skipping or cancelling does not approve the rest.
+
+Where available, `Ctrl+G` switches between guidance and a rule. Rules offer **Remind agent**, **Block command**, or **Track only**. Enabling enforcement activates all enabled rules for that agent in the selected scope, not just the new rule. Restart the agent after hook installation or mode changes.
+
+Opening a preview does not launch an agent. **Message agent** starts an optional inline pi conversation to discuss or revise it. Pi must be installed and may contact its configured provider. Gentrail disables tools, extensions, MCP, skills, and project context files for that conversation. Follow-up messages go to the provider too, so don’t paste secrets. `Ctrl+C` stops the conversation but does not undo approved edits.
+
+Verified changes appear in **Tracked changes**. Rescan to compare later observations. A lower match rate alone does not prove that a change caused an improvement.
+
+**Undo is limited to Gentrail-owned changes.** Gentrail can remove its unchanged instruction blocks and skill files, and tracked rules can be disabled or removed. Removing a rule does not uninstall hooks or restore their previous mode. Edited blocks, occupied skill files, symlinks, and files changed after preview require manual review. Undo is not a rollback of arbitrary agent edits or commands. In suggestion details, `s` saves a draft without installing it.
+
+## Settings
+
+Open **Settings** on Home, or press `s` on a scan tab outside suggestion details. Edit **Work**, **Priorities**, and **Analysis**, then choose **Save changes**. **Cancel**, or Esc from the Settings overview, discards unsaved changes. Work and priorities affect ranking without hiding suggestions. The saved analysis choice controls agent-assisted review on future scans.
+
+Settings stay in `~/.gentrail/history.db` alongside local scan summaries and tracking. Use `--home DIRECTORY` for a separate Gentrail home. Theme is an invocation option: `gentrail tui --theme auto|dark|light`.
+
+## Command-line tools
+
+CLI scans default to user-wide logs, unlike the terminal interface.
+
+| Task                                                  | Command                             |
+| ----------------------------------------------------- | ----------------------------------- |
+| Print a local report                                  | `gentrail scan --text`              |
+| Scan the current Git repository                       | `gentrail scan --scope repo --text` |
+| Save aggregate counts as JSON                         | `gentrail scan --json > scan.json`  |
+| Preview an agent handoff without launching it         | `gentrail fix --dry-run`            |
+| Mask supported personal data without editing the file | `gentrail redact notes.txt`         |
+| Check installed hooks                                 | `gentrail hooks status`             |
+
+Optional hooks observe Claude Code, Codex, and pi tool calls locally:
 
 ```sh
 gentrail hooks install --agent claude --scope user --mode observe
 ```
 
-Restart Claude Code and review its trust prompt. To undo the change, run `gentrail hooks remove --agent claude --scope user` and restart it again. Enforcement requires your own rules. Hooks fail open on errors and aren’t a sandbox.
+Restart the agent and review its native trust prompt. Remove with `gentrail hooks remove --agent claude --scope user`, then restart again. Observe mode does not block calls. Enforcement requires rules, fails open on operational errors, and is not a sandbox.
 
-## What leaves your machine?
+## What can leave your machine?
 
-Scans, hooks, redaction, and rule evaluation run offline. Only two commands use the network:
+Local scans, built-in PII detection, redaction, and rule evaluation run offline. These actions have separate opt-in boundaries:
 
-- **`gentrail connect`** can send aggregate counts and coverage to an HTTPS endpoint you choose. Preview the exact payload locally with `gentrail connect --dry-run --output summary.json`. This writes a file but sends nothing.
-- **`gentrail update`** contacts GitHub for releases. Use `gentrail update --check` to check without installing.
+- **Saved background review:** Opting into pi review sends scan summaries to its configured provider on subsequent scans. Choose **Local analysis** in Settings to turn it off.
+- **Interactive agent handoff:** Explicitly requesting a native agent review or launching `gentrail fix` is separate from the saved background choice. Handoffs use aggregate evidence rather than raw transcripts. The interactive harness still has its own permissions and may read files or contact its provider. Inline pi discussion has the restrictions described above.
+- **Summary upload:** `gentrail connect` saves and previews aggregate JSON locally. Upload requires an explicit HTTPS endpoint and confirmation, or `--yes`. `gentrail connect --dry-run --output summary.json` writes a preview without sending it. There is no default receiver or background sync.
+- **Updates:** `gentrail update --check` contacts GitHub without installing. `gentrail update` downloads and verifies a release before replacing the executable. Use Homebrew for Homebrew installations. The TUI’s confirmed update check does not install anything.
+- **Presidio:** Only an explicit `--presidio-url` on `pii` or `redact` sends the complete selected input to a loopback analyzer you operate. Scans, hooks, and the TUI do not use it. Trust that service with the text.
 
-Run `gentrail --help` for all commands. See [Contributing](https://github.com/aigentrail/gentrail-local/blob/main/CONTRIBUTING.md) for Nix builds and tests or [Security](https://github.com/aigentrail/gentrail-local/blob/main/SECURITY.md) to report a vulnerability privately.
+Review redacted output before sharing it. The built-in detector does not cover every kind of personal data or secret, and zero matches do not prove safety.
+
+Run `gentrail --help` for all commands. See [Contributing](https://github.com/aigentrail/gentrail-local/blob/main/CONTRIBUTING.md) for builds and tests or [Security](https://github.com/aigentrail/gentrail-local/blob/main/SECURITY.md) to report a vulnerability privately.
 
 Gentrail Local is source-available under the [Elastic License 2.0](LICENSE).

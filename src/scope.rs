@@ -39,30 +39,42 @@ pub enum Scope {
 }
 
 impl Scope {
+    fn current_directory() -> Result<PathBuf, String> {
+        std::env::current_dir()
+            .and_then(|directory| directory.canonicalize())
+            .map_err(|_| "cannot resolve scope directory".into())
+    }
+
+    pub fn tui_default() -> Result<Self, String> {
+        let directory = Self::current_directory()?;
+        Ok(Self::repository(&directory)?.unwrap_or(Self::Dir(directory)))
+    }
+
     pub fn resolve(name: &str) -> Result<Self, String> {
         if name == "user" {
             return Ok(Self::User);
         }
-        let directory = std::env::current_dir()
-            .and_then(|directory| directory.canonicalize())
-            .map_err(|_| "cannot resolve scope directory")?;
+        let directory = Self::current_directory()?;
         match name {
             "dir" => Ok(Self::Dir(directory)),
-            "repo" => {
-                for ancestor in directory.ancestors() {
-                    match ancestor.join(".git").symlink_metadata() {
-                        Ok(metadata) if metadata.is_dir() || metadata.is_file() => {
-                            return Ok(Self::Repo(ancestor.to_owned()));
-                        }
-                        Ok(_) => return Err("repository marker must be a file or directory".into()),
-                        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
-                        Err(_) => return Err("cannot inspect repository marker".into()),
-                    }
-                }
-                Err("repo scope requires a Git worktree".into())
-            }
+            "repo" => Self::repository(&directory)?
+                .ok_or_else(|| "repo scope requires a Git worktree".into()),
             _ => Err("--scope must be repo, dir, or user".into()),
         }
+    }
+
+    fn repository(directory: &Path) -> Result<Option<Self>, String> {
+        for ancestor in directory.ancestors() {
+            match ancestor.join(".git").symlink_metadata() {
+                Ok(metadata) if metadata.is_dir() || metadata.is_file() => {
+                    return Ok(Some(Self::Repo(ancestor.to_owned())));
+                }
+                Ok(_) => return Err("repository marker must be a file or directory".into()),
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+                Err(_) => return Err("cannot inspect repository marker".into()),
+            }
+        }
+        Ok(None)
     }
 
     pub fn name(&self) -> &'static str {

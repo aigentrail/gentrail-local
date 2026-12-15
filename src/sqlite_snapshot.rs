@@ -1,5 +1,5 @@
 //! Materialize a bounded SQLite main file and committed WAL frames in memory.
-const BYTES_MAX: usize = 64 << 20;
+const BYTES_MAX: usize = crate::scan::FILE_BYTES_MAX as usize;
 
 pub(crate) fn materialize(mut database: Vec<u8>, wal: Option<&[u8]>) -> Result<Vec<u8>, String> {
     if database.len() < 100 || &database[..16] != b"SQLite format 3\0" {
@@ -153,6 +153,16 @@ mod tests {
             snapshot.query_row("SELECT value FROM pressure", [], |row| row.get(0))?;
         assert_eq!(live, recovered);
         assert_eq!(recovered, "after-restart");
+        Ok(())
+    }
+
+    #[test]
+    fn large_conversation_uses_the_scanner_file_budget() -> Result<(), Box<dyn std::error::Error>> {
+        let mut connection = Connection::open_in_memory()?;
+        connection.execute_batch("CREATE TABLE steps(idx INTEGER, step_payload BLOB)")?;
+        let mut database = connection.serialize(MAIN_DB)?.to_vec();
+        database.resize(65 << 20, 0);
+        assert_eq!(materialize(database, None)?.len(), 65 << 20);
         Ok(())
     }
 

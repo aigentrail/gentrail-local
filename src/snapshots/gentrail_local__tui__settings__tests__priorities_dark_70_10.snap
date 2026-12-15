@@ -1,0 +1,44 @@
+---
+source: src/tui_settings_tests.rs
+expression: terminal.backend().buffer()
+---
+Buffer {
+    area: Rect { x: 0, y: 0, width: 70, height: 10 },
+    content: [
+        " gentrail / Settings / Priorities                                     ",
+        " What would you like to improve?                                      ",
+        " Choose all that apply. These suggestions appear first.               ",
+        " › [✓] Repeat myself less            [✓] Automate routine work        ",
+        "                                                                      ",
+        "   [✓] Fix recurring failures        [✓] Reduce token use             ",
+        "                                                                      ",
+        "   [✓] Control sensitive actions     [✓] Improve team handoffs        ",
+        "   Done     Cancel                                                    ",
+        " ↑↓←→ Move  Enter/Space Toggle  a All/none  Tab Done  Esc Back        ",
+    ],
+    styles: [
+        x: 0, y: 0, fg: Rgb(242, 243, 246), bg: Reset, modifier: NONE,
+        x: 1, y: 0, fg: Rgb(242, 243, 246), bg: Reset, modifier: BOLD,
+        x: 69, y: 0, fg: Rgb(242, 243, 246), bg: Reset, modifier: NONE,
+        x: 1, y: 1, fg: Rgb(242, 243, 246), bg: Reset, modifier: BOLD,
+        x: 32, y: 1, fg: Rgb(242, 243, 246), bg: Reset, modifier: NONE,
+        x: 1, y: 2, fg: Rgb(200, 202, 210), bg: Reset, modifier: NONE,
+        x: 55, y: 2, fg: Rgb(242, 243, 246), bg: Reset, modifier: NONE,
+        x: 1, y: 3, fg: Rgb(0, 161, 180), bg: Reset, modifier: BOLD,
+        x: 3, y: 3, fg: Rgb(0, 174, 107), bg: Reset, modifier: NONE,
+        x: 7, y: 3, fg: Rgb(242, 243, 246), bg: Reset, modifier: BOLD,
+        x: 25, y: 3, fg: Rgb(242, 243, 246), bg: Reset, modifier: NONE,
+        x: 37, y: 3, fg: Rgb(0, 174, 107), bg: Reset, modifier: NONE,
+        x: 41, y: 3, fg: Rgb(242, 243, 246), bg: Reset, modifier: NONE,
+        x: 3, y: 5, fg: Rgb(0, 174, 107), bg: Reset, modifier: NONE,
+        x: 7, y: 5, fg: Rgb(242, 243, 246), bg: Reset, modifier: NONE,
+        x: 37, y: 5, fg: Rgb(0, 174, 107), bg: Reset, modifier: NONE,
+        x: 41, y: 5, fg: Rgb(242, 243, 246), bg: Reset, modifier: NONE,
+        x: 3, y: 7, fg: Rgb(0, 174, 107), bg: Reset, modifier: NONE,
+        x: 7, y: 7, fg: Rgb(242, 243, 246), bg: Reset, modifier: NONE,
+        x: 37, y: 7, fg: Rgb(0, 174, 107), bg: Reset, modifier: NONE,
+        x: 41, y: 7, fg: Rgb(242, 243, 246), bg: Reset, modifier: NONE,
+        x: 1, y: 9, fg: Rgb(200, 202, 210), bg: Reset, modifier: NONE,
+        x: 62, y: 9, fg: Rgb(242, 243, 246), bg: Reset, modifier: NONE,
+    ]
+}

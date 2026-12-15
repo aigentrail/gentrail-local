@@ -1,0 +1,1884 @@
+use super::*;
+use crate::analysis::{Analysis, Recommendation, State};
+use crate::test_rule::{Policy, Stage, Tool};
+use std::collections::BTreeSet;
+use std::path::Path;
+
+#[cfg(test)]
+#[path = "tui_recommendations_tests.rs"]
+mod tests;
+
+#[derive(Default)]
+enum Presentation {
+    #[default]
+    List,
+    Detail(Box<Review>),
+}
+
+#[derive(Clone, Copy, PartialEq)]
+enum Origin {
+    Suggestions,
+    Tracked,
+}
+
+struct Review {
+    removal_label: &'static str,
+    origin: Origin,
+    rule: Option<Result<Policy, String>>,
+    hook_status: Option<String>,
+    id: String,
+    preview: Result<crate::artifact::Preview, String>,
+    impact: Option<String>,
+    tracked: bool,
+    draft: Option<String>,
+    verification: Option<&'static str>,
+    show_evidence: bool,
+}
+
+// On short terminals keep the entire document in one scrollable viewport.
+fn draw_section(
+    palette: &Palette,
+    frame: &mut Frame,
+    area: Rect,
+    lines: &[Line<'static>],
+    section: std::ops::Range<usize>,
+) -> bool {
+    let text = |rows: &[Line<'static>]| Paragraph::new(rows.to_vec()).wrap(Wrap { trim: false });
+    let above = text(&lines[..section.start]);
+    let content = text(&lines[section.start + 1..section.end]);
+    let below = text(&lines[section.end..]);
+    let border = panel(palette, &lines[section.start].to_string()).padding(Padding::horizontal(1));
+    let inner = border.inner(area);
+    let top = above.line_count(area.width);
+    let height = content.line_count(inner.width) + usize::from(area.height - inner.height);
+    if top + height + below.line_count(area.width) > usize::from(area.height) {
+        return false;
+    }
+    let [context, panel, notes] = Layout::vertical([
+        Constraint::Length(top as u16),
+        Constraint::Length(height as u16),
+        Constraint::Min(0),
+    ])
+    .areas(area);
+    frame.render_widget(above, context);
+    frame.render_widget(content.block(border), panel);
+    frame.render_widget(below, notes);
+    true
+}
+
+impl Review {
+    fn has_rule(&self) -> bool {
+        matches!(&self.rule, Some(Ok(rule)) if rule.current.is_some())
+    }
+    fn results(
+        &self,
+        item: &Recommendation,
+        palette: &Palette,
+    ) -> (Vec<Line<'static>>, std::ops::Range<usize>) {
+        let heading = Style::default()
+            .fg(palette.text)
+            .add_modifier(Modifier::BOLD);
+        let muted = Style::default().fg(palette.muted);
+        let result = self
+            .impact
+            .as_deref()
+            .unwrap_or("Tracking stopped. Your files are unchanged.");
+        if let Some(Ok(rule)) = &self.rule
+            && let Some(stage) = rule.current
+        {
+            let mut lines = vec![
+                Line::styled(format!("{} · {}", item.agent, rule.description()), heading),
+                Line::styled(format!("Gentrail rule · {}", stage.label()), muted),
+                Line::default(),
+            ];
+            if let Some(status) = &self.hook_status {
+                lines.extend(status.lines().map(|line| Line::raw(line.to_owned())));
+            }
+            if stage == Stage::Warn {
+                lines.push(Line::styled(
+                    "Retries compare the next shell call, not whether it passed.",
+                    muted,
+                ));
+            }
+            lines.push(Line::default());
+            return Self::result_section(lines, result, item, heading, muted);
+        }
+        let mut lines = vec![
+            Line::styled(display_text(item.suggestion()), heading),
+            Line::styled(display_text(&item.agent), muted),
+            Line::default(),
+        ];
+        if let Some(Err(error)) = &self.rule {
+            lines.push(Line::styled(
+                error.clone(),
+                Style::default().fg(palette.warning),
+            ));
+        }
+        if let Ok(preview) = &self.preview
+            && preview.installed
+        {
+            let change = if let Some(skill) = item.skill() {
+                format!("Installed skill: {skill}")
+            } else if item.agent == "Claude Code" {
+                "Added to CLAUDE.md".into()
+            } else {
+                "Added to AGENTS.md".into()
+            };
+            lines.push(Line::styled(change, heading));
+            let body = preview.revision.as_deref().unwrap_or(&item.action);
+            lines.extend(body.lines().map(|line| Line::raw(display_text(line))));
+        } else {
+            lines.push(Line::styled(
+                "No verified file change. Gentrail only tracks session activity.",
+                muted,
+            ));
+        }
+        lines.push(Line::default());
+        let (mut lines, section) = Self::result_section(lines, result, item, heading, muted);
+        if self.tracked {
+            lines.extend([
+                Line::default(),
+                Line::styled(
+                    "Stop tracking to end measurement without removing the change.",
+                    muted,
+                ),
+            ]);
+        }
+        (lines, section)
+    }
+
+    fn result_section(
+        mut lines: Vec<Line<'static>>,
+        result: &str,
+        item: &Recommendation,
+        heading: Style,
+        muted: Style,
+    ) -> (Vec<Line<'static>>, std::ops::Range<usize>) {
+        let start = lines.len();
+        lines.push(Line::styled("Results since the change", heading));
+        lines.extend(result.lines().map(|line| Line::raw(line.to_owned())));
+        let range = start..lines.len();
+        lines.extend([
+            Line::default(),
+            Line::styled("What counts as a match", heading),
+            Line::styled(format!("  {}", item.tracked_pattern()), muted),
+        ]);
+        (lines, range)
+    }
+
+    fn load(
+        configuration: &Configuration,
+        item: &Recommendation,
+        analysis: &Analysis,
+        origin: Origin,
+    ) -> Self {
+        let home = &configuration.home;
+        let scope = &configuration.scope;
+        let (impact, tracked) = crate::history::History::open(home)
+            .and_then(|history| {
+                let impact =
+                    crate::impact::status(&history, scope, item, analysis.window_end_exclusive)?;
+                let tracked = impact.is_some();
+                Ok((impact, tracked))
+            })
+            .unwrap_or_else(|_| (Some("Tracking unavailable.".into()), false));
+        let rule = Tool::for_item(item)
+            .map(|tool| Policy::load(home, scope, tool))
+            .filter(|result| {
+                result.as_ref().ok().is_none_or(|p| {
+                    p.current.is_some()
+                        || p.tool
+                            .eligible(analysis.diagnostics.replay[p.tool as usize])
+                })
+            });
+        let hook_status = rule
+            .as_ref()
+            .and_then(|result| result.as_ref().ok())
+            .filter(|p| p.current.is_some())
+            .map(|p| {
+                format!(
+                    "{}\n{}",
+                    p.audit().unwrap_or_else(|e| e),
+                    p.hook_status(configuration.hook_home(), scope)
+                )
+            });
+        Self {
+            removal_label: if item.skill().is_some() {
+                "Remove skill…"
+            } else {
+                "Remove instructions…"
+            },
+            rule,
+            hook_status,
+            origin,
+            id: item.id.clone(),
+            preview: crate::artifact::preview(home, scope, item),
+            impact,
+            tracked,
+            draft: None,
+            verification: None,
+            show_evidence: false,
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum Command {
+    Filter(State),
+    Open(usize),
+    Toggle(usize),
+    ToggleAll,
+    Implement,
+    Back,
+    Previous,
+    Next,
+    Fix,
+    Analyze,
+    ScanDetails,
+    Dismiss,
+    Priorities,
+    Change,
+    Rule(Stage),
+    Draft,
+    Evidence,
+    Track,
+}
+
+pub(super) enum Outcome {
+    Direct(Vec<usize>, implementation::Operation),
+    Analyze,
+    Continue,
+    Implement {
+        prompt: String,
+        task: actions::Implementation,
+    },
+    View(View),
+}
+
+pub(super) struct Panel {
+    pub(super) reviewer: Option<fix::Agent>,
+    pub(super) agent_review: Option<review::Review>,
+    // Indices refer to the scan, not the sorted or filtered list. A rescan replaces the panel.
+    checked: BTreeSet<usize>,
+    batch_note: Option<String>,
+    order: Vec<usize>,
+    grouped: bool,
+    action: usize,
+    picker: Option<priorities::Picker>,
+    filter: State,
+    list: ListState,
+    presentation: Presentation,
+    scroll: u16,
+    error: Option<String>,
+    targets: Vec<(Rect, Command)>,
+    viewport: Rect,
+}
+
+impl Default for Panel {
+    fn default() -> Self {
+        Self {
+            reviewer: None,
+            agent_review: None,
+            checked: BTreeSet::new(),
+            batch_note: None,
+            order: Vec::new(),
+            grouped: false,
+            action: 0,
+            picker: None,
+            filter: State::Open,
+            list: ListState::default().with_selected(Some(0)),
+            presentation: Presentation::List,
+            scroll: 0,
+            error: None,
+            targets: Vec::new(),
+            viewport: Rect::default(),
+        }
+    }
+}
+
+impl Panel {
+    pub(super) fn verify(&mut self, analysis: &mut Analysis, configuration: &Configuration) {
+        let Some(index) = self.selected_index(analysis) else {
+            return;
+        };
+        let Presentation::Detail(review) = &mut self.presentation else {
+            return;
+        };
+        let was_missing = review.preview.as_ref().is_ok_and(|p| !p.installed);
+        let item = &analysis.recommendations[index];
+        review.preview = crate::artifact::preview(&configuration.home, &configuration.scope, item);
+        self.error = None;
+        review.verification = Some(match &review.preview {
+            Ok(p) if p.installed && was_missing => {
+                if let Err(error) = crate::impact::track(
+                    &configuration.home,
+                    &configuration.scope,
+                    item,
+                    analysis.window_end_exclusive,
+                ) {
+                    self.error = Some(error);
+                    "Matching guidance found. Tracking unavailable."
+                } else {
+                    **review = Review::load(configuration, item, analysis, review.origin);
+                    self.checked.remove(&index);
+                    analysis.ranking.applied.insert(item.id.clone());
+                    "New guidance verified. Tracking future scans."
+                }
+            }
+            Ok(p) if p.installed => "Matching guidance already present. No new change verified.",
+            _ => "Change not verified. Check the agent’s diff before tracking.",
+        });
+        review.show_evidence = false;
+        self.action = 0;
+        self.scroll = 0;
+        self.invalidate();
+    }
+
+    pub(super) fn verify_batch(
+        &mut self,
+        missing: Vec<usize>,
+        analysis: &mut Analysis,
+        configuration: &Configuration,
+    ) {
+        let total = self.checked.len();
+        let mut tracking_failed = false;
+        for index in missing {
+            let item = &analysis.recommendations[index];
+            if crate::artifact::preview(&configuration.home, &configuration.scope, item)
+                .is_ok_and(|preview| preview.installed)
+            {
+                if crate::impact::track(
+                    &configuration.home,
+                    &configuration.scope,
+                    item,
+                    analysis.window_end_exclusive,
+                )
+                .is_ok()
+                {
+                    self.checked.remove(&index);
+                    analysis.ranking.applied.insert(item.id.clone());
+                } else {
+                    tracking_failed = true;
+                }
+            }
+        }
+        self.list = ListState::default().with_selected(Some(0));
+        self.invalidate();
+        let tracked = total - self.checked.len();
+        self.batch_note = Some(if tracking_failed {
+            format!("Tracked {tracked} of {total}. Could not track some changes.")
+        } else if tracked == total {
+            format!("Verified and tracking {tracked} of {total}.")
+        } else {
+            format!("Verified {tracked} of {total}. Check the remaining changes manually.")
+        });
+    }
+
+    pub(super) fn heading(&self) -> String {
+        if self.tracked_detail() {
+            return "gentrail / Tracked changes / Results".into();
+        }
+        let unit = if self.grouped {
+            "Harness finding"
+        } else {
+            "Suggestion"
+        };
+        format!(
+            "gentrail / {unit} {} of {}",
+            self.list.selected().unwrap_or(0) + 1,
+            self.order.len()
+        )
+    }
+
+    fn actions(&self, review: &Review) -> Vec<(String, Command)> {
+        let mut actions = Vec::new();
+        let installed = review.preview.as_ref().is_ok_and(|p| p.installed);
+        if let Some(Ok(rule)) = &review.rule {
+            if let Some(current) = rule.current {
+                let next = current.next();
+                actions.push((
+                    format!("Review rule · {} → {}", current.label(), next.label()),
+                    Command::Rule(next),
+                ));
+                if self.reviewer == Some(fix::Agent::Pi) && current != Stage::Disabled {
+                    actions.push(("Edit reminder with pi".into(), Command::Rule(current)));
+                }
+                if current == Stage::Warn {
+                    actions.push(("Track only…".into(), Command::Rule(Stage::Observe)));
+                }
+                if current != Stage::Disabled {
+                    actions.push(("Disable rule".into(), Command::Rule(Stage::Disabled)));
+                }
+                actions.push(("Remove rule…".into(), Command::Rule(Stage::Remove)));
+                return actions;
+            }
+            if review.origin == Origin::Suggestions
+                && !review.tracked
+                && !installed
+                && self.filter == State::Open
+            {
+                actions.push(("Review rule".into(), Command::Rule(Stage::Warn)));
+            }
+        }
+        if review.origin == Origin::Tracked {
+            actions.push((
+                if review.tracked {
+                    "Back to tracked changes"
+                } else {
+                    "Back to results"
+                }
+                .into(),
+                Command::Back,
+            ));
+            if installed && review.preview.as_ref().is_ok_and(|p| p.owned) {
+                actions.push((review.removal_label.into(), Command::Change));
+            }
+            return actions;
+        }
+        let next = if self.list.selected().unwrap_or(0) + 1 == self.order.len() {
+            "Back to suggestions"
+        } else if installed || review.tracked {
+            if self.grouped {
+                "Next finding"
+            } else {
+                "Next suggestion"
+            }
+        } else if self.grouped {
+            "Skip this finding"
+        } else {
+            "Skip this suggestion"
+        };
+        if self.filter == State::Open && !installed && !review.tracked {
+            let agent = (
+                format!(
+                    "Implement with {}",
+                    self.reviewer.map_or("an agent", fix::Agent::label)
+                ),
+                Command::Fix,
+            );
+            let local = if review.preview.as_ref().is_ok_and(|p| p.owned) {
+                ("Review direct change".into(), Command::Change)
+            } else {
+                ("Save draft".into(), Command::Draft)
+            };
+            if !actions.is_empty() {
+                if self.reviewer != Some(fix::Agent::Pi) {
+                    actions.push(agent);
+                }
+                if !review.preview.as_ref().is_ok_and(|p| p.owned) {
+                    actions.push(local);
+                }
+            } else if self.reviewer.is_some() {
+                actions.extend([agent, local]);
+            } else {
+                actions.extend([local, agent]);
+            }
+        }
+        actions.push((next.into(), Command::Next));
+        if installed && review.preview.as_ref().is_ok_and(|p| p.owned) {
+            actions.push((review.removal_label.into(), Command::Change));
+        }
+        actions
+    }
+
+    pub(super) fn picking(&self) -> bool {
+        self.picker.is_some()
+    }
+    pub(super) fn commands(&self) -> Vec<(&'static str, KeyCode)> {
+        use KeyCode::Char;
+        let mut rows = Vec::new();
+        if let Presentation::Detail(review) = &self.presentation {
+            if review.origin == Origin::Suggestions && self.filter == State::Open && !review.tracked
+            {
+                rows.extend([
+                    ("Save draft", Char('s')),
+                    ("Implement with agent", Char('g')),
+                ]);
+            }
+            if !review.has_rule() {
+                rows.push((
+                    if review.tracked {
+                        "Stop tracking"
+                    } else {
+                        "Track manual change"
+                    },
+                    Char('t'),
+                ));
+            }
+            rows.push((
+                if review.show_evidence {
+                    if review.origin == Origin::Tracked {
+                        "Show results"
+                    } else {
+                        "Show proposal"
+                    }
+                } else {
+                    "Show evidence"
+                },
+                Char('e'),
+            ));
+        } else {
+            if self.filter == State::Open {
+                rows.push(("Select or clear all", Char('a')));
+                if !self.checked.is_empty() {
+                    rows.push(("Implement selected", Char('i')));
+                }
+            }
+            rows.extend([
+                ("Next filter", Char(']')),
+                ("Previous filter", Char('[')),
+                ("Priorities", Char('p')),
+                ("Review scan with agent", Char('g')),
+            ]);
+        }
+        if self.filter != State::Resolved && !self.tracked_detail() {
+            rows.push((
+                if self.filter == State::Open {
+                    "Dismiss"
+                } else {
+                    "Restore"
+                },
+                Char('d'),
+            ));
+        }
+        rows
+    }
+    pub(super) fn in_detail(&self) -> bool {
+        matches!(self.presentation, Presentation::Detail(_))
+    }
+
+    fn setup(&mut self, analysis: &Analysis) {
+        self.picker = Some(priorities::Picker::new(
+            priorities::Field::Priorities,
+            &onboarding::Profile {
+                goals: analysis.ranking.priorities.clone().unwrap_or_default(),
+                ..Default::default()
+            },
+            priorities::Purpose::Scan,
+            &[],
+        ));
+        self.error = None;
+        self.invalidate();
+    }
+
+    pub(super) fn draw_setup(
+        &mut self,
+        palette: &Palette,
+        frame: &mut Frame,
+        tabs: Rect,
+        body: Rect,
+        footer: Rect,
+    ) -> bool {
+        let Some(picker) = &mut self.picker else {
+            return false;
+        };
+        frame.render_widget(
+            Paragraph::new("Suggestion priorities").style(
+                Style::default()
+                    .fg(palette.accent)
+                    .add_modifier(Modifier::BOLD),
+            ),
+            tabs,
+        );
+        picker.draw_page(palette, frame, body, footer);
+        true
+    }
+
+    fn choose(&mut self, choice: priorities::Choice, analysis: &mut Analysis, home: &Path) {
+        let Some(picker) = self.picker.take() else {
+            return;
+        };
+        if !matches!(choice, priorities::Choice::Save) {
+            return;
+        }
+        let mut profile = onboarding::Profile::default();
+        picker.apply(&mut profile);
+        let goals = profile.goals;
+        if let Err(error) = crate::preferences::save(home, &goals) {
+            self.error = Some(error);
+            return;
+        }
+        analysis.ranking.priorities = Some(goals);
+        self.list = ListState::default().with_selected(Some(0));
+        self.presentation = Presentation::List;
+    }
+
+    pub(super) fn invalidate(&mut self) {
+        self.targets.clear();
+        self.viewport = Rect::default();
+    }
+
+    pub(super) fn poll_review(&mut self, analysis: &Analysis) {
+        if !self.streaming() {
+            return;
+        }
+        let on_action = !self.in_detail()
+            && self.list.selected().is_some_and(|pos| {
+                self.list_commands(analysis).get(pos) == Some(&Command::Implement)
+            });
+        if let Some(review) = &mut self.agent_review {
+            review.poll(analysis);
+        }
+        if on_action {
+            self.list.select(Some(self.indices(analysis).len()));
+        }
+    }
+    fn streaming(&self) -> bool {
+        self.agent_review
+            .as_ref()
+            .is_some_and(review::Review::running)
+    }
+    fn suggestion(&self, item: &Recommendation) -> Option<&review::Suggestion> {
+        if item.state != State::Open {
+            return None;
+        }
+        self.agent_review
+            .as_ref()?
+            .suggestions
+            .iter()
+            .find(|s| s.problem == item.suggestion())
+    }
+
+    fn members(&self, analysis: &Analysis, index: usize) -> Vec<usize> {
+        let item = &analysis.recommendations[index];
+        if !analysis.actionable(item) {
+            return vec![index];
+        }
+        analysis
+            .recommendations
+            .iter()
+            .enumerate()
+            .filter_map(|(i, other)| {
+                (analysis.actionable(other) && other.suggestion() == item.suggestion()).then_some(i)
+            })
+            .collect()
+    }
+
+    fn indices(&self, analysis: &Analysis) -> Vec<usize> {
+        let mut ranked = self.ranked(analysis);
+        if self.filter != State::Open {
+            return ranked;
+        }
+        let problem = |i: usize| analysis.recommendations[i].suggestion();
+        let mut seen = BTreeSet::new();
+        ranked.retain(|&i| seen.insert(problem(i)));
+        if let Some(review) = &self.agent_review
+            && !review.in_place
+        {
+            let position = |i: usize| {
+                review
+                    .suggestions
+                    .iter()
+                    .position(|s| s.problem == problem(i))
+            };
+            if review.running() {
+                ranked.retain(|&i| position(i).is_some());
+            }
+            ranked.sort_by_key(|&i| position(i).unwrap_or(usize::MAX));
+        }
+        ranked
+    }
+
+    fn ranked(&self, analysis: &Analysis) -> Vec<usize> {
+        let mut indices: Vec<_> = analysis
+            .recommendations
+            .iter()
+            .enumerate()
+            .filter_map(|(index, item)| {
+                (item.state == self.filter
+                    && (self.filter != State::Open || analysis.actionable(item)))
+                .then_some(index)
+            })
+            .collect();
+        indices.sort_by(|left, right| {
+            let left = &analysis.recommendations[*left];
+            let right = &analysis.recommendations[*right];
+            analysis.ranking.compare(left, right)
+        });
+        debug_assert!(indices.windows(2).all(|pair| {
+            let goals = analysis.ranking.priorities.as_deref().unwrap_or_default();
+            let preferred = |index: usize| goals.contains(&analysis.recommendations[index].goal());
+            preferred(pair[0]) || !preferred(pair[1])
+        }));
+        indices
+    }
+
+    fn list_commands(&self, analysis: &Analysis) -> Vec<Command> {
+        let mut commands: Vec<_> = self
+            .indices(analysis)
+            .into_iter()
+            .map(Command::Open)
+            .collect();
+        if self.filter == State::Open {
+            if !self.checked.is_empty() {
+                commands.push(Command::Implement);
+            } else if commands.is_empty() && analysis.sessions_by_agent.is_empty() {
+                commands.push(Command::ScanDetails);
+            }
+        }
+        commands
+    }
+
+    pub(super) fn detail_height(&self, rows: u16) -> u16 {
+        match &self.presentation {
+            Presentation::Detail(review) if review.show_evidence => rows,
+            _ => 26,
+        }
+    }
+
+    pub(super) fn open(
+        &mut self,
+        index: usize,
+        analysis: &Analysis,
+        configuration: &Configuration,
+    ) {
+        let Some(item) = analysis.recommendations.get(index) else {
+            return;
+        };
+        self.filter = item.state;
+        if !self.in_detail() {
+            let rows = self.indices(analysis);
+            let count = rows.len();
+            self.order = rows
+                .into_iter()
+                .flat_map(|i| self.members(analysis, i))
+                .collect();
+            self.grouped = self.order.len() > count;
+            if !self.order.contains(&index) {
+                self.order.push(index);
+            }
+        }
+        self.list
+            .select(self.order.iter().position(|candidate| *candidate == index));
+        self.show_review(Review::load(
+            configuration,
+            item,
+            analysis,
+            Origin::Suggestions,
+        ));
+    }
+
+    pub(super) fn open_tracked(
+        &mut self,
+        index: usize,
+        analysis: &Analysis,
+        configuration: &Configuration,
+    ) {
+        let item = &analysis.recommendations[index];
+        debug_assert!(analysis.ranking.applied.contains(&item.id));
+        self.show_review(Review::load(configuration, item, analysis, Origin::Tracked));
+    }
+
+    fn tracked_detail(&self) -> bool {
+        matches!(&self.presentation, Presentation::Detail(review) if review.origin == Origin::Tracked)
+    }
+
+    fn show_review(&mut self, review: Review) {
+        self.action = 0;
+        self.presentation = Presentation::Detail(Box::new(review));
+        self.scroll = 0;
+        self.error = None;
+        self.invalidate();
+    }
+
+    pub(super) fn applied(
+        &mut self,
+        index: usize,
+        analysis: &mut Analysis,
+        configuration: &Configuration,
+    ) -> Result<(), String> {
+        let item = &analysis.recommendations[index];
+        let preview = crate::artifact::preview(&configuration.home, &configuration.scope, item)?;
+        if !preview.installed || !preview.owned {
+            return Err("Could not verify the change on disk.".into());
+        }
+        self.track(index, analysis, configuration)
+    }
+
+    pub(super) fn track(
+        &mut self,
+        index: usize,
+        analysis: &mut Analysis,
+        configuration: &Configuration,
+    ) -> Result<(), String> {
+        let item = &analysis.recommendations[index];
+        crate::impact::track(
+            &configuration.home,
+            &configuration.scope,
+            item,
+            analysis.window_end_exclusive,
+        )
+        .map_err(|_| "Applied, but tracking failed.".to_string())?;
+        analysis.ranking.applied.insert(item.id.clone());
+        self.checked.remove(&index);
+        if self.in_detail()
+            && !self.tracked_detail()
+            && self.selected_index(analysis) == Some(index)
+        {
+            self.open(index, analysis, configuration);
+        }
+        self.invalidate();
+        Ok(())
+    }
+
+    fn selected_index(&self, analysis: &Analysis) -> Option<usize> {
+        match &self.presentation {
+            Presentation::List => self.indices(analysis).get(self.list.selected()?).copied(),
+            Presentation::Detail(review) => analysis
+                .recommendations
+                .iter()
+                .position(|item| item.id == review.id),
+        }
+    }
+
+    pub(super) fn draw_help(&mut self, palette: &Palette, frame: &mut Frame, area: Rect) {
+        let mut help = String::new();
+        match self.presentation {
+            Presentation::Detail(ref review) => {
+                help.push_str(if review.show_evidence {
+                    "↑↓ Scroll   "
+                } else if review.origin == Origin::Tracked {
+                    "↑↓ Move  PgDn  "
+                } else {
+                    "↑↓ Move  ←→ Browse  PgDn  "
+                });
+                let evidence = if review.show_evidence {
+                    if review.origin == Origin::Tracked {
+                        "^D Results"
+                    } else {
+                        "e Proposal"
+                    }
+                } else if review.origin == Origin::Tracked {
+                    "^D Details"
+                } else {
+                    "e Evidence"
+                };
+                self.targets.push((
+                    Rect::new(
+                        area.x + help.chars().count() as u16,
+                        area.y,
+                        evidence.len() as u16,
+                        1,
+                    )
+                    .intersection(area),
+                    Command::Evidence,
+                ));
+                help.push_str(evidence);
+                help.push_str("  ");
+                if !review.has_rule() {
+                    let label = if review.tracked {
+                        "t Stop tracking"
+                    } else {
+                        "t Track"
+                    };
+                    let x = area.x + help.chars().count() as u16;
+                    self.targets.push((
+                        Rect::new(x, area.y, label.len() as u16, 1).intersection(area),
+                        Command::Track,
+                    ));
+                    help.push_str(label);
+                    help.push_str("  ");
+                }
+                let back = "Esc";
+                let x = area.x + help.chars().count() as u16;
+                self.targets.push((
+                    Rect::new(x, area.y, back.len() as u16, 1).intersection(area),
+                    Command::Back,
+                ));
+                help.push_str(back);
+            }
+            Presentation::List => {
+                if self
+                    .targets
+                    .iter()
+                    .any(|(_, cmd)| matches!(cmd, Command::Open(_)))
+                {
+                    help.push_str(LIST_KEYS);
+                    help.push_str("  ^D Details");
+                    if self.filter == State::Open {
+                        help.push_str("  Space Toggle  a All/none");
+                        if !self.checked.is_empty() {
+                            help.push_str("  i Implement");
+                        }
+                    }
+                } else if self
+                    .targets
+                    .iter()
+                    .any(|(_, cmd)| matches!(cmd, Command::ScanDetails))
+                {
+                    help.push_str("Enter View scan details");
+                }
+            }
+        }
+        frame.render_widget(
+            Paragraph::new(help).style(Style::default().fg(palette.muted)),
+            area,
+        );
+    }
+
+    pub(super) fn focus_targets(&self, targets: &mut Vec<(Focus, Rect)>, analysis: &Analysis) {
+        // Lists are one tab stop. Up and down move the selection within them.
+        let selected = self.selected_index(analysis);
+        for &(area, command) in &self.targets {
+            if matches!(command, Command::Toggle(_)) {
+                continue;
+            }
+            if let Command::Open(index) = command
+                && Some(index) != selected
+            {
+                continue;
+            }
+            let focus = match command {
+                Command::Open(_) => Focus::Content,
+                _ => Focus::Recommendation(command),
+            };
+            if !area.is_empty() && !targets.iter().any(|(target, _)| *target == focus) {
+                targets.push((focus, area));
+            }
+        }
+    }
+
+    pub(super) fn event(
+        &mut self,
+        event: &Event,
+        analysis: &mut Analysis,
+        configuration: &Configuration,
+    ) -> Option<Outcome> {
+        if let Some(picker) = &mut self.picker {
+            if matches!(event, Event::Key(key) if key.code == KeyCode::Char('q')) {
+                return None;
+            }
+            if let Some(choice) = picker.event(event) {
+                self.choose(choice, analysis, &configuration.home);
+            }
+            return Some(Outcome::Continue);
+        }
+        let command = match event {
+            Event::Key(key) if key.kind == KeyEventKind::Press => match key.code {
+                KeyCode::Enter if matches!(self.presentation, Presentation::List) => {
+                    *self.list_commands(analysis).get(self.list.selected()?)?
+                }
+                KeyCode::Esc if matches!(self.presentation, Presentation::Detail(_)) => {
+                    Command::Back
+                }
+                KeyCode::Char(' ') if !self.in_detail() && self.filter == State::Open => {
+                    Command::Toggle(self.selected_index(analysis)?)
+                }
+                KeyCode::Char('a') if !self.in_detail() && self.filter == State::Open => {
+                    Command::ToggleAll
+                }
+                KeyCode::Char('i') if !self.in_detail() && self.filter == State::Open => {
+                    Command::Implement
+                }
+                KeyCode::Char('p') if !self.in_detail() => Command::Priorities,
+                KeyCode::Char('g') if matches!(self.presentation, Presentation::List) => {
+                    Command::Analyze
+                }
+                KeyCode::Enter | KeyCode::Up | KeyCode::Down if matches!(&self.presentation,Presentation::Detail(r) if !r.show_evidence) =>
+                {
+                    let Presentation::Detail(review) = &self.presentation else {
+                        return None;
+                    };
+                    let actions = self.actions(review);
+                    if key.code == KeyCode::Enter {
+                        actions.get(self.action)?.1
+                    } else {
+                        self.action = next_focus(
+                            self.action,
+                            actions.len(),
+                            if key.code == KeyCode::Up {
+                                KeyCode::BackTab
+                            } else {
+                                KeyCode::Tab
+                            },
+                        );
+                        return Some(Outcome::Continue);
+                    }
+                }
+                KeyCode::PageDown | KeyCode::PageUp if self.in_detail() => {
+                    let step = self.viewport.height.saturating_sub(6).max(1);
+                    self.scroll = if key.code == KeyCode::PageUp {
+                        self.scroll.saturating_sub(step)
+                    } else {
+                        self.scroll.saturating_add(step)
+                    };
+                    return Some(Outcome::Continue);
+                }
+                KeyCode::Left if self.in_detail() => Command::Previous,
+                KeyCode::Right if self.in_detail() => Command::Next,
+                KeyCode::Char('n') if self.in_detail() => Command::Next,
+                KeyCode::Char('a') => Command::Change,
+                KeyCode::Char('s') if self.in_detail() => Command::Draft,
+                KeyCode::Char('e') if self.in_detail() => Command::Evidence,
+                KeyCode::Char('d') if key.modifiers.contains(KeyModifiers::CONTROL) => {
+                    Command::Evidence
+                }
+                KeyCode::Char('t') if self.in_detail() => Command::Track,
+                KeyCode::Char('f' | 'g') => Command::Fix,
+                KeyCode::Char('d') => Command::Dismiss,
+                KeyCode::Char('[' | ']') if !self.in_detail() => {
+                    let next = match (self.filter, key.code) {
+                        (State::Open, KeyCode::Char(']'))
+                        | (State::Resolved, KeyCode::Char('[')) => State::Dismissed,
+                        (State::Dismissed, KeyCode::Char(']'))
+                        | (State::Open, KeyCode::Char('[')) => State::Resolved,
+                        _ => State::Open,
+                    };
+                    Command::Filter(next)
+                }
+                KeyCode::Down | KeyCode::Char('j') => {
+                    self.move_selection(analysis, true);
+                    return Some(Outcome::Continue);
+                }
+                KeyCode::Up | KeyCode::Char('k') => {
+                    self.move_selection(analysis, false);
+                    return Some(Outcome::Continue);
+                }
+                _ if self.in_detail() && key.code != KeyCode::Char('q') => {
+                    return Some(Outcome::Continue);
+                }
+                _ => return None,
+            },
+            Event::Mouse(mouse) => match mouse.kind {
+                MouseEventKind::Down(MouseButton::Left) => {
+                    let position = Position::new(mouse.column, mouse.row);
+                    self.targets
+                        .iter()
+                        .find(|(area, _)| area.contains(position))?
+                        .1
+                }
+                MouseEventKind::ScrollDown | MouseEventKind::ScrollUp
+                    if self
+                        .viewport
+                        .contains(Position::new(mouse.column, mouse.row)) =>
+                {
+                    self.move_selection(analysis, mouse.kind == MouseEventKind::ScrollDown);
+                    return Some(Outcome::Continue);
+                }
+                _ => return None,
+            },
+            _ => return None,
+        };
+        Some(self.activate(command, analysis, configuration))
+    }
+
+    pub(super) fn activate(
+        &mut self,
+        command: Command,
+        analysis: &mut Analysis,
+        configuration: &Configuration,
+    ) -> Outcome {
+        if self.tracked_detail()
+            && !matches!(
+                command,
+                Command::Back
+                    | Command::Change
+                    | Command::Evidence
+                    | Command::Track
+                    | Command::Rule(_)
+            )
+        {
+            return Outcome::Continue;
+        }
+        self.batch_note = None;
+        let outcome = match command {
+            Command::Filter(filter) => {
+                self.filter = filter;
+                self.presentation = Presentation::List;
+                self.list = ListState::default().with_selected(Some(0));
+                self.scroll = 0;
+                self.error = None;
+                Outcome::Continue
+            }
+            Command::Toggle(index) => {
+                if let Some(position) = self
+                    .indices(analysis)
+                    .iter()
+                    .position(|&candidate| candidate == index)
+                {
+                    self.list.select(Some(position));
+                    let members = self.members(analysis, index);
+                    if members.iter().all(|i| self.checked.contains(i)) {
+                        self.checked.retain(|i| !members.contains(i));
+                    } else {
+                        self.checked.extend(members);
+                    }
+                    self.error = None;
+                }
+                Outcome::Continue
+            }
+            Command::ToggleAll => {
+                let indices: Vec<_> = self
+                    .indices(analysis)
+                    .into_iter()
+                    .flat_map(|i| self.members(analysis, i))
+                    .collect();
+                if indices.iter().all(|i| self.checked.contains(i)) {
+                    self.checked.clear();
+                } else {
+                    self.checked.extend(indices);
+                }
+                self.error = None;
+                Outcome::Continue
+            }
+            Command::Implement => {
+                let indices: Vec<_> = self
+                    .indices(analysis)
+                    .into_iter()
+                    .flat_map(|i| self.members(analysis, i))
+                    .filter(|i| self.checked.contains(i))
+                    .collect();
+                if indices.is_empty() {
+                    return Outcome::Continue;
+                }
+                if indices.iter().any(|&i| {
+                    crate::artifact::preview(
+                        &configuration.home,
+                        &configuration.scope,
+                        &analysis.recommendations[i],
+                    )
+                    .is_ok_and(|preview| preview.owned && !preview.installed)
+                }) {
+                    return Outcome::Direct(indices, implementation::Operation::Recommended);
+                }
+                let items: Vec<_> = indices
+                    .iter()
+                    .map(|&i| &analysis.recommendations[i])
+                    .collect();
+                let prompt = fix::implementation_prompt(&items, &configuration.scope);
+                let missing = indices
+                    .iter()
+                    .copied()
+                    .filter(|&i| {
+                        crate::artifact::preview(
+                            &configuration.home,
+                            &configuration.scope,
+                            &analysis.recommendations[i],
+                        )
+                        .is_ok_and(|preview| !preview.installed)
+                    })
+                    .collect();
+                Outcome::Implement {
+                    prompt,
+                    task: actions::Implementation::Batch { indices, missing },
+                }
+            }
+            Command::Open(index) => {
+                if let Some(item) = analysis.recommendations.get(index)
+                    && analysis.actionable(item)
+                    && !analysis.ranking.applied.contains(&item.id)
+                    && crate::artifact::preview(&configuration.home, &configuration.scope, item)
+                        .is_ok_and(|preview| !preview.installed && preview.owned)
+                {
+                    let indices = if self.grouped {
+                        self.members(analysis, index)
+                    } else {
+                        vec![index]
+                    };
+                    return Outcome::Direct(indices, implementation::Operation::Recommended);
+                }
+                self.open(index, analysis, configuration);
+                Outcome::Continue
+            }
+            Command::Priorities => {
+                self.setup(analysis);
+                Outcome::Continue
+            }
+            Command::Evidence => {
+                if !self.in_detail()
+                    && let Some(index) = self.selected_index(analysis)
+                {
+                    self.open(index, analysis, configuration);
+                }
+                if let Presentation::Detail(review) = &mut self.presentation {
+                    review.show_evidence = !review.show_evidence;
+                    self.scroll = 0;
+                }
+                Outcome::Continue
+            }
+            Command::Rule(stage) => {
+                if let Some(index) = self.selected_index(analysis)
+                    && self.in_detail()
+                {
+                    let operation = if let Presentation::Detail(review) = &self.presentation
+                        && !review.has_rule()
+                    {
+                        implementation::Operation::Recommended
+                    } else {
+                        implementation::Operation::Rule(stage)
+                    };
+                    return Outcome::Direct(vec![index], operation);
+                }
+                Outcome::Continue
+            }
+            Command::Track => {
+                if let Presentation::Detail(review) = &self.presentation
+                    && review.has_rule()
+                {
+                    self.error = Some("Remove the rule to stop tracking it.".into());
+                    return Outcome::Continue;
+                }
+                if let Some(index) = self.selected_index(analysis)
+                    && let Presentation::Detail(review) = &mut self.presentation
+                {
+                    let item = &analysis.recommendations[index];
+                    let result = if review.tracked {
+                        crate::impact::untrack(&configuration.home, &configuration.scope, item)
+                    } else {
+                        crate::impact::track(
+                            &configuration.home,
+                            &configuration.scope,
+                            item,
+                            analysis.window_end_exclusive,
+                        )
+                    };
+                    match result {
+                        Ok(()) => {
+                            self.action = 0;
+                            **review = Review::load(configuration, item, analysis, review.origin);
+                            if review.tracked {
+                                self.checked.remove(&index);
+                                analysis.ranking.applied.insert(item.id.clone());
+                            } else {
+                                analysis.ranking.applied.remove(&item.id);
+                            }
+                            self.error = None;
+                            self.scroll = 0;
+                        }
+                        Err(error) => self.error = Some(error),
+                    }
+                }
+                Outcome::Continue
+            }
+            Command::Draft => {
+                if let Some(index) = self.selected_index(analysis)
+                    && let Presentation::Detail(review) = &mut self.presentation
+                    && self.filter == State::Open
+                {
+                    match crate::artifact::draft(
+                        &configuration.home,
+                        &analysis.recommendations[index],
+                    ) {
+                        Ok(path) => {
+                            review.draft = Some(path);
+                            self.scroll = 0;
+                            self.error = None;
+                        }
+                        Err(error) => self.error = Some(error),
+                    }
+                }
+                Outcome::Continue
+            }
+            Command::Change => {
+                if let Some(index) = self.selected_index(analysis)
+                    && let Presentation::Detail(review) = &self.presentation
+                    && let Ok(preview) = &review.preview
+                    && preview.owned
+                {
+                    if preview.installed {
+                        return Outcome::Direct(vec![index], implementation::Operation::Undo);
+                    }
+                    if review.origin == Origin::Suggestions
+                        && analysis.actionable(&analysis.recommendations[index])
+                    {
+                        return Outcome::Direct(vec![index], implementation::Operation::Apply);
+                    }
+                }
+                Outcome::Continue
+            }
+            Command::Back => {
+                self.close_detail(analysis);
+                self.error = None;
+                Outcome::Continue
+            }
+            Command::Previous | Command::Next => {
+                if self.in_detail()
+                    && let Some(pos) = self.list.selected()
+                {
+                    let to = if command == Command::Previous {
+                        pos.saturating_sub(1)
+                    } else {
+                        pos + 1
+                    };
+                    if let Some(&next) = self.order.get(to) {
+                        self.open(next, analysis, configuration);
+                    } else {
+                        self.close_detail(analysis);
+                    }
+                }
+                Outcome::Continue
+            }
+            Command::ScanDetails => Outcome::View(View::ScanDetails),
+            Command::Analyze => Outcome::Analyze,
+            Command::Fix => match self.selected_index(analysis) {
+                Some(index) if analysis.actionable(&analysis.recommendations[index]) => {
+                    Outcome::Implement {
+                        prompt: fix::implementation_prompt(
+                            &[&analysis.recommendations[index]],
+                            &configuration.scope,
+                        ),
+                        task: actions::Implementation::Single(index),
+                    }
+                }
+                _ => Outcome::Continue,
+            },
+            Command::Dismiss => {
+                self.toggle_dismissed(analysis, configuration);
+                Outcome::Continue
+            }
+        };
+        self.invalidate();
+        outcome
+    }
+
+    pub(super) fn close_detail(&mut self, analysis: &Analysis) {
+        if self.tracked_detail() {
+            self.presentation = Presentation::List;
+            self.invalidate();
+            return;
+        }
+        let row = self.selected_index(analysis).and_then(|selected| {
+            self.indices(analysis)
+                .into_iter()
+                .position(|index| self.members(analysis, index).contains(&selected))
+        });
+        self.presentation = Presentation::List;
+        self.list.select(row.or(Some(0)));
+    }
+    fn move_selection(&mut self, analysis: &Analysis, down: bool) {
+        match self.presentation {
+            Presentation::List => {
+                let count = self.list_commands(analysis).len();
+                self.list.select(if count == 0 {
+                    None
+                } else {
+                    let index = self.list.selected().unwrap_or(0);
+                    Some(if down {
+                        index.saturating_add(1).min(count - 1)
+                    } else {
+                        index.saturating_sub(1)
+                    })
+                });
+            }
+            Presentation::Detail(_) => {
+                self.scroll = if down {
+                    self.scroll.saturating_add(1)
+                } else {
+                    self.scroll.saturating_sub(1)
+                };
+            }
+        }
+        self.targets.clear();
+    }
+
+    fn toggle_dismissed(&mut self, analysis: &mut Analysis, configuration: &Configuration) {
+        let Some(index) = self.selected_index(analysis) else {
+            return;
+        };
+        let item = &analysis.recommendations[index];
+        let dismissed = match item.state {
+            State::Open => true,
+            State::Dismissed => false,
+            State::Resolved => return,
+        };
+        match crate::analysis::set_dismissed(
+            &configuration.home,
+            &configuration.scope,
+            item,
+            dismissed,
+        ) {
+            Ok(()) => {
+                self.checked.remove(&index);
+                analysis.recommendations[index].state = if dismissed {
+                    State::Dismissed
+                } else {
+                    State::Open
+                };
+                self.presentation = Presentation::List;
+                self.scroll = 0;
+                let count = self.list_commands(analysis).len();
+                self.list.select(if count == 0 {
+                    None
+                } else {
+                    Some(self.list.selected().unwrap_or(0).min(count - 1))
+                });
+                self.error = None;
+            }
+            Err(error) => self.error = Some(error),
+        }
+        self.targets.clear();
+    }
+
+    fn draw_results(
+        &mut self,
+        palette: &Palette,
+        frame: &mut Frame,
+        status: Rect,
+        area: Rect,
+        analysis: &Analysis,
+    ) {
+        let commands = self.list_commands(analysis);
+        let count = commands
+            .iter()
+            .take_while(|cmd| matches!(cmd, Command::Open(_)))
+            .count();
+        let open = self.filter == State::Open;
+        let muted = Style::default().fg(palette.muted);
+        if open {
+            if let Some(message) = self.agent_review.as_ref().and_then(review::Review::status) {
+                frame.render_widget(Span::styled(message, muted), status);
+                if count == 0 && self.streaming() {
+                    return;
+                }
+            }
+        } else {
+            frame.render_widget(Span::styled(state_label(self.filter), muted), status);
+        }
+        let row = |y| Rect::new(area.x, area.y + y, area.width, 1).intersection(area);
+        let mut y = 0;
+        if let Some(error) = &self.error {
+            frame.render_widget(
+                Span::styled(display_text(error), Style::default().fg(palette.danger)),
+                row(y),
+            );
+            y += 1;
+        } else if let Some(note) = &self.batch_note {
+            frame.render_widget(Span::styled(note.as_str(), muted), row(y));
+            y += 1;
+        }
+        if count == 0 {
+            let hint = if !open {
+                "Use [ or ] to change the filter."
+            } else if analysis.sessions_by_agent.is_empty() {
+                "No sessions found. Check Scan details for missing files."
+            } else if analysis.ranking.applied.is_empty() {
+                "No open suggestions. Patterns must appear in at least two sessions."
+            } else {
+                "No new suggestions. See Tracked changes for results."
+            };
+            frame.render_widget(Span::styled(hint, muted), row(y));
+            y += 2;
+        }
+        let content = Rect::new(
+            area.x,
+            area.y + y,
+            area.width,
+            area.height.saturating_sub(y),
+        );
+        if content.is_empty() || commands.is_empty() {
+            return;
+        }
+        let selected = self.list.selected().unwrap_or(0).min(commands.len() - 1);
+        self.list.select(Some(selected));
+        let pinned = commands.len() > count && content.height >= 4;
+
+        let available = content.height - u16::from(pinned);
+        let stride = if available >= 4 || (count == 1 && available >= 3) {
+            4
+        } else if available >= 2 && count <= 1 {
+            2
+        } else {
+            1
+        };
+        let capacity =
+            usize::from((available.saturating_add(u16::from(stride == 4)) / stride).max(1));
+        let scrolling_rows = if pinned { count } else { commands.len() };
+        let first = selected
+            .min(scrolling_rows.saturating_sub(1))
+            .saturating_add(1)
+            .saturating_sub(capacity);
+        let first = self
+            .list
+            .offset()
+            .clamp(first, selected.min(scrolling_rows.saturating_sub(capacity)));
+        *self.list.offset_mut() = first;
+        let visible = capacity.min(scrolling_rows);
+        debug_assert!(selected >= scrolling_rows || (first..first + visible).contains(&selected));
+        if scrolling_rows > visible {
+            let position = if visible == 1 {
+                format!("{} of {scrolling_rows}", first + 1)
+            } else {
+                format!("{}–{} of {}", first + 1, first + visible, scrolling_rows)
+            };
+            frame.render_widget(
+                Paragraph::new(position)
+                    .style(muted)
+                    .alignment(Alignment::Right),
+                status,
+            );
+        }
+        for (position, &command) in commands.iter().enumerate() {
+            let y = if pinned && position >= count {
+                content.y + (visible as u16 * stride).min(available)
+            } else if (first..first + visible).contains(&position) {
+                content.y + (position - first) as u16 * stride
+            } else {
+                continue;
+            };
+            let focused = position == selected;
+            let title = match command {
+                Command::Open(index) => {
+                    let title = display_text(
+                        self.suggestion(&analysis.recommendations[index])
+                            .map_or_else(
+                                || analysis.recommendations[index].suggestion(),
+                                |s| s.title.as_str(),
+                            ),
+                    );
+                    let mark = if open {
+                        self.targets
+                            .push((Rect::new(content.x + 2, y, 3, 1), Command::Toggle(index)));
+                        let members = self.members(analysis, index);
+                        Some(if members.iter().all(|i| self.checked.contains(i)) {
+                            ListMark::Checkbox(true)
+                        } else if members.iter().any(|i| self.checked.contains(i)) {
+                            ListMark::Partial
+                        } else {
+                            ListMark::Checkbox(false)
+                        })
+                    } else {
+                        None
+                    };
+                    palette.list_line(focused, mark, title)
+                }
+                Command::Implement => {
+                    let selected_count = commands
+                        .iter()
+                        .filter(|cmd| match cmd {
+                            Command::Open(index) => self
+                                .members(analysis, *index)
+                                .iter()
+                                .any(|i| self.checked.contains(i)),
+                            _ => false,
+                        })
+                        .count();
+                    let key = if focused { "Enter" } else { "i" };
+                    let noun = if selected_count == 1 {
+                        "suggestion"
+                    } else {
+                        "suggestions"
+                    };
+                    Line::styled(
+                        format!(
+                            "Press {key} to implement {selected_count} selected {noun}{}",
+                            self.reviewer.map_or_else(String::new, |agent| format!(
+                                " with {}",
+                                agent.label()
+                            ))
+                        ),
+                        palette.primary_action(focused),
+                    )
+                }
+                Command::ScanDetails => palette.list_line(focused, None, "View scan details"),
+                _ => unreachable!("not a result row"),
+            };
+            let mut lines = vec![title];
+            if let Command::Open(index) = command
+                && stride >= 2
+            {
+                let item = &analysis.recommendations[index];
+                let members = self.members(analysis, index);
+                let mut agents = Vec::new();
+                let mut matches = 0u64;
+                for &i in &members {
+                    let entry = &analysis.recommendations[i];
+                    matches = matches.saturating_add(entry.count);
+                    if !agents.contains(&entry.agent.as_str()) {
+                        agents.push(entry.agent.as_str());
+                    }
+                }
+                let indent = if open { "      " } else { "  " };
+                if stride >= 3 {
+                    let reason = self
+                        .suggestion(item)
+                        .map_or_else(|| item.reason(), |s| s.reason.as_str());
+                    lines.push(Line::styled(format!("{indent}{reason}"), muted));
+                }
+                let tracked = if !open
+                    && members.iter().all(|&i| {
+                        analysis
+                            .ranking
+                            .applied
+                            .contains(&analysis.recommendations[i].id)
+                    }) {
+                    " · Tracked"
+                } else {
+                    ""
+                };
+                lines.push(Line::styled(
+                    format!(
+                        "{indent}{} · {} matches{tracked}",
+                        display_text(&agents.join(" · ")),
+                        format_count(matches)
+                    ),
+                    muted,
+                ));
+            }
+            let target = Rect::new(content.x, y, content.width, lines.len() as u16);
+            frame.render_widget(Paragraph::new(lines), target);
+            self.targets.push((target, command));
+        }
+    }
+
+    pub(super) fn draw(
+        &mut self,
+        palette: &Palette,
+        frame: &mut Frame,
+        status: Rect,
+        area: Rect,
+        analysis: &Analysis,
+    ) {
+        self.targets.clear();
+        self.viewport = area;
+        if !self.in_detail() {
+            self.draw_results(palette, frame, status, area, analysis);
+            return;
+        }
+        let area = Rect {
+            width: area.width.min(78),
+            ..area
+        };
+        let gap = Constraint::Length(u16::from(area.height > 7 || self.error.is_some()));
+        let buttons = match &self.presentation {
+            Presentation::Detail(review) if !review.show_evidence => self.actions(review),
+            _ => Vec::new(),
+        };
+        let [content, notice, controls] = Layout::vertical([
+            Constraint::Min(1),
+            gap,
+            Constraint::Length(buttons.len() as u16),
+        ])
+        .areas(area);
+        let selected = self
+            .selected_index(analysis)
+            .map(|index| &analysis.recommendations[index]);
+        for (index, (label, command)) in buttons.into_iter().enumerate() {
+            let selected = self.action == index;
+            let line = palette.action_line(selected, &label);
+            let rectangle = Rect::new(
+                controls.x,
+                controls.y + index as u16,
+                line.width() as u16,
+                1,
+            )
+            .intersection(controls);
+            frame.render_widget(line, rectangle);
+            self.targets.push((rectangle, command));
+        }
+        if let Some(error) = &self.error {
+            frame.render_widget(
+                Paragraph::new(display_text(error)).style(Style::default().fg(palette.danger)),
+                notice,
+            );
+        }
+        match &self.presentation {
+            Presentation::List => unreachable!("list drawn above"),
+            Presentation::Detail(review) => {
+                let Some(item) = selected else { return };
+                if review.origin == Origin::Tracked && !review.show_evidence {
+                    let (lines, results) = review.results(item, palette);
+                    if draw_section(palette, frame, content, &lines, results) {
+                        self.scroll = 0;
+                    } else {
+                        draw_scrolled(palette, frame, content, lines, &mut self.scroll);
+                    }
+                    return;
+                }
+                let suggestion = self.suggestion(item);
+                let mut lines = vec![
+                    Line::styled(
+                        display_text(
+                            suggestion.map_or_else(|| item.suggestion(), |s| s.title.as_str()),
+                        ),
+                        Style::default()
+                            .fg(palette.text)
+                            .add_modifier(Modifier::BOLD),
+                    ),
+                    Line::styled(summary(item), Style::default().fg(palette.muted)),
+                ];
+                if let Some(Err(error)) = &review.rule {
+                    lines.push(Line::styled(
+                        format!("Rule unavailable: {error}"),
+                        Style::default().fg(palette.warning),
+                    ));
+                }
+                if let Some(note) = review.verification {
+                    lines.push(Line::styled(note, Style::default().fg(palette.muted)));
+                }
+                if review.show_evidence && review.origin == Origin::Tracked {
+                    let target = if let Some(Ok(policy)) = &review.rule
+                        && policy.current.is_some()
+                    {
+                        Some(policy.path.to_string_lossy().into_owned())
+                    } else {
+                        review
+                            .preview
+                            .as_ref()
+                            .ok()
+                            .filter(|p| p.installed)
+                            .map(|p| p.target.clone())
+                    };
+                    if let Some(target) = target {
+                        lines.push(Line::raw(display_text(&target)));
+                    }
+                }
+                if let Some(path) = &review.draft {
+                    lines.push(Line::styled(
+                        format!("Draft saved: {}", display_text(path)),
+                        Style::default().fg(palette.success),
+                    ));
+                }
+                if let Some(impact) = &review.impact
+                    && (review.show_evidence || review.tracked)
+                    && review.verification.is_none()
+                {
+                    lines.extend(
+                        impact
+                            .lines()
+                            .take(if review.show_evidence { usize::MAX } else { 1 })
+                            .map(|line| {
+                                Line::styled(line.to_owned(), Style::default().fg(palette.muted))
+                            }),
+                    );
+                }
+                lines.push(Line::raw(""));
+                if !review.show_evidence {
+                    let heading = Style::default()
+                        .fg(palette.text)
+                        .add_modifier(Modifier::BOLD);
+                    if let Some(s) = suggestion {
+                        lines.push(Line::raw(s.reason.clone()));
+                        lines.push(Line::raw(format!(
+                            "Agent proposal ({} confidence): {}",
+                            s.confidence.label(),
+                            s.proposed_change
+                        )));
+                    } else {
+                        lines.push(Line::raw(item.reason()));
+                    }
+                    lines.push(Line::raw(""));
+                    let proposal_start = lines.len();
+                    lines.push(Line::styled(
+                        if review.preview.as_ref().is_ok_and(|p| p.installed) {
+                            "Current guidance summary"
+                        } else if suggestion.is_some() {
+                            "Local guidance"
+                        } else {
+                            "What to change"
+                        },
+                        heading,
+                    ));
+                    if let Ok(preview) = &review.preview
+                        && preview.installed
+                    {
+                        lines.push(Line::styled(
+                            format!("Installed in {}", display_text(&preview.target)),
+                            Style::default().fg(palette.success),
+                        ));
+                        lines.push(Line::raw(""));
+                    }
+                    lines.extend(
+                        review
+                            .preview
+                            .as_ref()
+                            .ok()
+                            .and_then(|p| p.revision.as_deref())
+                            .unwrap_or_else(|| item.proposed_change())
+                            .lines()
+                            .map(|line| Line::raw(display_text(line))),
+                    );
+                    if draw_section(palette, frame, content, &lines, proposal_start..lines.len()) {
+                        self.scroll = 0;
+                        return;
+                    }
+                } else {
+                    if let Err(error) = &review.preview {
+                        lines.push(Line::styled(
+                            display_text(error),
+                            Style::default().fg(palette.warning),
+                        ));
+                        lines.push(Line::raw(""));
+                    }
+                    lines.push(Line::styled(
+                        "Full guidance",
+                        Style::default().add_modifier(Modifier::BOLD),
+                    ));
+                    lines.extend(
+                        item.action
+                            .lines()
+                            .map(|line| Line::raw(display_text(line))),
+                    );
+                    lines.push(Line::raw(""));
+                    if let Some(top) = item.evidence.iter().max_by_key(|row| row.count)
+                        && top.count > item.count / 2
+                        && top.count < item.count
+                    {
+                        lines.push(Line::styled(
+                            format!(
+                                "One session accounts for {} of {} matches.",
+                                top.count, item.count
+                            ),
+                            Style::default().fg(palette.warning),
+                        ));
+                    }
+                    let rows: Vec<_> = item
+                        .evidence
+                        .iter()
+                        .map(|evidence| {
+                            vec![
+                                (display_text(&evidence.session), palette.text),
+                                (display_text(&evidence.date), palette.muted),
+                                (format_count(evidence.count), palette.text),
+                            ]
+                        })
+                        .collect();
+                    let table = table_lines(
+                        palette,
+                        &["SESSION", "DATE", "COUNT"],
+                        &rows,
+                        TableLayout::Counts,
+                    );
+                    if rows.is_empty() {
+                        lines.push(Line::styled(
+                            "Session evidence unavailable.",
+                            Style::default().fg(palette.muted),
+                        ));
+                    } else if table[0].width() < usize::from(content.width) {
+                        lines.extend(table);
+                    } else {
+                        for row in rows {
+                            lines.push(Line::raw(format!("{}    count {}", row[1].0, row[2].0)));
+                            lines.push(Line::raw(row[0].0.clone()));
+                            lines.push(Line::raw(""));
+                        }
+                    }
+                }
+                draw_scrolled(palette, frame, content, lines, &mut self.scroll);
+            }
+        }
+    }
+}
+
+pub(super) fn display_text(value: &str) -> String {
+    value
+        .chars()
+        .filter(|character| !character.is_control())
+        .collect()
+}
+
+fn summary(item: &Recommendation) -> String {
+    format!(
+        "{} matches across {} sessions    {}",
+        format_count(item.count),
+        format_count(u64::from(item.sessions)),
+        display_text(&item.agent)
+    )
+}
+
+fn state_label(state: State) -> &'static str {
+    match state {
+        State::Open => "Open",
+        State::Dismissed => "Dismissed",
+        State::Resolved => "Resolved",
+    }
+}

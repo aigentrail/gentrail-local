@@ -8,6 +8,7 @@ pub(crate) fn scan(
     database: Vec<u8>,
     wal: Option<&[u8]>,
     report: &mut Report,
+    history: &mut Option<Vec<crate::history::Event>>,
 ) -> Result<(), String> {
     let database = crate::sqlite_snapshot::materialize(database, wal)?;
     let mut connection =
@@ -22,7 +23,10 @@ pub(crate) fn scan(
         .set_db_config(DbConfig::SQLITE_DBCONFIG_TRUSTED_SCHEMA, false)
         .map_err(|_| "cannot restrict conversation reader")?;
     for (limit, value) in [
-        (Limit::SQLITE_LIMIT_LENGTH, 1 << 20),
+        (
+            Limit::SQLITE_LIMIT_LENGTH,
+            crate::scan::RECORD_BYTES_MAX as i32,
+        ),
         (Limit::SQLITE_LIMIT_SQL_LENGTH, 4096),
         (Limit::SQLITE_LIMIT_COLUMN, 64),
         (Limit::SQLITE_LIMIT_EXPR_DEPTH, 64),
@@ -62,6 +66,7 @@ pub(crate) fn scan(
         .query([])
         .map_err(|_| "cannot query conversation database")?;
     let mut state = RecordState::default();
+    state.history = history.take();
     let mut previous = None;
     while let Some(row) = rows
         .next()
@@ -76,12 +81,15 @@ pub(crate) fn scan(
             .get_ref(1)
             .map_err(|_| "cannot read conversation payload")?;
         match raw {
-            rusqlite::types::ValueRef::Blob(bytes) if bytes.len() < 1 << 20 => {
+            rusqlite::types::ValueRef::Blob(bytes)
+                if bytes.len() <= crate::scan::RECORD_BYTES_MAX =>
+            {
                 crate::agy::record_proto(bytes, &mut state, report)?
             }
             _ => report.coverage.invalid_records += 1,
         }
     }
-    report.coverage.unresolved_tool_calls += state.unresolved_calls();
+    *history = state.history.take();
+    state.finish(report);
     Ok(())
 }

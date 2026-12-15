@@ -56,6 +56,12 @@ fn check_size(raw: &[u8]) -> Result<(), String> {
 }
 
 fn record(step: Step, state: &mut RecordState, report: &mut Report) -> Result<(), String> {
+    let before = report.totals();
+    record_inner(step, state, report)?;
+    state.capture(&before, &report.totals())
+}
+
+fn record_inner(step: Step, state: &mut RecordState, report: &mut Report) -> Result<(), String> {
     let Some(created) = step
         .metadata
         .as_ref()
@@ -72,6 +78,7 @@ fn record(step: Step, state: &mut RecordState, report: &mut Report) -> Result<()
         report.coverage.invalid_records += 1;
         return Ok(());
     };
+    state.set_timestamp(timestamp);
     if timestamp < report.window_start || timestamp >= report.window_end_exclusive {
         return Ok(());
     }
@@ -88,6 +95,12 @@ fn record(step: Step, state: &mut RecordState, report: &mut Report) -> Result<()
             if !body.query.is_empty() || !body.user_response.is_empty()
                 || body.items.iter().any(|item| matches!(&item.body, Some(proto::TextBody::Text(text)) if !text.is_empty())) {
                 counts.tasks += 1;
+                let text = if !body.query.is_empty() { body.query.clone() }
+                    else if !body.user_response.is_empty() { body.user_response.clone() }
+                    else { body.items.iter().filter_map(|item| match &item.body {
+                        Some(proto::TextBody::Text(text)) => Some(text.as_str()), _ => None
+                    }).collect::<Vec<_>>().join("\n") };
+                state.user_prompt(&text, timestamp, counts);
             }
         }
         (15, Some(Body::PlannerResponse(body))) => {
@@ -115,6 +128,7 @@ fn record(step: Step, state: &mut RecordState, report: &mut Report) -> Result<()
             }
             let mut failed = step.status == 7;
             let mut rejected = false;
+            let mut failure_output = "";
             let supported = match (kind, body.as_ref()) {
                 (21, Some(Body::RunCommand(body))) => {
                     rejected = body.user_rejected;
@@ -122,12 +136,14 @@ fn record(step: Step, state: &mut RecordState, report: &mut Report) -> Result<()
                     let combined = command_output(body.combined_output.as_ref())
                         .or_else(|| command_output(body.combined_output_snapshot.as_ref()));
                     if let Some(text) = combined {
+                        failure_output = text;
                         output(text, counts)?;
                     } else {
                         let stdout =
                             command_output(body.stdout_output.as_ref()).unwrap_or(&body.stdout);
                         let stderr =
                             command_output(body.stderr_output.as_ref()).unwrap_or(&body.stderr);
+                        failure_output = stderr;
                         output(&format!("{stdout}\n{stderr}"), counts)?;
                     }
                     true
@@ -163,9 +179,16 @@ fn record(step: Step, state: &mut RecordState, report: &mut Report) -> Result<()
                     // Invalid proposals and declined actions did not fail during execution.
                     let unknown = step.status == 4 || rejected;
                     report.coverage.unknown_tool_outcomes += u64::from(unknown);
-                    state.result(&call.id, failed && !unknown, counts, &mut report.coverage);
+                    state.result(
+                        &call.id,
+                        failed && !unknown,
+                        failure_output,
+                        counts,
+                        &mut report.coverage,
+                    );
                 } else if matches!(step.status, 5 | 6 | 12) {
                     report.coverage.unknown_tool_outcomes += 1;
+                    state.unknown_outcome(&call.id, counts);
                 }
             }
         }
@@ -357,6 +380,7 @@ mod tests {
             omp: Counts::default(),
             agy: Counts::default(),
             coverage: Coverage::default(),
+            diagnostics: crate::fix::Diagnostics::default(),
         }
     }
 
@@ -445,14 +469,14 @@ mod tests {
     fn agy_status_and_timestamp_presence() {
         let mut report = report();
         let mut state = RecordState::default();
-        for status in [3, 4, 7, 2] {
+        for status in [3, 4, 5, 6, 7, 12, 2] {
             let line = format!(
                 r#"{{"type":21,"status":{status},"metadata":{{"createdAt":"2026-05-02T00:00:00Z","toolCall":{{"id":"call-{status}","name":"synthetic","argumentsJson":"{{}}"}}}},"runCommand":{{"exitCode":0}}}}"#
             );
             record_json(line.as_bytes(), &mut state, &mut report).unwrap();
         }
         assert_eq!(report.agy.failed_tool_calls, 1);
-        assert_eq!(report.coverage.unknown_tool_outcomes, 1);
+        assert_eq!(report.coverage.unknown_tool_outcomes, 4);
         assert_eq!(state.unresolved_calls(), 1);
         let mut step = Step {
             kind: 14,

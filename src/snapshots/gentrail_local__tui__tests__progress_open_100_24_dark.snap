@@ -1,0 +1,52 @@
+---
+source: src/tui_tests.rs
+expression: terminal.backend().buffer()
+---
+Buffer {
+    area: Rect { x: 0, y: 0, width: 100, height: 24 },
+    content: [
+        "                                                                                                    ",
+        " gentrail / Scan results                                                                            ",
+        "                                                                                                    ",
+        " Suggestions   Scan details   Tracked changes                                                       ",
+        "                                                                                                    ",
+        "                                                                                                    ",
+        "                                                                                                    ",
+        " › Check the test setup before retrying                                                             ",
+        "   Claude Code · Tracking since 02 Feb 2026                                                         ",
+        "                                                                                                    ",
+        "                                                                                                    ",
+        "                                                                                                    ",
+        "                                                                                                    ",
+        "   Check for missing tools before running commands                                                  ",
+        "   Codex · Tracking since 02 Jan 2026                                                               ",
+        "                                                                                                    ",
+        "   Less frequent · 50% → 0% of sessions                                                             ",
+        "                                                                                                    ",
+        "                                                                                                    ",
+        "                                                                                                    ",
+        "                                                                                                    ",
+        "                                                                                                    ",
+        " ↑↓ Move  Enter Results  ←→ Tabs  r Rescan  ^K Commands                      ? Help                 ",
+        "                                                                                                    ",
+    ],
+    styles: [
+        x: 0, y: 0, fg: Rgb(242, 243, 246), bg: Reset, modifier: NONE,
+        x: 1, y: 1, fg: Rgb(242, 243, 246), bg: Reset, modifier: BOLD,
+        x: 83, y: 1, fg: Rgb(242, 243, 246), bg: Reset, modifier: NONE,
+        x: 1, y: 3, fg: Rgb(200, 202, 210), bg: Reset, modifier: BOLD,
+        x: 30, y: 3, fg: Rgb(0, 161, 180), bg: Reset, modifier: BOLD | UNDERLINED,
+        x: 45, y: 3, fg: Rgb(200, 202, 210), bg: Reset, modifier: BOLD,
+        x: 83, y: 3, fg: Rgb(242, 243, 246), bg: Reset, modifier: NONE,
+        x: 3, y: 7, fg: Rgb(0, 161, 180), bg: Reset, modifier: BOLD,
+        x: 83, y: 7, fg: Rgb(242, 243, 246), bg: Reset, modifier: NONE,
+        x: 3, y: 8, fg: Rgb(200, 202, 210), bg: Reset, modifier: NONE,
+        x: 83, y: 8, fg: Rgb(242, 243, 246), bg: Reset, modifier: NONE,
+        x: 3, y: 14, fg: Rgb(200, 202, 210), bg: Reset, modifier: NONE,
+        x: 83, y: 14, fg: Rgb(242, 243, 246), bg: Reset, modifier: NONE,
+        x: 3, y: 16, fg: Rgb(0, 174, 107), bg: Reset, modifier: NONE,
+        x: 83, y: 16, fg: Rgb(242, 243, 246), bg: Reset, modifier: NONE,
+        x: 1, y: 22, fg: Rgb(200, 202, 210), bg: Reset, modifier: NONE,
+        x: 83, y: 22, fg: Rgb(242, 243, 246), bg: Reset, modifier: NONE,
+    ]
+}
