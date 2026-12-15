@@ -1,6 +1,7 @@
 name: release
 
 on:
+  workflow_dispatch:
   push:
     tags: ["v*"]
 
@@ -12,6 +13,7 @@ env:
 
 jobs:
   build:
+    if: github.event_name == 'push'
     strategy:
       fail-fast: false
       matrix:
@@ -97,9 +99,11 @@ jobs:
 
   publish:
     needs: build
+    if: always() && !cancelled() && (needs.build.result == 'success' || (github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main'))
     runs-on: ubuntu-24.04
     timeout-minutes: 10
     permissions:
+      actions: read
       contents: write
       id-token: write
     steps:
@@ -108,6 +112,8 @@ jobs:
         with:
           path: dist
           merge-multiple: true
+          github-token: ${{ github.token }}
+          run-id: ${{ github.event_name == 'workflow_dispatch' && '49665636736' || github.run_id }}
       - uses: sigstore/cosign-installer@881c63bd87e38389154debd8331404ce7ca8a3ab # v4.1.4
       - name: Checksums and Sigstore signing
         working-directory: dist
@@ -118,15 +124,21 @@ jobs:
           test "$(find . -mindepth 1 -maxdepth 1 | wc -l)" -eq 5
           sha256sum "${assets[@]}" LICENSE > SHA256SUMS
           sha256sum --check SHA256SUMS
+          if [[ "$GITHUB_EVENT_NAME" == workflow_dispatch ]]; then
+            echo '1fb45e1f7393af9874bfbf4a10757e493b84f93e0de9d5d09eb91621ec221279  SHA256SUMS' | sha256sum --check -
+          fi
           cosign sign-blob --yes --output-bundle SHA256SUMS.sigstore.json SHA256SUMS
       - name: Stage, verify, and publish GitHub Release
         env:
           GH_TOKEN: ${{ github.token }}
           GH_REPO: ${{ github.repository }}
-          TAG: ${{ github.ref_name }}
+          TAG: ${{ github.event_name == 'workflow_dispatch' && 'v0.1.0' || github.ref_name }}
         shell: bash
         run: |
           set -euo pipefail
+          if [[ "$GITHUB_EVENT_NAME" == workflow_dispatch ]]; then
+            test "$(gh api "repos/$GH_REPO/commits/$TAG" --jq .sha)" = 171dfa2e5899c3b52a298cd1b95472292bc08043
+          fi
           gh release create "$TAG" dist/*.tar.gz dist/LICENSE dist/SHA256SUMS dist/SHA256SUMS.sigstore.json --draft --verify-tag --title "$TAG" --generate-notes
           gh release download "$TAG" --dir downloaded
           cmp dist/SHA256SUMS downloaded/SHA256SUMS
