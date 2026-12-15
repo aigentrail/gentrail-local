@@ -1,99 +1,70 @@
 # Gentrail Local
 
-A Rust CLI and terminal UI for inspecting local coding-agent sessions and installing optional tool-use hooks. Scanning supports Claude Code, Codex, pi, omp, and a subset of Antigravity records. No account or service is required.
+See where your coding agents get stuck. Gentrail scans the last 30 days of Claude Code, Codex, pi, omp, and Antigravity sessions for failed tool calls, retry loops, and signs of sensitive data in tool output.
 
-## Build and verify
+**Scans stay on your machine.** No account is required. Gentrail reads your logs without changing them or sending telemetry.
 
-From this standalone repository, use Rust 1.99.1, Cargo, and a native C compiler (SQLite is built from bundled source):
+## What a scan looks like
 
-```sh
-cargo build --release --locked -j 8
-./target/release/gentrail --version
-./target/release/gentrail --help
-cargo test --locked -j 8
+```text
+$ gentrail scan --text
+
+gentrail / local scan
+2026-01-02 — 2026-02-01 · UTC, end exclusive
+Scope: user · last 30 days · read-only
+
+Agent        Tasks  Calls  Failed  Loops  Risky  PII
+───────────  ─────  ─────  ──────  ─────  ─────  ───
+Claude Code      1      4       3      1      3    2
+Codex            1      1       1      0      0    2
+pi               0      0       0      0      0    0
+omp              0      0       0      0      0    0
+Antigravity      0      0       0      0      0    0
+
+Total            2      5       4      1      3    4
 ```
 
-For reproducible builds on Nix, use a clean checkout and the pinned development shell:
+In this sample, Claude Code made four tool calls in one task. Three calls failed and Gentrail detected one retry loop. The counts don’t tell you whether the task eventually succeeded. Check the coverage lines below the table for missing or unreadable logs.
+
+## Try it
+
+With Rust 1.99.1, Cargo, and a C compiler installed:
 
 ```sh
-nix develop . -c check
-nix build .
-```
-
-The flake allows the ELv2 license only for Gentrail Local. Build tools may download dependencies. Building from source does not assume a published release exists.
-
-## Use
-
-Run the built binary directly, or put it on your `PATH` as `gentrail`:
-
-```sh
-gentrail tui
+git clone https://github.com/aigentrail/gentrail-local.git
+cd gentrail-local
+cargo install --locked --path .
 gentrail scan --text
-gentrail scan --json
-gentrail status
 ```
 
-With no arguments, interactive stdin and stdout open the TUI. Otherwise, help is printed. The TUI starts on Home without scanning. Use `1`–`4` to select Home actions, `Enter` to activate, `Tab` to switch views, `r` to scan, and `q` to quit. `Esc` returns from action screens and `Ctrl-C` quits. Use `gentrail tui --theme light` or `--theme dark` to override automatic theme selection.
+Run **`gentrail`** in a terminal to explore the results interactively. Press `r` to scan, `Tab` to switch views, and `q` to quit.
 
-Scans read the last 30 days and report aggregate task, tool-call, failure, retry-loop, potential-risk, and potential-PII counters. `--scope user` is the default, `--scope repo` selects the nearest Git worktree, and `--scope dir` selects the current subtree. `--home /absolute/path` selects an alternate scan home. `--as-of RFC3339` fixes the exclusive window end. Output defaults to text on terminals and JSON in pipes.
+| Task                                                  | Command                            |
+| ----------------------------------------------------- | ---------------------------------- |
+| Scan just the current Git repository                  | `gentrail scan --scope repo`       |
+| Save the counts as JSON                               | `gentrail scan --json > scan.json` |
+| Mask supported personal data without editing the file | `gentrail redact notes.txt`        |
+| Check which hooks are installed                       | `gentrail hooks status`            |
 
-Review coverage alongside counters. Unsupported, unreadable, invalid, or capacity-limited input can produce incomplete totals. Antigravity has no repo/directory attribution. Failed tool calls are not failed tasks, and potential-risk or PII matches are signals, not proof of harm or complete detection.
+Gentrail supports a subset of Antigravity records and can’t attribute them to a repository, so they only appear in user-wide scans. Risk and PII flags are potential matches. Review redacted text before sharing it.
 
-## Optional agent hooks
+## Observe tool calls as they happen
 
-Hook installation modifies the selected agents' local settings or extension files. Review the scope before installing:
+Optional hooks work with Claude Code, Codex, and pi. For example, to log Claude Code tool calls locally without blocking them:
 
 ```sh
-gentrail hooks install --scope user --mode observe
-gentrail hooks status --scope user
-gentrail hooks remove --scope user
+gentrail hooks install --agent claude --scope user --mode observe
 ```
 
-Use `--agent claude|codex|pi` to select one supported agent. Hook installation is not available for omp or Antigravity. Restart agents after install/remove and review their native trust prompts. Installed entries do not prove a running agent has loaded them.
+Restart Claude Code and review its trust prompt. To undo the change, run `gentrail hooks remove --agent claude --scope user` and restart it again. Enforcement requires your own rules. Hooks fail open on errors and aren’t a sandbox.
 
-Observe mode records local hook audit metadata without blocking. Enforcement requires an explicit `--mode enforce` install and local rules in `~/.config/gentrail/rules.json` for user scope or `.gentrail/rules.json` for repo/directory scope. No blocking rules are created automatically. Enforce hooks can block, warn, or log. Operational errors fail open, so hooks are not a security sandbox.
+## What leaves your machine?
 
-For standalone CEL evaluation, bind an event JSON object to `e`:
+Scans, hooks, redaction, and rule evaluation run offline. Only two commands use the network:
 
-```sh
-gentrail eval --expression 'e.tool_name == "Bash"' --event event.json
-```
+- **`gentrail connect`** can send aggregate counts and coverage to an HTTPS endpoint you choose. Preview the exact payload locally with `gentrail connect --dry-run --output summary.json`. This writes a file but sends nothing.
+- **`gentrail update`** contacts GitHub for releases. Use `gentrail update --check` to check without installing.
 
-Default evaluation reports a match without enforcing. `--mode enforce` exits 1 on a match and 0 on a non-match. See `gentrail --help` for options.
+Run `gentrail --help` for all commands. See [Contributing](https://github.com/aigentrail/gentrail-local/blob/main/CONTRIBUTING.md) for Nix builds and tests or [Security](https://github.com/aigentrail/gentrail-local/blob/main/SECURITY.md) to report a vulnerability privately.
 
-## Local PII checks and redaction
-
-```sh
-gentrail pii document.txt
-gentrail redact document.txt
-printf '%s' 'a@example.com' | gentrail redact
-```
-
-`pii` prints types and byte offsets, not matched values. `redact` prints masked text without editing the input file. Omit the file or use `-` for stdin. Input must be UTF-8 and at most one MiB. Candidate matches are bounded at 4,096. Errors exit 2 without partial output.
-
-Coverage is limited to ASCII email addresses, valid dashed SSNs, Luhn-valid payment-card groups, and known typed placeholders. It does not cover all personal data or secrets. Redacted output can still contain sensitive material.
-
-## Networking and privacy
-
-Scanning, CEL evaluation, hooks, status, and PII tools operate locally. There is no telemetry or automatic update check. Networking is explicitly opt-in through these paths:
-
-- **Summary upload:** `connect` scans, saves a local aggregate JSON file, and prints the exact payload. Without `--endpoint`, it sends nothing. Upload requires an explicit HTTPS endpoint plus confirmation, or `--yes`. `--dry-run` never uploads, even with `--yes`. Declining or EOF sends nothing. Uploads do not follow redirects or retry automatically, and do not enable persistent sync.
-- **Updates:** `update --check` contacts GitHub for release metadata. `update` can download and replace the executable when a newer supported release exists. The TUI's update action requires confirmation and only checks metadata, without installing anything. Release availability is not guaranteed.
-
-Preview a summary locally before choosing whether to share it:
-
-```sh
-gentrail connect --dry-run --output summary.json
-```
-
-To upload, supply `--endpoint https://your-receiver.example/reports` and review the prompt. Endpoints cannot contain embedded credentials, a query, or a fragment. Existing summary files are not overwritten. The payload contains counters, coverage, and timestamps, not transcript text, paths, identifiers, or credentials. Aggregates can still disclose activity. A receiver sees network metadata such as your IP address, and controls retention after upload.
-
-Updates use GitHub Releases for `aigentrail/gentrail-local` and may follow HTTPS asset redirects. Planned release targets are static Linux x86_64 and aarch64, plus macOS arm64 and x86_64. Archives such as `gentrail-linux-aarch64.tar.gz` contain a single `gentrail` file. Availability depends on the updater and published assets for your target, not this target list alone. Archives must match the release's `SHA256SUMS`. This detects corruption but is not independent publisher authentication. Managed installations should use their package manager. Do not run update commands if you want to remain offline.
-
-Local-first does not mean no local writes. Hook setup changes configuration, hooks write audit records, and `connect` saves a summary even in dry-run mode. Transcript inputs and remaining unmasked text may contain secrets. Protect inputs, outputs, and terminal captures accordingly.
-
-## Security, contributions, and license
-
-See [SECURITY.md](SECURITY.md) for private vulnerability reporting and [CONTRIBUTING.md](CONTRIBUTING.md) for development checks.
-
-Gentrail Local is source-available under the [Elastic License 2.0 (ELv2)](LICENSE). ELv2 is not an OSI-approved open-source license. See the [ELv2 terms](https://www.elastic.co/licensing/elastic-license) for permissions and restrictions, including limits on providing the software as a hosted or managed service. This summary does not replace the license terms.
+Gentrail Local is source-available under the [Elastic License 2.0](LICENSE).
