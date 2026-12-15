@@ -108,7 +108,7 @@ jobs:
         with:
           path: dist
           merge-multiple: true
-      - uses: sigstore/cosign-installer@3454372f433991f67e19c93c6496e4c171856995 # v3.8.1
+      - uses: sigstore/cosign-installer@881c63bd87e38389154debd8331404ce7ca8a3ab # v4.1.4
       - name: Checksums and Sigstore signing
         working-directory: dist
         shell: bash
