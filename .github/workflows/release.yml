@@ -1,0 +1,135 @@
+name: release
+
+on:
+  push:
+    tags: ["v*"]
+
+permissions:
+  contents: read
+
+env:
+  CARGO_BUILD_JOBS: 8
+
+jobs:
+  build:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: ubuntu-24.04
+            target: x86_64-unknown-linux-musl
+            artifact: gentrail-linux-x86_64
+          - os: ubuntu-24.04-arm
+            target: aarch64-unknown-linux-musl
+            artifact: gentrail-linux-aarch64
+          - os: macos-15
+            target: aarch64-apple-darwin
+            artifact: gentrail-darwin-arm64
+          - os: macos-15-intel
+            target: x86_64-apple-darwin
+            artifact: gentrail-darwin-x86_64
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Rust toolchain
+        run: rustup toolchain install 1.99.1 --profile minimal --component rustfmt,clippy --target '${{ matrix.target }}' --no-self-update
+      - name: Native musl toolchain
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install --yes musl-tools build-essential cmake ninja-build perl pkg-config
+          echo 'CC=musl-gcc' >> "$GITHUB_ENV"
+          echo 'RUSTFLAGS=-C linker=musl-gcc -C target-feature=+crt-static' >> "$GITHUB_ENV"
+      - name: Check and build
+        env:
+          TARGET: ${{ matrix.target }}
+          TAG: ${{ github.ref_name }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          cargo +1.99.1 fmt --all --check
+          cargo +1.99.1 clippy --locked --all-targets --target "$TARGET" -- -D warnings
+          cargo +1.99.1 test --locked --all-targets --target "$TARGET"
+          cargo +1.99.1 build --release --locked --target "$TARGET" --bin gentrail
+          test "$(target/"$TARGET"/release/gentrail --version)" = "gentrail ${TAG#v}"
+          test "$(printf 'hello\n' | target/"$TARGET"/release/gentrail redact -)" = hello
+      - name: Verify static Linux executable
+        if: runner.os == 'Linux'
+        env:
+          TARGET: ${{ matrix.target }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          readelf -l "target/$TARGET/release/gentrail" > program-headers.txt
+          readelf -d "target/$TARGET/release/gentrail" > dynamic-section.txt
+          if grep -q INTERP program-headers.txt || grep -q NEEDED dynamic-section.txt; then
+            echo 'Linux executable is not static' >&2
+            exit 1
+          fi
+      - name: Package and smoke check archive
+        env:
+          TARGET: ${{ matrix.target }}
+          ARTIFACT: ${{ matrix.artifact }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p dist unpacked
+          COPYFILE_DISABLE=1 tar --format=ustar -C "target/$TARGET/release" -czf "dist/$ARTIFACT.tar.gz" gentrail
+          test "$(tar -tzf "dist/$ARTIFACT.tar.gz")" = gentrail
+          tar -xzf "dist/$ARTIFACT.tar.gz" -C unpacked
+          cmp "target/$TARGET/release/gentrail" unpacked/gentrail
+          unpacked/gentrail --version
+          test "$(printf 'hello\n' | unpacked/gentrail redact -)" = hello
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: ${{ matrix.artifact }}
+          path: dist/${{ matrix.artifact }}.tar.gz
+          if-no-files-found: error
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        if: matrix.target == 'x86_64-unknown-linux-musl'
+        with:
+          name: release-license
+          path: LICENSE
+          if-no-files-found: error
+
+  publish:
+    needs: build
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    permissions:
+      contents: write
+      id-token: write
+    steps:
+      # Never check out source, extract archives, or execute release binaries here.
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        with:
+          path: dist
+          merge-multiple: true
+      - uses: sigstore/cosign-installer@3454372f433991f67e19c93c6496e4c171856995 # v3.8.1
+      - name: Checksums and Sigstore signing
+        working-directory: dist
+        shell: bash
+        run: |
+          set -euo pipefail
+          assets=(gentrail-darwin-arm64.tar.gz gentrail-darwin-x86_64.tar.gz gentrail-linux-aarch64.tar.gz gentrail-linux-x86_64.tar.gz)
+          test "$(find . -mindepth 1 -maxdepth 1 | wc -l)" -eq 5
+          sha256sum "${assets[@]}" LICENSE > SHA256SUMS
+          sha256sum --check SHA256SUMS
+          cosign sign-blob --yes --output-bundle SHA256SUMS.sigstore.json SHA256SUMS
+      - name: Stage, verify, and publish GitHub Release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          TAG: ${{ github.ref_name }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          gh release create "$TAG" dist/*.tar.gz dist/LICENSE dist/SHA256SUMS dist/SHA256SUMS.sigstore.json --draft --verify-tag --title "$TAG" --generate-notes
+          gh release download "$TAG" --dir downloaded
+          cmp dist/SHA256SUMS downloaded/SHA256SUMS
+          cmp dist/SHA256SUMS.sigstore.json downloaded/SHA256SUMS.sigstore.json
+          (cd downloaded && sha256sum --check SHA256SUMS)
+          gh release edit "$TAG" --draft=false

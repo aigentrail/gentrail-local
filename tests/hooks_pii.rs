@@ -1,0 +1,381 @@
+#![cfg(unix)]
+use gentrail_local::pii;
+use serde_json::{Value, json};
+use std::fs;
+use std::io::Write;
+use std::os::unix::fs::symlink;
+use std::path::Path;
+use std::process::{Command, Output, Stdio};
+use tempfile::TempDir;
+
+fn cli(home: &Path, cwd: &Path) -> Command {
+    let mut command = Command::new(env!("CARGO_BIN_EXE_gentrail"));
+    command.env("HOME", home).current_dir(cwd);
+    command
+}
+
+fn success(output: Output) -> Vec<u8> {
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert!(output.stderr.is_empty());
+    output.stdout
+}
+
+fn hooks(
+    home: &Path,
+    cwd: &Path,
+    action: &str,
+    scope: &str,
+    mode: &str,
+) -> Result<Vec<u8>, Box<dyn std::error::Error>> {
+    Ok(success(
+        cli(home, cwd)
+            .args(["hooks", action, "--scope", scope, "--mode", mode, "--home"])
+            .arg(home)
+            .output()?,
+    ))
+}
+
+#[test]
+fn scoped_install_update_remove_preserves_unrelated_settings_and_pins_policy()
+-> Result<(), Box<dyn std::error::Error>> {
+    let shell = std::env::split_paths(&std::env::var_os("PATH").ok_or("PATH")?)
+        .map(|directory| directory.join("sh"))
+        .find(|path| path.is_file())
+        .ok_or("test needs the pinned shell")?;
+    for scope in ["user", "repo", "dir"] {
+        let temp = TempDir::new()?;
+        let home = temp.path().join("home with ' quotes");
+        let project = temp.path().join("project with ' quotes");
+        let nested = project.join("nested");
+        fs::create_dir_all(&home)?;
+        fs::create_dir_all(&nested)?;
+        fs::create_dir(project.join(".git"))?;
+        let root = match scope {
+            "user" => &home,
+            "repo" => &project,
+            _ => &nested,
+        };
+        let claude = root.join(if scope == "user" {
+            ".claude/settings.json"
+        } else {
+            ".claude/settings.local.json"
+        });
+        let codex = root.join(".codex/hooks.json");
+        let pi = root.join(if scope == "user" {
+            ".pi/agent/extensions/gentrail-local-user.js"
+        } else if scope == "repo" {
+            ".pi/extensions/gentrail-local-repo.js"
+        } else {
+            ".pi/extensions/gentrail-local-dir.js"
+        });
+        let original = json!({"unrelated":{"permissions":["keep"],"number":123456789012345678901234567890_u128},"hooks":{"Stop":[{"hooks":[{"type":"command","command":"keep"}]}],"PreToolUse":[{"matcher":"Read","hooks":[{"type":"command","command":"third-party gentrail lookalike"}]},{"matcher":"*","hooks":[]}]}});
+        for path in [&claude, &codex] {
+            fs::create_dir_all(path.parent().ok_or("parent")?)?;
+            fs::write(path, serde_json::to_vec(&original)?)?;
+        }
+        let before_status = hooks(&home, &nested, "status", scope, "observe")?;
+        assert!(!pi.exists());
+        assert_eq!(
+            serde_json::from_slice::<Value>(&before_status)?[0]["state"],
+            "absent"
+        );
+        let installed = if scope == "user" {
+            success(
+                cli(&home, &nested)
+                    .args(["hooks", "install", "--home"])
+                    .arg(&home)
+                    .output()?,
+            )
+        } else {
+            hooks(&home, &nested, "install", scope, "observe")?
+        };
+        if scope == "user" {
+            insta::assert_snapshot!("hooks_installed", String::from_utf8(installed)?);
+        }
+        let bytes = [fs::read(&claude)?, fs::read(&codex)?, fs::read(&pi)?];
+        hooks(&home, &nested, "install", scope, "observe")?;
+        assert_eq!(
+            bytes,
+            [fs::read(&claude)?, fs::read(&codex)?, fs::read(&pi)?]
+        );
+        let policy = root.join(if scope == "user" {
+            ".config/gentrail"
+        } else {
+            ".gentrail"
+        });
+        fs::create_dir_all(&policy)?;
+        fs::write(
+            policy.join("rules.json"),
+            br#"{"rules":[{"action":"BLOCK","condition":{"cel":"true"}}]}"#,
+        )?;
+        for mode in ["observe", "enforce"] {
+            if mode == "enforce" {
+                hooks(&home, &nested, "install", scope, mode)?;
+            }
+            let status: Value =
+                serde_json::from_slice(&hooks(&home, &nested, "status", scope, "observe")?)?;
+            assert!(
+                status
+                    .as_array()
+                    .ok_or("array")?
+                    .iter()
+                    .all(|agent| agent["mode"] == mode)
+            );
+            for path in [&claude, &codex] {
+                let settings: Value = serde_json::from_slice(&fs::read(path)?)?;
+                assert_eq!(settings["unrelated"], original["unrelated"]);
+                assert_eq!(settings["hooks"]["Stop"], original["hooks"]["Stop"]);
+                let command = settings["hooks"]["PreToolUse"]
+                    .as_array()
+                    .ok_or("groups")?
+                    .last()
+                    .ok_or("last")?["hooks"][0]["command"]
+                    .as_str()
+                    .ok_or("command")?;
+                let mut child = Command::new(&shell)
+                    .args(["-c", command])
+                    .current_dir(temp.path())
+                    .env("PATH", "")
+                    .stdin(Stdio::piped())
+                    .stdout(Stdio::piped())
+                    .stderr(Stdio::piped())
+                    .spawn()?;
+                child.stdin.take().ok_or("stdin")?.write_all(
+                    br#"{"hook_event_name":"PreToolUse","tool_name":"Read","tool_input":{}}"#,
+                )?;
+                let output = child.wait_with_output()?;
+                assert_eq!(
+                    output.status.code(),
+                    Some(if mode == "observe" { 0 } else { 2 })
+                );
+                assert!(output.stdout.is_empty());
+                if mode == "observe" {
+                    assert!(output.stderr.is_empty());
+                }
+            }
+        }
+        hooks(&home, &nested, "remove", scope, "observe")?;
+        hooks(&home, &nested, "remove", scope, "observe")?;
+        for path in [&claude, &codex] {
+            assert_eq!(serde_json::from_slice::<Value>(&fs::read(path)?)?, original);
+        }
+        assert!(!pi.exists());
+    }
+    Ok(())
+}
+
+#[test]
+fn malformed_or_unsafe_targets_never_overwrite_other_settings()
+-> Result<(), Box<dyn std::error::Error>> {
+    let temp = TempDir::new()?;
+    let home = temp.path();
+    let claude = home.join(".claude/settings.json");
+    let codex = home.join(".codex/hooks.json");
+    fs::create_dir(home.join(".claude"))?;
+    fs::create_dir(home.join(".codex"))?;
+    let original = b"{\"untouched\":true}\n";
+    fs::write(&claude, original)?;
+    for invalid in [
+        b"null".as_slice(),
+        b"not JSON",
+        b"{\"hooks\":[]}",
+        b"{\"hooks\":{\"PreToolUse\":[{}]}}",
+    ] {
+        fs::write(&codex, invalid)?;
+        let result = cli(home, home)
+            .args(["hooks", "install", "--home"])
+            .arg(home)
+            .output()?;
+        assert_eq!(result.status.code(), Some(2));
+        assert!(result.stdout.is_empty());
+        assert_eq!(fs::read(&claude)?, original);
+        assert_eq!(fs::read(&codex)?, invalid);
+    }
+    fs::remove_file(&codex)?;
+    symlink(&claude, &codex)?;
+    assert_eq!(
+        cli(home, home)
+            .args(["hooks", "install", "--home"])
+            .arg(home)
+            .status()?
+            .code(),
+        Some(2)
+    );
+    assert_eq!(fs::read(&claude)?, original);
+    fs::remove_file(&codex)?;
+    fs::write(&codex, b"{}")?;
+    fs::create_dir_all(home.join(".pi/agent/extensions"))?;
+    let extension = home.join(".pi/agent/extensions/gentrail-local-user.js");
+    fs::write(&extension, b"// unrelated extension")?;
+    assert_eq!(
+        cli(home, home)
+            .args(["hooks", "install", "--home"])
+            .arg(home)
+            .status()?
+            .code(),
+        Some(2)
+    );
+    assert_eq!(fs::read(&claude)?, original);
+    assert_eq!(fs::read(&extension)?, b"// unrelated extension");
+    Ok(())
+}
+
+#[test]
+fn pii_redaction_spans_are_ordered_private_and_idempotent() -> Result<(), Box<dyn std::error::Error>>
+{
+    let corpus: Value = serde_json::from_str(include_str!("fixtures/pii_conformance.json"))?;
+    for case in corpus["cases"].as_array().ok_or("cases")? {
+        for text in case["fields"]
+            .as_array()
+            .ok_or("fields")?
+            .iter()
+            .filter_map(Value::as_str)
+        {
+            let findings = pii::detect(text)?;
+            let mut end = 0;
+            for finding in findings {
+                assert!(finding.start_byte >= end && finding.start_byte < finding.end_byte);
+                assert!(
+                    text.is_char_boundary(finding.start_byte as usize)
+                        && text.is_char_boundary(finding.end_byte as usize)
+                );
+                end = finding.end_byte;
+            }
+            let redacted = pii::redact(text)?;
+            assert_eq!(pii::redact(&redacted)?, redacted);
+        }
+    }
+    assert_eq!(
+        pii::redact("π a@example.com / 123-45-6789 / 4111 1111 1111 1111 / [PHONE]\n")?,
+        "π [EMAIL] / [SSN] / [CREDIT_CARD] / [PHONE]\n"
+    );
+    Ok(())
+}
+
+#[test]
+fn pii_commands_accept_files_and_stdin_but_never_emit_partial_results()
+-> Result<(), Box<dyn std::error::Error>> {
+    let temp = TempDir::new()?;
+    let input = temp.path().join("input.txt");
+    let text = "hello private@example.com, 123-45-6789\n";
+    fs::write(&input, text)?;
+    for command in ["pii", "redact"] {
+        let file_output = success(
+            cli(temp.path(), temp.path())
+                .arg(command)
+                .arg(&input)
+                .output()?,
+        );
+        let mut child = cli(temp.path(), temp.path())
+            .arg(command)
+            .arg("-")
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()?;
+        child
+            .stdin
+            .take()
+            .ok_or("stdin")?
+            .write_all(text.as_bytes())?;
+        assert_eq!(success(child.wait_with_output()?), file_output);
+        assert!(!String::from_utf8_lossy(&file_output).contains("private@example.com"));
+        assert!(!String::from_utf8_lossy(&file_output).contains("123-45-6789"));
+        insta::assert_snapshot!(command, String::from_utf8(file_output)?);
+    }
+    assert_eq!(fs::read_to_string(&input)?, text);
+    for invalid in [
+        vec![0xff],
+        vec![b'x'; (1 << 20) + 1],
+        "[EMAIL] ".repeat(4097).into_bytes(),
+    ] {
+        fs::write(&input, invalid)?;
+        for command in ["pii", "redact"] {
+            let output = cli(temp.path(), temp.path())
+                .arg(command)
+                .arg(&input)
+                .output()?;
+            assert_eq!(output.status.code(), Some(2));
+            assert!(output.stdout.is_empty());
+        }
+    }
+    let alias = temp.path().join("alias");
+    symlink(&input, &alias)?;
+    assert_eq!(
+        cli(temp.path(), temp.path())
+            .arg("redact")
+            .arg(alias)
+            .output()?
+            .status
+            .code(),
+        Some(2)
+    );
+    Ok(())
+}
+
+#[test]
+fn status_is_read_only_custom_homes_are_explicit_and_bad_flags_never_install()
+-> Result<(), Box<dyn std::error::Error>> {
+    let temp = TempDir::new()?;
+    let home = temp.path().join("home");
+    fs::create_dir(&home)?;
+    let status = hooks(&home, &home, "status", "user", "observe")?;
+    assert!(
+        serde_json::from_slice::<Value>(&status)?
+            .as_array()
+            .ok_or("status")?
+            .iter()
+            .all(|entry| entry["state"] == "absent")
+    );
+    assert_eq!(fs::read_dir(&home)?.count(), 0);
+    for arguments in [
+        vec!["hooks"],
+        vec!["hooks", "unknown"],
+        vec!["hooks", "install", "--agent", "other"],
+        vec!["hooks", "install", "--agent", "pi", "--agent", "claude"],
+        vec!["hooks", "install", "--mode", "invalid"],
+        vec!["hooks", "install", "--scope", "repo"],
+        vec!["hooks", "install", "--home", "relative"],
+        vec!["pii", "one", "two"],
+        vec!["redact", "--scope", "user"],
+    ] {
+        let output = cli(&home, &home).args(arguments).output()?;
+        assert_eq!(output.status.code(), Some(2));
+        assert!(output.stdout.is_empty());
+        assert_eq!(fs::read_dir(&home)?.count(), 0);
+    }
+    let custom = temp.path().join("custom");
+    let invoke = |action: &str| {
+        cli(&home, &home)
+            .args(["hooks", action])
+            .env("CLAUDE_CONFIG_DIR", custom.join("claude"))
+            .env("CODEX_HOME", custom.join("codex"))
+            .env("PI_CODING_AGENT_DIR", custom.join("pi"))
+            .output()
+    };
+    success(invoke("install")?);
+    for file in [
+        "claude/settings.json",
+        "codex/hooks.json",
+        "pi/extensions/gentrail-local-user.js",
+    ] {
+        assert!(custom.join(file).is_file());
+    }
+    assert_eq!(fs::read_dir(&home)?.count(), 0);
+    success(invoke("remove")?);
+    assert!(!custom.join("pi/extensions/gentrail-local-user.js").exists());
+    // Explicit home must win over every ambient agent override.
+    let output = cli(&home, &home)
+        .args(["hooks", "install", "--agent", "claude", "--home"])
+        .arg(&home)
+        .env("CLAUDE_CONFIG_DIR", temp.path().join("must-not-exist"))
+        .output()?;
+    success(output);
+    assert!(home.join(".claude/settings.json").exists());
+    assert!(!temp.path().join("must-not-exist").exists());
+    Ok(())
+}

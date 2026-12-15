@@ -1,0 +1,348 @@
+//! Offline PreToolUse decisions. Hook errors fail open, including audit I/O.
+use crate::cel::{Condition, MatchResult, Matcher};
+use crate::scope::{Mode, Scope};
+use serde::{Deserialize, Serialize};
+use serde_json::{Value, json};
+use std::io::Read;
+use std::path::Path;
+
+const INPUT_MAX: u64 = 1 << 20;
+const RULES_MAX: usize = 64;
+const AUDIT_MAX: u64 = 8 << 20;
+
+#[derive(Clone, Copy, Default, PartialEq, Eq, PartialOrd, Ord, Deserialize, Serialize)]
+#[serde(rename_all = "UPPERCASE")]
+enum Action {
+    #[default]
+    Allow,
+    Log,
+    Warn,
+    Block,
+}
+
+pub enum Outcome {
+    Allow,
+    Warn(String),
+    Block(String),
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Rules {
+    rules: Vec<Rule>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Rule {
+    #[serde(default)]
+    name: String,
+    #[serde(default)]
+    message: String,
+    action: Action,
+    condition: Value,
+    #[serde(default = "enabled")]
+    enabled: bool,
+}
+
+fn enabled() -> bool {
+    true
+}
+
+#[derive(Deserialize)]
+struct Input {
+    hook_event_name: String,
+    tool_name: String,
+    tool_input: Value,
+}
+
+#[derive(Serialize)]
+struct Record {
+    schema_version: u32,
+    mode: Mode,
+    action: Action,
+    pii_detected: bool,
+    error: bool,
+}
+
+struct Evaluation {
+    action: Action,
+    reason: String,
+    pii_detected: bool,
+}
+
+// stdin is one bounded JSON document, terminated by the agent closing its pipe.
+// No input-supplied cwd, path or identity selects a policy or an audit target.
+pub fn run(scope: &Scope, home: Option<&Path>, mode: Mode, input: &mut impl Read) -> Outcome {
+    run_checked(scope, home, mode, input).unwrap_or(Outcome::Allow)
+}
+
+#[cfg(unix)]
+fn run_checked(
+    scope: &Scope,
+    home: Option<&Path>,
+    mode: Mode,
+    input: &mut impl Read,
+) -> Result<Outcome, String> {
+    let directory = storage(scope, home)?;
+    let evaluation = (|| {
+        let input = read_bounded(input)?;
+        let rules = match open_file(&directory, "rules.json", false) {
+            Ok(mut file) => read_bounded(&mut file)?,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                b"{\"rules\":[]}".to_vec()
+            }
+            Err(_) => return Err("cannot open hook rules".into()),
+        };
+        evaluate(&input, &rules)
+    })();
+    let (evaluation, error) = match evaluation {
+        Ok(evaluation) => (evaluation, false),
+        Err(_) => (
+            Evaluation {
+                action: Action::Allow,
+                reason: String::new(),
+                pii_detected: false,
+            },
+            true,
+        ),
+    };
+    record(
+        &directory,
+        &Record {
+            schema_version: 1,
+            mode,
+            action: evaluation.action,
+            pii_detected: evaluation.pii_detected,
+            error,
+        },
+    )?;
+    Ok(match (mode, evaluation.action) {
+        (Mode::Observe, _) | (_, Action::Allow | Action::Log) => Outcome::Allow,
+        (Mode::Enforce, Action::Warn) => Outcome::Warn(evaluation.reason),
+        (Mode::Enforce, Action::Block) => Outcome::Block(evaluation.reason),
+    })
+}
+
+#[cfg(not(unix))]
+fn run_checked(
+    _scope: &Scope,
+    _home: Option<&Path>,
+    _mode: Mode,
+    _input: &mut impl Read,
+) -> Result<Outcome, String> {
+    // No weaker filesystem boundary on unsupported platforms.
+    Ok(Outcome::Allow)
+}
+
+fn read_bounded(input: &mut impl Read) -> Result<Vec<u8>, String> {
+    let mut bytes = Vec::new();
+    input
+        .take(INPUT_MAX + 1)
+        .read_to_end(&mut bytes)
+        .map_err(|_| "cannot read hook input")?;
+    if bytes.len() as u64 > INPUT_MAX {
+        return Err("hook input limit exceeded".into());
+    }
+    Ok(bytes)
+}
+
+fn evaluate(input: &[u8], rules: &[u8]) -> Result<Evaluation, String> {
+    let input: Input = serde_json::from_slice(input).map_err(|_| "invalid hook input")?;
+    if input.hook_event_name != "PreToolUse"
+        || input.tool_name.is_empty()
+        || input.tool_name.len() > 256
+        || !input.tool_input.is_object()
+    {
+        return Err("unsupported hook event".into());
+    }
+    let text = serde_json::to_string(&input.tool_input).map_err(|_| "cannot analyze tool input")?;
+    let pii_detected = crate::pii::contains_pii(&text)?;
+    let event = json!({"event_type":"tool_call", "tool_name":input.tool_name, "tool_args":input.tool_input, "pii_detected":pii_detected});
+    let rules: Rules = serde_json::from_slice(rules).map_err(|_| "invalid hook rules")?;
+    if rules.rules.len() > RULES_MAX {
+        return Err("hook rule limit exceeded".into());
+    }
+    // Admit the entire enabled policy before accepting any decision. A malformed
+    // later rule must not accidentally turn a partial evaluation into a block.
+    let mut compiled = Vec::new();
+    for rule in rules.rules {
+        if rule.name.len() > 128
+            || rule.message.len() > 512
+            || rule
+                .name
+                .chars()
+                .chain(rule.message.chars())
+                .any(char::is_control)
+        {
+            return Err("invalid hook rule explanation".into());
+        }
+        let condition = rule.condition.as_object().ok_or("invalid hook condition")?;
+        if condition.keys().any(|key| {
+            !matches!(
+                key.as_str(),
+                "cel" | "event_type" | "operator" | "field_checks" | "quota"
+            )
+        }) {
+            return Err("unknown hook condition field".into());
+        }
+        let condition: Condition =
+            serde_json::from_value(rule.condition).map_err(|_| "invalid hook condition")?;
+        if !condition.operator.is_empty()
+            && !condition.operator.eq_ignore_ascii_case("AND")
+            && !condition.operator.eq_ignore_ascii_case("OR")
+        {
+            return Err("invalid hook condition operator".into());
+        }
+        if !rule.enabled {
+            continue;
+        }
+        let matcher = Matcher::new(&condition)?;
+        let reason = if !rule.message.trim().is_empty() {
+            rule.message
+        } else if !rule.name.trim().is_empty() {
+            rule.name
+        } else {
+            "Review the proposed tool call against the configured safety policy.".into()
+        };
+        compiled.push((rule.action, reason, matcher));
+    }
+    let mut result = Evaluation {
+        action: Action::Allow,
+        reason: String::new(),
+        pii_detected,
+    };
+    for (action, reason, matcher) in compiled {
+        match matcher.evaluate(&event)? {
+            MatchResult::EvaluationError => return Err("hook CEL runtime error".into()),
+            MatchResult::Matched if action > result.action => {
+                result.action = action;
+                result.reason = reason;
+            }
+            MatchResult::Matched | MatchResult::NotMatched => {}
+        }
+    }
+    Ok(result)
+}
+
+#[cfg(unix)]
+fn storage(scope: &Scope, home: Option<&Path>) -> Result<cap_std::fs::Dir, String> {
+    use cap_fs_ext::DirExt;
+    use cap_std::fs::{Dir, DirBuilder, DirBuilderExt};
+    use std::path::Component;
+    let root = match scope {
+        Scope::User => home.ok_or("missing hook home")?,
+        Scope::Repo(root) | Scope::Dir(root) => root,
+    };
+    if !root.is_absolute() || root.as_os_str().len() > 4096 {
+        return Err("invalid hook root".into());
+    }
+    let root = root
+        .canonicalize()
+        .map_err(|_| "cannot resolve hook root")?;
+    let mut directory = Dir::open_ambient_dir("/", cap_std::ambient_authority())
+        .map_err(|_| "cannot open hook root")?;
+    for component in root.components() {
+        match component {
+            Component::RootDir => {}
+            Component::Normal(name) => {
+                directory = directory
+                    .open_dir_nofollow(name)
+                    .map_err(|_| "cannot open hook root")?;
+            }
+            _ => return Err("invalid hook root".into()),
+        }
+    }
+    let components: &[&str] = match scope {
+        Scope::User => &[".config", "gentrail"],
+        Scope::Repo(_) | Scope::Dir(_) => &[".gentrail"],
+    };
+    let mut builder = DirBuilder::new();
+    builder.mode(0o700);
+    for component in components {
+        match directory.create_dir_with(component, &builder) {
+            Ok(()) => {}
+            Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {}
+            Err(_) => return Err("cannot create hook directory".into()),
+        }
+        directory = directory
+            .open_dir_nofollow(component)
+            .map_err(|_| "cannot open hook directory")?;
+    }
+    Ok(directory)
+}
+
+#[cfg(unix)]
+fn open_file(
+    directory: &cap_std::fs::Dir,
+    name: &str,
+    append: bool,
+) -> std::io::Result<cap_std::fs::File> {
+    use cap_fs_ext::{FollowSymlinks, OpenOptionsFollowExt};
+    use cap_std::fs::{OpenOptions, OpenOptionsExt};
+    let mut options = OpenOptions::new();
+    options
+        .read(!append)
+        .append(append)
+        .create(append)
+        .mode(0o600)
+        .follow(FollowSymlinks::No)
+        .custom_flags(libc::O_NONBLOCK | libc::O_NOCTTY);
+    let file = directory.open_with(name, &options)?;
+    let metadata = file.metadata()?;
+    if !metadata.is_file() || (!append && metadata.len() > INPUT_MAX) {
+        return Err(std::io::Error::other("invalid hook file"));
+    }
+    Ok(file)
+}
+
+#[cfg(unix)]
+fn record(directory: &cap_std::fs::Dir, record: &Record) -> Result<(), String> {
+    use std::io::Write;
+    use std::os::unix::fs::MetadataExt;
+    let mut file = open_file(directory, "hook-events.jsonl", true)
+        .map_err(|_| "cannot open hook audit")?
+        .into_std();
+    file.try_lock().map_err(|_| "hook audit is busy")?;
+    let metadata = file.metadata().map_err(|_| "cannot inspect hook audit")?;
+    let mut line = serde_json::to_vec(record).map_err(|_| "cannot encode hook audit")?;
+    line.push(b'\n');
+    if metadata.nlink() != 1
+        || metadata.mode() & 0o077 != 0
+        || metadata.len().saturating_add(line.len() as u64) > AUDIT_MAX
+    {
+        return Err("hook audit unavailable".into());
+    }
+    file.write_all(&line)
+        .map_err(|_| "cannot record hook audit".into())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn precedence_and_input_pii_are_shared_engine_decisions() -> Result<(), String> {
+        let input = br#"{"hook_event_name":"PreToolUse","tool_name":"Bash","tool_input":{"command":"echo private@example.com"}}"#;
+        for actions in [["LOG", "WARN", "BLOCK"], ["BLOCK", "WARN", "LOG"]] {
+            let rules = json!({"rules":actions.map(|action| json!({"action":action,"condition":{"cel":"e.pii_detected == true && e.tool_name == 'Bash'"}}))});
+            let result = evaluate(input, &serde_json::to_vec(&rules).map_err(|_| "encode")?)?;
+            assert!(result.action == Action::Block);
+            assert!(result.pii_detected);
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn malformed_policy_never_returns_a_partial_block() {
+        let input = br#"{"hook_event_name":"PreToolUse","tool_name":"Bash","tool_input":{}}"#;
+        for bad in [
+            json!({"cel":"unclosed("}),
+            json!({"typo":"true"}),
+            json!(null),
+        ] {
+            let rules = json!({"rules":[{"action":"BLOCK","condition":{"cel":"true"}},{"action":"WARN","condition":bad}]});
+            assert!(evaluate(input, rules.to_string().as_bytes()).is_err());
+        }
+    }
+}

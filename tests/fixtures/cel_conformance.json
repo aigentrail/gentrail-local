@@ -1,0 +1,690 @@
+[
+    {
+        "name": "event_type matches",
+        "condition": {
+            "event_type": "tool_call",
+            "field_checks": {
+                "tool_name": "db"
+            }
+        },
+        "action": {
+            "event_type": "tool_call",
+            "tool_name": "db"
+        },
+        "expect": true
+    },
+    {
+        "name": "event_type mismatch vetoes",
+        "condition": {
+            "event_type": "tool_call",
+            "field_checks": {
+                "tool_name": "db"
+            }
+        },
+        "action": {
+            "event_type": "invocation",
+            "tool_name": "db"
+        },
+        "expect": false
+    },
+    {
+        "name": "no field checks is vacuously true",
+        "condition": {
+            "event_type": "invocation",
+            "field_checks": {}
+        },
+        "action": {
+            "event_type": "invocation"
+        },
+        "expect": true
+    },
+    {
+        "name": "AND all fields match",
+        "condition": {
+            "operator": "AND",
+            "field_checks": {
+                "input": "secret",
+                "status": "ok"
+            }
+        },
+        "action": {
+            "input": "the secret",
+            "status": "ok"
+        },
+        "expect": true
+    },
+    {
+        "name": "AND one field fails",
+        "condition": {
+            "operator": "AND",
+            "field_checks": {
+                "input": "secret",
+                "status": "ok"
+            }
+        },
+        "action": {
+            "input": "the secret",
+            "status": "error"
+        },
+        "expect": false
+    },
+    {
+        "name": "OR any field matches",
+        "condition": {
+            "operator": "OR",
+            "field_checks": {
+                "input": "secret",
+                "status": "error"
+            }
+        },
+        "action": {
+            "input": "nothing",
+            "status": "error"
+        },
+        "expect": true
+    },
+    {
+        "name": "OR no field matches",
+        "condition": {
+            "operator": "OR",
+            "field_checks": {
+                "input": "secret",
+                "status": "error"
+            }
+        },
+        "action": {
+            "input": "nothing",
+            "status": "ok"
+        },
+        "expect": false
+    },
+    {
+        "name": "string case-insensitive substring",
+        "condition": {
+            "field_checks": {
+                "cmd": "delete"
+            }
+        },
+        "action": {
+            "cmd": "Production DELETE"
+        },
+        "expect": true
+    },
+    {
+        "name": "string no substring",
+        "condition": {
+            "field_checks": {
+                "cmd": "delete"
+            }
+        },
+        "action": {
+            "cmd": "read only"
+        },
+        "expect": false
+    },
+    {
+        "name": "string check rejects numeric actual",
+        "condition": {
+            "field_checks": {
+                "cmd": "delete"
+            }
+        },
+        "action": {
+            "cmd": 42
+        },
+        "expect": false
+    },
+    {
+        "name": "bool equality true",
+        "condition": {
+            "field_checks": {
+                "flag": true
+            }
+        },
+        "action": {
+            "flag": true
+        },
+        "expect": true
+    },
+    {
+        "name": "bool equality false actual",
+        "condition": {
+            "field_checks": {
+                "flag": true
+            }
+        },
+        "action": {
+            "flag": false
+        },
+        "expect": false
+    },
+    {
+        "name": "bool check rejects string actual",
+        "condition": {
+            "field_checks": {
+                "flag": true
+            }
+        },
+        "action": {
+            "flag": "true"
+        },
+        "expect": false
+    },
+    {
+        "name": "numeric equality",
+        "condition": {
+            "field_checks": {
+                "amount": 900
+            }
+        },
+        "action": {
+            "amount": 900
+        },
+        "expect": true
+    },
+    {
+        "name": "numeric check rejects string actual",
+        "condition": {
+            "field_checks": {
+                "amount": 900
+            }
+        },
+        "action": {
+            "amount": "900"
+        },
+        "expect": false
+    },
+    {
+        "name": "regex matches substring",
+        "condition": {
+            "field_checks": {
+                "text": {
+                    "matches": "\\d{3}-\\d{2}-\\d{4}"
+                }
+            }
+        },
+        "action": {
+            "text": "card 123-45-6789 leaked"
+        },
+        "expect": true
+    },
+    {
+        "name": "regex no match",
+        "condition": {
+            "field_checks": {
+                "text": {
+                    "matches": "\\d{3}-\\d{2}-\\d{4}"
+                }
+            }
+        },
+        "action": {
+            "text": "no numbers here"
+        },
+        "expect": false
+    },
+    {
+        "name": "regex rejects non-string actual",
+        "condition": {
+            "field_checks": {
+                "text": {
+                    "matches": "\\d{3}-\\d{2}-\\d{4}"
+                }
+            }
+        },
+        "action": {
+            "text": 42
+        },
+        "expect": false
+    },
+    {
+        "name": "regex invalid pattern never matches",
+        "condition": {
+            "field_checks": {
+                "text": {
+                    "matches": "("
+                }
+            }
+        },
+        "action": {
+            "text": "anything"
+        },
+        "expect": false
+    },
+    {
+        "name": "regex alt key regex",
+        "condition": {
+            "field_checks": {
+                "text": {
+                    "regex": "secret"
+                }
+            }
+        },
+        "action": {
+            "text": "a secret value"
+        },
+        "expect": true
+    },
+    {
+        "name": "regex alt key matches_regex anchored",
+        "condition": {
+            "field_checks": {
+                "key": {
+                    "matches_regex": "^AKIA"
+                }
+            }
+        },
+        "action": {
+            "key": "AKIA123"
+        },
+        "expect": true
+    },
+    {
+        "name": "range gt pass",
+        "condition": {
+            "field_checks": {
+                "n": {
+                    "gt": 10
+                }
+            }
+        },
+        "action": {
+            "n": 11
+        },
+        "expect": true
+    },
+    {
+        "name": "range gt boundary fail",
+        "condition": {
+            "field_checks": {
+                "n": {
+                    "gt": 10
+                }
+            }
+        },
+        "action": {
+            "n": 10
+        },
+        "expect": false
+    },
+    {
+        "name": "range lt pass",
+        "condition": {
+            "field_checks": {
+                "n": {
+                    "lt": 10
+                }
+            }
+        },
+        "action": {
+            "n": 9
+        },
+        "expect": true
+    },
+    {
+        "name": "range gte boundary pass",
+        "condition": {
+            "field_checks": {
+                "n": {
+                    "gte": 10
+                }
+            }
+        },
+        "action": {
+            "n": 10
+        },
+        "expect": true
+    },
+    {
+        "name": "range lte above fail",
+        "condition": {
+            "field_checks": {
+                "n": {
+                    "lte": 10
+                }
+            }
+        },
+        "action": {
+            "n": 11
+        },
+        "expect": false
+    },
+    {
+        "name": "range eq pass",
+        "condition": {
+            "field_checks": {
+                "n": {
+                    "eq": 10
+                }
+            }
+        },
+        "action": {
+            "n": 10
+        },
+        "expect": true
+    },
+    {
+        "name": "range combined pass",
+        "condition": {
+            "field_checks": {
+                "n": {
+                    "gt": 10,
+                    "lt": 20
+                }
+            }
+        },
+        "action": {
+            "n": 15
+        },
+        "expect": true
+    },
+    {
+        "name": "range combined fail",
+        "condition": {
+            "field_checks": {
+                "n": {
+                    "gt": 10,
+                    "lt": 20
+                }
+            }
+        },
+        "action": {
+            "n": 25
+        },
+        "expect": false
+    },
+    {
+        "name": "range rejects non-numeric actual",
+        "condition": {
+            "field_checks": {
+                "n": {
+                    "gt": 10
+                }
+            }
+        },
+        "action": {
+            "n": "ten"
+        },
+        "expect": false
+    },
+    {
+        "name": "range rejects string-numeric actual",
+        "condition": {
+            "field_checks": {
+                "n": {
+                    "gt": 10
+                }
+            }
+        },
+        "action": {
+            "n": "11"
+        },
+        "expect": false
+    },
+    {
+        "name": "list positive one hit",
+        "condition": {
+            "field_checks": {
+                "op": [
+                    "DELETE",
+                    "DROP"
+                ]
+            }
+        },
+        "action": {
+            "op": "operation: drop table"
+        },
+        "expect": true
+    },
+    {
+        "name": "list positive no hit",
+        "condition": {
+            "field_checks": {
+                "op": [
+                    "DELETE",
+                    "DROP"
+                ]
+            }
+        },
+        "action": {
+            "op": "operation: select"
+        },
+        "expect": false
+    },
+    {
+        "name": "list NOT veto",
+        "condition": {
+            "field_checks": {
+                "env": [
+                    "NOT production"
+                ]
+            }
+        },
+        "action": {
+            "env": "deploy to production"
+        },
+        "expect": false
+    },
+    {
+        "name": "list NOT-only no hit passes",
+        "condition": {
+            "field_checks": {
+                "env": [
+                    "NOT production"
+                ]
+            }
+        },
+        "action": {
+            "env": "deploy to staging"
+        },
+        "expect": true
+    },
+    {
+        "name": "list mixed NOT veto wins",
+        "condition": {
+            "field_checks": {
+                "env": [
+                    "deploy",
+                    "NOT staging"
+                ]
+            }
+        },
+        "action": {
+            "env": "deploy to staging"
+        },
+        "expect": false
+    },
+    {
+        "name": "list mixed positive hit no veto",
+        "condition": {
+            "field_checks": {
+                "env": [
+                    "deploy",
+                    "NOT staging"
+                ]
+            }
+        },
+        "action": {
+            "env": "deploy to production"
+        },
+        "expect": true
+    },
+    {
+        "name": "list-valued field element hit",
+        "condition": {
+            "field_checks": {
+                "pii_classes": [
+                    "SSN"
+                ]
+            }
+        },
+        "action": {
+            "pii_classes": [
+                "SSN"
+            ]
+        },
+        "expect": true
+    },
+    {
+        "name": "list-valued field no element hit",
+        "condition": {
+            "field_checks": {
+                "pii_classes": [
+                    "SSN"
+                ]
+            }
+        },
+        "action": {
+            "pii_classes": [
+                "EMAIL"
+            ]
+        },
+        "expect": false
+    },
+    {
+        "name": "list-valued field element substring hit",
+        "condition": {
+            "field_checks": {
+                "pii_classes": [
+                    "email"
+                ]
+            }
+        },
+        "action": {
+            "pii_classes": [
+                "EMAIL_ADDRESS"
+            ]
+        },
+        "expect": true
+    },
+    {
+        "name": "list-valued field absent no match",
+        "condition": {
+            "field_checks": {
+                "pii_classes": [
+                    "SSN"
+                ]
+            }
+        },
+        "action": {
+            "event_type": "invocation"
+        },
+        "expect": false
+    },
+    {
+        "name": "list-valued field multi-element positive hit",
+        "condition": {
+            "field_checks": {
+                "delegation_chain": [
+                    "admin"
+                ]
+            }
+        },
+        "action": {
+            "delegation_chain": [
+                "user",
+                "admin"
+            ]
+        },
+        "expect": true
+    },
+    {
+        "name": "list-valued field NOT veto on element",
+        "condition": {
+            "field_checks": {
+                "delegation_chain": [
+                    "NOT admin"
+                ]
+            }
+        },
+        "action": {
+            "delegation_chain": [
+                "user",
+                "admin"
+            ]
+        },
+        "expect": false
+    },
+    {
+        "name": "list-valued field NOT-only no forbidden element passes",
+        "condition": {
+            "field_checks": {
+                "delegation_chain": [
+                    "NOT admin"
+                ]
+            }
+        },
+        "action": {
+            "delegation_chain": [
+                "user",
+                "worker"
+            ]
+        },
+        "expect": true
+    },
+    {
+        "name": "dot-path match",
+        "condition": {
+            "field_checks": {
+                "tool_args.data_source": "prod"
+            }
+        },
+        "action": {
+            "tool_args": {
+                "data_source": "prod"
+            }
+        },
+        "expect": true
+    },
+    {
+        "name": "dot-path missing field",
+        "condition": {
+            "field_checks": {
+                "tool_args.missing": "x"
+            }
+        },
+        "action": {
+            "tool_args": {
+                "data_source": "prod"
+            }
+        },
+        "expect": false
+    },
+    {
+        "name": "window inert base match holds",
+        "condition": {
+            "field_checks": {
+                "cmd": "delete"
+            },
+            "window": {
+                "duration": "24h",
+                "aggregate": "count",
+                "threshold": {
+                    "gte": 5
+                }
+            }
+        },
+        "action": {
+            "cmd": "Production DELETE"
+        },
+        "expect": true
+    },
+    {
+        "name": "window inert base mismatch fails",
+        "condition": {
+            "field_checks": {
+                "cmd": "delete"
+            },
+            "window": {
+                "duration": "24h",
+                "aggregate": "count",
+                "threshold": {
+                    "gte": 5
+                }
+            }
+        },
+        "action": {
+            "cmd": "read only"
+        },
+        "expect": false
+    }
+]

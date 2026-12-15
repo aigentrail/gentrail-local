@@ -1,0 +1,37 @@
+# Contributing
+
+Work from this standalone `gentrail-local` repository. Its Cargo build and tests do not require a parent repository or another checkout.
+
+For a bug report, include the commit or version, operating system, exact command, expected behavior, and a minimal synthetic reproduction. For a substantial behavior change, discuss the scope in an issue first. Report vulnerabilities privately as described in [SECURITY.md](SECURITY.md).
+
+## Development checks
+
+Install Rust 1.99.1, Cargo, rustfmt, Clippy, and a native C compiler. On Nix:
+
+```sh
+nix develop "path:$PWD" -c check
+nix build "path:$PWD"
+```
+
+The explicit `path:` avoids libgit2's lack of support for SHA-256 Git repositories. Keep local artifacts outside the source tree, since path flakes can include untracked files. Without Nix, run these Cargo checks from the repository root:
+
+```sh
+cargo fmt --all -- --check
+cargo test --locked -j 8
+cargo clippy --locked --all-targets -j 8 -- -D warnings
+cargo build --release --locked -j 8
+./target/release/gentrail --help
+```
+
+Apply formatting with `cargo fmt --all` before rerunning the checks. CI runs locked tests on Linux and macOS and checks formatting on Linux. `package.nix` also runs formatting and Clippy checks. Build tools may download dependencies. Use `--offline` only when the required dependencies are cached.
+
+## Change and test expectations
+
+- Keep patches focused. Describe the behavior changed, why it matters, and the checks you ran, including any platform limitations.
+- Use synthetic sessions and temporary homes for tests. Never commit real transcripts, credentials, agent settings, or personal data. Do not exercise scans or hook installs against your real home just to verify a patch.
+- Cover the affected behavior using existing tests in `tests/` or the module tests in `src/`. Preserve coverage disclosures, bounded input handling, fail-open hook behavior, and explicit consent for networking.
+- Review snapshot changes as observable output changes. Do not accept regenerated output without checking its meaning. Review conformance inputs and expected results independently rather than deriving expected values from the implementation under test.
+- Update user documentation for changed flags, privacy behavior, or detection limits. Do not add telemetry, automatic network calls, or broader security guarantees implicitly.
+- Stage only intended files. This repository uses a default-deny ignore policy, so a new source or documentation path may need maintainer allowlisting. Do not broadly disable ignore rules to include generated artifacts.
+
+Submit a pull request with a concise summary and verification results. Keep build outputs and local logs out of the patch. Contributions are to an ELv2 source-available project, not an OSI-licensed open-source project. See the [license summary](README.md#security-contributions-and-license).

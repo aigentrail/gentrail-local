@@ -1,0 +1,172 @@
+use serde_json::Value;
+use std::fs;
+use std::process::{Command, Output};
+use tempfile::TempDir;
+
+fn gentrail() -> Command {
+    Command::new(env!("CARGO_BIN_EXE_gentrail"))
+}
+
+fn succeeded(output: Output) -> Vec<u8> {
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert!(output.stderr.is_empty());
+    output.stdout
+}
+
+#[test]
+fn scan_matches_go_fixture_and_never_exposes_transcript_data()
+-> Result<(), Box<dyn std::error::Error>> {
+    let home = TempDir::new()?;
+    let claude = home.path().join(".claude/projects/project");
+    let codex = home.path().join(".codex/sessions/2026");
+    fs::create_dir_all(&claude)?;
+    fs::create_dir_all(&codex)?;
+    fs::write(
+        claude.join("session.jsonl"),
+        include_bytes!("fixtures/claude.jsonl"),
+    )?;
+    fs::write(
+        codex.join("session.jsonl"),
+        include_bytes!("fixtures/codex.jsonl"),
+    )?;
+    let invoke = || {
+        gentrail()
+            .arg("scan")
+            .arg("--home")
+            .arg(home.path())
+            .args(["--as-of", "2026-02-01T00:00:00Z"])
+            .output()
+    };
+    let first = succeeded(invoke()?);
+    let second = succeeded(invoke()?);
+    assert_eq!(first, second);
+    let actual: Value = serde_json::from_slice(&first)?;
+    let go_reference: Value = serde_json::from_str(include_str!("fixtures/scan_extended.json"))?;
+    assert_eq!(actual, go_reference);
+    let json = succeeded(
+        gentrail()
+            .arg("scan")
+            .arg("--json")
+            .arg("--home")
+            .arg(home.path())
+            .args(["--as-of", "2026-02-01T00:00:00Z"])
+            .output()?,
+    );
+    assert_eq!(first, json);
+    let plain = String::from_utf8(succeeded(
+        gentrail()
+            .arg("scan")
+            .arg("--text")
+            .arg("--home")
+            .arg(home.path())
+            .args(["--as-of", "2026-02-01T00:00:00Z"])
+            .output()?,
+    ))?;
+    insta::assert_snapshot!("scan_text", plain);
+    let text = format!("{}\n{plain}", String::from_utf8(first)?);
+    for private in [
+        "private-canary",
+        "jane@example.com",
+        "123-45-6789",
+        "rm -rf",
+    ] {
+        assert!(!text.contains(private));
+    }
+    assert!(!text.contains(home.path().to_string_lossy().as_ref()));
+    Ok(())
+}
+
+#[test]
+fn eval_uses_e_and_keeps_errors_and_output_private() -> Result<(), Box<dyn std::error::Error>> {
+    let directory = TempDir::new()?;
+    let rule = directory.path().join("rule.json");
+    let event = directory.path().join("event.json");
+    fs::write(
+        &rule,
+        r#"{"cel":"e.total_tokens > 5000 && e.status == 'prod'","field_checks":{"ignored":"no"}}"#,
+    )?;
+    fs::write(
+        &event,
+        r#"{"total_tokens":8000,"status":"prod","private":"private-canary"}"#,
+    )?;
+    let output = succeeded(
+        gentrail()
+            .args(["eval", "--condition"])
+            .arg(&rule)
+            .arg("--event")
+            .arg(&event)
+            .output()?,
+    );
+    assert_eq!(
+        serde_json::from_slice::<Value>(&output)?,
+        serde_json::json!({"matched":true})
+    );
+    let output = succeeded(
+        gentrail()
+            .args(["eval", "--expression", "e.missing > 1", "--event"])
+            .arg(&event)
+            .output()?,
+    );
+    assert_eq!(
+        serde_json::from_slice::<Value>(&output)?,
+        serde_json::json!({"matched":false})
+    );
+    let output = gentrail()
+        .args(["eval", "--expression", "private-canary +", "--event"])
+        .arg(&event)
+        .output()?;
+    assert_eq!(output.status.code(), Some(2));
+    assert!(output.stdout.is_empty());
+    assert!(!String::from_utf8_lossy(&output.stderr).contains("private-canary"));
+    Ok(())
+}
+
+#[test]
+fn help_version_and_argument_errors_do_not_scan_home() -> Result<(), Box<dyn std::error::Error>> {
+    let unavailable = "/nonexistent/gentrail-private-canary";
+    let help = succeeded(gentrail().arg("--help").env("HOME", unavailable).output()?);
+    assert!(String::from_utf8(help)?.contains("Offline"));
+    let version = succeeded(
+        gentrail()
+            .arg("--version")
+            .env("HOME", unavailable)
+            .output()?,
+    );
+    assert_eq!(
+        version,
+        concat!("gentrail ", env!("CARGO_PKG_VERSION"), "\n").as_bytes()
+    );
+    for arguments in [
+        vec!["connect", "--yes"],
+        vec!["scan", "--text", "--json"],
+        vec!["scan", "--text", "--text"],
+        vec!["scan", "--json=true"],
+        vec!["status", "--text"],
+        vec!["scan", "--home", "relative"],
+        vec!["scan", "--as-of", "invalid"],
+        vec!["scan", "--home", unavailable, "--home", unavailable],
+        vec!["eval", "--event", unavailable],
+        vec![
+            "eval",
+            "--condition",
+            unavailable,
+            "--expression",
+            "true",
+            "--event",
+            unavailable,
+        ],
+    ] {
+        let output = gentrail()
+            .args(arguments)
+            .env("HOME", unavailable)
+            .output()?;
+        assert_eq!(output.status.code(), Some(2));
+        assert!(output.stdout.is_empty());
+        assert!(!String::from_utf8_lossy(&output.stderr).contains("private-canary"));
+    }
+    Ok(())
+}

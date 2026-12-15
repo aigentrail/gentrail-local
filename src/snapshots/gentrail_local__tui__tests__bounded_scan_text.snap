@@ -1,0 +1,26 @@
+---
+source: src/tui_tests.rs
+expression: "report.plain_text(&Scope::Repo(\"/synthetic/repo\".into()))"
+---
+gentrail / local scan
+2026-01-02 — 2026-02-01 · UTC, end exclusive
+Scope: repo · last 30 days · read-only
+
+PARTIAL TOTALS · capacity limits reached. Coverage below.
+
+Agent        Tasks  Calls  Failed  Loops  Risky  PII
+───────────  ─────  ─────  ──────  ─────  ─────  ───
+Claude Code     11     20       3      1      2    4
+Codex            7      9       2      2      1    1
+pi               5      0       0      0      0    0
+omp              3      0       0      0      0    0
+Antigravity      2      0       0      0      0    0
+
+Total           28     29       5      3      3    5
+
+Coverage: 8 files · 1 missing roots · 2 unreadable · 3 unsupported files
+Records: 4 invalid · 6 unsupported · 5 undated
+Outcomes: 7 unmatched · 8 unknown · 9 unresolved
+Limits: 2 oversized records · 1 skipped files · traversal limited: true
+Antigravity has no repo/dir attribution.
+Aggregate signals only. Risky actions and PII outputs are potential matches.

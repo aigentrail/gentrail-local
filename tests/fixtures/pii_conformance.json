@@ -1,0 +1,397 @@
+{
+    "classes": [
+        "AADHAAR",
+        "AWS_KEY",
+        "CREDIT_CARD",
+        "DRIVERS_LICENSE",
+        "EMAIL",
+        "GSTIN",
+        "IBAN",
+        "IFSC",
+        "LOCATION",
+        "PAN",
+        "PASSPORT",
+        "PERSON",
+        "PHONE",
+        "SECRET",
+        "SSN",
+        "UPI"
+    ],
+    "placeholders": {
+        "AADHAAR": "[AADHAAR]",
+        "AWS_KEY": "[AWS_KEY]",
+        "CREDIT_CARD": "[CREDIT_CARD]",
+        "DRIVERS_LICENSE": "[DRIVERS_LICENSE]",
+        "EMAIL": "[EMAIL]",
+        "GSTIN": "[GSTIN]",
+        "IBAN": "[IBAN]",
+        "IFSC": "[IFSC]",
+        "LOCATION": "[LOCATION]",
+        "PAN": "[PAN]",
+        "PASSPORT": "[PASSPORT]",
+        "PERSON": "[PERSON]",
+        "PHONE": "[PHONE]",
+        "SECRET": "[SECRET]",
+        "SSN": "[SSN]",
+        "UPI": "[UPI]"
+    },
+    "cases": [
+        {
+            "name": "no pii",
+            "fields": [
+                "just a normal sentence",
+                ""
+            ],
+            "want": []
+        },
+        {
+            "name": "no fields",
+            "fields": [],
+            "want": []
+        },
+        {
+            "name": "across fields, sorted and deduped",
+            "fields": [
+                "a@b.com",
+                "123-45-6789",
+                "a@b.com"
+            ],
+            "want": [
+                "EMAIL",
+                "SSN"
+            ]
+        },
+        {
+            "name": "placeholders survive redaction",
+            "fields": [
+                "[EMAIL] and [SSN]"
+            ],
+            "want": [
+                "EMAIL",
+                "SSN"
+            ]
+        },
+        {
+            "name": "card placeholder",
+            "fields": [
+                "paid with [CREDIT_CARD]"
+            ],
+            "want": [
+                "CREDIT_CARD"
+            ]
+        },
+        {
+            "name": "aws key placeholder",
+            "fields": [
+                "key [AWS_KEY] rotated"
+            ],
+            "want": [
+                "AWS_KEY"
+            ]
+        },
+        {
+            "name": "lowercase placeholder is not a placeholder",
+            "fields": [
+                "[email]"
+            ],
+            "want": []
+        },
+        {
+            "name": "placeholder blocks a glued phone like the value it replaced",
+            "fields": [
+                "[EMAIL]+00000000"
+            ],
+            "want": [
+                "EMAIL"
+            ]
+        },
+        {
+            "name": "glued chain stays undetected after its head is redacted",
+            "fields": [
+                "0@0.AA+00000000+00000000+00000000+00000000"
+            ],
+            "want": [
+                "EMAIL"
+            ]
+        },
+        {
+            "name": "placeholder followed by separated phone",
+            "fields": [
+                "[EMAIL] phone +44 20 7946 0958"
+            ],
+            "want": [
+                "EMAIL",
+                "PHONE"
+            ]
+        },
+        {
+            "name": "raw email",
+            "fields": [
+                "reach jane.doe@example.com please"
+            ],
+            "want": [
+                "EMAIL"
+            ]
+        },
+        {
+            "name": "retina asset name is not an email",
+            "fields": [
+                "icon@2x.png"
+            ],
+            "want": []
+        },
+        {
+            "name": "zero width space inside email",
+            "fields": [
+                "jane​.doe@example.com"
+            ],
+            "want": [
+                "EMAIL"
+            ]
+        },
+        {
+            "name": "dashed ssn",
+            "fields": [
+                "ssn 123-45-6789 on file"
+            ],
+            "want": [
+                "SSN"
+            ]
+        },
+        {
+            "name": "undashed ssn with context",
+            "fields": [
+                "SSN 123456789"
+            ],
+            "want": [
+                "SSN"
+            ]
+        },
+        {
+            "name": "spaced ssn with context",
+            "fields": [
+                "ssn: 123 45 6789"
+            ],
+            "want": [
+                "SSN"
+            ]
+        },
+        {
+            "name": "nine digits without ssn context",
+            "fields": [
+                "order 123456789 shipped"
+            ],
+            "want": []
+        },
+        {
+            "name": "non-breaking hyphen ssn",
+            "fields": [
+                "ssn 123‑45‑6789"
+            ],
+            "want": [
+                "SSN"
+            ]
+        },
+        {
+            "name": "fullwidth digit ssn",
+            "fields": [
+                "ssn １２３-４５-６７８９"
+            ],
+            "want": [
+                "SSN"
+            ]
+        },
+        {
+            "name": "impossible ssn area 000",
+            "fields": [
+                "id 000-00-0000"
+            ],
+            "want": []
+        },
+        {
+            "name": "impossible ssn area 9xx",
+            "fields": [
+                "id 912-34-5678"
+            ],
+            "want": []
+        },
+        {
+            "name": "part number shaped like ssn",
+            "fields": [
+                "part 123-45-6789-A"
+            ],
+            "want": []
+        },
+        {
+            "name": "raw visa",
+            "fields": [
+                "card 4111111111111111 charged"
+            ],
+            "want": [
+                "CREDIT_CARD"
+            ]
+        },
+        {
+            "name": "spaced visa",
+            "fields": [
+                "card 4111 1111 1111 1111"
+            ],
+            "want": [
+                "CREDIT_CARD"
+            ]
+        },
+        {
+            "name": "dashed visa",
+            "fields": [
+                "4111-1111-1111-1111"
+            ],
+            "want": [
+                "CREDIT_CARD"
+            ]
+        },
+        {
+            "name": "card glued to a word",
+            "fields": [
+                "card4111111111111111"
+            ],
+            "want": [
+                "CREDIT_CARD"
+            ]
+        },
+        {
+            "name": "card followed by short digit group",
+            "fields": [
+                "card 4111 1111 1111 1111 12 qty"
+            ],
+            "want": [
+                "CREDIT_CARD"
+            ]
+        },
+        {
+            "name": "two cards separated by a space",
+            "fields": [
+                "4111111111111111 5500005555555559"
+            ],
+            "want": [
+                "CREDIT_CARD"
+            ]
+        },
+        {
+            "name": "non-luhn 16 digits is not a card",
+            "fields": [
+                "order 4111111111111112 shipped"
+            ],
+            "want": []
+        },
+        {
+            "name": "all zero run is not a card",
+            "fields": [
+                "0000000000000"
+            ],
+            "want": []
+        },
+        {
+            "name": "luhn-valid number starting with 1 is not a card",
+            "fields": [
+                "tracking 1234 5678 9012 3452"
+            ],
+            "want": []
+        },
+        {
+            "name": "long numeric id is not a card",
+            "fields": [
+                "trace 41111111111111111111111111"
+            ],
+            "want": []
+        },
+        {
+            "name": "compact iban",
+            "fields": [
+                "IBAN DE89370400440532013000"
+            ],
+            "want": [
+                "IBAN"
+            ]
+        },
+        {
+            "name": "spaced iban",
+            "fields": [
+                "pay GB82 WEST 1234 5698 7654 32 today"
+            ],
+            "want": [
+                "IBAN"
+            ]
+        },
+        {
+            "name": "iban with bad checksum",
+            "fields": [
+                "IBAN DE89370400440532013001"
+            ],
+            "want": []
+        },
+        {
+            "name": "shortest iban format",
+            "fields": [
+                "konto NO9386011117947"
+            ],
+            "want": [
+                "IBAN"
+            ]
+        },
+        {
+            "name": "phone with context",
+            "fields": [
+                "phone 555-123-4567"
+            ],
+            "want": [
+                "PHONE"
+            ]
+        },
+        {
+            "name": "phone-shaped number without context",
+            "fields": [
+                "ref 555-123-4567"
+            ],
+            "want": []
+        },
+        {
+            "name": "international phone",
+            "fields": [
+                "reach me on +44 20 7946 0958"
+            ],
+            "want": [
+                "PHONE"
+            ]
+        },
+        {
+            "name": "aws documentation example key",
+            "fields": [
+                "key AKIAIOSFODNN7EXAMPLE"
+            ],
+            "want": []
+        },
+        {
+            "name": "generic api key assignment",
+            "fields": [
+                "api_key = \"q8Zr4TmN2vX7pL1kW9sB\""
+            ],
+            "want": [
+                "SECRET"
+            ]
+        },
+        {
+            "name": "env var reference is not a secret",
+            "fields": [
+                "api_key = $API_KEY"
+            ],
+            "want": []
+        },
+        {
+            "name": "password mentioned in prose",
+            "fields": [
+                "reset your password from the settings page"
+            ],
+            "want": []
+        }
+    ]
+}

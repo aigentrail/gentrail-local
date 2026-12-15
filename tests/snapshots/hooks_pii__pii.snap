@@ -1,0 +1,19 @@
+---
+source: tests/hooks_pii.rs
+expression: "String::from_utf8(file_output)?"
+---
+{
+  "detected": true,
+  "findings": [
+    {
+      "end_byte": 25,
+      "kind": "email",
+      "start_byte": 6
+    },
+    {
+      "end_byte": 38,
+      "kind": "ssn",
+      "start_byte": 27
+    }
+  ]
+}

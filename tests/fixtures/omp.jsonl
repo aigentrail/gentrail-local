@@ -1,0 +1,6 @@
+{"type":"session","version":3,"id":"omp-synthetic","timestamp":"2026-01-02T00:00:00Z","cwd":"/synthetic-private"}
+{"type":"message","id":"o0","timestamp":"2026-01-02T00:00:00Z","message":{"role":"user","content":"private-prompt"}}
+{"type":"message","id":"o1","timestamp":"2026-01-03T00:00:00Z","message":{"role":"assistant","content":[{"type":"toolCall","id":"omp-call","name":"read","arguments":{"path":"/synthetic-private","marker":"jane@example.com"}}]}}
+{"type":"message","id":"o2","timestamp":"2026-01-03T00:00:01Z","message":{"role":"toolResult","toolCallId":"omp-call","toolName":"read","isError":false,"content":[{"type":"text","text":"safe output"}]}}
+{"type":"message","id":"o3","timestamp":"2026-01-04T00:00:00Z","message":{"role":"assistant","content":[{"type":"text","text":"jane@example.com"}]}}
+{"type":"compaction","id":"oc","timestamp":"2026-01-04T00:00:00Z","summary":"not an assistant output"}

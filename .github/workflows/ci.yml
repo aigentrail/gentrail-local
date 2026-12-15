@@ -1,0 +1,53 @@
+name: ci
+
+on:
+  push:
+    branches: [main, 'sync/**']
+  pull_request:
+
+permissions:
+  contents: read
+
+env:
+  CARGO_BUILD_JOBS: 8
+
+jobs:
+  check:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: cachix/install-nix-action@3dc140bfc76c49fbd4dd958429132e3746bcb086 # v31
+        with:
+          github_access_token: ''
+      - name: Shared standalone checks
+        run: nix develop "path:$PWD" -c check
+
+  test:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-24.04, macos-15]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Rust toolchain
+        run: rustup toolchain install 1.99.1 --profile minimal --component rustfmt,clippy --no-self-update
+      - name: Format check
+        run: cargo +1.99.1 fmt --all --check
+      - name: Clippy
+        run: cargo +1.99.1 clippy --locked --all-targets -- -D warnings
+      - name: Test
+        run: cargo +1.99.1 test --locked --all-targets
+      - name: CLI smoke check
+        shell: bash
+        run: |
+          set -euo pipefail
+          cargo +1.99.1 build --locked --bin gentrail
+          target/debug/gentrail --version | grep -E '^gentrail [0-9]+\.[0-9]+\.[0-9]+'
+          test "$(printf 'hello\n' | target/debug/gentrail redact -)" = hello

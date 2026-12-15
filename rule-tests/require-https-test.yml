@@ -1,0 +1,5 @@
+id: require-https
+valid:
+  - 'fn build() { agent.https_only(true); }'
+invalid:
+  - 'fn build() { agent.https_only(false); }'

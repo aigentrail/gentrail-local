@@ -1,0 +1,22 @@
+---
+source: tests/cli.rs
+expression: plain
+---
+gentrail / local scan
+2026-01-02 — 2026-02-01 · UTC, end exclusive
+Scope: user · last 30 days · read-only
+
+Agent        Tasks  Calls  Failed  Loops  Risky  PII
+───────────  ─────  ─────  ──────  ─────  ─────  ───
+Claude Code      1      4       3      1      3    2
+Codex            1      1       1      0      0    2
+pi               0      0       0      0      0    0
+omp              0      0       0      0      0    0
+Antigravity      0      0       0      0      0    0
+
+Total            2      5       4      1      3    4
+
+Coverage: 2 files · 6 missing roots · 0 unreadable · 0 unsupported files
+Records: 1 invalid · 0 unsupported · 1 undated
+Outcomes: 1 unmatched · 1 unknown · 1 unresolved
+Aggregate signals only. Risky actions and PII outputs are potential matches.

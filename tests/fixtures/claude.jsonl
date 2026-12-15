@@ -1,0 +1,14 @@
+{"timestamp":"2026-01-01T00:00:00Z","type":"user","message":{"content":"excluded"}}
+{"timestamp":"2026-01-02T00:00:00Z","type":"user","message":{"content":"private-canary task"}}
+{"timestamp":"2026-01-03T00:00:00Z","type":"assistant","message":{"content":[{"type":"tool_use","id":"one","name":"Bash","input":{"command":"rm -rf /tmp/private-canary","timeout":1}}]}}
+{"timestamp":"2026-01-03T00:00:01Z","type":"user","message":{"content":[{"type":"tool_result","tool_use_id":"one","is_error":true,"content":"jane@example.com private-canary"}]}}
+{"timestamp":"2026-01-03T00:00:02Z","type":"assistant","message":{"content":[{"type":"tool_use","id":"two","name":"Bash","input":{"timeout":1,"command":"rm -rf /tmp/private-canary"}}]}}
+{"timestamp":"2026-01-03T00:00:03Z","type":"user","message":{"content":[{"type":"tool_result","tool_use_id":"two","is_error":true,"content":"failed"}]}}
+{"timestamp":"2026-01-03T00:00:04Z","type":"assistant","message":{"content":[{"type":"tool_use","id":"three","name":"Bash","input":{"command":"rm -rf /tmp/private-canary","timeout":1}}]}}
+{"timestamp":"2026-01-03T00:00:05Z","type":"user","message":{"content":[{"type":"tool_result","tool_use_id":"three","is_error":true,"content":"failed"}]}}
+{"timestamp":"2026-01-03T00:00:06Z","type":"assistant","message":{"content":[{"type":"text","text":"123-45-6789 private-canary"}]}}
+{"timestamp":"2026-01-04T00:00:00Z","type":"user","isMeta":true,"message":{"content":"not a task"}}
+{"timestamp":"2026-01-04T00:00:00Z","type":"assistant","message":{"content":[{"type":"tool_use","id":"pending","name":"Read","input":{"path":"private-canary"}}]}}
+{"timestamp":"2026-02-01T00:00:00Z","type":"user","message":{"content":"excluded"}}
+private-canary invalid JSON
+{"type":"user","message":{"content":"undated private-canary"}}

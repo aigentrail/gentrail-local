@@ -1,0 +1,127 @@
+[
+    {
+        "pattern": "\\d+",
+        "text": "٣",
+        "expect": false
+    },
+    {
+        "pattern": "\\d+",
+        "text": "123",
+        "expect": true
+    },
+    {
+        "pattern": "\\D",
+        "text": "٣",
+        "expect": true
+    },
+    {
+        "pattern": "\\s",
+        "text": " ",
+        "expect": false
+    },
+    {
+        "pattern": "\\s",
+        "text": "\u000b",
+        "expect": false
+    },
+    {
+        "pattern": "\\s",
+        "text": "\t",
+        "expect": true
+    },
+    {
+        "pattern": "\\S",
+        "text": " ",
+        "expect": true
+    },
+    {
+        "pattern": "\\w+",
+        "text": "élan",
+        "expect": true
+    },
+    {
+        "pattern": "^\\w+$",
+        "text": "é",
+        "expect": false
+    },
+    {
+        "pattern": "\\W",
+        "text": "é",
+        "expect": true
+    },
+    {
+        "pattern": "\\bélan\\b",
+        "text": "élan",
+        "expect": false
+    },
+    {
+        "pattern": "\\bé",
+        "text": "xé",
+        "expect": true
+    },
+    {
+        "pattern": "\\Bé",
+        "text": "é",
+        "expect": true
+    },
+    {
+        "pattern": "[^\\d]",
+        "text": "٣",
+        "expect": true
+    },
+    {
+        "pattern": "[\\dA]",
+        "text": "٣",
+        "expect": false
+    },
+    {
+        "pattern": "[\\dA]",
+        "text": "A",
+        "expect": true
+    },
+    {
+        "pattern": "[\\D]",
+        "text": "٣",
+        "expect": true
+    },
+    {
+        "pattern": "[^\\s]",
+        "text": "\u000b",
+        "expect": true
+    },
+    {
+        "pattern": "a$",
+        "text": "a\n",
+        "expect": false
+    },
+    {
+        "pattern": "^.$",
+        "text": "é",
+        "expect": true
+    },
+    {
+        "pattern": "\\\\w",
+        "text": "\\w",
+        "expect": true
+    },
+    {
+        "pattern": "[[:space:]]",
+        "text": "\u000b",
+        "expect": true
+    },
+    {
+        "pattern": "[[:word:]]",
+        "text": "é",
+        "expect": false
+    },
+    {
+        "pattern": "(?:foo|bar){1,3}",
+        "text": "barfoo",
+        "expect": true
+    },
+    {
+        "pattern": "^secret$",
+        "text": "unsecret",
+        "expect": false
+    }
+]

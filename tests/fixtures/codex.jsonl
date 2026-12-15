@@ -1,0 +1,6 @@
+{"timestamp":"2026-01-05T00:00:00Z","type":"event_msg","payload":{"type":"user_message","message":"private-canary"}}
+{"timestamp":"2026-01-05T00:00:00Z","type":"response_item","payload":{"type":"message","role":"user","content":[{"type":"input_text","text":"duplicate prompt"}]}}
+{"timestamp":"2026-01-05T00:00:01Z","type":"response_item","payload":{"type":"function_call","call_id":"call","name":"exec_command","arguments":"{\"cmd\":\"echo private-canary\"}"}}
+{"timestamp":"2026-01-05T00:00:02Z","type":"response_item","payload":{"type":"function_call_output","call_id":"call","output":"Process exited with code 2\nOutput:\njane@example.com"}}
+{"timestamp":"2026-01-05T00:00:03Z","type":"response_item","payload":{"type":"message","role":"assistant","content":[{"type":"output_text","text":"jane@example.com private-canary"}]}}
+{"timestamp":"2026-01-05T00:00:04Z","type":"response_item","payload":{"type":"function_call_output","call_id":"orphan","output":"unknown outcome"}}

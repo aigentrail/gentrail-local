@@ -1,0 +1,31 @@
+{
+    "schema_version": 1,
+    "window_start": "2026-01-02T00:00:00Z",
+    "window_end_exclusive": "2026-02-01T00:00:00Z",
+    "claude": {
+        "tasks": 1,
+        "tool_calls": 4,
+        "failed_tool_calls": 3,
+        "retry_loops": 1,
+        "potentially_risky_actions": 3,
+        "potential_pii_outputs": 2
+    },
+    "codex": {
+        "tasks": 1,
+        "tool_calls": 1,
+        "failed_tool_calls": 1,
+        "retry_loops": 0,
+        "potentially_risky_actions": 0,
+        "potential_pii_outputs": 2
+    },
+    "coverage": {
+        "files": 2,
+        "missing_roots": 1,
+        "unreadable_entries": 0,
+        "invalid_records": 1,
+        "undated_records": 1,
+        "unmatched_tool_results": 1,
+        "unknown_tool_outcomes": 1,
+        "unresolved_tool_calls": 1
+    }
+}
