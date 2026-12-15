@@ -127,7 +127,7 @@ jobs:
           if [[ "$GITHUB_EVENT_NAME" == workflow_dispatch ]]; then
             echo '1fb45e1f7393af9874bfbf4a10757e493b84f93e0de9d5d09eb91621ec221279  SHA256SUMS' | sha256sum --check -
           fi
-          cosign sign-blob --yes --output-bundle SHA256SUMS.sigstore.json SHA256SUMS
+          cosign sign-blob --yes --bundle SHA256SUMS.sigstore.json SHA256SUMS
       - name: Stage, verify, and publish GitHub Release
         env:
           GH_TOKEN: ${{ github.token }}
