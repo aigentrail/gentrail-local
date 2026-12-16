@@ -35,6 +35,33 @@ impl Mode {
         }
     }
 
+    pub fn cycle(self, agent: hooks::Agent, backwards: bool) -> Self {
+        use Mode::*;
+        let mut modes = [Off, Block, Ask, Tokenize, Redact, Warn];
+        if backwards {
+            modes.reverse();
+        }
+        modes
+            .into_iter()
+            .cycle()
+            .take(modes.len() * 2)
+            .skip_while(|&m| m != self)
+            .skip(1)
+            .find(|m| m.supported_by(agent))
+            .unwrap_or(Off)
+    }
+
+    pub fn agent_label(self, agent: hooks::Agent) -> String {
+        let label = match self {
+            Self::Ask if matches!(agent, hooks::Agent::Claude | hooks::Agent::Agy) => {
+                "Ask on tool calls"
+            }
+            Self::Ask => "Ask before sharing",
+            _ => self.label(),
+        };
+        format!("{}: {label}", agent.label())
+    }
+
     pub fn label(self) -> &'static str {
         match self {
             Self::Off => "Off",
@@ -114,22 +141,23 @@ fn extension_v2(config: &ConfigV2) -> Result<Vec<u8>, String> {
     Ok(format!("{HEADER_V2}{json};\n{adapter}").into_bytes())
 }
 
-pub(crate) fn tracks(bytes: &[u8], agent: hooks::Agent) -> bool {
+fn config_v2(bytes: &[u8]) -> Option<ConfigV2> {
     std::str::from_utf8(bytes)
         .ok()
         .and_then(|text| text.strip_prefix(HEADER_V2))
         .and_then(|rest| rest.split_once(";\n"))
         .and_then(|(config, _)| serde_json::from_str::<ConfigV2>(config).ok())
-        .is_some_and(|config| config.agent == agent.name())
+}
+
+pub(crate) fn tracks(bytes: &[u8], agent: hooks::Agent) -> bool {
+    config_v2(bytes).is_some_and(|config| config.agent == agent.name())
 }
 fn installed(bytes: Option<&[u8]>) -> Result<Mode, String> {
     let Some(bytes) = bytes else {
         return Ok(Mode::Off);
     };
     let text = std::str::from_utf8(bytes).map_err(|_| MODIFIED)?;
-    if let Some(rest) = text.strip_prefix(HEADER_V2) {
-        let json = rest.split_once(";\n").ok_or(MODIFIED)?.0;
-        let config: ConfigV2 = serde_json::from_str(json).map_err(|_| MODIFIED)?;
+    if let Some(config) = config_v2(bytes) {
         if config.mode == Mode::Off
             || !matches!(config.agent.as_str(), "pi" | "omp")
             || !config.executable.is_absolute()
@@ -155,9 +183,20 @@ fn installed(bytes: Option<&[u8]>) -> Result<Mode, String> {
     Err(MODIFIED.into())
 }
 
+pub(crate) fn rebind(bytes: &[u8], agent: hooks::Agent, home: &Path) -> Result<Vec<u8>, String> {
+    // Only rewrite a complete, byte-identical generated adapter for this profile.
+    let mode = installed(Some(bytes))?;
+    let mut config = config_v2(bytes).ok_or(MODIFIED)?;
+    if config.home != home || config.agent != agent.name() || !mode.supported_by(agent) {
+        return Err(MODIFIED.into());
+    }
+    config.executable = hooks::executable_path()?;
+    extension_v2(&config)
+}
+
 pub(crate) fn verified_mode(bytes: &[u8], home: &Path) -> Result<Mode, String> {
     let mode = installed(Some(bytes))?;
-    let executable = std::env::current_exe().map_err(|_| MODIFIED)?;
+    let executable = hooks::executable_path()?;
     let canon = canonical_home(home)?;
     for agent in ["pi", "omp"] {
         let expected_v2 = extension_v2(&ConfigV2 {
@@ -215,7 +254,7 @@ pub(crate) fn update(
             agent: agent_name.to_owned(),
             mode: requested,
             home: canonical_home(home)?,
-            executable: std::env::current_exe().map_err(|_| "Cannot locate Gentrail.")?,
+            executable: hooks::executable_path()?,
         })?)
     } else {
         None
@@ -248,7 +287,7 @@ pub(crate) fn set_mode(
             agent: agent.name().to_owned(),
             mode,
             home: canonical_home(home)?,
-            executable: std::env::current_exe().map_err(|_| "Cannot locate Gentrail.")?,
+            executable: hooks::executable_path()?,
         })?)
     } else {
         None

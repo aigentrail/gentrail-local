@@ -3,7 +3,7 @@
 mod tests;
 
 use super::*;
-use crate::{hooks, pii, update};
+use crate::{hooks, pii, protection::Mode as ProtectionMode, update};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum Page {
@@ -19,9 +19,10 @@ enum Command {
     Refresh,
     Verify,
     Manage,
-    ChooseAskAgent,
-    Ask(hooks::Agent),
-    Tokenize(hooks::Agent),
+    Modes,
+    ChooseRepairAgent,
+    Repair(hooks::Agent),
+    ChangeMode(hooks::Agent, ProtectionMode),
     Scope,
     ChooseAgent,
     Send(fix::Agent),
@@ -40,9 +41,10 @@ enum Command {
 }
 
 enum Confirmation {
-    ChooseAskAgent,
-    Ask(hooks::Agent),
-    Tokenize(hooks::Agent),
+    Modes(Vec<(hooks::Agent, ProtectionMode)>),
+    ChooseRepairAgent,
+    Repair(hooks::Agent),
+    ChangeMode(hooks::Agent, ProtectionMode),
     Install(Mode),
     Protection(hooks::Agent, hooks::Action),
     Send(fix::Handoff),
@@ -124,6 +126,7 @@ fn activity_lines(
         let mode = match row.health {
             Health::Off => "Off",
             Health::Review => "Review",
+            Health::Stale => "Repair",
             Health::Legacy => {
                 legacy = true;
                 "Reinstall"
@@ -157,7 +160,7 @@ fn activity_lines(
             )
         };
         let color = match row.health {
-            Health::Review | Health::Legacy => palette.warning,
+            Health::Review | Health::Stale | Health::Legacy => palette.warning,
             Health::Off => palette.muted,
             _ => palette.text,
         };
@@ -286,20 +289,34 @@ impl Screen {
         screen
     }
 
+    fn stale_agents(&self) -> impl Iterator<Item = hooks::Agent> + '_ {
+        self.activity
+            .iter()
+            .flatten()
+            .flat_map(|data| &data.agents)
+            .filter(|row| matches!(row.health, crate::guard::Health::Stale))
+            .map(|row| row.agent)
+    }
+
     fn commands(&self) -> Vec<(&'static str, Command)> {
         if let Some(confirmation) = &self.confirmation {
             let label = match confirmation {
-                Confirmation::ChooseAskAgent => {
-                    return vec![
-                        ("pi", Command::Ask(hooks::Agent::Pi)),
-                        ("omp", Command::Ask(hooks::Agent::Omp)),
-                        ("Claude Code", Command::Ask(hooks::Agent::Claude)),
-                        ("agy", Command::Ask(hooks::Agent::Agy)),
-                        ("Cancel", Command::Cancel),
-                    ];
+                Confirmation::Modes(rows) => {
+                    return rows
+                        .iter()
+                        .map(|&(agent, mode)| (agent.label(), Command::ChangeMode(agent, mode)))
+                        .chain([("Cancel", Command::Cancel)])
+                        .collect();
                 }
-                Confirmation::Ask(_) => "Enable Ask mode",
-                Confirmation::Tokenize(_) => "Use session tokens",
+                Confirmation::ChooseRepairAgent => {
+                    return self
+                        .stale_agents()
+                        .map(|agent| (agent.label(), Command::Repair(agent)))
+                        .chain([("Cancel", Command::Cancel)])
+                        .collect();
+                }
+                Confirmation::Repair(_) => "Repair protection",
+                Confirmation::ChangeMode(..) => "Apply mode",
                 Confirmation::Install(_) => "Apply hooks",
                 Confirmation::Protection(_, hooks::Action::Install) => "Enable protection",
                 Confirmation::Protection(..) => "Remove protection",
@@ -313,10 +330,8 @@ impl Screen {
             Page::Activity => vec![
                 ("Refresh activity", Command::Refresh),
                 ("Verify protection", Command::Verify),
+                ("Change protection modes…", Command::Modes),
                 ("Manage agent hooks", Command::Manage),
-                ("Tokenize in pi…", Command::Tokenize(hooks::Agent::Pi)),
-                ("Tokenize in omp…", Command::Tokenize(hooks::Agent::Omp)),
-                ("Ask before sharing…", Command::ChooseAskAgent),
             ],
             Page::Hooks => vec![
                 ("Scope", Command::Scope),
@@ -369,6 +384,15 @@ impl Screen {
                 })
                 .collect(),
         };
+        let mut stale = self.stale_agents();
+        if let Some(agent) = stale.next() {
+            let command = if stale.next().is_some() {
+                Command::ChooseRepairAgent
+            } else {
+                Command::Repair(agent)
+            };
+            commands.insert(2, ("Repair protection…", command));
+        }
         commands.push((
             if self.page == Page::Agent {
                 "Back"
@@ -437,6 +461,17 @@ impl Screen {
                         }
                         _ => {}
                     }
+                    return ScreenAction::Continue;
+                }
+                if let Some(Confirmation::Modes(rows)) = &mut self.confirmation
+                    && let Some((agent, mode)) = rows.get_mut(self.selected)
+                    && matches!(
+                        key.code,
+                        KeyCode::Left | KeyCode::Right | KeyCode::Char(' ')
+                    )
+                {
+                    *mode = mode.cycle(*agent, key.code == KeyCode::Left);
+                    self.targets.clear();
                     return ScreenAction::Continue;
                 }
                 match key.code {
@@ -545,18 +580,41 @@ impl Screen {
                 );
                 return ScreenAction::Continue;
             }
-            Command::ChooseAskAgent => {
-                self.confirmation = Some(Confirmation::ChooseAskAgent);
+            Command::ChooseRepairAgent => {
+                self.confirmation = Some(Confirmation::ChooseRepairAgent);
                 self.selected = 0;
-                self.scroll = 0;
                 return ScreenAction::Continue;
             }
-            Command::Tokenize(agent) | Command::Ask(agent) => {
-                self.confirmation = Some(if matches!(command, Command::Ask(_)) {
-                    Confirmation::Ask(agent)
+            Command::Repair(agent) => {
+                self.confirmation = Some(Confirmation::Repair(agent));
+                self.selected = 1;
+                return ScreenAction::Continue;
+            }
+            Command::Modes => {
+                let installed = fix::native_agents();
+                let rows: Vec<_> = self
+                    .activity
+                    .iter()
+                    .flatten()
+                    .flat_map(|data| &data.agents)
+                    .filter_map(|row| {
+                        let mode = row.health.mode()?;
+                        (mode != ProtectionMode::Off
+                            || installed.iter().any(|a| a.agent.name() == row.agent.name()))
+                        .then_some((row.agent, mode))
+                    })
+                    .collect();
+                if rows.is_empty() {
+                    self.output =
+                        "No editable agents. Check Agent hooks or repair protection first.".into();
                 } else {
-                    Confirmation::Tokenize(agent)
-                });
+                    self.confirmation = Some(Confirmation::Modes(rows));
+                }
+                self.selected = 0;
+                return ScreenAction::Continue;
+            }
+            Command::ChangeMode(agent, mode) => {
+                self.confirmation = Some(Confirmation::ChangeMode(agent, mode));
                 self.selected = 1;
                 return ScreenAction::Continue;
             }
@@ -710,18 +768,25 @@ impl Screen {
                             }
                             _ => "Protection removed. Restart the agent.".into(),
                         }),
-                    Some(Confirmation::Ask(agent)) => {
-                        crate::guard::ask(agent, configuration.hook_home(), || Ok(())).map(|()| {
-                            self.activity =
-                                Some(crate::guard::dashboard(configuration.hook_home()));
-                            format!("Restart {} to use Ask mode.", agent.label())
+                    Some(Confirmation::Repair(agent)) => {
+                        let result = crate::guard::repair(agent, configuration.hook_home());
+                        self.activity = Some(crate::guard::dashboard(configuration.hook_home()));
+                        result.map(|()| {
+                            format!(
+                                "Repaired {}. Restart it, review trust and verify protection.",
+                                agent.label()
+                            )
                         })
                     }
-                    Some(Confirmation::Tokenize(agent)) => {
-                        crate::guard::tokenize(agent, configuration.hook_home()).map(|()| {
-                            self.activity =
-                                Some(crate::guard::dashboard(configuration.hook_home()));
-                            format!("Restart {} to use session tokens.", agent.label())
+                    Some(Confirmation::ChangeMode(agent, mode)) => {
+                        let result =
+                            crate::guard::change_mode(agent, configuration.hook_home(), mode);
+                        self.activity = Some(crate::guard::dashboard(configuration.hook_home()));
+                        result.map(|()| {
+                            format!(
+                                "{}. Restart the agent and review hook trust.",
+                                mode.agent_label(agent)
+                            )
                         })
                     }
                     Some(Confirmation::Install(mode)) => {
@@ -749,7 +814,9 @@ impl Screen {
                             Err(_) => Err("Cannot start update check.".into()),
                         }
                     }
-                    None | Some(Confirmation::ChooseAskAgent) => return ScreenAction::Continue,
+                    None | Some(Confirmation::Modes(_) | Confirmation::ChooseRepairAgent) => {
+                        return ScreenAction::Continue;
+                    }
                 }
             }
             Command::Detect | Command::Redact => {
@@ -885,16 +952,18 @@ impl Screen {
                         }
                     )
                 }
-                Some(Confirmation::ChooseAskAgent) => {
-                    "Which agent should ask before sharing?".into()
+                Some(Confirmation::Modes(_)) => {
+                    "↑↓ Agent   ←→ Mode   Enter Review   Esc Cancel".into()
                 }
-                Some(Confirmation::Ask(agent)) => {
-                    format!("Use Ask mode in {} across all projects?", agent.label())
+                Some(Confirmation::ChooseRepairAgent) => {
+                    "Which agent needs the new Gentrail path?".into()
                 }
-                Some(Confirmation::Tokenize(agent)) => format!(
-                    "Use session tokens in {} across all projects?",
-                    agent.label()
-                ),
+                Some(Confirmation::Repair(agent)) => {
+                    format!("Repair protection in {}?", agent.label())
+                }
+                Some(Confirmation::ChangeMode(agent, mode)) => {
+                    format!("{} for all projects?", mode.agent_label(*agent))
+                }
                 Some(Confirmation::Install(mode)) => format!("Apply {} hooks?", mode_label(*mode)),
                 Some(Confirmation::Remove) => "Remove Gentrail rule hooks?".into(),
                 Some(Confirmation::Protection(agent, action)) => {
@@ -975,41 +1044,42 @@ impl Screen {
             }
         }
         let details = match self.page {
-            Page::Activity if matches!(self.confirmation, Some(Confirmation::ChooseAskAgent)) => {
+            Page::Activity
+                if matches!(
+                    self.confirmation,
+                    Some(Confirmation::Repair(_) | Confirmation::ChooseRepairAgent)
+                ) =>
+            {
                 vec![
-                    Line::raw("pi and omp can ask about prompts, tool calls and results."),
-                    Line::raw(
-                        "Claude Code and agy can ask about tool calls only. Codex doesn't support Ask mode.",
-                    ),
+                    Line::raw("Point protection at this Gentrail executable for all projects."),
+                    Line::raw("Keep the current mode. Restart the agent and review hook trust."),
                 ]
             }
-            Page::Activity if matches!(self.confirmation, Some(Confirmation::Ask(_))) => vec![
-                Line::raw(
-                    "Replaces current protection. Approved data is shared unchanged and can stay in history.",
-                ),
-                Line::raw(
-                    if matches!(
-                        self.confirmation,
-                        Some(Confirmation::Ask(hooks::Agent::Pi | hooks::Agent::Omp))
-                    ) {
-                        "Review sensitive prompts, tool calls and results. Without an interactive UI, matches are withheld. Shared profiles affect both agents."
-                    } else {
-                        "Review sensitive tool calls. Matching prompts and supported results stay blocked."
-                    },
-                ),
-                Line::raw("Restart the agent after saving."),
-            ],
-            Page::Activity if self.confirmation.is_some() => vec![
-                Line::raw(
-                    "Replaces current protection. Masks matching prompt and tool result text, not tool arguments. Use rule hooks to block calls.",
-                ),
-                Line::raw(
-                    "Built-in checks only. No Presidio. The map disappears at session end. Reveal a token locally with /gentrail-reveal.",
-                ),
-                Line::raw(
-                    "Restart the agent after saving. A shared extension directory affects both pi and omp.",
-                ),
-            ],
+            Page::Activity if matches!(self.confirmation, Some(Confirmation::Modes(_))) => {
+                vec![Line::raw(
+                    "Review and save one agent at a time. Changes apply across projects.",
+                )]
+            }
+            Page::Activity if self.confirmation.is_some() => {
+                let mut details = Vec::new();
+                if let Some(Confirmation::ChangeMode(agent, mode)) = self.confirmation {
+                    details.push(Line::raw(match mode {
+                        ProtectionMode::Off => "Remove sensitive data protection. Rule hooks stay unchanged.",
+                        ProtectionMode::Ask if matches!(agent, hooks::Agent::Pi | hooks::Agent::Omp) => "Ask about prompts, tool calls and results. Approved text can stay in history. Without an interactive UI, matches are withheld.",
+                        ProtectionMode::Ask => "Ask about tool calls only. Approved text can stay in history. Matching prompts and supported results stay blocked.",
+                        ProtectionMode::Tokenize => "Mask prompt and result text, not tool arguments. No Presidio. The token map disappears at session end.",
+                        ProtectionMode::Warn => "Warn about matches but send the original text unchanged.",
+                        ProtectionMode::Redact => "Replace matches in prompts and results. Original text cannot be restored.",
+                        ProtectionMode::Block => "Withhold sensitive prompts and supported tool inputs and results.",
+                    }));
+                    if matches!(agent, hooks::Agent::Pi | hooks::Agent::Omp) {
+                        details.push(Line::raw(
+                            "If pi and omp share a profile, this affects both.",
+                        ));
+                    }
+                }
+                details
+            }
             Page::Activity => Vec::new(),
             Page::Hooks => Vec::new(),
             Page::Agent if self.agents.is_empty() => vec![Line::raw(
@@ -1165,6 +1235,7 @@ impl Screen {
                     };
                     format!("{label}: {status}…")
                 }
+                Command::ChangeMode(agent, mode) => mode.agent_label(agent),
                 Command::Scope => format!("Scope: {}", self.scope.name()),
                 Command::Mode => format!("Mode: {}", mode_label(self.mode)),
                 _ => label.into(),

@@ -149,26 +149,9 @@ impl Picker {
         }
     }
     fn cycle_mode(&mut self, backwards: bool) {
-        use ProtectionMode::*;
         let (agent, mode) = &mut self.custom[self.focus];
-        let mut modes = [Off, Block, Ask, Tokenize, Redact, Warn];
-        if backwards {
-            modes.reverse();
-        }
-        *mode = modes
-            .into_iter()
-            .cycle()
-            .take(modes.len() * 2)
-            .skip_while(|m| m != mode)
-            .skip(1)
-            .find(|m| m.supported_by(*agent))
-            .unwrap_or(Off);
-        let label = match mode {
-            Ask if matches!(agent, HookAgent::Claude | HookAgent::Agy) => "Ask on tool calls",
-            Ask => "Ask before sharing",
-            _ => mode.label(),
-        };
-        self.labels[self.focus] = format!("{}: {label}", agent.label());
+        *mode = mode.cycle(*agent, backwards);
+        self.labels[self.focus] = mode.agent_label(*agent);
     }
     pub(super) fn selected_index(&self) -> usize {
         self.selected.iter().position(|&on| on).unwrap_or_default()

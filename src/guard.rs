@@ -69,12 +69,43 @@ pub struct AgentActivity {
 pub enum Health {
     Off,
     Review,
+    Stale,
     Legacy,
     Ask,
     Block,
     Warn,
     Redact,
     Tokenize,
+}
+
+impl Health {
+    pub(crate) fn mode(&self) -> Option<Mode> {
+        Some(match self {
+            Self::Off => Mode::Off,
+            Self::Ask => Mode::Ask,
+            Self::Block => Mode::Block,
+            Self::Warn => Mode::Warn,
+            Self::Redact => Mode::Redact,
+            Self::Tokenize => Mode::Tokenize,
+            Self::Review | Self::Stale | Self::Legacy => return None,
+        })
+    }
+}
+
+pub(crate) fn change_mode(agent: Agent, home: Option<&Path>, mode: Mode) -> Result<(), String> {
+    if !mode.supported_by(agent) || health(agent, home)?.mode().is_none() {
+        return Err("Review this agent’s protection before changing modes.".into());
+    }
+    if matches!(agent, Agent::Pi | Agent::Omp) {
+        let (root, _) = paths(agent, home)?;
+        return crate::protection::set_mode(agent, &root, home.is_none(), mode, || Ok(()));
+    }
+    let action = match mode {
+        Mode::Ask => return ask(agent, home, || Ok(())),
+        Mode::Off => Action::Remove,
+        _ => Action::Install,
+    };
+    configure(agent, action, home).map(|_| ())
 }
 
 pub fn dashboard(home: Option<&Path>) -> Result<Dashboard, String> {
@@ -106,7 +137,13 @@ fn health(agent: Agent, home: Option<&Path>) -> Result<Health, String> {
         return Ok(Health::Off);
     };
     if matches!(agent, Agent::Pi | Agent::Omp) {
-        let mode = crate::protection::verified_mode(&bytes, &root)?;
+        let mode = match crate::protection::verified_mode(&bytes, &root) {
+            Ok(mode) => mode,
+            Err(_) => {
+                crate::protection::rebind(&bytes, agent, &root)?;
+                return Ok(Health::Stale);
+            }
+        };
         if !crate::protection::tracks(&bytes, agent) {
             return Ok(Health::Legacy);
         }
@@ -123,9 +160,88 @@ fn health(agent: Agent, home: Option<&Path>) -> Result<Health, String> {
         json_update(agent, Action::Status, &root, Some(&bytes), Policy::Block)?;
     Ok(match state {
         State::Absent => Health::Off,
+        State::Modified if rebind_json(agent, &root, &bytes).is_ok() => Health::Stale,
         State::Modified => Health::Review,
         State::Configured => health,
     })
+}
+
+const UNSAFE_REPAIR: &str = "Cannot repair this protection hook. Review its settings manually.";
+
+/// Replace only the executable in a complete set of generated protection commands.
+/// Never run or resolve the old path. Revalidate the entire result before writing.
+fn rebind_json(agent: Agent, home: &Path, bytes: &[u8]) -> Result<Vec<u8>, String> {
+    let mut root: Value = serde_json::from_slice(bytes).map_err(|_| UNSAFE_REPAIR)?;
+    let key = if agent == Agent::Agy {
+        "gentrail-protection-v1"
+    } else {
+        "hooks"
+    };
+    let groups = root
+        .get_mut(key)
+        .and_then(Value::as_object_mut)
+        .ok_or(UNSAFE_REPAIR)?;
+    let executable = hooks::executable_path()?;
+    let current = hooks::quote(&executable)?;
+    let mut previous = None;
+    let mut changed = 0;
+    for (event, entries) in groups {
+        for entry in entries.as_array_mut().ok_or(UNSAFE_REPAIR)? {
+            let handler = if agent == Agent::Agy && event == "PreInvocation" {
+                Some(entry)
+            } else {
+                entry.pointer_mut("/hooks/0")
+            };
+            let Some(value) = handler.and_then(|h| h.get_mut("command")) else {
+                continue;
+            };
+            let Some(command) = value.as_str().filter(|s| s.ends_with(MARKER)) else {
+                continue;
+            };
+            let (quoted, rest) = command
+                .strip_prefix("exec '")
+                .and_then(|s| s.split_once("' guard "))
+                .ok_or(UNSAFE_REPAIR)?;
+            let path = PathBuf::from(quoted.replace("'\\''", "'"));
+            hooks::validate_path(&path)?;
+            if hooks::quote(&path)? != format!("'{quoted}'")
+                || path == executable
+                || previous.as_ref().is_some_and(|old| old != &path)
+            {
+                return Err(UNSAFE_REPAIR.into());
+            }
+            previous = Some(path);
+            *value = Value::String(format!("exec {current} guard {rest}"));
+            changed += 1;
+        }
+    }
+    if changed != checks(agent).len() {
+        return Err(UNSAFE_REPAIR.into());
+    }
+    let mut after = serde_json::to_vec_pretty(&root).map_err(|_| UNSAFE_REPAIR)?;
+    after.push(b'\n');
+    match json_update(agent, Action::Status, home, Some(&after), Policy::Block)? {
+        (State::Configured, _, Health::Ask | Health::Block) => Ok(after),
+        _ => Err(UNSAFE_REPAIR.into()),
+    }
+}
+
+pub fn repair(agent: Agent, home: Option<&Path>) -> Result<(), String> {
+    let (root, path) = paths(agent, home)?;
+    let target = Target::open(&path, false, true)?.ok_or(UNSAFE_REPAIR)?;
+    let before = target.read()?.ok_or(UNSAFE_REPAIR)?;
+    let after = if matches!(agent, Agent::Pi | Agent::Omp) {
+        crate::protection::rebind(&before, agent, &root)?
+    } else {
+        if matches!(
+            json_update(agent, Action::Status, &root, Some(&before), Policy::Block)?,
+            (State::Configured, _, Health::Ask | Health::Block)
+        ) {
+            return Ok(());
+        }
+        rebind_json(agent, &root, &before)?
+    };
+    crate::hook_files::commit(&[(target, Some(before), Some(after))], || Ok(()))
 }
 
 pub fn configure(
@@ -241,8 +357,7 @@ fn json_update(
 ) -> Result<(State, Option<Vec<u8>>, Health), String> {
     use Check::*;
     let checks = checks(agent);
-    let executable = std::env::current_exe().map_err(|_| "cannot locate Gentrail")?;
-    hooks::validate_path(&executable)?;
+    let executable = hooks::executable_path()?;
     let command = |argument: &str| -> Result<String, String> {
         Ok(format!(
             "exec {} guard {argument} {}{MARKER}",

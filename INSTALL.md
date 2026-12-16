@@ -15,6 +15,8 @@ If `~/.local/bin/gentrail` or its alias `~/.local/bin/gentrail-local` already ex
 
 To update the standalone copy, run `~/.local/bin/gentrail update`. To uninstall it, remove the executable and its `gentrail-local` symlink.
 
+If an upgrade changes the executable path, [check and repair protection hooks](docs/protection.md#after-an-upgrade) before using the affected agents.
+
 ## Package managers
 
 The npm and PyPI package name is `gentrail-local`. **These packages are not published yet.** Use the installer above until the [release notes](https://github.com/aigentrail/gentrail-local/releases) announce registry availability. The `gentrail` package on PyPI is a separate SDK.
