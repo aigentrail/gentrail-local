@@ -51,6 +51,8 @@ Apply formatting with `cargo fmt --all` before rerunning the checks. CI runs for
 
 `nix build .` uses Crane to build dependencies separately, so editing Rust sources doesn’t rebuild dependencies. The package runs tests, formatting and Clippy before installation. Build tools may download dependencies. Use `--offline` only when the required dependencies are cached.
 
+The Linux Nix job caches the store in GitHub Actions by default. To share binaries with Nix users, configure a public Cachix cache, set the repository variable `CACHIX_CACHE_NAME` and add a cache-scoped write token as `CACHIX_AUTH_TOKEN`. Only successful package checks on pushes to `main` can upload the package and Crane dependencies. Pull requests only read the cache. Users can opt in with `cachix use CACHE_NAME` after verifying the cache and its signing key.
+
 ## Change and test expectations
 
 - Keep patches focused. Describe the behavior changed, why it matters, and the checks you ran, including any platform limitations.
