@@ -304,7 +304,12 @@ fn validate_path(path: &Path) -> Result<(), String> {
     Ok(())
 }
 
-fn target(agent: Agent, scope: &Scope, root: &Path, custom_home: bool) -> Result<PathBuf, String> {
+pub(crate) fn target(
+    agent: Agent,
+    scope: &Scope,
+    root: &Path,
+    custom_home: bool,
+) -> Result<PathBuf, String> {
     let user = matches!(scope, Scope::User);
     let (directory, variable, name) = match agent {
         Agent::Claude => (

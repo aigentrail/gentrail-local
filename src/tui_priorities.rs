@@ -18,6 +18,13 @@ pub(super) enum Field {
     Work,
     Priorities,
     Analysis,
+    Protection,
+}
+
+impl Field {
+    fn is_radio(self) -> bool {
+        matches!(self, Self::Analysis | Self::Protection)
+    }
 }
 
 pub(super) struct Picker {
@@ -26,6 +33,7 @@ pub(super) struct Picker {
     labels: Vec<String>,
     selected: Vec<bool>,
     agents: Vec<fix::Agent>,
+    scan_agent: Option<fix::Agent>,
     focus: usize,
     columns: usize,
     pub(super) targets: Vec<(Rect, usize)>,
@@ -38,7 +46,6 @@ impl Picker {
         purpose: Purpose,
         agents: &[fix::Agent],
     ) -> Self {
-        let agents = agents.to_vec();
         let (labels, selected): (Vec<_>, Vec<_>) = match field {
             Field::Work => WORK
                 .iter()
@@ -54,16 +61,18 @@ impl Picker {
                     (
                         analysis_label(agent),
                         agent
-                            == if purpose == Purpose::Settings {
-                                profile.agent.filter(|agent| agents.contains(agent))
-                            } else {
-                                None
-                            },
+                            == profile.agent.filter(|agent| {
+                                purpose == Purpose::Settings && agents.contains(agent)
+                            }),
                     )
                 })
                 .unzip(),
+            Field::Protection => crate::protection::Mode::ALL
+                .into_iter()
+                .map(|mode| (mode.label().to_owned(), mode == profile.protection))
+                .unzip(),
         };
-        let focus = if field == Field::Analysis {
+        let focus = if field.is_radio() {
             debug_assert_eq!(selected.iter().filter(|&&v| v).count(), 1);
             selected.iter().position(|&v| v).unwrap_or_default()
         } else {
@@ -74,6 +83,7 @@ impl Picker {
             purpose,
             labels,
             selected,
+            scan_agent: profile.agent,
             agents: if field == Field::Analysis {
                 agents.to_vec()
             } else {
@@ -101,6 +111,7 @@ impl Picker {
                     .collect()
             }
             Field::Analysis => profile.agent = self.agent(),
+            Field::Protection => profile.protection = self.protection_mode(),
         }
     }
     fn agent(&self) -> Option<fix::Agent> {
@@ -109,9 +120,16 @@ impl Picker {
             .zip(self.selected.iter().skip(1))
             .find_map(|(agent, &on)| on.then_some(*agent))
     }
+    fn protection_mode(&self) -> crate::protection::Mode {
+        crate::protection::Mode::ALL
+            .into_iter()
+            .zip(&self.selected)
+            .find_map(|(mode, &on)| on.then_some(mode))
+            .unwrap_or(crate::protection::Mode::Off)
+    }
     fn buttons(&self) -> (&'static str, &'static str) {
         match (self.purpose, self.field) {
-            (Purpose::Setup, Field::Analysis) => ("Start scan", "Scan later"),
+            (Purpose::Setup, Field::Protection) => ("Start scan", "Scan later"),
             (Purpose::Setup, Field::Work) => ("Continue", "Skip setup"),
             (Purpose::Setup, _) => ("Continue", "Back"),
             (Purpose::Settings, _) => ("Done", "Cancel"),
@@ -138,7 +156,7 @@ impl Picker {
             };
             return format!("{arrows} Move  Enter {action}  Esc {esc}");
         }
-        if self.field == Field::Analysis {
+        if self.field.is_radio() {
             return format!("↑↓ Move  Space Select  Enter {primary}  Esc {esc}");
         }
         format!("{arrows} Move  Enter/Space Toggle  a All/none  Tab {primary}  Esc {esc}")
@@ -161,7 +179,7 @@ impl Picker {
         area.width = area.width.min(68);
         let count = self.labels.len();
         let setup = self.purpose == Purpose::Setup;
-        let radio = self.field == Field::Analysis;
+        let radio = self.field.is_radio();
         let (step, title, hint) = match self.field {
             Field::Work => (
                 1,
@@ -182,6 +200,11 @@ impl Picker {
                     "AI review sends summaries to its provider on subsequent scans."
                 },
             ),
+            Field::Protection => (
+                4,
+                "Pi data protection?",
+                "Optional user-wide pi extension. Restart pi after saving. Checks typed prompts and text tool results only, not other agents. Token map stays in memory only.",
+            ),
         };
         let muted = Style::default().fg(palette.muted);
         let bold = Style::default()
@@ -190,7 +213,7 @@ impl Picker {
         let row = |y| Rect::new(area.x, area.y + y, area.width, 1).intersection(area);
         if setup && usize::from(area.width) >= title.len() + 8 {
             frame.render_widget(
-                Paragraph::new(format!("{step} of 3"))
+                Paragraph::new(format!("{step} of 4"))
                     .alignment(Alignment::Right)
                     .style(muted),
                 row(0),
@@ -200,13 +223,24 @@ impl Picker {
         let roomy = area.height >= 16 && usize::from(area.height) >= 5 + count * 2;
         let gap = u16::from(area.height >= 10);
         let hint_y = 1 + u16::from(roomy);
-        let hint = if area.width < 60 && self.field == Field::Priorities {
+        let hint = if self.field == Field::Protection && area.height < 10 {
+            "All pi projects. Restart pi. Prompts and tool text only."
+        } else if area.width < 60 && self.field == Field::Priorities {
             "Show these suggestions first."
         } else {
             hint
         };
-        frame.render_widget(Span::styled(hint, muted), row(hint_y));
-        let start = hint_y + 1 + gap;
+        let hint_lines = Paragraph::new(hint)
+            .wrap(Wrap { trim: true })
+            .line_count(area.width)
+            .max(1) as u16;
+        let hint_area =
+            Rect::new(area.x, area.y + hint_y, area.width, hint_lines).intersection(area);
+        frame.render_widget(
+            Paragraph::new(hint).wrap(Wrap { trim: true }).style(muted),
+            hint_area,
+        );
+        let start = hint_y + hint_lines + gap;
         let available = usize::from(area.height.saturating_sub(start + gap + 1));
         self.columns = if available < count && area.width >= 66 && self.field == Field::Priorities {
             2
@@ -249,8 +283,8 @@ impl Picker {
         let (primary, secondary) = self.buttons();
         let scan_label;
         let primary = if setup
-            && radio
-            && let Some(agent) = self.agent()
+            && self.field == Field::Protection
+            && let Some(agent) = self.scan_agent
         {
             scan_label = format!("Scan with {}", agent.label());
             scan_label.as_str()
@@ -279,7 +313,7 @@ impl Picker {
                 KeyCode::Esc => return Some(Choice::Cancel),
                 KeyCode::Enter => accept = true,
                 KeyCode::Char(' ') => {}
-                KeyCode::Char('a') if self.field != Field::Analysis => {
+                KeyCode::Char('a') if !self.field.is_radio() => {
                     let all = self.selected.iter().all(|&on| on);
                     self.selected.fill(!all);
                     return None;
@@ -315,7 +349,7 @@ impl Picker {
 
         if self.focus == last {
             return Some(
-                if self.purpose == Purpose::Setup && self.field == Field::Analysis {
+                if self.purpose == Purpose::Setup && self.field == Field::Protection {
                     Choice::Later
                 } else {
                     Choice::Cancel
@@ -325,7 +359,7 @@ impl Picker {
         if self.focus == count {
             return Some(Choice::Save);
         }
-        if self.field == Field::Analysis {
+        if self.field.is_radio() {
             self.selected.fill(false);
             self.selected[self.focus] = true;
             if accept {

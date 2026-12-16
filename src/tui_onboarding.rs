@@ -11,6 +11,7 @@ pub(super) struct Profile {
     pub goals: Vec<Goal>,
     pub agent: Option<fix::Agent>,
     pub presidio: crate::presidio::Settings,
+    pub protection: crate::protection::Mode,
 }
 
 impl Profile {
@@ -46,34 +47,51 @@ impl Profile {
             work,
             goals: goals.unwrap_or_default(),
             presidio: crate::presidio::Settings::load(db)?,
+            protection: crate::protection::Mode::Off,
             agent: agent
                 .as_deref()
                 .and_then(|name| fix::Agent::parse(name).ok()),
         }))
     }
 
+    #[cfg(test)]
     pub fn save(&self, home: &std::path::Path) -> Result<(), String> {
-        let mut history = History::open(home)?;
-        let tx = history.connection.transaction().map_err(|_| ERROR)?;
-        self.presidio.save(&tx)?;
-        preferences::save_work(&tx, &self.work)?;
-        preferences::save_goals(&tx, &self.goals)?;
-        tx.execute(
-            "INSERT INTO local_setup(id,agent) VALUES(1,?) ON CONFLICT(id) DO UPDATE SET agent=excluded.agent",
-            [self.agent.map(fix::Agent::name)],
-        )
-        .map_err(|_| ERROR)?;
-        if self.agent.is_some() {
+        self.save_with_protection(home, false)
+    }
+
+    pub fn save_with_protection(
+        &self,
+        home: &std::path::Path,
+        write_protection: bool,
+    ) -> Result<(), String> {
+        let save_db = || {
+            let mut history = History::open(home)?;
+            let tx = history.connection.transaction().map_err(|_| ERROR)?;
+            self.presidio.save(&tx)?;
+            preferences::save_work(&tx, &self.work)?;
+            preferences::save_goals(&tx, &self.goals)?;
             tx.execute(
-                "INSERT OR IGNORE INTO local_review_consent(id) VALUES(1)",
-                [],
+                "INSERT INTO local_setup(id,agent) VALUES(1,?) ON CONFLICT(id) DO UPDATE SET agent=excluded.agent",
+                [self.agent.map(fix::Agent::name)],
             )
             .map_err(|_| ERROR)?;
-        } else {
-            tx.execute("DELETE FROM local_review_consent", [])
+            if self.agent.is_some() {
+                tx.execute(
+                    "INSERT OR IGNORE INTO local_review_consent(id) VALUES(1)",
+                    [],
+                )
                 .map_err(|_| ERROR)?;
+            } else {
+                tx.execute("DELETE FROM local_review_consent", [])
+                    .map_err(|_| ERROR)?;
+            }
+            tx.commit().map_err(|_| ERROR.into())
+        };
+        if write_protection {
+            crate::protection::save(home, self.protection, save_db)
+        } else {
+            save_db()
         }
-        tx.commit().map_err(|_| ERROR.into())
     }
 }
 
@@ -82,20 +100,25 @@ pub(super) struct Setup {
     profile: Profile,
     picker: Picker,
     installed: Vec<fix::Agent>,
+    original_protection: crate::protection::Mode,
     custom_goals: bool,
 }
 pub(super) enum Outcome {
     Stay,
-    Finish(Profile, Action),
+    Finish(Profile, Action, bool),
 }
 impl Setup {
-    pub fn new(installed: Vec<fix::Agent>) -> Self {
-        let profile = Profile::default();
+    pub fn new(installed: Vec<fix::Agent>, installed_protection: crate::protection::Mode) -> Self {
+        let profile = Profile {
+            protection: installed_protection,
+            ..Profile::default()
+        };
         Self {
             step: Field::Work,
             picker: Picker::new(Field::Work, &profile, Purpose::Setup, &installed),
             profile,
             installed,
+            original_protection: installed_protection,
             custom_goals: false,
         }
     }
@@ -122,7 +145,14 @@ impl Setup {
         self.picker.apply(&mut self.profile);
         self.step = match (self.step, choice) {
             (Field::Work, Choice::Cancel) => {
-                return Outcome::Finish(Profile::default(), Action::Continue);
+                return Outcome::Finish(
+                    Profile {
+                        protection: self.original_protection,
+                        ..Profile::default()
+                    },
+                    Action::Continue,
+                    false,
+                );
             }
             (Field::Work, _) => {
                 if !self.custom_goals {
@@ -139,11 +169,15 @@ impl Setup {
                 }
             }
             (Field::Analysis, Choice::Cancel) => Field::Priorities,
-            (Field::Analysis, Choice::Save) => {
-                return Outcome::Finish(self.profile.clone(), Action::Rescan);
+            (Field::Analysis, _) => Field::Protection,
+            (Field::Protection, Choice::Cancel) => Field::Analysis,
+            (Field::Protection, Choice::Save) => {
+                let changed = self.profile.protection != self.original_protection;
+                return Outcome::Finish(self.profile.clone(), Action::Rescan, changed);
             }
-            (Field::Analysis, Choice::Later) => {
-                return Outcome::Finish(self.profile.clone(), Action::Continue);
+            (Field::Protection, Choice::Later) => {
+                let changed = self.profile.protection != self.original_protection;
+                return Outcome::Finish(self.profile.clone(), Action::Continue, changed);
             }
         };
         self.picker = Picker::new(self.step, &self.profile, Purpose::Setup, &self.installed);

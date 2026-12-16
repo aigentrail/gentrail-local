@@ -5,7 +5,7 @@ expression: terminal.backend().buffer()
 Buffer {
     area: Rect { x: 0, y: 0, width: 68, height: 6 },
     content: [
-        "What would you like to improve?                               2 of 3",
+        "What would you like to improve?                               2 of 4",
         "Choose all that apply. These suggestions appear first.              ",
         "› [✓] Repeat myself less            [ ] Automate routine work       ",
         "  [✓] Fix recurring failures        [ ] Reduce token use            ",
@@ -15,7 +15,6 @@ Buffer {
     styles: [
         x: 0, y: 0, fg: Rgb(25, 26, 32), bg: Reset, modifier: BOLD,
         x: 31, y: 0, fg: Rgb(104, 107, 118), bg: Reset, modifier: NONE,
-        x: 54, y: 1, fg: Reset, bg: Reset, modifier: NONE,
         x: 0, y: 2, fg: Rgb(0, 110, 125), bg: Reset, modifier: BOLD,
         x: 2, y: 2, fg: Rgb(30, 122, 75), bg: Reset, modifier: NONE,
         x: 6, y: 2, fg: Rgb(25, 26, 32), bg: Reset, modifier: BOLD,

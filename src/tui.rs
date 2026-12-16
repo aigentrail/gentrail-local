@@ -505,7 +505,10 @@ impl App {
                 self.recommendations.reviewer = self.preferred;
                 if profile.is_none() {
                     let agents = fix::reviewers().into_iter().map(|a| a.agent).collect();
-                    self.setup = Some(onboarding::Setup::new(agents));
+                    match crate::protection::load(&self.configuration.home) {
+                        Ok(mode) => self.setup = Some(onboarding::Setup::new(agents, mode)),
+                        Err(error) => self.notice = Some(Notice::Error(error)),
+                    }
                 }
             }
             Err(error) => self.notice = Some(Notice::Error(error)),
@@ -523,12 +526,14 @@ impl App {
     }
 
     fn open_settings(&mut self) {
-        match crate::history::History::open(&self.configuration.home)
-            .and_then(|history| onboarding::Profile::load(&history))
-        {
+        match crate::history::History::open(&self.configuration.home).and_then(|history| {
+            let mut profile = onboarding::Profile::load(&history)?.unwrap_or_default();
+            profile.protection = crate::protection::load(&self.configuration.home)?;
+            Ok(profile)
+        }) {
             Ok(profile) => {
                 self.notice = None;
-                self.settings = Some(settings::Settings::new(profile.unwrap_or_default()));
+                self.settings = Some(settings::Settings::new(profile));
             }
             Err(error) => self.notice = Some(Notice::Error(error)),
         }
@@ -774,8 +779,10 @@ impl App {
                     self.settings = None;
                     self.notice = Some(Notice::Info("Settings unchanged. Changes cancelled."));
                 }
-                settings::Outcome::Save(profile) => {
-                    if let Err(error) = profile.save(&self.configuration.home) {
+                settings::Outcome::Save(profile, write_protection) => {
+                    if let Err(error) =
+                        profile.save_with_protection(&self.configuration.home, write_protection)
+                    {
                         settings.error = Some(error);
                         return Action::Continue;
                     }
@@ -803,9 +810,11 @@ impl App {
             }
             match setup.event(&event) {
                 onboarding::Outcome::Stay => {}
-                onboarding::Outcome::Finish(profile, action) => {
+                onboarding::Outcome::Finish(profile, action, write_protection) => {
                     self.setup = None;
-                    if let Err(error) = profile.save(&self.configuration.home) {
+                    if let Err(error) =
+                        profile.save_with_protection(&self.configuration.home, write_protection)
+                    {
                         self.notice = Some(Notice::Error(error));
                         return Action::Continue;
                     }

@@ -22,6 +22,7 @@ mod pii_numbers;
 mod pii_secrets;
 mod preferences;
 pub mod presidio;
+mod protection;
 mod recommendation_state;
 mod records;
 pub mod report;

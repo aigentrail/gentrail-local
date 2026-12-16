@@ -417,7 +417,10 @@ fn priorities_reorder_without_hiding_and_only_confirmed_changes_are_tracked(tc: 
     app.scan = ScanState::Idle;
     app.onboarding();
     assert!(app.setup.is_some());
-    app.setup = Some(onboarding::Setup::new(Vec::new()));
+    app.setup = Some(onboarding::Setup::new(
+        Vec::new(),
+        crate::protection::Mode::Off,
+    ));
     let mut work = Vec::new();
     for category in crate::preferences::WORK {
         if tc.draw(gs::booleans()) {
@@ -438,6 +441,7 @@ fn priorities_reorder_without_hiding_and_only_confirmed_changes_are_tracked(tc: 
             press(&mut app, KeyCode::Tab);
         }
     }
+    press(&mut app, KeyCode::Enter);
     press(&mut app, KeyCode::Enter);
     assert_eq!(press(&mut app, KeyCode::Enter), Action::Rescan);
     app.refresh();

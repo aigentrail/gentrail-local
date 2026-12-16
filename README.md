@@ -25,7 +25,7 @@ Update with `brew upgrade gentrail`. Without Homebrew, [install a verified binar
 
 ## Scan and review
 
-On first launch, choose your work and priorities, then select **Local analysis** and **Start scan**. **Scan later** saves your choices without reading sessions.
+On first launch, choose your work and priorities, then select **Local analysis**. Leave [pi protection](#pi-data-protection) off or choose a mode, then select **Start scan**. **Scan later** saves your choices without reading sessions.
 
 | Choice | What happens |
 | --- | --- |
@@ -106,6 +106,22 @@ gentrail hooks install --agent claude --scope user --mode observe
 ```
 
 Restart the agent and review its native trust prompt. Remove with `gentrail hooks remove --agent claude --scope user`, then restart again. Observe mode does not block calls. Enforcement requires rules, fails open on operational errors, and is not a sandbox.
+
+## Pi data protection
+
+Choose a mode during setup or in **Settings → Pi protection**, save, then restart pi. This installs a user-wide extension, normally in `~/.pi/agent/extensions/gentrail-protection.js`. It doesn’t enable AI review or change tool-call rules. Select **Off** and restart pi to remove protection.
+
+| Mode | What pi sends to the model |
+| --- | --- |
+| Off (default) | No changes. Gentrail installs nothing. |
+| Warn | The original text, even when Gentrail warns you. |
+| Block | No prompt if it contains a match. A notice replaces a matching tool result. |
+| Redact | Labels such as `[EMAIL]` instead of matched values. |
+| Tokenize | A random token for each distinct value, reused within the session. |
+
+In interactive pi, run `/gentrail-reveal [GT_…]` with an exact token and confirm to see its value on your terminal. The map lives in memory. Restarting pi or changing sessions loses it. Gentrail doesn’t restore values in tool calls or model messages.
+
+The extension checks prompt text at pi’s input event and text from tool results using the built-in personal data and secret detectors, not Presidio. If a check fails or the text exceeds 1 MiB, it withholds that prompt or result. Detection can miss sensitive data. This isn’t a filter on every provider request. It doesn’t cover images, prior history, project instructions, command or template expansion, other extensions, or other agents. Local input history may still contain originals.
 
 ## Reversible local tokenization
 

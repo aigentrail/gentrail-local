@@ -209,10 +209,10 @@ fn scan_later_remembers_choices_without_starting_a_scan() -> Result<(), Box<dyn 
     std::fs::File::create(older.join("old.jsonl"))?
         .set_modified(std::time::SystemTime::UNIX_EPOCH + Duration::from_secs(10))?;
     std::fs::write(older.join("auth.jsonl"), b"{}")?;
-    app.setup = Some(onboarding::Setup::new(vec![
-        fix::Agent::Claude,
-        fix::Agent::Pi,
-    ]));
+    app.setup = Some(onboarding::Setup::new(
+        vec![fix::Agent::Claude, fix::Agent::Pi],
+        crate::protection::Mode::Off,
+    ));
     let mut terminal = Terminal::new(TestBackend::new(70, 10))?;
     for code in [
         KeyCode::Enter,
@@ -222,6 +222,7 @@ fn scan_later_remembers_choices_without_starting_a_scan() -> Result<(), Box<dyn 
         KeyCode::Enter,
         KeyCode::Esc,
         KeyCode::Tab,
+        KeyCode::Enter,
         KeyCode::Enter,
         KeyCode::End,
         KeyCode::Enter,
@@ -250,12 +251,15 @@ fn launcher_stays_idle_until_an_explicit_scan() -> Result<(), Box<dyn std::error
     app.configuration.home = home.path().to_owned();
     app.onboarding();
     assert!(app.setup.is_some());
-    app.setup = Some(onboarding::Setup::new(vec![
-        fix::Agent::Claude,
-        fix::Agent::Pi,
-        fix::Agent::Codex,
-        fix::Agent::Omp,
-    ]));
+    app.setup = Some(onboarding::Setup::new(
+        vec![
+            fix::Agent::Claude,
+            fix::Agent::Pi,
+            fix::Agent::Codex,
+            fix::Agent::Omp,
+        ],
+        crate::protection::Mode::Off,
+    ));
     let mut terminal = Terminal::new(TestBackend::new(100, 24))?;
     terminal.draw(|frame| app.draw(frame))?;
     insta::assert_debug_snapshot!("first_run_work", terminal.backend().buffer());
@@ -430,6 +434,7 @@ fn settings_persistence_and_feedback() -> Result<(), Box<dyn std::error::Error>>
     press(&mut app, KeyCode::Char(' '));
     press(&mut app, KeyCode::Tab);
     press(&mut app, KeyCode::Enter);
+    press(&mut app, KeyCode::Down);
     press(&mut app, KeyCode::Down);
     press(&mut app, KeyCode::Down);
     press(&mut app, KeyCode::Down);
