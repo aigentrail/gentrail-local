@@ -7,31 +7,61 @@ use std::process::{Command, Stdio};
 const CLEAN: &str = "hello world";
 const SENSITIVE: &str = "sample@example.com";
 
-pub fn verify(selection: Option<Selection>, home: Option<&Path>) -> Result<(Value, bool), String> {
-    let mut results = Vec::new();
-    let mut passed = true;
-    for agent in Agent::ALL {
-        if matches!(selection,Some(Selection::One(wanted)) if agent!=wanted) {
-            continue;
-        }
-        let status = configure(agent, Action::Status, home);
-        if selection.is_none() && matches!(status, Ok(State::Absent)) {
-            continue;
-        }
-        let result = match status {
-            Ok(State::Configured) => probe(agent, home),
-            Ok(State::Absent) => Err("not installed"),
-            _ => Err("modified, disabled or unreadable settings"),
-        };
-        match result {
-            Ok(mode) => results.push(json!({"agent":agent,"mode":mode,"passed":true})),
-            Err(reason) => {
-                passed = false;
-                results.push(json!({"agent":agent,"passed":false,"reason":reason}));
+fn results(
+    selection: Option<Selection>,
+    home: Option<&Path>,
+) -> Vec<(Agent, Result<Mode, &'static str>)> {
+    Agent::ALL
+        .into_iter()
+        .filter_map(|agent| {
+            if matches!(selection,Some(Selection::One(wanted)) if agent!=wanted) {
+                return None;
             }
-        }
+            let result = match configure(agent, Action::Status, home) {
+                Ok(State::Configured) => probe(agent, home),
+                Ok(State::Absent) if selection.is_none() => return None,
+                Ok(State::Absent) => Err("not installed"),
+                _ => Err("modified, disabled or unreadable settings"),
+            };
+            Some((agent, result))
+        })
+        .collect()
+}
+
+pub(crate) fn verification_summary(home: Option<&Path>) -> String {
+    let checks = results(None, home);
+    if checks.is_empty() {
+        return "No protection installed. Open Manage agent hooks.".into();
     }
-    passed &= !results.is_empty();
+    let failures = checks
+        .iter()
+        .filter_map(|(agent, result)| {
+            result
+                .as_ref()
+                .err()
+                .map(|reason| format!("{}: {reason}", agent.label()))
+        })
+        .collect::<Vec<_>>();
+    if failures.is_empty() {
+        format!(
+            "Verified {} locally. Restart and review trust. Loading is not tested.",
+            checks.len()
+        )
+    } else {
+        failures.join("\n")
+    }
+}
+
+pub fn verify(selection: Option<Selection>, home: Option<&Path>) -> Result<(Value, bool), String> {
+    let checks = results(selection, home);
+    let passed = !checks.is_empty() && checks.iter().all(|(_, result)| result.is_ok());
+    let results = checks
+        .into_iter()
+        .map(|(agent, result)| match result {
+            Ok(mode) => json!({"agent":agent,"mode":mode,"passed":true}),
+            Err(reason) => json!({"agent":agent,"passed":false,"reason":reason}),
+        })
+        .collect::<Vec<_>>();
     let next = if passed {
         "Restart agents and review hook trust. Agent loading is not tested."
     } else {

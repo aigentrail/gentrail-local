@@ -315,15 +315,17 @@ const SCAN_TABS: [(View, &str); 3] = [
     (View::ScanDetails, "Scan details"),
     (View::Progress, "Tracked changes"),
 ];
-const HOME_CONTROLS: [Control; 4] = [
+const HOME_CONTROLS: [Control; 5] = [
     Control::OpenScan,
     Control::Rescan,
     Control::Hooks,
+    Control::Activity,
     Control::Settings,
 ];
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Control {
+    Activity,
     OpenScan,
     Hooks,
     Pii,
@@ -1096,8 +1098,9 @@ impl App {
                 self.open_settings();
                 Action::Continue
             }
-            Control::Hooks | Control::Pii | Control::Connect => {
+            Control::Activity | Control::Hooks | Control::Pii | Control::Connect => {
                 let page = match control {
+                    Control::Activity => actions::Page::Activity,
                     Control::Hooks => actions::Page::Hooks,
                     Control::Pii => actions::Page::Pii,
                     Control::Connect => actions::Page::Connect,
@@ -1211,7 +1214,7 @@ impl App {
             return Action::Quit;
         }
         if self.view == View::Home
-            && let KeyCode::Char(number @ '1'..='5') = key.code
+            && let KeyCode::Char(number @ '1'..='6') = key.code
         {
             let control = [
                 Control::OpenScan,
@@ -1219,6 +1222,7 @@ impl App {
                 Control::Pii,
                 Control::Connect,
                 Control::Settings,
+                Control::Activity,
             ][number as usize - '1' as usize];
             if let Some(index) = HOME_CONTROLS.iter().position(|c| *c == control) {
                 self.home_selected = index;
@@ -2254,7 +2258,7 @@ impl App {
             ScanState::Loading(..) => ("Scanning local sessions…".into(), None),
             ScanState::Failed(_) => ("Scan unavailable".into(), None),
         };
-        let gap = u16::from(area.height >= 9);
+        let gap = u16::from(area.height >= 10);
         let row = |y| Rect::new(area.x, area.y + y, area.width, 1).intersection(area);
         frame.render_widget(Paragraph::new(summary), row(0));
         for (i, control) in HOME_CONTROLS.into_iter().enumerate() {
@@ -2263,6 +2267,7 @@ impl App {
                 Control::OpenScan => "Open scan",
                 Control::Rescan if matches!(self.scan, ScanState::Ready(_)) => "Scan again",
                 Control::Rescan => "Run scan",
+                Control::Activity => "Protection activity",
                 Control::Hooks => "Agent hooks",
                 Control::Settings => "Settings",
                 _ => unreachable!("utility in Home list"),
@@ -2281,8 +2286,10 @@ impl App {
             frame.render_widget(palette.list_line(selected, None, label), target);
             self.targets.controls[i] = Some((target, control));
         }
-        let y = 5 + 2 * gap;
-        if let Some((date, partial)) = date {
+        let y = HOME_CONTROLS.len() as u16 + 1 + 2 * gap;
+        if let Some((date, partial)) = date
+            && y + 1 < area.height
+        {
             frame.render_widget(
                 Paragraph::new(date).style(if partial {
                     muted.fg(palette.warning)
@@ -2294,7 +2301,7 @@ impl App {
         }
         frame.render_widget(
             Paragraph::new(analysis_label(self.preferred)).style(muted),
-            row(y + 1),
+            row(if y + 1 < area.height { y + 1 } else { y }),
         );
     }
 }
@@ -2345,6 +2352,7 @@ impl App {
         if self.view == View::Home {
             rows.extend([
                 ("Agent hooks", Char('2')),
+                ("Protection activity", Char('6')),
                 ("Check / redact PII", Char('3')),
                 ("Connect / Update", Char('4')),
             ]);

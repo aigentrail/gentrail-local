@@ -353,7 +353,7 @@ fn protection_setup_discloses_scope_preserves_existing_on_skip_and_saves_only_on
     };
     assert!(matches!(
         write_opt_in,
-        onboarding::Protection::Pi(crate::protection::Mode::Tokenize)
+        onboarding::Protection::Session(crate::hooks::Agent::Pi, crate::protection::Mode::Tokenize)
     ));
     assert_eq!(opt_in_profile.agent, None);
     Ok(())

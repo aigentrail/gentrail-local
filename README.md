@@ -25,7 +25,7 @@ Update with `brew upgrade gentrail`. Without Homebrew, [install a verified binar
 
 ## Scan and review
 
-On first launch, choose your work and priorities, then select **Local analysis**. On **Protect sensitive data?**, leave **No changes** selected or press ↓ then Enter to enable [blocking](#agent-protection-hooks) for every listed agent and start scanning. You can also choose one agent or a [pi mode](#pi-data-protection). Restart protected agents and review their hook trust prompts. **Scan later** saves your choices without reading sessions.
+On first launch, choose your work and priorities, then select **Local analysis**. On **Protect sensitive data?**, leave **No changes** selected or press ↓ then Enter to enable [blocking](#agent-protection-hooks) for every listed agent and start scanning. You can also choose one agent or use [session tokens in pi or omp](#session-tokens-in-pi-and-omp). Restart protected agents and review their hook trust prompts. **Scan later** saves your choices without reading sessions.
 
 | Choice | What happens |
 | --- | --- |
@@ -138,9 +138,32 @@ Block mode denies tool calls with sensitive arguments. How it handles matching p
 
 Antigravity uses named hooks in `~/.gemini/config/hooks.json`, which other Antigravity clients may also load. Project rule hooks use `.agents/hooks.json`. In enforce mode an agy warning requests approval. The pi and omp extensions normally live under `~/.pi/agent/extensions` and `~/.omp/agent/extensions`. Both read `PI_CODING_AGENT_DIR`, so a shared override also shares the installed hooks. These paths target the default profile. Use [pi settings](#pi-data-protection) to change an existing pi mode.
 
-These hooks **block rather than tokenize**. To send a masked prompt instead, use `gentrail redact` or [tokenize it locally](#reversible-local-tokenization) before pasting. The hooks never approve a tool call. Denying a call stops execution, but the model may already have generated its arguments and the agent can repeat them in later requests. Withholding output doesn’t undo tool side effects or remove originals from local logs, history or the terminal.
+The default protection mode **blocks rather than tokenizes**. To send a masked prompt instead, use `gentrail redact` or [tokenize it locally](#reversible-local-tokenization) before pasting. The hooks never approve a tool call. Denying a call stops execution, but the model may already have generated its arguments and the agent can repeat them in later requests. Withholding output doesn’t undo tool side effects or remove originals from local logs, history or the terminal.
 
 Gentrail checks for personal data and secrets and treats malformed events or events over 1 MiB as blocked. Detection can miss values. Older agents, disabled hooks, execution failures, timeouts and context outside these events can bypass protection. Tested with Claude Code 2.1.348 and Codex 0.175.0 against a local provider.
+
+## Protection activity
+
+Open **Protection activity** on Home (`6`) or run `gentrail activity` for JSON. The screen shows seven UTC calendar days across all projects, including today. Choose **Refresh activity** after using an agent. No scan or background service is needed.
+
+- **Mode** describes the current configuration. **Last check** means a protection hook reached Gentrail, not that every request is protected. A dash means no checks were recorded in this window. **Verify protection** runs synthetic checks separately and doesn't advance the timestamp.
+- **Review** means the configuration needs attention. For **Reinstall**, reapply the intended mode to upgrade older hooks. If pi and omp share `PI_CODING_AGENT_DIR`, one extension handles both and checks are attributed to the installed agent. Use separate profiles for separate counts.
+- Checks count hook invocations, not unique prompts or model requests. Context checks can repeat. Token matches count checks with detected values, not confirmed delivery. Rule blocks count enforced denials separately from sensitive-data blocks. Errors include malformed or uncheckable events.
+
+Counters and the latest check time per agent per day stay in `~/.config/gentrail/protection-activity-v1.json`. Gentrail doesn't put prompt text, arguments, results, token values or session IDs in this file. It prunes old days on the next write. Delete the file while agents are stopped to clear it. The counters aren't included in backups or uploads. Busy or unwritable storage can drop counts without changing protection decisions.
+
+## Session tokens in pi and omp
+
+Choose **Tokenize** during onboarding or open **Protection activity** and select the agent. From the CLI:
+
+```sh
+gentrail hooks install --agent pi --protection --tokenize
+gentrail hooks install --agent omp --protection --tokenize
+```
+
+Restart the selected agent. This **replaces block mode** for that agent. The extension masks matching user prompt and tool result text with random tokens. It doesn't block or rewrite tool arguments. Keep rule hooks for tool-call restrictions. Tokenization uses built-in detection, not Presidio. In omp print mode, the extension checks the latest user message in model context because the normal input hook can be skipped.
+
+In an interactive session, run `/gentrail-reveal [GT_…]` with one exact token and confirm to see its value locally. The map lives only in memory. Changing sessions or restarting loses it. Gentrail never automatically restores values into tools or model messages. To switch back, remove protection in **Agent hooks**, enable blocking and restart.
 
 ## Pi data protection
 
@@ -153,8 +176,6 @@ Choose a mode during setup or in **Settings → Pi protection**, save, then rest
 | Block | Reject matching prompts and tool calls. A notice replaces a matching tool result. |
 | Redact | Labels such as `[EMAIL]` instead of matched values. |
 | Tokenize | A random token for each distinct value, reused within the session. |
-
-In interactive pi, run `/gentrail-reveal [GT_…]` with an exact token and confirm to see its value on your terminal. The map lives in memory. Restarting pi or changing sessions loses it. Gentrail doesn’t restore values in tool calls or model messages.
 
 All modes use built-in personal data and secret detection on prompts and tool text. Block also honors the optional Presidio hook setting. If a check fails or the text exceeds 1 MiB, it withholds that prompt or result. Detection can miss sensitive data. This isn’t a filter on every provider request. It doesn’t cover images, prior history, project instructions, command or template expansion, other extensions, or other agents. Local input history may still contain originals.
 

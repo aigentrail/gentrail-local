@@ -1,5 +1,6 @@
 //! User-wide protection hooks are independent of scoped rule enforcement.
 use crate::{
+    activity::{self, Event},
     hook,
     hook_files::Target,
     hooks::{self, Action, Agent, State},
@@ -20,7 +21,104 @@ const BLOCKED: &str =
 
 #[path = "verify.rs"]
 mod verification;
+pub(crate) use verification::verification_summary;
 pub use verification::verify;
+
+pub fn tokenize(agent: Agent, home: Option<&Path>) -> Result<(), String> {
+    let (root, _) = paths(agent, home)?;
+    crate::protection::set_mode(
+        agent,
+        &root,
+        home.is_none(),
+        crate::protection::Mode::Tokenize,
+        || Ok(()),
+    )
+}
+
+#[derive(serde::Serialize)]
+pub struct Dashboard {
+    pub days: u8,
+    pub agents: Vec<AgentActivity>,
+    pub rule_blocks: u64,
+}
+#[derive(serde::Serialize)]
+pub struct AgentActivity {
+    pub agent: Agent,
+    pub health: Health,
+    pub counts: activity::Counts,
+}
+#[derive(serde::Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Health {
+    Off,
+    Review,
+    Legacy,
+    Block,
+    Warn,
+    Redact,
+    Tokenize,
+}
+
+pub fn dashboard(home: Option<&Path>) -> Result<Dashboard, String> {
+    let root = home
+        .map(Path::to_owned)
+        .or_else(|| std::env::var_os("HOME").map(PathBuf::from))
+        .ok_or("missing protection home")?;
+    let mut summary = activity::read(&root)?;
+    let agents = Agent::ALL
+        .into_iter()
+        .map(|agent| AgentActivity {
+            agent,
+            health: health(agent, home).unwrap_or(Health::Review),
+            counts: summary.agents.remove(&agent).unwrap_or_default(),
+        })
+        .collect();
+    Ok(Dashboard {
+        days: 7,
+        agents,
+        rule_blocks: summary.rule_blocks,
+    })
+}
+fn health(agent: Agent, home: Option<&Path>) -> Result<Health, String> {
+    use crate::protection::Mode;
+    let (root, path) = paths(agent, home)?;
+    let Some(target) = Target::open(&path, false, false)? else {
+        return Ok(Health::Off);
+    };
+    let Some(bytes) = target.read()? else {
+        return Ok(Health::Off);
+    };
+    if matches!(agent, Agent::Pi | Agent::Omp) {
+        let mode = crate::protection::verified_mode(&bytes, &root)?;
+        if !crate::protection::tracks(&bytes, agent) {
+            return Ok(Health::Legacy);
+        }
+        return Ok(match mode {
+            Mode::Off => Health::Off,
+            Mode::Warn => Health::Warn,
+            Mode::Block => Health::Block,
+            Mode::Redact => Health::Redact,
+            Mode::Tokenize => Health::Tokenize,
+        });
+    }
+    Ok(
+        match json_update(agent, Action::Status, &root, Some(&bytes))?.0 {
+            State::Absent => Health::Off,
+            State::Modified => Health::Review,
+            State::Configured => {
+                if json_update(agent, Action::Install, &root, Some(&bytes))?
+                    .1
+                    .as_deref()
+                    == Some(bytes.as_slice())
+                {
+                    Health::Block
+                } else {
+                    Health::Legacy
+                }
+            }
+        },
+    )
+}
 
 pub fn configure(
     agent: Agent,
@@ -129,19 +227,39 @@ fn json_update(
             hooks::quote(home)?
         ))
     };
+    let tagged = |argument: &str| command(&format!("{}:{argument}", agent.name()));
     if agent == Agent::Agy {
-        let mut definition = json!({});
-        for &check in checks {
-            let (event, arg, _) = check.binding();
-            let handler = json!({"type":"command","command":command(arg)?,"timeout":3});
-            definition[event] = if matches!(check, Invocation) {
-                json!([handler])
-            } else {
-                json!([{"matcher":"*","hooks":[handler]}])
-            };
-        }
-        let update =
-            hooks::agy_settings(before, action, "gentrail-protection-v1", &definition, &[])?;
+        let definition = |legacy: bool| -> Result<Value, String> {
+            let mut definition = json!({});
+            for &check in checks {
+                let (event, arg, _) = check.binding();
+                let handler = json!({"type":"command","command":if legacy{command(arg)?}else{tagged(arg)?},"timeout":3});
+                definition[event] = if matches!(check, Invocation) {
+                    json!([handler])
+                } else {
+                    json!([{"matcher":"*","hooks":[handler]}])
+                };
+            }
+            Ok(definition)
+        };
+        let previous = definition(true)?;
+        let desired = definition(false)?;
+        let key = "gentrail-protection-v1";
+        let legacy = before
+            .and_then(|raw| serde_json::from_slice::<Value>(raw).ok())
+            .is_some_and(|root| root[key] == previous);
+        let update = if legacy && action == Action::Install {
+            let removed = hooks::agy_settings(before, Action::Remove, key, &previous, &[])?;
+            hooks::agy_settings(removed.bytes.as_deref(), action, key, &desired, &[])?
+        } else {
+            hooks::agy_settings(
+                before,
+                action,
+                key,
+                if legacy { &previous } else { &desired },
+                &[],
+            )?
+        };
         if action == Action::Status {
             return Ok((update.state, None));
         }
@@ -168,6 +286,7 @@ fn json_update(
         .or_insert_with(|| json!({}))
         .as_object_mut()
         .ok_or("invalid hooks")?;
+    let mut legacy = false;
     let mut found = 0;
     let marked = groups
         .values()
@@ -179,7 +298,8 @@ fn json_update(
         .count();
     for &check in checks {
         let (event, argument, matcher) = check.binding();
-        let command = command(argument)?;
+        let previous = command(argument)?;
+        let command = tagged(argument)?;
         let mut expected = json!({"hooks":[{"type":"command","command":command,"timeout":3}]});
         if let Some(matcher) = matcher {
             expected["matcher"] = json!(matcher);
@@ -192,7 +312,16 @@ fn json_update(
             .or_insert_with(|| json!([]))
             .as_array_mut()
             .ok_or("invalid hook group")?;
-        let present = entries.iter().position(|group| *group == expected);
+        let present = entries
+            .iter()
+            .position(|group| *group == expected)
+            .or_else(|| {
+                let mut old = expected.clone();
+                old["hooks"][0]["command"] = json!(previous);
+                let index = entries.iter().position(|group| *group == old);
+                legacy |= index.is_some();
+                index
+            });
         if let Some(index) = present {
             entries.remove(index);
             found += 1;
@@ -221,7 +350,7 @@ fn json_update(
     };
     if action == Action::Status
         || (action == Action::Remove && found == 0)
-        || (action == Action::Install && state == State::Configured)
+        || (action == Action::Install && !legacy && state == State::Configured)
     {
         return Ok((state, before.map(<[u8]>::to_vec)));
     }
@@ -282,37 +411,62 @@ impl Check {
         .ok_or_else(|| "invalid protection event".into())
     }
 
-    pub fn run(self, home: &Path, input: &mut impl Read) -> Option<Value> {
+    pub fn run(self, agent: Option<Agent>, home: &Path, input: &mut impl Read) -> Option<Value> {
         let (event, _, matcher) = self.binding();
         let payload = hook::read_bounded(input)
             .ok()
             .and_then(|bytes| serde_json::from_slice::<Value>(&bytes).ok());
         let agy = matches!(self, Self::Invocation | Self::AgyInput | Self::AgyOutput);
-        if let Some(payload) = payload
-            && payload[if agy {
-                "hookEventName"
-            } else {
-                "hook_event_name"
-            }] == event
-            && matcher.is_none_or(|name| payload["tool_name"] == name)
-        {
-            let allowed = match self {
-                Self::Prompt => payload["prompt"]
-                    .as_str()
-                    .is_some_and(|text| safe(home, text)),
-                Self::Invocation => payload["lastUserInput"]
-                    .as_str()
-                    .is_some_and(|text| safe(home, text)),
-                Self::AgyInput => safe_value(home, &payload["toolCall"]["args"]),
-                Self::AgyOutput => payload["result"]
-                    .as_str()
-                    .is_some_and(|text| safe(home, text)),
-                Self::Input => safe_value(home, &payload["tool_input"]),
-                _ => safe_value(home, &payload["tool_response"]),
+        let result = payload
+            .as_ref()
+            .filter(|payload| {
+                payload[if agy {
+                    "hookEventName"
+                } else {
+                    "hook_event_name"
+                }] == event
+                    && matcher.is_none_or(|name| payload["tool_name"] == name)
+            })
+            .and_then(|payload| {
+                let value = match self {
+                    Self::Prompt => &payload["prompt"],
+                    Self::Invocation => &payload["lastUserInput"],
+                    Self::AgyInput => &payload["toolCall"]["args"],
+                    Self::AgyOutput => &payload["result"],
+                    Self::Input => &payload["tool_input"],
+                    _ => &payload["tool_response"],
+                };
+                let mut text = String::new();
+                let text = match value {
+                    Value::String(s) => s.as_str(),
+                    Value::Null => return None,
+                    _ if matches!(self, Self::Prompt | Self::Invocation | Self::AgyOutput) => {
+                        return None;
+                    }
+                    _ => {
+                        append_text(value, &mut text);
+                        &text
+                    }
+                };
+                detect(home, text).ok()
+            });
+        if let Some(agent) = agent {
+            let event = match self {
+                Self::Prompt | Self::Invocation => Event::Prompt,
+                Self::Input | Self::AgyInput => Event::Input,
+                _ => Event::Output,
             };
-            if allowed {
-                return agy.then(|| json!({}));
-            }
+            activity::record(
+                home,
+                agent,
+                event,
+                activity::Action::Block,
+                result.as_deref(),
+            );
+        }
+        if result.is_some_and(|items| items.iter().all(|item| item.kind == pii::Kind::Placeholder))
+        {
+            return agy.then(|| json!({}));
         }
         Some(match self {
             Self::Invocation => {
@@ -336,20 +490,6 @@ impl Check {
 
 fn replacement(output: Value) -> Value {
     json!({"hookSpecificOutput":{"hookEventName":"PostToolUse","updatedToolOutput":output}})
-}
-
-fn safe_value(home: &Path, value: &Value) -> bool {
-    match value {
-        Value::String(text) => safe(home, text),
-        Value::Null => false,
-        _ => {
-            // Scan decoded strings together in one bounded detector request. JSON escaping
-            // otherwise hides multiline secrets and changes token boundaries.
-            let mut text = String::new();
-            append_text(value, &mut text);
-            safe(home, &text)
-        }
-    }
 }
 
 // Parsed JSON is limited to one MiB and serde_json's default recursion limit.
@@ -378,23 +518,14 @@ fn append_text(value: &Value, text: &mut String) {
     }
 }
 
-fn safe(home: &Path, text: &str) -> bool {
-    let check = || -> Result<bool, String> {
-        if pii::detect(text)?
-            .iter()
-            .any(|f| f.kind != pii::Kind::Placeholder)
-        {
-            return Ok(false);
-        }
-        let settings = presidio::Settings::read(home)?;
-        if !settings.hooks {
-            return Ok(true);
-        }
-        let client = presidio::Client::with_timeout(&settings.origin, Duration::from_millis(250))?;
-        Ok(client
-            .detect(text)?
-            .iter()
-            .all(|f| f.kind == pii::Kind::Placeholder))
-    };
-    check().unwrap_or(false)
+fn detect(home: &Path, text: &str) -> Result<Vec<pii::Finding>, String> {
+    let local = pii::detect(text)?;
+    if local.iter().any(|item| item.kind != pii::Kind::Placeholder) {
+        return Ok(local);
+    }
+    let settings = presidio::Settings::read(home)?;
+    if !settings.hooks {
+        return Ok(local);
+    }
+    presidio::Client::with_timeout(&settings.origin, Duration::from_millis(250))?.detect(text)
 }
