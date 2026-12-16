@@ -150,7 +150,12 @@ fn run_checked(
     Ok(match (mode, evaluation.action) {
         (Mode::Observe, _) | (_, Action::Allow | Action::Log) => Outcome::Allow,
         (Mode::Enforce, Action::Warn) => Outcome::Warn(evaluation.reason),
-        (Mode::Enforce, Action::Block) => Outcome::Block(evaluation.reason),
+        (Mode::Enforce, Action::Block) => {
+            if let Some(home) = home {
+                crate::activity::rule_block(home);
+            }
+            Outcome::Block(evaluation.reason)
+        }
     })
 }
 

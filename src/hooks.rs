@@ -11,7 +11,7 @@ pub enum Action {
     Status,
 }
 
-#[derive(Clone, Copy, PartialEq, Eq, Serialize)]
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, serde::Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum Agent {
     Claude,
@@ -23,6 +23,21 @@ pub enum Agent {
 
 impl Agent {
     pub const ALL: [Self; 5] = [Self::Claude, Self::Codex, Self::Pi, Self::Omp, Self::Agy];
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::Claude => "claude",
+            Self::Codex => "codex",
+            Self::Pi => "pi",
+            Self::Omp => "omp",
+            Self::Agy => "agy",
+        }
+    }
+    pub fn parse(value: &str) -> Result<Self, String> {
+        Self::ALL
+            .into_iter()
+            .find(|agent| agent.name() == value)
+            .ok_or_else(|| "invalid hook agent".into())
+    }
     pub fn label(self) -> &'static str {
         match self {
             Self::Claude => "Claude Code",

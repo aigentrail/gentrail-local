@@ -8,8 +8,14 @@ on:
 permissions:
   contents: read
 
+# Supersede stale PR checks without cancelling main's release qualification.
+concurrency:
+  group: ci-${{ github.event.pull_request.number || github.run_id }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
 env:
   CARGO_BUILD_JOBS: 8
+  CARGO_PROFILE_DEV_DEBUG: '0'
 
 jobs:
   check:
@@ -22,8 +28,14 @@ jobs:
       - uses: cachix/install-nix-action@3dc140bfc76c49fbd4dd958429132e3746bcb086 # v31
         with:
           github_access_token: ''
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          cmd-format: 'nix develop -c {0}'
+          key: nix-${{ hashFiles('flake.lock') }}
+          cache-bin: false
+          save-if: ${{ github.event_name == 'push' }}
       - name: Shared standalone checks
-        run: nix develop "path:$PWD" -c check
+        run: nix develop . -c check
 
   test:
     strategy:
@@ -32,24 +44,32 @@ jobs:
         # Native ARM64 coverage stays in the release matrix.
         os: [ubuntu-24.04, macos-15-intel]
     runs-on: ${{ matrix.os }}
+    env:
+      RUSTUP_TOOLCHAIN: 1.99.1
     timeout-minutes: 30
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
       - name: Rust toolchain
-        run: rustup toolchain install 1.99.1 --profile minimal --component rustfmt,clippy --no-self-update
+        run: rustup toolchain install "$RUSTUP_TOOLCHAIN" --profile minimal --component rustfmt,clippy --no-self-update
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          key: ${{ matrix.os }}
+          cache-bin: false
+          save-if: ${{ github.event_name == 'push' }}
       - name: Format check
-        run: cargo +1.99.1 fmt --all --check
+        run: cargo fmt --all --check
       - name: Clippy
-        run: cargo +1.99.1 clippy --locked --all-targets -- -D warnings
+        run: cargo clippy --locked --all-targets -- -D warnings
       - name: Test
-        run: cargo +1.99.1 test --locked --all-targets
+        run: cargo test --locked --all-targets
       - name: CLI smoke check
         shell: bash
         run: |
           set -euo pipefail
-          cargo +1.99.1 build --locked --bin gentrail
+          # The integration tests already built and ran this exact CLI.
+          test -x target/debug/gentrail
           target/debug/gentrail --version | grep -E '^gentrail [0-9]+\.[0-9]+\.[0-9]+'
           test "$(printf 'hello\n' | target/debug/gentrail redact -)" = hello
       - name: Upgrade history from the checksum-pinned public release
@@ -57,15 +77,16 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
-          version=$(sed -nE 's|.*releases/download/v([0-9]+\.[0-9]+\.[0-9]+)/.*|\1|p' INSTALL.md)
-          digest=$(sed -nE 's/.*target=linux-x86_64; +digest=([0-9a-f]{64}).*/\1/p' INSTALL.md)
-          [[ $version =~ ^[0-9]+\.[0-9]+\.[0-9]+$ && $digest =~ ^[0-9a-f]{64}$ ]]
+          version=$(sed -nE 's|.*releases/download/v([0-9]+\.[0-9]+\.[0-9]+)/.*|\1|p' install.sh)
+          [[ $version =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]
           work=$(mktemp -d)
-          curl --fail --silent --show-error --location --retry 3 --proto '=https' \
-            "https://github.com/aigentrail/gentrail-local/releases/download/v$version/gentrail-linux-x86_64.tar.gz" -o "$work/old.tar.gz"
-          echo "$digest  $work/old.tar.gz" | sha256sum --check
-          tar -xzf "$work/old.tar.gz" -C "$work" gentrail
+          GENTRAIL_BIN_DIR="$work" sh install.sh
+          test "$("$work/gentrail-local" --version)" = "gentrail $version"
           test "$("$work/gentrail" --version)" = "gentrail $version"
+          if GENTRAIL_BIN_DIR="$work" sh install.sh; then
+            echo 'Installer replaced an existing executable' >&2
+            exit 1
+          fi
           export HOME="$work/home"
           mkdir -p "$HOME/.claude/projects/demo"
           cp tests/fixtures/claude.jsonl "$HOME/.claude/projects/demo/session.jsonl"

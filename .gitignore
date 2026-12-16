@@ -15,7 +15,12 @@
 !/CONTRIBUTING.md
 !/README.md
 !/INSTALL.md
+!/install.sh
+!/packaging/launch
+!/packaging/package.json
 !/docs/gentrail.gif
+!/docs/guide.md
+!/docs/protection.md
 !/package.nix
 !/src/*.rs
 !/src/gitleaks_rules.json

@@ -216,13 +216,13 @@ impl Picker {
                 if count == 1 {
                     "No new agents found on PATH. Manage protection later in Agent hooks."
                 } else {
-                    "Block sensitive prompts, tool calls and results across projects. Restart selected agents and review hook trust. Existing hooks stay unchanged."
+                    "Applies across projects. Ask lets you share a match unchanged. Restart selected agents and review hook trust."
                 },
             ),
             Field::Protection => (
                 4,
                 "Pi data protection?",
-                "Optional user-wide pi extension. Restart pi after saving. Checks typed prompts and text tool results only, not other agents. Token map stays in memory only. For Claude Code or Codex, use Agent hooks.",
+                "Applies across projects. Block and Ask also check tool arguments. Ask lets you share a match unchanged. Restart pi after saving.",
             ),
         };
         let muted = Style::default().fg(palette.muted);

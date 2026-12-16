@@ -2,7 +2,7 @@ mod tokenize;
 
 use chrono::{DateTime, Utc};
 use gentrail_local::{
-    analysis,
+    activity, analysis,
     cel::Condition,
     cel::Matcher,
     connect, fix, guard, hook, hooks, pii, presidio, scan,
@@ -37,6 +37,9 @@ Usage:
   gentrail backup NEW_FILE [--home DIRECTORY]
   gentrail restore FILE [--home DIRECTORY] [--replace]
   gentrail mcp [--scope repo|dir|user] [--home DIRECTORY]
+  gentrail activity [--home DIRECTORY]
+  gentrail hooks install --protection --agent claude|agy|pi|omp --ask [--home DIRECTORY]
+  gentrail hooks install --protection --agent pi|omp --tokenize [--home DIRECTORY]
   gentrail verify [--agent claude|codex|pi|omp|agy|all] [--home DIRECTORY]
   gentrail hooks install|remove|status --protection --agent claude|codex|pi|omp|agy [--home DIRECTORY]
   gentrail hooks install|remove|status [--agent claude|codex|pi|omp|agy|all] [--scope repo|dir|user] [--mode observe|enforce] [--home DIRECTORY]
@@ -70,10 +73,13 @@ hook reads one PreToolUse JSON event from stdin. Errors fail open.
 Observe hooks never enforce rules. Enforce: BLOCK exits 2, WARN adds agent context with exit 0.
 status reports invocation settings and capabilities without reading transcripts.
 With no arguments, interactive stdin/stdout launch the TUI. Otherwise help is printed.
-TUI: Home 1-4 actions, Enter activate, Tab views, arrows select, r scan, q quit. Esc returns from actions, Ctrl-C quits anywhere.
+TUI: Home 1-4 actions, 5 Settings, 6 Protection activity, Enter activate, Tab views, arrows select, r scan, q quit. Esc returns from actions, Ctrl-C quits anywhere.
 TUI theme defaults to auto: COLORFGBG hint, otherwise dark. Canvas inherits terminal background.
 Rule hooks default to observe. Separate --protection hooks block sensitive prompts and tool calls
 and withhold matching text results (Claude Bash/Read only). Restart and review hook trust.
+--ask requests approval for sensitive tool calls, plus prompts and results in interactive pi and omp.
+--tokenize replaces block mode in pi or omp. It masks prompt and result text, not tool arguments.
+activity shows seven UTC days of local protection counters. Verification does not count as activity.
 pii prints types and byte offsets, never matched values. redact writes masked text, never edits files.
 --presidio-url explicitly sends this input to a trusted local Presidio /analyze service (English). Settings → PII detection can also opt scans, text checks and hooks into Presidio.
 tokenize uses built-in detection only. Keep the new plaintext map private. detokenize restores exact tokens locally.
@@ -87,6 +93,13 @@ update --check and the TUI update action check version metadata only. No automat
 ";
 
 const INPUT_BYTES_MAX: u64 = 1 << 20;
+
+#[derive(Serialize)]
+#[serde(rename_all = "lowercase")]
+enum ProtectionMode {
+    Ask,
+    Tokenize,
+}
 
 enum Command {
     Help,
@@ -120,8 +133,21 @@ enum Command {
         selection: Option<hooks::Selection>,
         home: Option<PathBuf>,
     },
+    Activity {
+        home: Option<PathBuf>,
+    },
+    ProtectText {
+        check: activity::TextCheck,
+        home: PathBuf,
+    },
+    Session {
+        mode: ProtectionMode,
+        agent: hooks::Agent,
+        home: Option<PathBuf>,
+    },
     GuardEvent {
-        check: guard::Check,
+        agent: Option<hooks::Agent>,
+        check: guard::Request,
         home: PathBuf,
     },
     Hooks {
@@ -357,8 +383,21 @@ fn run(arguments: impl Iterator<Item = OsString>) -> Result<ExitCode, String> {
                 return Ok(ExitCode::from(1));
             }
         }
-        Command::GuardEvent { check, home } => {
-            if let Some(response) = check.run(&home, &mut std::io::stdin().lock()) {
+        Command::Activity { home } => write_json(&guard::dashboard(home.as_deref())?)?,
+        Command::Session { agent, home, mode } => {
+            match mode {
+                ProtectionMode::Ask => guard::ask(agent, home.as_deref(), || Ok(()))?,
+                ProtectionMode::Tokenize => guard::tokenize(agent, home.as_deref())?,
+            }
+            write_json(
+                &serde_json::json!({"agent":agent,"protection":"configured","mode":mode,"scope":"user"}),
+            )?;
+        }
+        Command::ProtectText { check, home } => {
+            write_output(check.run(&home, &mut std::io::stdin().lock())?.as_bytes())?
+        }
+        Command::GuardEvent { agent, check, home } => {
+            if let Some(response) = check.run(agent, &home, &mut std::io::stdin().lock()) {
                 write_json(&response)?;
             }
         }
@@ -602,12 +641,32 @@ fn parse(arguments: impl Iterator<Item = OsString>) -> Result<Command, String> {
     {
         return Ok(Command::Help);
     }
+    if command == "protect-text" {
+        let [_, agent, mode, event, home] = arguments.as_slice() else {
+            return Err("invalid extension arguments".into());
+        };
+        let check = activity::TextCheck::parse(
+            agent.to_str().unwrap_or_default(),
+            mode.to_str().unwrap_or_default(),
+            event.to_str().unwrap_or_default(),
+        )?;
+        return Ok(Command::ProtectText {
+            check,
+            home: home.into(),
+        });
+    }
     if command == "guard" {
         let [_, event, home] = arguments.as_slice() else {
             return Err("invalid protection arguments".into());
         };
+        let event = event.to_str().ok_or("invalid protection event")?;
+        let (agent, event) = match event.split_once(':') {
+            Some((agent, event)) => (Some(hooks::Agent::parse(agent)?), event),
+            None => (None, event),
+        };
         return Ok(Command::GuardEvent {
-            check: guard::Check::parse(event.to_str().ok_or("invalid protection event")?)?,
+            agent,
+            check: guard::Request::parse(event)?,
             home: home.into(),
         });
     }
@@ -631,7 +690,8 @@ fn parse(arguments: impl Iterator<Item = OsString>) -> Result<Command, String> {
     }
     if !matches!(
         command,
-        "backup"
+        "activity"
+            | "backup"
             | "restore"
             | "mcp"
             | "verify"
@@ -657,6 +717,7 @@ fn parse(arguments: impl Iterator<Item = OsString>) -> Result<Command, String> {
     let mut yes = false;
     let mut scope = None;
     let mut selection = None;
+    let mut protection_mode = None;
     let mut protection = false;
     let mut agy = false;
     let mut agent = None;
@@ -697,6 +758,17 @@ fn parse(arguments: impl Iterator<Item = OsString>) -> Result<Command, String> {
             .map_or((text, None), |(name, value)| (name, Some(value)));
         if command == "hook" && name == "--agy" && !agy && inline.is_none() {
             agy = true;
+            continue;
+        }
+        if command == "hooks" && matches!(name, "--ask" | "--tokenize") && inline.is_none() {
+            if protection_mode.is_some() {
+                return Err("Choose only one of --ask or --tokenize".into());
+            }
+            protection_mode = Some(if name == "--ask" {
+                ProtectionMode::Ask
+            } else {
+                ProtectionMode::Tokenize
+            });
             continue;
         }
         if command == "hooks" && name == "--protection" && !protection && inline.is_none() {
@@ -751,8 +823,10 @@ fn parse(arguments: impl Iterator<Item = OsString>) -> Result<Command, String> {
                 );
             }
             (command, "--mode")
-                if !matches!(command, "backup" | "restore" | "mcp" | "verify" | "fix")
-                    && mode.is_none() =>
+                if !matches!(
+                    command,
+                    "activity" | "backup" | "restore" | "mcp" | "verify" | "fix"
+                ) && mode.is_none() =>
             {
                 mode = Some(match value.to_str() {
                     Some("observe") => Mode::Observe,
@@ -776,12 +850,8 @@ fn parse(arguments: impl Iterator<Item = OsString>) -> Result<Command, String> {
             ("hooks" | "verify", "--agent") if selection.is_none() => {
                 selection = Some(match value.to_str() {
                     Some("all") => hooks::Selection::All,
-                    Some("claude") => hooks::Selection::One(hooks::Agent::Claude),
-                    Some("codex") => hooks::Selection::One(hooks::Agent::Codex),
-                    Some("pi") => hooks::Selection::One(hooks::Agent::Pi),
-                    Some("omp") => hooks::Selection::One(hooks::Agent::Omp),
-                    Some("agy") => hooks::Selection::One(hooks::Agent::Agy),
-                    _ => return Err("--agent must be claude, codex, pi, omp, agy, or all".into()),
+                    Some(name) => hooks::Selection::One(hooks::Agent::parse(name)?),
+                    None => return Err("--agent must be UTF-8".into()),
                 });
             }
             ("tui", "--theme") if theme.is_none() => {
@@ -793,8 +863,8 @@ fn parse(arguments: impl Iterator<Item = OsString>) -> Result<Command, String> {
                 });
             }
             (
-                "backup" | "restore" | "mcp" | "verify" | "hook" | "hooks" | "scan" | "tui"
-                | "connect" | "fix",
+                "activity" | "backup" | "restore" | "mcp" | "verify" | "hook" | "hooks" | "scan"
+                | "tui" | "connect" | "fix",
                 "--home",
             ) if home.is_none() => home = Some(PathBuf::from(value)),
             ("scan" | "tui" | "connect" | "fix", "--as-of") if end.is_none() => {
@@ -848,6 +918,12 @@ fn parse(arguments: impl Iterator<Item = OsString>) -> Result<Command, String> {
     if command == "verify" {
         return Ok(Command::Verify { selection, home });
     }
+    if command == "activity" {
+        return Ok(Command::Activity { home });
+    }
+    if protection_mode.is_some() && (!protection || hook_action != Some(hooks::Action::Install)) {
+        return Err("--ask and --tokenize require hooks install --protection".into());
+    }
     if protection {
         let (Some(action), Some(hooks::Selection::One(agent)), None, None) =
             (hook_action, selection, mode, scope.as_ref())
@@ -857,6 +933,16 @@ fn parse(arguments: impl Iterator<Item = OsString>) -> Result<Command, String> {
                     .into(),
             );
         };
+        if let Some(mode) = protection_mode {
+            if matches!(mode, ProtectionMode::Tokenize)
+                && !matches!(agent, hooks::Agent::Pi | hooks::Agent::Omp)
+            {
+                return Err(
+                    "--tokenize requires hooks install --protection --agent pi or omp".into(),
+                );
+            }
+            return Ok(Command::Session { agent, home, mode });
+        }
         return Ok(Command::Guard {
             agent,
             action,

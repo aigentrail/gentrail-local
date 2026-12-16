@@ -7,6 +7,7 @@ use crate::{hooks, pii, update};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum Page {
+    Activity,
     Hooks,
     Pii,
     Connect,
@@ -15,6 +16,12 @@ pub(super) enum Page {
 
 #[derive(Clone, Copy)]
 enum Command {
+    Refresh,
+    Verify,
+    Manage,
+    ChooseAskAgent,
+    Ask(hooks::Agent),
+    Tokenize(hooks::Agent),
     Scope,
     ChooseAgent,
     Send(fix::Agent),
@@ -33,6 +40,9 @@ enum Command {
 }
 
 enum Confirmation {
+    ChooseAskAgent,
+    Ask(hooks::Agent),
+    Tokenize(hooks::Agent),
     Install(Mode),
     Protection(hooks::Agent, hooks::Action),
     Send(fix::Handoff),
@@ -65,6 +75,7 @@ enum TaskState {
 
 pub(super) struct Screen {
     page: Page,
+    activity: Option<Result<crate::guard::Dashboard, String>>,
     selected: usize,
     height: u16,
     scroll: u16,
@@ -84,10 +95,117 @@ pub(super) struct Screen {
     pub(super) implementation: Option<Implementation>,
 }
 
+fn activity_lines(
+    data: &crate::guard::Dashboard,
+    palette: &Palette,
+    width: u16,
+) -> Vec<Line<'static>> {
+    use crate::guard::Health;
+    let mut lines = vec![Line::styled(
+        "Last 7 UTC days · All projects",
+        Style::default()
+            .fg(palette.text)
+            .add_modifier(Modifier::BOLD),
+    )];
+    let mut totals = crate::activity::Counts::default();
+    let mut legacy = false;
+    if width >= 60 {
+        lines.push(Line::styled(
+            format!(
+                "{:<14}{:<12}{:>8}{:>9}   {}",
+                "Agent", "Mode", "Checks", "Blocked", "Last check UTC"
+            ),
+            Style::default().fg(palette.muted),
+        ));
+    }
+    for row in &data.agents {
+        let counts = &row.counts;
+        totals.add(counts);
+        let mode = match row.health {
+            Health::Off => "Off",
+            Health::Review => "Review",
+            Health::Legacy => {
+                legacy = true;
+                "Reinstall"
+            }
+            Health::Ask => "Ask",
+            Health::Block => "Block",
+            Health::Warn => "Warn",
+            Health::Tokenize => "Tokenize",
+            Health::Redact => "Redact",
+        };
+        let time = counts
+            .last_seen
+            .map(|now| now.format("%b %d %H:%M").to_string())
+            .unwrap_or_else(|| "—".into());
+        let name = if row.agent == hooks::Agent::Agy {
+            "agy"
+        } else {
+            row.agent.label()
+        };
+        let line = if width >= 60 {
+            format!(
+                "{name:<14}{mode:<12}{:>8}{:>9}   {time}",
+                counts.checks(),
+                counts.blocked
+            )
+        } else {
+            format!(
+                "{name} · {mode} · {} checks · {} blocked · {time}",
+                counts.checks(),
+                counts.blocked
+            )
+        };
+        let color = match row.health {
+            Health::Review | Health::Legacy => palette.warning,
+            Health::Off => palette.muted,
+            _ => palette.text,
+        };
+        lines.push(Line::styled(line, Style::default().fg(color)));
+    }
+    lines.push(Line::raw(format!(
+        "Prompts {} · Tool inputs {} · Results {} · Errors {}",
+        totals.prompts, totals.inputs, totals.outputs, totals.errors
+    )));
+    lines.push(Line::raw(format!(
+        "Rule blocks {} · Warnings {} · Redactions {} · Token matches {}",
+        data.rule_blocks, totals.warned, totals.redacted, totals.tokenization_matches
+    )));
+    if totals.approval_requests > 0 {
+        lines.push(Line::raw(format!(
+            "Approval requests {}",
+            totals.approval_requests
+        )));
+    }
+    if !totals.findings.is_empty() {
+        lines.push(Line::raw(
+            totals
+                .findings
+                .iter()
+                .map(|(kind, n)| format!("{kind:?} {n}"))
+                .collect::<Vec<_>>()
+                .join(" · "),
+        ));
+    }
+    if legacy {
+        lines.push(Line::raw(
+            "Reinstall older hooks to record activity. Check shared pi/omp profiles.",
+        ));
+    }
+    if totals.checks() == 0 {
+        lines.push(Line::styled(
+            "No checks recorded. Restart agents and review hook trust.",
+            Style::default().fg(palette.muted),
+        ));
+    }
+    lines
+}
 impl Screen {
     pub(super) fn new(page: Page, configuration: &Configuration) -> Self {
         Self {
             page,
+            activity: (page == Page::Activity)
+                .then(|| crate::guard::dashboard(configuration.hook_home())),
             selected: 0,
             height: 1,
             scroll: 0,
@@ -171,6 +289,17 @@ impl Screen {
     fn commands(&self) -> Vec<(&'static str, Command)> {
         if let Some(confirmation) = &self.confirmation {
             let label = match confirmation {
+                Confirmation::ChooseAskAgent => {
+                    return vec![
+                        ("pi", Command::Ask(hooks::Agent::Pi)),
+                        ("omp", Command::Ask(hooks::Agent::Omp)),
+                        ("Claude Code", Command::Ask(hooks::Agent::Claude)),
+                        ("agy", Command::Ask(hooks::Agent::Agy)),
+                        ("Cancel", Command::Cancel),
+                    ];
+                }
+                Confirmation::Ask(_) => "Enable Ask mode",
+                Confirmation::Tokenize(_) => "Use session tokens",
                 Confirmation::Install(_) => "Apply hooks",
                 Confirmation::Protection(_, hooks::Action::Install) => "Enable protection",
                 Confirmation::Protection(..) => "Remove protection",
@@ -181,6 +310,14 @@ impl Screen {
             return vec![(label, Command::Confirm), ("Cancel", Command::Cancel)];
         }
         let mut commands = match self.page {
+            Page::Activity => vec![
+                ("Refresh activity", Command::Refresh),
+                ("Verify protection", Command::Verify),
+                ("Manage agent hooks", Command::Manage),
+                ("Tokenize in pi…", Command::Tokenize(hooks::Agent::Pi)),
+                ("Tokenize in omp…", Command::Tokenize(hooks::Agent::Omp)),
+                ("Ask before sharing…", Command::ChooseAskAgent),
+            ],
             Page::Hooks => vec![
                 ("Scope", Command::Scope),
                 ("Mode", Command::Mode),
@@ -397,6 +534,50 @@ impl Screen {
             return ScreenAction::Continue;
         }
         let result = match command {
+            Command::Refresh | Command::Manage => {
+                *self = Self::new(
+                    if matches!(command, Command::Refresh) {
+                        Page::Activity
+                    } else {
+                        Page::Hooks
+                    },
+                    configuration,
+                );
+                return ScreenAction::Continue;
+            }
+            Command::ChooseAskAgent => {
+                self.confirmation = Some(Confirmation::ChooseAskAgent);
+                self.selected = 0;
+                self.scroll = 0;
+                return ScreenAction::Continue;
+            }
+            Command::Tokenize(agent) | Command::Ask(agent) => {
+                self.confirmation = Some(if matches!(command, Command::Ask(_)) {
+                    Confirmation::Ask(agent)
+                } else {
+                    Confirmation::Tokenize(agent)
+                });
+                self.selected = 1;
+                return ScreenAction::Continue;
+            }
+            Command::Verify => {
+                *self = Self::new(Page::Activity, configuration);
+                let home = configuration.hook_home().map(std::path::Path::to_owned);
+                let (sender, receiver) = mpsc::sync_channel(1);
+                let task = std::thread::Builder::new()
+                    .name("gentrail-verify".into())
+                    .spawn(move || {
+                        let message = crate::guard::verification_summary(home.as_deref());
+                        let _ = sender.send(Ok(message));
+                    });
+                match task {
+                    Ok(_) => {
+                        self.task = TaskState::Loading(receiver);
+                        Ok("Checking installed protection with synthetic text…".into())
+                    }
+                    Err(_) => Err("Cannot start verification.".into()),
+                }
+            }
             Command::Back => return ScreenAction::Back,
             Command::ChooseAgent => {
                 return ScreenAction::ChooseAgent;
@@ -529,6 +710,20 @@ impl Screen {
                             }
                             _ => "Protection removed. Restart the agent.".into(),
                         }),
+                    Some(Confirmation::Ask(agent)) => {
+                        crate::guard::ask(agent, configuration.hook_home(), || Ok(())).map(|()| {
+                            self.activity =
+                                Some(crate::guard::dashboard(configuration.hook_home()));
+                            format!("Restart {} to use Ask mode.", agent.label())
+                        })
+                    }
+                    Some(Confirmation::Tokenize(agent)) => {
+                        crate::guard::tokenize(agent, configuration.hook_home()).map(|()| {
+                            self.activity =
+                                Some(crate::guard::dashboard(configuration.hook_home()));
+                            format!("Restart {} to use session tokens.", agent.label())
+                        })
+                    }
                     Some(Confirmation::Install(mode)) => {
                         self.hooks(hooks::Action::Install, mode, configuration)
                     }
@@ -554,7 +749,7 @@ impl Screen {
                             Err(_) => Err("Cannot start update check.".into()),
                         }
                     }
-                    None => return ScreenAction::Continue,
+                    None | Some(Confirmation::ChooseAskAgent) => return ScreenAction::Continue,
                 }
             }
             Command::Detect | Command::Redact => {
@@ -652,6 +847,7 @@ impl Screen {
 
     pub(super) fn title(&self) -> &'static str {
         match self.page {
+            Page::Activity => "gentrail / Protection activity",
             Page::Hooks => "gentrail / Agent hooks",
             Page::Pii => "gentrail / Check or redact PII",
             Page::Connect => "gentrail / Connect and update",
@@ -689,6 +885,16 @@ impl Screen {
                         }
                     )
                 }
+                Some(Confirmation::ChooseAskAgent) => {
+                    "Which agent should ask before sharing?".into()
+                }
+                Some(Confirmation::Ask(agent)) => {
+                    format!("Use Ask mode in {} across all projects?", agent.label())
+                }
+                Some(Confirmation::Tokenize(agent)) => format!(
+                    "Use session tokens in {} across all projects?",
+                    agent.label()
+                ),
                 Some(Confirmation::Install(mode)) => format!("Apply {} hooks?", mode_label(*mode)),
                 Some(Confirmation::Remove) => "Remove Gentrail rule hooks?".into(),
                 Some(Confirmation::Protection(agent, action)) => {
@@ -756,7 +962,55 @@ impl Screen {
                 ));
             }
         }
+        if self.page == Page::Activity && self.confirmation.is_none() {
+            if !self.output.is_empty() {
+                lines.push(Line::styled(self.output.clone(), bold));
+            }
+            match &self.activity {
+                Some(Ok(data)) => lines.extend(activity_lines(data, palette, content.width)),
+                _ => lines.push(Line::styled(
+                    "Cannot read local counters. Check permissions.",
+                    muted,
+                )),
+            }
+        }
         let details = match self.page {
+            Page::Activity if matches!(self.confirmation, Some(Confirmation::ChooseAskAgent)) => {
+                vec![
+                    Line::raw("pi and omp can ask about prompts, tool calls and results."),
+                    Line::raw(
+                        "Claude Code and agy can ask about tool calls only. Codex doesn't support Ask mode.",
+                    ),
+                ]
+            }
+            Page::Activity if matches!(self.confirmation, Some(Confirmation::Ask(_))) => vec![
+                Line::raw(
+                    "Replaces current protection. Approved data is shared unchanged and can stay in history.",
+                ),
+                Line::raw(
+                    if matches!(
+                        self.confirmation,
+                        Some(Confirmation::Ask(hooks::Agent::Pi | hooks::Agent::Omp))
+                    ) {
+                        "Review sensitive prompts, tool calls and results. Without an interactive UI, matches are withheld. Shared profiles affect both agents."
+                    } else {
+                        "Review sensitive tool calls. Matching prompts and supported results stay blocked."
+                    },
+                ),
+                Line::raw("Restart the agent after saving."),
+            ],
+            Page::Activity if self.confirmation.is_some() => vec![
+                Line::raw(
+                    "Replaces current protection. Masks matching prompt and tool result text, not tool arguments. Use rule hooks to block calls.",
+                ),
+                Line::raw(
+                    "Built-in checks only. No Presidio. The map disappears at session end. Reveal a token locally with /gentrail-reveal.",
+                ),
+                Line::raw(
+                    "Restart the agent after saving. A shared extension directory affects both pi and omp.",
+                ),
+            ],
+            Page::Activity => Vec::new(),
             Page::Hooks => Vec::new(),
             Page::Agent if self.agents.is_empty() => vec![Line::raw(
                 "No agent available. You can still review changes locally.",
@@ -864,7 +1118,7 @@ impl Screen {
                 Style::default().fg(palette.warning),
             ));
         }
-        if self.confirmation.is_none() && !self.output.is_empty() {
+        if self.page != Page::Activity && self.confirmation.is_none() && !self.output.is_empty() {
             lines.push(Line::raw(""));
             lines.extend(self.output.lines().map(|line| {
                 Line::raw(

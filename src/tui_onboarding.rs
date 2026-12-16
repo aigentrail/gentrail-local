@@ -98,7 +98,8 @@ impl Profile {
 pub(super) enum Protection {
     Keep,
     Block(Vec<crate::hooks::Agent>),
-    Pi(crate::protection::Mode),
+    Ask(crate::hooks::Agent),
+    Session(crate::hooks::Agent, crate::protection::Mode),
 }
 
 impl Protection {
@@ -112,26 +113,54 @@ impl Protection {
         }
         if agents.contains(&crate::hooks::Agent::Pi) {
             use crate::protection::Mode;
-            choices.extend([Mode::Warn, Mode::Redact, Mode::Tokenize].map(Self::Pi));
+            choices.extend(
+                [Mode::Warn, Mode::Redact, Mode::Tokenize]
+                    .map(|mode| Self::Session(crate::hooks::Agent::Pi, mode)),
+            );
         }
+        if agents.contains(&crate::hooks::Agent::Omp) {
+            choices.push(Self::Session(
+                crate::hooks::Agent::Omp,
+                crate::protection::Mode::Tokenize,
+            ));
+        }
+        choices.extend(
+            agents
+                .into_iter()
+                .filter(|agent| *agent != crate::hooks::Agent::Codex)
+                .map(Self::Ask),
+        );
         choices
     }
     fn label(&self) -> String {
         match self {
             Self::Keep => "No changes".into(),
+            Self::Ask(agent) => match agent {
+                crate::hooks::Agent::Pi | crate::hooks::Agent::Omp => {
+                    format!("{}: ask before sharing", agent.label())
+                }
+                _ => format!("{}: ask on tool calls, block other matches", agent.label()),
+            },
             Self::Block(agents) if agents.len() == 1 => format!("Block in {}", agents[0].label()),
             Self::Block(agents) => format!("Block in all {} listed agents", agents.len()),
-            Self::Pi(mode) => format!("pi only: {}", mode.label()),
+            Self::Session(agent, mode) => format!("{} only: {}", agent.label(), mode.label()),
         }
     }
     pub fn save(&self, profile: &Profile, configuration: &Configuration) -> Result<(), String> {
         let save = || profile.save(&configuration.home);
         match self {
             Self::Keep => save(),
+            Self::Ask(agent) => crate::guard::ask(*agent, configuration.hook_home(), save),
             Self::Block(agents) => {
                 crate::guard::enable_missing(agents, configuration.hook_home(), save)
             }
-            Self::Pi(mode) => crate::protection::save(&configuration.home, *mode, save),
+            Self::Session(agent, mode) => crate::protection::set_mode(
+                *agent,
+                &configuration.home,
+                configuration.use_agent_dirs,
+                *mode,
+                save,
+            ),
         }
     }
 }

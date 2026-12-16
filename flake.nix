@@ -1,5 +1,6 @@
 {
   inputs = {
+    crane.url = "github:ipetkov/crane/v0.24.0";
     nixpkgs.url = "github:nixos/nixpkgs?ref=nixos-unstable";
     flake-parts = {
       url = "github:hercules-ci/flake-parts";
@@ -28,7 +29,10 @@
             inherit system;
             config.allowUnfreePredicate = package: package.pname or "" == "gentrail-local";
           };
-          package = import ./package.nix { inherit pkgs; };
+          package = import ./package.nix {
+            inherit pkgs;
+            craneLib = inputs.crane.mkLib pkgs;
+          };
         in
         {
           formatter = pkgs.nixfmt;

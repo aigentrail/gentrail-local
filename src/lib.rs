@@ -1,3 +1,4 @@
+pub mod activity;
 mod agy;
 mod agy_database;
 mod agy_proto;
