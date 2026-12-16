@@ -16,6 +16,8 @@
 !/README.md
 !/INSTALL.md
 !/docs/gentrail.gif
+!/docs/guide.md
+!/docs/protection.md
 !/package.nix
 !/src/*.rs
 !/src/gitleaks_rules.json
