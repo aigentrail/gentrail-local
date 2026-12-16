@@ -146,7 +146,7 @@ fn run_checked(
     Ok(Outcome::Allow)
 }
 
-fn read_bounded(input: &mut impl Read) -> Result<Vec<u8>, String> {
+pub(crate) fn read_bounded(input: &mut impl Read) -> Result<Vec<u8>, String> {
     let mut bytes = Vec::new();
     input
         .take(INPUT_MAX + 1)

@@ -5,7 +5,7 @@ use gentrail_local::{
     analysis,
     cel::Condition,
     cel::Matcher,
-    connect, fix, hook, hooks, pii, presidio, scan,
+    connect, fix, guard, hook, hooks, pii, presidio, scan,
     scope::{Mode, Scope},
     tui, update,
 };
@@ -34,6 +34,7 @@ fn main() -> ExitCode {
 const HELP: &str = "Gentrail local edition. Offline by default. No account or service required.
 
 Usage:
+  gentrail hooks install|remove|status --protection --agent claude|codex [--home DIRECTORY]
   gentrail hooks install|remove|status [--agent claude|codex|pi|all] [--scope repo|dir|user] [--mode observe|enforce] [--home DIRECTORY]
   gentrail hook [--scope repo|dir|user] [--mode observe|enforce] [--home DIRECTORY]
   gentrail pii [FILE|-] [--presidio-url LOOPBACK_ORIGIN]
@@ -67,7 +68,8 @@ status reports invocation settings and capabilities without reading transcripts.
 With no arguments, interactive stdin/stdout launch the TUI. Otherwise help is printed.
 TUI: Home 1-4 actions, Enter activate, Tab views, arrows select, r scan, q quit. Esc returns from actions, Ctrl-C quits anywhere.
 TUI theme defaults to auto: COLORFGBG hint, otherwise dark. Canvas inherits terminal background.
-hooks install defaults to observe. Restart agents and review their native hook/project trust prompts.
+Rule hooks default to observe. Separate --protection hooks block sensitive prompts and tool calls
+and withhold matching results (Claude Bash/Read or Codex PostToolUse). Restart and review hook trust.
 pii prints types and byte offsets, never matched values. redact writes masked text, never edits files.
 --presidio-url explicitly sends this input to a trusted local Presidio /analyze service (English). Settings → PII detection can also opt scans, text checks and hooks into Presidio.
 tokenize uses built-in detection only. Keep the new plaintext map private. detokenize restores exact tokens locally.
@@ -91,6 +93,15 @@ enum Command {
         scope: Scope,
         format: Option<ScanFormat>,
         recommendations: bool,
+    },
+    Guard {
+        agent: hooks::Agent,
+        action: hooks::Action,
+        home: Option<PathBuf>,
+    },
+    GuardEvent {
+        check: guard::Check,
+        home: PathBuf,
     },
     Hooks {
         action: hooks::Action,
@@ -291,6 +302,19 @@ fn run(arguments: impl Iterator<Item = OsString>) -> Result<ExitCode, String> {
                 mode,
                 theme,
             })?;
+        }
+        Command::Guard {
+            agent,
+            action,
+            home,
+        } => {
+            let state = guard::configure(agent, action, home.as_deref())?;
+            write_json(&serde_json::json!({"agent":agent,"protection":state,"scope":"user"}))?;
+        }
+        Command::GuardEvent { check, home } => {
+            if let Some(response) = check.run(&home, &mut std::io::stdin().lock()) {
+                write_json(&response)?;
+            }
         }
         Command::Hooks {
             action,
@@ -518,6 +542,15 @@ fn parse(arguments: impl Iterator<Item = OsString>) -> Result<Command, String> {
     {
         return Ok(Command::Help);
     }
+    if command == "guard" {
+        let [_, event, home] = arguments.as_slice() else {
+            return Err("invalid protection arguments".into());
+        };
+        return Ok(Command::GuardEvent {
+            check: guard::Check::parse(event.to_str().ok_or("invalid protection event")?)?,
+            home: home.into(),
+        });
+    }
     let hook_action = if command == "hooks" {
         Some(match arguments.get(1).and_then(|value| value.to_str()) {
             Some("install") => hooks::Action::Install,
@@ -551,6 +584,7 @@ fn parse(arguments: impl Iterator<Item = OsString>) -> Result<Command, String> {
     let mut yes = false;
     let mut scope = None;
     let mut selection = None;
+    let mut protection = false;
     let mut agent = None;
     let mut recommendation = None;
     let mut recommendations = false;
@@ -576,6 +610,10 @@ fn parse(arguments: impl Iterator<Item = OsString>) -> Result<Command, String> {
         let (name, inline) = text
             .split_once('=')
             .map_or((text, None), |(name, value)| (name, Some(value)));
+        if command == "hooks" && name == "--protection" && !protection && inline.is_none() {
+            protection = true;
+            continue;
+        }
         if command == "scan" && name == "--recommendations" && !recommendations && inline.is_none()
         {
             recommendations = true;
@@ -691,6 +729,22 @@ fn parse(arguments: impl Iterator<Item = OsString>) -> Result<Command, String> {
             ("eval", "--event") if event.is_none() => event = Some(PathBuf::from(value)),
             _ => return Err("unknown, duplicate, or conflicting option".into()),
         }
+    }
+    if protection {
+        let (
+            Some(action),
+            Some(hooks::Selection::One(agent @ (hooks::Agent::Claude | hooks::Agent::Codex))),
+            None,
+            None,
+        ) = (hook_action, selection, mode, scope.as_ref())
+        else {
+            return Err("--protection requires --agent claude or codex and uses user scope without --mode or --scope".into());
+        };
+        return Ok(Command::Guard {
+            agent,
+            action,
+            home,
+        });
     }
     let mode = mode.unwrap_or(Mode::Observe);
     if matches!(command, "scan" | "connect") && mode == Mode::Enforce {

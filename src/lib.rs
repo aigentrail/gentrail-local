@@ -8,6 +8,7 @@ pub mod connect;
 pub mod fix;
 pub mod frustration;
 mod go_regex;
+pub mod guard;
 pub mod history;
 pub mod hook;
 #[cfg(unix)]

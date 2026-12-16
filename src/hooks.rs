@@ -289,7 +289,7 @@ fn run_unix(
     Ok(statuses)
 }
 
-fn validate_path(path: &Path) -> Result<(), String> {
+pub(super) fn validate_path(path: &Path) -> Result<(), String> {
     if !path.is_absolute()
         || path.as_os_str().len() > 4096
         || path
@@ -376,7 +376,7 @@ fn pi_mode(bytes: &[u8], scope: &Scope, root: &Path, home: &Path, marker: &str) 
         .then_some(mode)
 }
 
-fn quote(path: &Path) -> Result<String, String> {
+pub(super) fn quote(path: &Path) -> Result<String, String> {
     let path = path.to_str().ok_or("hook path must be UTF-8")?;
     Ok(format!("'{}'", path.replace('\'', "'\\''")))
 }

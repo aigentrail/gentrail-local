@@ -10,7 +10,7 @@ Buffer {
         " › Endpoint: http://127.0.0.1:5002                                    ",
         "   [ ] Session scans (assistant and tool outputs)                     ",
         "   [ ] Text checks and redaction (CLI and TUI)                        ",
-        "   [ ] Real-time hooks (tool inputs)                                  ",
+        "   [ ] Hooks (prompts, tool inputs and results)                       ",
         "   Test connection                                                    ",
         "   Done                                                               ",
         "                                                                      ",

@@ -169,6 +169,88 @@ fn scoped_install_update_remove_preserves_unrelated_settings_and_pins_policy()
 }
 
 #[test]
+fn protection_bindings_withhold_sensitive_events_and_preserve_rule_hooks()
+-> Result<(), Box<dyn std::error::Error>> {
+    let temp = TempDir::new_in(std::env::temp_dir().canonicalize()?)?;
+    let home = temp.path().join("quoted ' home");
+    fs::create_dir(&home)?;
+    for (agent, file) in [
+        ("claude", ".claude/settings.json"),
+        ("codex", ".codex/hooks.json"),
+    ] {
+        let path = home.join(file);
+        let mut rules = cli(&home, &home);
+        success(
+            rules
+                .args(["hooks", "install", "--agent", agent, "--home"])
+                .arg(&home)
+                .output()?,
+        );
+        let original: Value = serde_json::from_slice(&fs::read(&path)?)?;
+        let protect = |action: &str| {
+            cli(&home, &home)
+                .args(["hooks", action, "--protection", "--agent", agent, "--home"])
+                .arg(&home)
+                .output()
+        };
+        success(protect("install")?);
+        let installed = fs::read(&path)?;
+        success(protect("install")?);
+        assert_eq!(installed, fs::read(&path)?);
+        let mut settings: Value = serde_json::from_slice(&installed)?;
+        for event in ["UserPromptSubmit", "PreToolUse", "PostToolUse"] {
+            let groups = settings["hooks"][event].as_array().ok_or("missing hooks")?;
+            for group in groups.iter().skip(usize::from(event == "PreToolUse")) {
+                let command = group["hooks"][0]["command"]
+                    .as_str()
+                    .ok_or("missing command")?;
+                let tool = group["matcher"].as_str().unwrap_or("Bash");
+                let invoke = |bytes: &[u8]| -> Result<Vec<u8>, Box<dyn std::error::Error>> {
+                    let mut child = Command::new("sh")
+                        .args(["-c", command])
+                        .stdin(Stdio::piped())
+                        .stdout(Stdio::piped())
+                        .stderr(Stdio::piped())
+                        .spawn()?;
+                    child
+                        .stdin
+                        .take()
+                        .ok_or("missing stdin")?
+                        .write_all(bytes)?;
+                    Ok(success(child.wait_with_output()?))
+                };
+                let payload = |text: &str| {
+                    json!({"hook_event_name":event,"tool_name":tool,"prompt":text,"tool_input":{"command":text},"tool_response":{"stdout":text}}).to_string()
+                };
+                assert!(invoke(payload("ordinary text").as_bytes())?.is_empty());
+                let denied = invoke(payload("test@example.com").as_bytes())?;
+                assert_eq!(denied, invoke(b"{")?);
+                assert!(!String::from_utf8_lossy(&denied).contains("test@example.com"));
+                let reply: Value = serde_json::from_slice(&denied)?;
+                match (event, agent) {
+                    ("PreToolUse", _) => {
+                        assert_eq!(reply["hookSpecificOutput"]["permissionDecision"], "deny")
+                    }
+                    ("PostToolUse", "claude") => {
+                        assert!(reply["hookSpecificOutput"]["updatedToolOutput"].is_object())
+                    }
+                    _ => assert_eq!(reply["decision"], "block"),
+                }
+            }
+        }
+        settings["hooks"]["PostToolUse"][0]["matcher"] = json!("custom");
+        let edited = serde_json::to_vec(&settings)?;
+        fs::write(&path, &edited)?;
+        assert!(!protect("remove")?.status.success());
+        assert_eq!(fs::read(&path)?, edited);
+        fs::write(&path, installed)?;
+        success(protect("remove")?);
+        assert_eq!(serde_json::from_slice::<Value>(&fs::read(path)?)?, original);
+    }
+    Ok(())
+}
+
+#[test]
 fn malformed_or_unsafe_targets_never_overwrite_other_settings()
 -> Result<(), Box<dyn std::error::Error>> {
     let temp = TempDir::new_in(std::env::temp_dir().canonicalize()?)?;

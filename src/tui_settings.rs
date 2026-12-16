@@ -281,7 +281,10 @@ impl Settings {
                     "{} Text checks and redaction (CLI and TUI)",
                     mark(draft.text_checks)
                 ),
-                format!("{} Real-time hooks (tool inputs)", mark(draft.hooks)),
+                format!(
+                    "{} Hooks (prompts, tool inputs and results)",
+                    mark(draft.hooks)
+                ),
                 "Test connection".into(),
                 "Done".into(),
             ];

@@ -203,7 +203,7 @@ impl Picker {
             Field::Protection => (
                 4,
                 "Pi data protection?",
-                "Optional user-wide pi extension. Restart pi after saving. Checks typed prompts and text tool results only, not other agents. Token map stays in memory only.",
+                "Optional user-wide pi extension. Restart pi after saving. Checks typed prompts and text tool results only, not other agents. Token map stays in memory only. For Claude Code or Codex, use Agent hooks.",
             ),
         };
         let muted = Style::default().fg(palette.muted);

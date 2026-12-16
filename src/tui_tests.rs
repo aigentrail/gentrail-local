@@ -678,8 +678,10 @@ fn hook_controls_stay_local_and_do_not_scan() -> Result<(), Box<dyn std::error::
         "Codex",
         "pi",
         "Not installed",
-        "3. Apply hooks…",
-        "4. Remove hooks…",
+        "3. Apply rule hooks…",
+        "4. Remove rule hooks…",
+        "5. Claude Code protection (user): Off…",
+        "6. Codex protection (user): Off…",
     ] {
         assert!(text.contains(label), "{label}");
     }

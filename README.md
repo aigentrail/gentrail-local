@@ -72,9 +72,9 @@ Verified changes appear in **Tracked changes**. Rescan to compare later observat
 
 ## Settings
 
-Open **Settings** on Home, or press `s` on a scan tab outside suggestion details. Edit **Work**, **Priorities**, **Analysis**, or **PII detection**, then choose **Save changes**. **Cancel**, or Esc from the Settings overview, discards unsaved changes. Work and priorities affect ranking without hiding suggestions. The saved analysis choice controls agent-assisted review on future scans.
+Open **Settings** on Home, or press `s` on a scan tab outside suggestion details. Edit **Work**, **Priorities**, **Analysis**, **Pi protection**, or **PII detection**, then choose **Save changes**. **Cancel**, or Esc from the Settings overview, discards unsaved changes. Work and priorities affect ranking without hiding suggestions. The saved analysis choice controls agent-assisted review on future scans.
 
-Settings stay in `~/.gentrail/history.db` alongside local scan summaries and tracking. Use `--home DIRECTORY` for a separate Gentrail home. Theme is an invocation option: `gentrail tui --theme auto|dark|light`.
+Protection lives in each agent’s configuration. Other settings stay in `~/.gentrail/history.db` alongside local scan summaries and tracking. Use `--home DIRECTORY` for a separate Gentrail home. Theme is an invocation option: `gentrail tui --theme auto|dark|light`.
 
 ### Optional Presidio detection
 
@@ -82,7 +82,7 @@ The built-in detector runs offline without setup. To add an English-language Pre
 
 - **Session scans** can send full assistant and tool outputs within the selected scope and 30-day window. This also applies to scans run by other commands, including `fix` and `connect`. Changing scan detection or the active endpoint invalidates saved scan results. Press `r` to rescan.
 - **Text checks and redaction** send the complete selected text from the TUI, `gentrail pii`, or `gentrail redact`. An explicit `--presidio-url` overrides the saved endpoint for that command only.
-- **Real-time hooks** can send complete tool inputs, even in observe mode. If Presidio fails or exceeds the 250 ms request timeout, Gentrail warns on stderr and still evaluates the hook rules with built-in detection.
+- **Hooks** can send complete tool inputs, even in observe mode. Claude Code and Codex protection hooks can also send prompt text and tool results. If Presidio fails or exceeds the 250 ms request timeout, rule hooks warn and continue with built-in detection. Protection hooks withhold the event instead. The separate pi protection extension uses only built-in detection.
 
 Scans and hooks skip the request when built-in detection already flagged that output or input. If a required Presidio check fails, scans and text commands report an error instead of returning incomplete results. Uncheck a use and save to stop future requests for it.
 
@@ -106,6 +106,29 @@ gentrail hooks install --agent claude --scope user --mode observe
 ```
 
 Restart the agent and review its native trust prompt. Remove with `gentrail hooks remove --agent claude --scope user`, then restart again. Observe mode does not block calls. Enforcement requires rules, fails open on operational errors, and is not a sandbox.
+
+## Claude Code and Codex protection
+
+Open **Agent hooks** on Home, select **Claude Code protection** or **Codex protection**, and confirm. Protection is off by default. It applies to all projects for that agent, independently of rule hooks, the selected project scope, and AI review. Select the same option again to remove it.
+
+```sh
+gentrail hooks install --protection --agent claude
+gentrail hooks install --protection --agent codex
+gentrail hooks status --protection --agent codex
+gentrail hooks remove --protection --agent codex
+```
+
+Restart the agent after changes. Review the commands in its hooks menu (`/hooks` in Codex) and trust only the ones you intend to run. **Configured** means the entries are present, not that the agent trusts or runs them. Test with a synthetic prompt like `Email test@example.com` before relying on the hooks.
+
+| Event | Claude Code | Codex |
+| --- | --- | --- |
+| Prompt submitted | Reject a matching prompt | Reject a matching prompt |
+| Before a tool runs | Deny calls with sensitive arguments | Deny calls with sensitive arguments |
+| After a tool runs | Replace matching Bash and Read results with a notice | Withhold matching results for calls that fire PostToolUse |
+
+These hooks **block rather than tokenize**. To send a masked prompt instead, use `gentrail redact` or [tokenize it locally](#reversible-local-tokenization) before pasting. The hooks never approve a tool call. Denying a call stops execution, but the model may already have generated its arguments and the agent can repeat them in later requests. Withholding output doesn’t undo tool side effects or remove originals from local logs, history or the terminal.
+
+Gentrail checks for personal data and secrets and treats malformed events or events over 1 MiB as blocked. Detection can miss values. Older agents, disabled hooks, execution failures, timeouts and context outside these events can bypass protection. Tested with Claude Code 2.1.348 and Codex 0.175.0 against a local provider.
 
 ## Pi data protection
 
