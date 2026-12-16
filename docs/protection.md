@@ -2,7 +2,7 @@
 
 [Install hooks](#agent-protection-hooks) · [Ask before sharing](#ask-before-sharing) · [Activity](#protection-activity) · [Session tokens](#session-tokens-in-pi-and-omp) · [Mask files](#reversible-local-tokenization) · [Presidio](guide.md#optional-presidio-detection)
 
-For [v0.4.0](https://github.com/aigentrail/gentrail-local/releases/tag/v0.4.0), use blocking hooks or [pi’s protection settings](#pi-data-protection). Ask mode, the activity dashboard and the `--tokenize` hook option are newer than that release.
+Ask mode, protection activity and the `--tokenize` hook option require v0.5.0 or later. After upgrading, reinstall older protection hooks to record activity and restart the affected agents.
 
 ## Agent protection hooks
 
