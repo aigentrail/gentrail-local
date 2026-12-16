@@ -222,3 +222,19 @@ jobs:
               -f branch=main -f sha="$(jq -r .sha install.json)" \
               -f message="docs: pin $GITHUB_REF_NAME downloads" -f content="$(base64 -w0 INSTALL.md)" --silent
           fi
+
+  verify-homebrew:
+    needs: distribute
+    runs-on: macos-15
+    timeout-minutes: 10
+    permissions: {}
+    steps:
+      - name: Install and test the published formula on macOS
+        env:
+          HOMEBREW_NO_AUTO_UPDATE: '1'
+          HOMEBREW_NO_ANALYTICS: '1'
+        run: |
+          set -euo pipefail
+          brew install aigentrail/tap/gentrail
+          test "$(gentrail --version)" = "gentrail ${GITHUB_REF_NAME#v}"
+          brew test aigentrail/tap/gentrail
