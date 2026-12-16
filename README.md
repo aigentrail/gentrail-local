@@ -112,7 +112,7 @@ Restart the agent and review its native trust prompt. Remove with `gentrail hook
 Both programs use the name `gentrail`. Check `gentrail --help` before reusing scripts. Local handles standalone scans and common PII masking. It does not run a server or manage deployments.
 
 - Use `gentrail scan --json` for machine-readable output. The old `connect --send --approve-sha256` flags don’t carry over. Use `gentrail connect --dry-run` to review the payload before choosing an endpoint.
-- **Don’t rely on Local to mask API secrets or AWS access keys.** Its built-in detector covers common personal data, not the Go CLI’s full set of secret patterns. Local `pii` reports matches and `redact` masks them. Neither offers reversible tokenization.
+- Local `pii` reports matches and `redact` masks them. The built-in detector checks common personal data and uses 217 Gitleaks rules for secrets including AWS access keys, GitHub tokens, private keys and API key assignments. Example values and low-entropy strings can be excluded. Review the result before sharing it.
 - Local hooks evaluate rules on this machine. They don’t replace a connected agent’s server policy checks.
 - Keep the Go CLI for `serve`, snapshots, MCP, account setup and deployment management. Local `update` updates the executable, not a deployment.
 

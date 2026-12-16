@@ -66,7 +66,7 @@ TUI theme defaults to auto: COLORFGBG hint, otherwise dark. Canvas inherits term
 hooks install defaults to observe. Restart agents and review their native hook/project trust prompts.
 pii prints types and byte offsets, never matched values. redact writes masked text, never edits files.
 --presidio-url explicitly sends this input to a trusted local Presidio /analyze service (English). Settings → PII detection can also opt scans, text checks and hooks into Presidio.
-Both accept UTF-8 stdin or one regular file within one MiB. Supported: normalized email, SSNs, Luhn cards, IBANs, phones and placeholders.
+Both accept UTF-8 stdin or one regular file within one MiB. Supported: normalized email, SSNs, Luhn cards, IBANs, phones, AWS access keys, common secrets and placeholders.
 connect --history-target TARGET exports new redacted session summaries locally and advances that target's export cursor after saving.
 It cannot upload. --dry-run leaves the export cursor unchanged.
 connect saves and prints an aggregate-only JSON summary. Without --endpoint, it stays local.

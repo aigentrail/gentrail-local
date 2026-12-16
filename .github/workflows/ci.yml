@@ -78,4 +78,7 @@ jobs:
           cmp "$work/before.json" "$work/after.json"
           target/debug/gentrail "${scan[@]}" >/dev/null
           target/debug/gentrail "${export_history[@]}" "$work/rescan.json" >/dev/null
-          cmp "$work/before.json" "$work/rescan.json"
+          # Detector upgrades can legitimately refresh the cached session revision.
+          jq -S 'del(.through_revision, .sessions[].revision)' "$work/before.json" > "$work/expected"
+          jq -S 'del(.through_revision, .sessions[].revision)' "$work/rescan.json" > "$work/actual"
+          cmp "$work/expected" "$work/actual"

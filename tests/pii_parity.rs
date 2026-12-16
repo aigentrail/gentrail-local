@@ -24,7 +24,7 @@ fn every_non_secret_corpus_case_matches_go_classes_spans_and_redaction() {
         serde_json::from_str(include_str!("fixtures/pii_conformance.json")).unwrap();
     let references: Vec<Reference> =
         serde_json::from_str(include_str!("fixtures/pii_non_secret_reference.json")).unwrap();
-    // Intentionally do not evaluate any secret/credential cases, even negatives.
+    // The span reference predates secret detection. Check those cases separately.
     let excluded = [
         "aws key placeholder",
         "aws access key",
@@ -115,6 +115,33 @@ fn every_non_secret_corpus_case_matches_go_classes_spans_and_redaction() {
 }
 
 #[test]
+fn secret_detection_masks_only_values_and_preserves_references() {
+    let aws = format!("AKIA{}", "Q7L4KVXZ2NF5S3PW");
+    let github = format!("ghp_{}", "zB38KqP7vTX9".repeat(3));
+    let pem = format!(
+        "-----BEGIN {}-----\n{}\n-----END {}-----",
+        "PRIVATE KEY",
+        "X".repeat(80),
+        "PRIVATE KEY"
+    );
+    let input = format!("日本 {aws} {github}\n{pem}\napi_key = \"q8Zr4TmN2vX7pL1kW9sB\"");
+    let masked = pii::redact(&input).unwrap();
+    assert_eq!(
+        masked,
+        "日本 [AWS_KEY] [SECRET]\n[SECRET]\napi_key = \"[SECRET]\""
+    );
+    assert_eq!(pii::redact(&masked).unwrap(), masked);
+    for text in [
+        "api_key = $API_KEY",
+        "api_key = ${API_KEY}",
+        "reset your password from the settings page",
+        "key AKIAIOSFODNN7EXAMPLE",
+    ] {
+        assert!(pii::detect(text).unwrap().is_empty());
+    }
+}
+
+#[test]
 fn unicode_folding_preserves_original_byte_ranges_and_masking_fixpoints() {
     // Explore source widths, compatibility expansions, removable characters,
     // normalized context, separator folds, trailing removals and match-at-EOF.
@@ -151,6 +178,7 @@ fn unicode_folding_preserves_original_byte_ranges_and_masking_fixpoints() {
                 "[CREDIT_CARD]",
             ),
             ("a@example.com\u{200d}", "", Kind::Email, "[EMAIL]"),
+            ("ＡＫＩＡQ7L4KVXZ2NF5S3PW", "", Kind::AwsKey, "[AWS_KEY]"),
         ] {
             let head = format!("{prefix}{context}");
             let text = format!("{head}{value}");
@@ -210,7 +238,7 @@ fn existing_history_reclassifies_legacy_fingerprints_once() {
     let source = home.path().join(".claude/projects/synthetic/session.jsonl");
     std::fs::create_dir_all(source.parent().unwrap()).unwrap();
     let transcript = include_str!("fixtures/claude.jsonl")
-        .replace("jane@example.com", "phone 555-123-4567")
+        .replace("jane@example.com", &format!("AKIA{}", "Q7L4KVXZ2NF5S3PW"))
         .replace("123-45-6789", "normal sentence");
     std::fs::write(source, transcript).unwrap();
     let scan = || {
@@ -227,7 +255,7 @@ fn existing_history_reclassifies_legacy_fingerprints_once() {
     let connection = rusqlite::Connection::open(home.path().join(".gentrail/history.db")).unwrap();
     // Model an old detector's cached zero count without changing the source.
     connection
-        .execute("UPDATE sessions SET fingerprint='legacy'", [])
+        .execute("UPDATE sessions SET fingerprint=replace(fingerprint, 'analysis-v11:', 'analysis-v10:')", [])
         .unwrap();
     assert!(
         connection

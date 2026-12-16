@@ -192,6 +192,10 @@ fn normalization_pii_and_structured_conditions_are_available() -> TestResult {
         block["condition"] = condition;
         fixture.write_policy("user", &json!({"rules": [block]}))?;
         blocked(&fixture.run(&["--mode", "enforce"], &event())?);
+        let mut secret: Value = serde_json::from_slice(&event())?;
+        secret["tool_input"]["email"] = Value::Null;
+        secret["tool_input"]["api_key"] = json!("q8Zr4TmN2vX7pL1kW9sB");
+        blocked(&fixture.run(&["--mode", "enforce"], &serde_json::to_vec(&secret)?)?);
     }
     let mut disabled = rule("BLOCK");
     disabled["enabled"] = json!(false);
