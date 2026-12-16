@@ -39,7 +39,9 @@ cargo build --release --locked -j 8
 ./target/release/gentrail --help
 ```
 
-Apply formatting with `cargo fmt --all` before rerunning the checks. CI runs locked tests on Linux and macOS and checks formatting on Linux. `package.nix` also runs formatting and Clippy checks. Build tools may download dependencies. Use `--offline` only when the required dependencies are cached.
+Apply formatting with `cargo fmt --all` before rerunning the checks. CI runs formatting, Clippy and locked tests on Linux and macOS. The smoke checks use the CLI built by the integration tests. Only successful pushes to `main` save Cargo dependency caches. Pull requests can reuse them, but release builds start clean.
+
+`nix build .` uses Crane to build dependencies separately, so editing Rust sources doesn’t rebuild dependencies. The package runs tests, formatting and Clippy before installation. Build tools may download dependencies. Use `--offline` only when the required dependencies are cached.
 
 ## Change and test expectations
 
