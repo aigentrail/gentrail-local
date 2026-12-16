@@ -19,6 +19,7 @@
 !/packaging/launch
 !/packaging/package.json
 !/docs/gentrail.gif
+!/docs/banner.svg
 !/docs/guide.md
 !/docs/protection.md
 !/package.nix
