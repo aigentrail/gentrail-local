@@ -1,4 +1,4 @@
-# Install Gentrail Local without Homebrew
+# Install Gentrail Local
 
 On macOS or Linux, download the [installer](install.sh), review it and run it:
 
@@ -13,7 +13,27 @@ The installer selects the Apple Silicon, Intel Mac, Linux ARM64 or Linux x86-64 
 
 If `~/.local/bin/gentrail` already exists, the installer stops. To keep a separate copy, run `GENTRAIL_BIN_DIR="$HOME/.local/gentrail/bin" sh install.sh`. Use the full path printed by the installer if [another CLI](docs/guide.md#which-gentrail-is-running) has the same name.
 
-To update the standalone copy, run `~/.local/bin/gentrail update`. To uninstall it, remove that executable. For a Homebrew installation, use `brew upgrade aigentrail/tap/gentrail` instead.
+To update the standalone copy, run `~/.local/bin/gentrail update`. To uninstall it, remove that executable.
+
+## Switch from Homebrew
+
+The old tap stops at v0.4.0. Install the standalone copy first, then check that it runs:
+
+```sh
+~/.local/bin/gentrail --version
+~/.local/bin/gentrail --help
+```
+
+If you installed hooks with Homebrew, remove them with the old executable before uninstalling it. Hooks refer to the executable by its full path. Keep a note of your agents, scopes and modes so you can restore them.
+
+Once you’ve verified the standalone copy, remove the old package and tap:
+
+```sh
+brew uninstall aigentrail/tap/gentrail
+brew untap aigentrail/tap
+```
+
+Reinstall any [hooks](docs/protection.md) with `~/.local/bin/gentrail`, restart the affected agents and run `~/.local/bin/gentrail verify` for protection hooks. Use `type -a gentrail` to check which copy your shell finds.
 
 ## Check the publisher
 

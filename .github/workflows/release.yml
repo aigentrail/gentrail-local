@@ -161,10 +161,11 @@ jobs:
     needs: publish
     runs-on: ubuntu-24.04
     timeout-minutes: 5
-    environment: homebrew
     permissions:
       contents: write
     concurrency: gentrail-distribution
+    outputs:
+      revision: ${{ steps.pin.outputs.revision }}
     steps:
       - name: Read published checksums and installer
         env:
@@ -176,67 +177,48 @@ jobs:
           gh release download "$GITHUB_REF_NAME" --pattern SHA256SUMS
           gh api "repos/$GH_REPO/contents/install.sh?ref=main" > install.json
           jq -r .content install.json | base64 -d > install.sh
-      - name: Pin the four published archives in Homebrew and the installer
-        env:
-          TAP_KEY: ${{ secrets.HOMEBREW_TAP_SSH_KEY }}
+      - name: Pin the four published archives in the installer
         run: |
           set -euo pipefail
-          : "${TAP_KEY:?Missing tap deploy key}"
-          umask 077
-          ssh_dir=$(mktemp -d)
-          trap 'rm -rf "$ssh_dir"' EXIT
-          printf '%s\n' "$TAP_KEY" > "$ssh_dir/key"
-          unset TAP_KEY
-          printf '%s\n' 'github.com ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIOMqqnkVzrm0SdG6UOoqKLsabgH5C9okWi0dh2l9GKJl' > "$ssh_dir/known_hosts"
-          export GIT_SSH_COMMAND="ssh -i $ssh_dir/key -o IdentitiesOnly=yes -o UserKnownHostsFile=$ssh_dir/known_hosts -o StrictHostKeyChecking=yes"
-          git clone --depth 1 --branch main git@github.com:aigentrail/homebrew-tap.git tap
-          formula=tap/Formula/gentrail.rb
-          test -f "$formula"
-          test ! -L "$formula"
-          version=${GITHUB_REF_NAME#v}
-          old=$(sed -nE 's/^  version "([0-9]+\.[0-9]+\.[0-9]+)"$/\1/p' "$formula")
-          [[ $old =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]
-          test "$(printf '%s\n' "$old" "$version" | sort -V | tail -1)" = "$version"
-          sed -i -E "s/^  version .*/  version \"$version\"/" "$formula"
+          old=$(sed -nE 's|.*releases/download/(v[0-9]+\.[0-9]+\.[0-9]+)/.*|\1|p' install.sh)
+          [[ $old =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]]
+          test "$(printf '%s\n' "$old" "$GITHUB_REF_NAME" | sort -V | tail -1)" = "$GITHUB_REF_NAME"
           sed -i -E "s/v[0-9]+\.[0-9]+\.[0-9]+/$GITHUB_REF_NAME/g" install.sh
           for target in darwin-arm64 darwin-x86_64 linux-aarch64 linux-x86_64; do
             digest=$(awk -v archive="gentrail-$target.tar.gz" '$2 == archive {print $1}' SHA256SUMS)
             [[ $digest =~ ^[0-9a-f]{64}$ ]]
-            sed -i -E "/gentrail-$target\.tar\.gz/ {n;s/[0-9a-f]{64}/$digest/;}" "$formula"
             sed -i -E "/target=$target;/s/digest=[0-9a-f]{64}/digest=$digest/" install.sh
-            grep -F -A1 "gentrail-$target.tar.gz" "$formula" | grep -Fq "sha256 \"$digest\""
             grep -Eq "target=$target; +digest=$digest" install.sh
           done
           sh -n install.sh
           grep -Fq "releases/download/$GITHUB_REF_NAME/" install.sh
-          git -C tap add Formula/gentrail.rb
-          if ! git -C tap diff --cached --quiet; then
-            git -C tap -c user.name='Gentrail Releases' -c user.email=team@gentrail.ai commit -m "chore: update gentrail to $GITHUB_REF_NAME"
-            git -C tap push origin HEAD:refs/heads/main
-          fi
       - name: Publish the pinned installer
+        id: pin
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
           set -euo pipefail
-          if ! jq -r .content install.json | base64 -d | cmp -s - install.sh; then
-            gh api --method PUT "repos/$GITHUB_REPOSITORY/contents/install.sh" \
+          if jq -r .content install.json | base64 -d | cmp -s - install.sh; then
+            revision=$(gh api "repos/$GITHUB_REPOSITORY/commits/main" --jq .sha)
+          else
+            revision=$(gh api --method PUT "repos/$GITHUB_REPOSITORY/contents/install.sh" \
               -f branch=main -f sha="$(jq -r .sha install.json)" \
-              -f message="build: pin $GITHUB_REF_NAME downloads" -f content="$(base64 -w0 install.sh)" --silent
+              -f message="build: pin $GITHUB_REF_NAME downloads" -f content="$(base64 -w0 install.sh)" --jq .commit.sha)
           fi
+          echo "revision=$revision" >> "$GITHUB_OUTPUT"
 
-  verify-homebrew:
+  verify-installer:
     needs: distribute
     runs-on: macos-15
-    timeout-minutes: 10
+    timeout-minutes: 5
     permissions: {}
     steps:
-      - name: Install and test the published formula on macOS
+      - name: Install the published release on macOS
         env:
-          HOMEBREW_NO_AUTO_UPDATE: '1'
-          HOMEBREW_NO_ANALYTICS: '1'
+          REVISION: ${{ needs.distribute.outputs.revision }}
         run: |
           set -euo pipefail
-          brew install aigentrail/tap/gentrail
-          test "$(gentrail --version)" = "gentrail ${GITHUB_REF_NAME#v}"
-          brew test aigentrail/tap/gentrail
+          export GENTRAIL_BIN_DIR="$RUNNER_TEMP/gentrail-bin"
+          curl -fsSL --retry 3 "https://raw.githubusercontent.com/aigentrail/gentrail-local/$REVISION/install.sh" | sh
+          test "$("$GENTRAIL_BIN_DIR/gentrail" --version)" = "gentrail ${GITHUB_REF_NAME#v}"
+          test "$(printf 'demo@example.com' | "$GENTRAIL_BIN_DIR/gentrail" redact -)" = '[EMAIL]'

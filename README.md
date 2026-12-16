@@ -8,23 +8,16 @@ Local analysis runs offline without an account. Gentrail leaves session logs unt
 
 ## Install
 
-On macOS or Linux with [Homebrew](https://brew.sh):
-
-```sh
-brew install aigentrail/tap/gentrail
-gentrail
-```
-
-Homebrew may ask you to trust the [Gentrail install recipe](https://github.com/aigentrail/homebrew-tap/blob/main/Formula/gentrail.rb). It comes from our own package repository, called a [tap](https://docs.brew.sh/Tap-Trust). The command above trusts only this recipe, not the entire tap.
-
-**Without Homebrew**, install the verified release in `~/.local/bin`:
+On macOS or Linux, install Gentrail Local in `~/.local/bin`:
 
 ```sh
 curl -fsSL https://raw.githubusercontent.com/aigentrail/gentrail-local/main/install.sh | sh
 ~/.local/bin/gentrail
 ```
 
-[Inspect the installer](install.sh) · [Verify the release](INSTALL.md) · [Build from source](CONTRIBUTING.md) · [Seeing the old CLI?](docs/guide.md#which-gentrail-is-running)
+The [installer](install.sh) verifies the download and won’t overwrite an existing executable. If `~/.local/bin` is on your `PATH`, you can run `gentrail` from any project.
+
+[Verify the release](INSTALL.md) · [Switch from Homebrew](INSTALL.md#switch-from-homebrew) · [Build from source](CONTRIBUTING.md) · [Seeing the old CLI?](docs/guide.md#which-gentrail-is-running)
 
 ## Your first scan
 

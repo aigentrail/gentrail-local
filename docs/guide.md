@@ -124,22 +124,15 @@ The server uses stdin and stdout, not a network port. It doesn't contact provide
 
 ## Which gentrail is running?
 
-Gentrail Local and the older Go CLI both install a command named `gentrail`. After a Homebrew install, compare what your shell runs with what Homebrew installed:
+Gentrail Local and the older Go CLI both install a command named `gentrail`. Compare what your shell runs with the standalone copy:
 
 ```sh
 type -a gentrail
 gentrail --version
-brew list --versions aigentrail/tap/gentrail
-"$(brew --prefix aigentrail/tap/gentrail)/bin/gentrail" --version
+~/.local/bin/gentrail --version
 ```
 
-If the versions differ, run the Homebrew copy directly:
-
-```sh
-"$(brew --prefix aigentrail/tap/gentrail)/bin/gentrail"
-```
-
-Check for a shell alias or an older executable earlier on your `PATH`. Keep the other copy if you use it to manage deployments. If Homebrew itself has an older release, run `brew update` and then `brew upgrade aigentrail/tap/gentrail`.
+If they differ, check for an alias or an older executable earlier on your `PATH`. Run `~/.local/bin/gentrail` directly to use the standalone copy. Keep the Go CLI if you manage deployments. If you installed Local from the old tap, [switch from Homebrew](../INSTALL.md#switch-from-homebrew).
 
 The first line of `gentrail --help` identifies the local edition. If you see the local edition but a feature is missing, check the [release notes](https://github.com/aigentrail/gentrail-local/releases/latest). The development branch can include features that haven’t shipped yet.
 
@@ -160,7 +153,7 @@ Gentrail runs offline by default. These actions have separate opt-in boundaries:
 - **Saved background review:** Gentrail sends aggregate findings, not raw transcripts. Reviewers run with tools disabled and without project context files. Organization-managed policies may still apply. Choose **Local analysis** in Settings to turn off future reviews.
 - **Interactive agent handoff:** Explicitly requesting a native agent review or launching `gentrail fix` is separate from the saved background choice. Handoffs use aggregate evidence rather than raw transcripts. The interactive harness still has its own permissions and may read files or contact its provider. Inline discussion uses the native CLI with restricted permissions instead.
 - **Summary upload:** `gentrail connect` saves and previews aggregate JSON locally. Upload requires an explicit HTTPS endpoint and confirmation, or `--yes`. `gentrail connect --dry-run --output summary.json` writes a preview without sending it. There is no default receiver or background sync.
-- **Updates:** `gentrail update --check` contacts GitHub without installing. `gentrail update` downloads and verifies a release before replacing the executable. Use Homebrew for Homebrew installations. The TUI’s confirmed update check does not install anything.
+- **Updates:** `gentrail update --check` contacts GitHub without installing. `gentrail update` downloads and verifies a release before replacing the executable. The TUI’s confirmed update check does not install anything.
 - **Presidio:** Only [enabled uses](#optional-presidio-detection) or a one-time `--presidio-url` send text to your loopback analyzer. The text is not redacted before it reaches that service.
 
 Review redacted output before sharing it. The built-in detector does not cover every kind of personal data or secret, and zero matches do not prove safety.

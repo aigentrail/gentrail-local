@@ -18,7 +18,7 @@ git tag "v$version"
 git push origin "refs/tags/v$version"
 ```
 
-Only a matching release tag starts the four-platform release. The workflow signs and publishes the archives, then updates the Homebrew tap and the checksums in [install.sh](install.sh). If distribution fails, rerun the failed job without moving the tag.
+Only a matching release tag starts the four-platform release. The workflow signs and publishes the archives, then updates the version and checksums in [install.sh](install.sh). If distribution fails, rerun the failed job without moving the tag.
 
 ## Development checks
 
