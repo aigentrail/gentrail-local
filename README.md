@@ -2,7 +2,7 @@
 
 [![CI](https://github.com/aigentrail/gentrail-local/actions/workflows/ci.yml/badge.svg)](https://github.com/aigentrail/gentrail-local/actions/workflows/ci.yml) [![Latest release](https://img.shields.io/github/v/release/aigentrail/gentrail-local)](https://github.com/aigentrail/gentrail-local/releases/latest)
 
-Find recurring problems in your coding-agent sessions and review changes to prevent them. Gentrail Local v0.2.0 scans the last 30 days of Claude Code, Codex, pi, omp, and Antigravity logs for failed tool calls, retry loops, repeated corrections, and potential sensitive data in tool output.
+Find recurring problems in your coding-agent sessions and review changes to prevent them. Gentrail Local v0.3.0 scans the last 30 days of Claude Code, Codex, pi, omp, and Antigravity logs for failed tool calls, retry loops, repeated corrections, and potential sensitive data in tool output.
 
 **Local analysis needs no account or AI provider.** Gentrail reads your logs without editing them and stores summaries and settings locally. There is no telemetry or background update check. Agent-assisted analysis is optional and may contact the agent’s provider.
 
