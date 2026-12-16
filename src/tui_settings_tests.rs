@@ -313,7 +313,8 @@ fn protection_setup_discloses_scope_preserves_existing_on_skip_and_saves_only_on
     assert!(rendered.contains("4 of 4"));
     assert!(rendered.contains("No changes"));
     assert!(rendered.contains("Block in pi"));
-    assert!(rendered.contains("pi only: Tokenize"));
+    assert!(rendered.contains("Customize by agent"));
+    assert!(!rendered.contains("Tokenize"));
     let outcome = default_setup.event(&Event::Key(KeyEvent::new(
         KeyCode::Enter,
         KeyModifiers::NONE,
@@ -327,7 +328,8 @@ fn protection_setup_discloses_scope_preserves_existing_on_skip_and_saves_only_on
     assert_eq!(default_profile.agent, None);
 
     // Selecting Tokenize leaves AI review off.
-    let mut opt_in_setup = onboarding::Setup::new(Vec::new(), vec![crate::hooks::Agent::Pi]);
+    use crate::{hooks::Agent, protection::Mode};
+    let mut opt_in_setup = onboarding::Setup::new(Vec::new(), vec![Agent::Pi, Agent::Codex]);
     for code in [
         KeyCode::Tab,
         KeyCode::Enter,
@@ -336,8 +338,13 @@ fn protection_setup_discloses_scope_preserves_existing_on_skip_and_saves_only_on
         KeyCode::Enter,
         KeyCode::Down,
         KeyCode::Down,
+        KeyCode::Enter,
+        KeyCode::Right,
+        KeyCode::Right,
+        KeyCode::Right,
         KeyCode::Down,
-        KeyCode::Down,
+        KeyCode::Left,
+        KeyCode::Tab,
     ] {
         assert!(matches!(
             opt_in_setup.event(&Event::Key(KeyEvent::new(code, KeyModifiers::NONE))),
@@ -353,7 +360,7 @@ fn protection_setup_discloses_scope_preserves_existing_on_skip_and_saves_only_on
     };
     assert!(matches!(
         write_opt_in,
-        onboarding::Protection::Session(crate::hooks::Agent::Pi, crate::protection::Mode::Tokenize)
+        onboarding::Protection::Configure(ref modes) if modes == &[(Agent::Pi,Mode::Tokenize),(Agent::Codex,Mode::Block)]
     ));
     assert_eq!(opt_in_profile.agent, None);
     Ok(())

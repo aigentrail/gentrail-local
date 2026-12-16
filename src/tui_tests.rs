@@ -683,8 +683,12 @@ fn setup_blocks_all_listed_agents_without_review_and_rolls_back_failed_saves()
     }
     let status = |agent| crate::guard::configure(agent, HookAction::Status, Some(home));
     assert!(
-        crate::guard::enable_missing(&Agent::ALL, Some(home), || Err("settings failed".into()))
-            .is_err()
+        crate::guard::enable_missing(
+            &Agent::ALL.map(|a| (a, crate::protection::Mode::Block)),
+            Some(home),
+            || Err("settings failed".into())
+        )
+        .is_err()
     );
     for agent in Agent::ALL {
         assert!(status(agent)? == State::Absent);

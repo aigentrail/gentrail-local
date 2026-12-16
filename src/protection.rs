@@ -25,6 +25,16 @@ impl Mode {
         Self::Ask,
     ];
 
+    pub fn supported_by(self, agent: hooks::Agent) -> bool {
+        use hooks::Agent;
+        match self {
+            Self::Off | Self::Block => true,
+            Self::Ask => agent != Agent::Codex,
+            Self::Warn | Self::Redact => agent == Agent::Pi,
+            Self::Tokenize => matches!(agent, Agent::Pi | Agent::Omp),
+        }
+    }
+
     pub fn label(self) -> &'static str {
         match self {
             Self::Off => "Off",
@@ -175,6 +185,7 @@ pub(crate) fn update(
     before: Option<&[u8]>,
     agent: hooks::Agent,
     action: hooks::Action,
+    requested: Mode,
     home: &Path,
 ) -> Result<(hooks::State, Option<Vec<u8>>), String> {
     use hooks::{Action, State};
@@ -190,7 +201,10 @@ pub(crate) fn update(
             None,
         ));
     }
-    if action == Action::Install && !matches!(mode, Mode::Off | Mode::Block) {
+    if action == Action::Install
+        && requested == Mode::Block
+        && !matches!(mode, Mode::Off | Mode::Block)
+    {
         return Err(
             "Agent already has another protection mode. Remove protection before switching to block mode."
                 .into(),
@@ -199,7 +213,7 @@ pub(crate) fn update(
     let after = if action == Action::Install {
         Some(extension_v2(&ConfigV2 {
             agent: agent_name.to_owned(),
-            mode: Mode::Block,
+            mode: requested,
             home: canonical_home(home)?,
             executable: std::env::current_exe().map_err(|_| "Cannot locate Gentrail.")?,
         })?)

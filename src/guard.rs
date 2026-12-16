@@ -5,6 +5,7 @@ use crate::{
     hook_files::Target,
     hooks::{self, Action, Agent, State},
     pii, presidio,
+    protection::Mode,
     scope::Scope,
 };
 
@@ -29,29 +30,9 @@ pub fn ask(
     home: Option<&Path>,
     finish: impl FnOnce() -> Result<(), String>,
 ) -> Result<(), String> {
-    if agent == Agent::Codex {
-        return Err("Codex cannot gate sensitive calls. Use block mode instead.".into());
-    }
-    let (root, path) = paths(agent, home)?;
-    if matches!(agent, Agent::Pi | Agent::Omp) {
-        return crate::protection::set_mode(
-            agent,
-            &root,
-            home.is_none(),
-            crate::protection::Mode::Ask,
-            finish,
-        );
-    }
-    let target = Target::open(&path, true, true)?.ok_or("Cannot open agent settings")?;
-    let before = target.read()?;
-    let (_, after, _) = json_update(
-        agent,
-        Action::Install,
-        &root,
-        before.as_deref(),
-        Policy::Ask,
-    )?;
-    crate::hook_files::commit(&[(target, before, after)], finish)
+    let mut plans = Vec::new();
+    prepare(agent, Action::Install, Mode::Ask, home, &mut plans)?;
+    crate::hook_files::commit(&plans, finish)
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -117,7 +98,6 @@ pub fn dashboard(home: Option<&Path>) -> Result<Dashboard, String> {
     })
 }
 fn health(agent: Agent, home: Option<&Path>) -> Result<Health, String> {
-    use crate::protection::Mode;
     let (root, path) = paths(agent, home)?;
     let Some(target) = Target::open(&path, false, false)? else {
         return Ok(Health::Off);
@@ -154,23 +134,19 @@ pub fn configure(
     home_override: Option<&Path>,
 ) -> Result<State, String> {
     let mut plans = Vec::new();
-    let state = prepare(agent, action, home_override, &mut plans)?;
+    let state = prepare(agent, action, Mode::Block, home_override, &mut plans)?;
     crate::hook_files::commit(&plans, || Ok(()))?;
     Ok(state)
 }
 
 pub(crate) fn enable_missing(
-    agents: &[Agent],
+    choices: &[(Agent, Mode)],
     home_override: Option<&Path>,
     finish: impl FnOnce() -> Result<(), String>,
 ) -> Result<(), String> {
     let mut plans = Vec::new();
-    for &agent in agents {
-        if agent == Agent::Omp
-            && agents.contains(&Agent::Pi)
-            && home_override.is_none()
-            && std::env::var_os("PI_CODING_AGENT_DIR").is_some()
-        {
+    for &(agent, mode) in choices {
+        if mode == Mode::Off {
             continue;
         }
         let status = configure(agent, Action::Status, home_override)?;
@@ -184,7 +160,7 @@ pub(crate) fn enable_missing(
             }
             State::Absent => {}
         }
-        prepare(agent, Action::Install, home_override, &mut plans)
+        prepare(agent, Action::Install, mode, home_override, &mut plans)
             .map_err(|error| format!("{}: {error}", agent.label()))?;
     }
     crate::hook_files::commit(&plans, finish)
@@ -193,9 +169,16 @@ pub(crate) fn enable_missing(
 fn prepare(
     agent: Agent,
     action: Action,
+    mode: Mode,
     home_override: Option<&Path>,
     plans: &mut Vec<crate::hook_files::Plan>,
 ) -> Result<State, String> {
+    if !mode.supported_by(agent) || mode == Mode::Off {
+        return Err(format!(
+            "{} cannot use this protection mode. Use block mode instead.",
+            agent.label()
+        ));
+    }
     let (home, path) = paths(agent, home_override)?;
     let Some(target) = Target::open(&path, action == Action::Install, action != Action::Status)?
     else {
@@ -203,10 +186,19 @@ fn prepare(
     };
     let before = target.read()?;
     let (state, after) = if matches!(agent, Agent::Pi | Agent::Omp) {
-        crate::protection::update(before.as_deref(), agent, action, &home)?
+        crate::protection::update(before.as_deref(), agent, action, mode, &home)?
     } else {
-        let (state, after, _) =
-            json_update(agent, action, &home, before.as_deref(), Policy::Block)?;
+        let (state, after, _) = json_update(
+            agent,
+            action,
+            &home,
+            before.as_deref(),
+            if mode == Mode::Ask {
+                Policy::Ask
+            } else {
+                Policy::Block
+            },
+        )?;
         (state, after)
     };
     if action != Action::Status {
