@@ -6,6 +6,7 @@ mod tests;
 use crate::report::Report;
 use crate::scope::Scope;
 use std::ffi::OsStr;
+use std::io::Write;
 use std::path::PathBuf;
 use std::process::Command;
 
@@ -28,7 +29,6 @@ pub enum Agent {
 impl Agent {
     pub(crate) fn reviewer_label(self) -> &'static str {
         match self {
-            Self::Agy => "Antigravity SDK (Gemini API)",
             Self::Codex => "Codex (OpenAI API)",
             _ => self.label(),
         }
@@ -127,30 +127,40 @@ impl Handoff {
         self.agent.agent
     }
 
-    fn isolated_pi(&self) -> std::io::Result<Command> {
-        if self.agent() != Agent::Pi {
-            return Err(std::io::Error::other("Only pi supports inline discussion"));
-        }
+    pub(crate) fn discussion_command(&self) -> Command {
         let mut command = Command::new(&self.agent.executable);
-        command.args([
-            "--no-session",
-            "--no-tools",
-            "--no-extensions",
-            "--no-mcp",
-            "--no-context-files",
-            "--no-skills",
-            "--no-prompt-templates",
-            "--no-approve",
-        ]);
-        #[cfg(unix)]
-        std::os::unix::process::CommandExt::process_group(&mut command, 0);
-        Ok(command)
-    }
-
-    pub(crate) fn pi_rpc(&self) -> std::io::Result<Command> {
-        let mut command = self.isolated_pi()?;
-        command.args(["--mode", "rpc"]);
-        Ok(command)
+        if let Some(directory) = &self.directory {
+            command.current_dir(directory);
+        }
+        match self.agent() {
+            Agent::Pi => command.args([
+                "--mode", "rpc", "--no-session", "--no-extensions", "--no-mcp", "--no-approve",
+                "--tools", "read,grep,find,ls",
+            ]),
+            Agent::Claude => command.args([
+                "--print", "--no-session-persistence", "--strict-mcp-config", "--settings",
+                r#"{"disableAllHooks":true}"#, "--permission-mode", "dontAsk",
+                "--tools", "Read,Grep,Glob", "--allowedTools", "Read,Grep,Glob",
+            ]),
+            Agent::Omp => command.env("PI_AUTO_QA", "0").args([
+                "--print", "--no-session", "--no-extensions", "--no-title", "--no-prewalk",
+                "--tools", "read,grep,glob",
+            ]),
+            Agent::Codex => command.args([
+                "exec", "--ephemeral", "--skip-git-repo-check", "--sandbox", "read-only",
+                "-c", "mcp_servers={}", "-c", r#"web_search="disabled""#,
+                "--disable", "hooks", "--disable", "plugins", "--disable", "multi_agent",
+                "--disable", "shell_tool", "--disable", "unified_exec", "--disable", "apply_patch_freeform",
+                "--disable", "apps", "--disable", "image_generation", "-",
+            ]),
+            Agent::Agy => command.args([
+                "--mode", "plan", "--settings",
+                r#"{"permissions":{"deny":["write_file(*)","command(*)","unsandboxed(*)","mcp(*)","read_url(*)","execute_url(*)"]}}"#,
+                "--input-format", "stream-json", "--output-format", "stream-json",
+            ]),
+        };
+        pipe_agent(&mut command);
+        command
     }
 
     pub fn prompt(&self) -> &str {
@@ -196,52 +206,34 @@ pub(crate) fn stop_review(child: &mut std::process::Child) {
     let _ = child.wait();
 }
 
-/// Native handoffs and isolated reviewers have different prerequisites. Never
-/// pass the SDK interpreter to the native launcher.
+pub(crate) fn native_agents() -> Vec<InstalledAgent> {
+    detect(std::env::var_os("PATH").as_deref())
+}
+
 pub(crate) fn reviewers() -> Vec<InstalledAgent> {
-    let mut agents = detect(std::env::var_os("PATH").as_deref());
+    let mut agents = native_agents();
     agents.retain(|installed| match installed.agent {
         Agent::Agy => false,
         Agent::Codex => std::env::var_os("CODEX_API_KEY").is_some_and(|key| !key.is_empty()),
         _ => true,
     });
-    if let Some(python) = std::env::var_os("GENTRAIL_ANTIGRAVITY_PYTHON").map(PathBuf::from)
-        && python.is_absolute()
-        && python.is_file()
-        && std::env::var_os("GEMINI_API_KEY").is_some_and(|key| !key.is_empty())
-    {
-        agents.push(InstalledAgent {
-            agent: Agent::Agy,
-            executable: python,
-        });
-    }
     agents
 }
 
-// The agy CLI has no tool-free print mode. Use Google's local inference SDK
-// with an explicit empty allowlist, no subagents and a disposable workspace.
-const ANTIGRAVITY: &str = r#"
-import asyncio, os, sys
-from google.antigravity import Agent, CapabilitiesConfig, LocalAgentConfig
-
-async def review():
-    config = LocalAgentConfig(
-        workspaces=[os.getcwd()], app_data_dir=os.getcwd(),
-        capabilities=CapabilitiesConfig(enabled_tools=[], enable_subagents=False),
-    )
-    async with Agent(config) as agent:
-        response = await agent.chat(sys.stdin.buffer.read().decode('utf-8'))
-        sys.stdout.buffer.write((await response.text()).encode('utf-8'))
-
-asyncio.run(review())
-"#;
-
 fn review_command(handoff: &Handoff, workspace: &std::path::Path) -> std::io::Result<Command> {
-    use std::process::Stdio;
     let mut command = Command::new(&handoff.agent.executable);
     match handoff.agent() {
         Agent::Pi => {
-            command = handoff.isolated_pi()?;
+            command.args([
+                "--no-session",
+                "--no-tools",
+                "--no-extensions",
+                "--no-mcp",
+                "--no-context-files",
+                "--no-skills",
+                "--no-prompt-templates",
+                "--no-approve",
+            ]);
             command.args(["--mode", "json", handoff.prompt()]);
         }
         Agent::Claude => {
@@ -260,7 +252,7 @@ fn review_command(handoff: &Handoff, workspace: &std::path::Path) -> std::io::Re
             ]);
         }
         Agent::Omp => {
-            command.args([
+            command.env("PI_AUTO_QA", "0").args([
                 "--no-tools",
                 "--no-extensions",
                 "--no-rules",
@@ -318,28 +310,27 @@ fn review_command(handoff: &Handoff, workspace: &std::path::Path) -> std::io::Re
             }
             command.arg("-");
         }
-        Agent::Agy => {
-            command
-                .env("HOME", workspace)
-                .env_remove("GOOGLE_API_KEY")
-                .env_remove("GOOGLE_GENAI_USE_VERTEXAI")
-                .args(["-I", "-c", ANTIGRAVITY]);
-        }
+        Agent::Agy => return Err(std::io::Error::other("agy cannot disable all tools")),
     }
+    command.current_dir(workspace);
+    pipe_agent(&mut command);
+    Ok(command)
+}
+
+fn pipe_agent(command: &mut Command) {
+    use std::process::Stdio;
     #[cfg(unix)]
-    std::os::unix::process::CommandExt::process_group(&mut command, 0);
+    std::os::unix::process::CommandExt::process_group(command, 0);
     command
-        .current_dir(workspace)
         .env("NO_COLOR", "1")
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::null());
-    Ok(command)
 }
 
 pub(crate) struct ReviewProcess {
     child: Option<std::process::Child>,
-    _workspace: tempfile::TempDir,
+    _workspace: Option<tempfile::TempDir>,
 }
 
 impl Drop for ReviewProcess {
@@ -351,20 +342,39 @@ impl Drop for ReviewProcess {
 }
 
 impl ReviewProcess {
-    pub fn start(
+    pub fn start(handoff: &Handoff) -> std::io::Result<(Self, std::process::ChildStdout)> {
+        let workspace = tempfile::tempdir()?;
+        let command = review_command(handoff, workspace.path())?;
+        let input = (handoff.agent() != Agent::Pi).then(|| handoff.prompt.clone());
+        Self::spawn(command, input, Some(workspace))
+    }
+
+    pub fn discuss(
         handoff: &Handoff,
         prompt: String,
     ) -> std::io::Result<(Self, std::process::ChildStdout)> {
-        use std::io::Write;
-        let workspace = tempfile::tempdir()?;
-        let mut child = review_command(handoff, workspace.path())?.spawn()?;
+        let input = if handoff.agent() == Agent::Agy {
+            let event = serde_json::json!({"event":"user","message":{"content":prompt}});
+            format!("{event}\n")
+        } else {
+            prompt
+        };
+        Self::spawn(handoff.discussion_command(), Some(input), None)
+    }
+
+    fn spawn(
+        mut command: Command,
+        input: Option<String>,
+        workspace: Option<tempfile::TempDir>,
+    ) -> std::io::Result<(Self, std::process::ChildStdout)> {
+        let mut child = command.spawn()?;
         let stdin = child.stdin.take();
         let stdout = child.stdout.take();
         let process = Self {
             child: Some(child),
             _workspace: workspace,
         };
-        if handoff.agent() != Agent::Pi {
+        if let Some(prompt) = input {
             let mut stdin = stdin.ok_or_else(|| std::io::Error::other("missing reviewer input"))?;
             std::thread::Builder::new()
                 .name("review-input".into())
@@ -394,7 +404,7 @@ impl ReviewProcess {
 pub fn launch(handoff: &Handoff) -> Result<(), String> {
     let mut command = Command::new(&handoff.agent.executable);
     if handoff.agent.agent == Agent::Agy {
-        command.arg("chat");
+        command.arg("--prompt-interactive");
     }
     command.arg(&handoff.prompt);
     if let Some(directory) = &handoff.directory {
@@ -501,7 +511,7 @@ pub(crate) fn implementation_items(
 ) -> String {
     debug_assert!(!items.is_empty());
     let mut prompt = format!(
-        "Implement only the {} selected suggestion{} below ({} scope).\n",
+        "Review the {} selected suggestion{} below ({} scope).\n",
         items.len(),
         if items.len() == 1 { "" } else { "s" },
         scope.name()

@@ -877,7 +877,7 @@ impl Session {
                 "Ctrl+R Choose a reviewer   Esc Back".to_owned()
             } else {
                 format!(
-                    "Enter Send message + proposal to {}{}  Esc Back",
+                    "Enter Send to {} (can read project files){}  Esc Back",
                     self.agent_label(),
                     if self.conversation.is_none() {
                         "  ^R Change"

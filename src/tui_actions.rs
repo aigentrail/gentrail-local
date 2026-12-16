@@ -115,7 +115,7 @@ impl Screen {
             review: None,
             implementation: None,
             agents: if page == Page::Agent {
-                fix::detect(std::env::var_os("PATH").as_deref())
+                fix::native_agents()
             } else {
                 Vec::new()
             },
@@ -129,7 +129,9 @@ impl Screen {
         implementation: Option<Implementation>,
     ) -> Self {
         let mut screen = Self::new(Page::Agent, configuration);
-        screen.agents = fix::reviewers();
+        if implementation.is_none() {
+            screen.agents = fix::reviewers();
+        }
         screen.implementation = implementation;
         screen.review = Some(prompt);
         if let Some(agent) = preferred {
@@ -178,7 +180,7 @@ impl Screen {
                 .iter()
                 .map(|installed| {
                     (
-                        if self.review.is_some() {
+                        if self.review.is_some() && self.implementation.is_none() {
                             installed.agent.reviewer_label()
                         } else {
                             installed.agent.label()
@@ -376,15 +378,12 @@ impl Screen {
                 match handoff {
                     Ok(handoff) => {
                         self.output.clear();
-                        self.confirmation = Some(
-                            if self.implementation.is_none()
-                                && (self.review.is_some() || agent == fix::Agent::Pi)
-                            {
+                        self.confirmation =
+                            Some(if self.implementation.is_none() && self.review.is_some() {
                                 Confirmation::Review(handoff)
                             } else {
                                 Confirmation::Send(handoff)
-                            },
-                        );
+                            });
                         self.selected = 0;
                         self.scroll = 0;
                     }
@@ -604,7 +603,7 @@ impl Screen {
                 Some(Confirmation::Send(handoff) | Confirmation::Review(handoff)) => {
                     format!(
                         "Start {}?",
-                        if self.review.is_some() {
+                        if self.review.is_some() && self.implementation.is_none() {
                             handoff.agent().reviewer_label()
                         } else {
                             handoff.agent().label()
@@ -681,7 +680,7 @@ impl Screen {
             Page::Agent => vec![
                 Line::raw(
                     if self.implementation.is_some() && self.confirmation.is_some() {
-                        "Review the proposal here. Approve edits separately."
+                        "The agent can read project files. Approve edits separately."
                     } else if self.review.is_some() && self.confirmation.is_some() {
                         "Review the scan summary here, without opening another terminal."
                     } else if self.implementation.is_some() {
@@ -690,7 +689,9 @@ impl Screen {
                         "Choose an agent to review your scan."
                     },
                 ),
-                Line::raw(if self.review.is_some() {
+                Line::raw(if self.implementation.is_some() {
+                    "Your provider may receive project context and the proposal."
+                } else if self.review.is_some() {
                     "The agent sends the review to its provider. Tools are disabled."
                 } else {
                     "The agent can use its own permissions, tools and provider."

@@ -5,7 +5,7 @@ use crate::hooks::{self, Activation};
 use crate::test_rule::{ExactTest, Policy, Stage, Tool, Trigger};
 use serde_json::{Value, json};
 use std::io::{BufRead, BufReader, Read, Write};
-use std::process::{Child, Stdio};
+use std::process::Child;
 
 const CHAT_MAX: usize = 64 * 1024;
 const FRAME_MAX: u64 = 1024 * 1024;
@@ -113,12 +113,7 @@ fn only_settlement_completes_a_turn(tc: hegel::TestCase) {
 
 impl Rpc {
     fn start(handoff: &fix::Handoff) -> std::io::Result<Self> {
-        let child = handoff
-            .pi_rpc()?
-            .stdin(Stdio::piped())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::null())
-            .spawn()?;
+        let child = handoff.discussion_command().spawn()?;
         let (send, output) = mpsc::sync_channel(32);
         let (input, requests) = mpsc::sync_channel::<String>(4);
         let mut rpc = Self {
@@ -152,7 +147,28 @@ impl Rpc {
     }
 }
 
-// Pi keeps a tool-free RPC session. Other adapters get a fresh process for
+fn discussion_reply(stdout: impl Read, agent: fix::Agent) -> std::io::Result<String> {
+    let mut reply = String::new();
+    if agent == fix::Agent::Agy {
+        // Only the final response is chat text. Never display tool events or diagnostics.
+        for line in BufReader::new(stdout.take(FRAME_MAX)).lines() {
+            let event: Value = serde_json::from_str(&line?)?;
+            if event["event"] == "result" && event["result"]["status"] == "SUCCESS" {
+                return event["result"]["response"]
+                    .as_str()
+                    .map(String::from)
+                    .ok_or_else(|| std::io::Error::other("missing agy reply"));
+            }
+        }
+        return Err(std::io::Error::other("agy discussion failed"));
+    }
+    stdout
+        .take(CHAT_MAX as u64 + 1)
+        .read_to_string(&mut reply)?;
+    Ok(reply)
+}
+
+// Pi keeps an RPC session. Other adapters get a fresh process for
 // each turn and only the bounded conversation held by this preview.
 enum Conversation {
     Pi(Rpc),
@@ -198,17 +214,13 @@ impl Conversation {
                 history.push_str("User: ");
                 history.push_str(&message);
                 history.push_str("\nAssistant: ");
-                let (process, stdout) = fix::ReviewProcess::start(handoff, history.clone())?;
+                let (process, stdout) = fix::ReviewProcess::discuss(handoff, history.clone())?;
+                let agent = handoff.agent();
                 let (send, output) = mpsc::sync_channel(1);
                 std::thread::Builder::new()
                     .name("review-reply".into())
                     .spawn(move || {
-                        let mut reply = String::new();
-                        let result = stdout
-                            .take(CHAT_MAX as u64 + 1)
-                            .read_to_string(&mut reply)
-                            .map(|_| reply);
-                        let _ = send.send(result);
+                        let _ = send.send(discussion_reply(stdout, agent));
                     })?;
                 *pending = Some(PrintTurn {
                     process,
@@ -472,7 +484,7 @@ impl Session {
                     .map(|&i| &analysis.recommendations[i])
                     .collect();
                 let mut prompt = fix::implementation_items(&items, &configuration.scope);
-                prompt.push_str("\nGentrail already shows the changes. Explain the evidence and expected benefit in one short sentence per distinct suggestion. Combine duplicate targets. Do not number your response or repeat the diff, path, instructions or approval steps. You have no tools. Never claim edits, invent evidence or request secrets. Only propose wording revisions when explicitly asked in a follow-up.");
+                prompt.push_str("\nGentrail already shows the changes. Explain the evidence and expected benefit in one short sentence per distinct suggestion. Combine duplicate targets. Do not number your response or repeat the diff, path, instructions or approval steps. Read only relevant project guidance. Do not edit files or run commands. Never claim edits, invent evidence or request secrets. Only propose wording revisions when explicitly asked in a follow-up.");
                 session.send(prompt);
             }
             Err(_) => session.fail("Could not start the reviewer."),
@@ -611,13 +623,13 @@ impl Session {
                 let body = self.preview.as_ref().and_then(|preview| preview.revision.as_deref())
                     .unwrap_or(&item.action);
                 format!(
-                    "Review this guidance for {}: {}\nEvidence: {} ({} matches across {} sessions). Do not use tools or choose files. ",
+                    "Review this guidance for {}: {}\nEvidence: {} ({} matches across {} sessions). ",
                     item.agent, body, item.reason(), item.count, item.sessions
                 )
             });
         let feedback = self.rule_feedback(analysis);
         let prompt = format!(
-            r#"{context}{feedback}The current change is {number}. Answer briefly. Only if asked to propose or revise a change, end with a line in this format. Replace body with the complete new text. Include a trigger only if explicitly allowed above. No policy code, paths, or extra fields:
+            r#"Discussion only. Read only relevant project files. Never read secrets or transcripts, run commands or change files. {context}{feedback}The current change is {number}. Answer briefly. Only if asked to propose or revise a change, end with a line in this format. Replace body with the complete new text. Include a trigger only if explicitly allowed above. No policy code, paths, or extra fields:
 {REVISION}{{"change":{number},"body":"Replacement guidance"}}
 User: {message}"#
         );
@@ -1281,9 +1293,9 @@ User: {message}"#
             KeyCode::Char('r')
                 if ctrl && self.focus == Focus::Chat && self.conversation.is_none() =>
             {
-                let installed = fix::reviewers();
+                let installed = fix::native_agents();
                 if installed.is_empty() {
-                    self.fail("No reviewer available. Check Settings.");
+                    self.fail("No agent CLI found on PATH.");
                 } else {
                     let next = installed
                         .iter()
@@ -1348,13 +1360,13 @@ User: {message}"#
                         self.fail("Choose a reviewer with Ctrl+R first.");
                         return false;
                     };
-                    match fix::select(&fix::reviewers(), Some(reviewer)) {
+                    match fix::select(&fix::native_agents(), Some(reviewer)) {
                         Ok(agent) => self.rule_chat(&fix::Handoff::with_prompt(
                             agent,
                             String::new(),
                             &configuration.scope,
                         )),
-                        Err(_) => self.fail("Reviewer unavailable. Check Settings."),
+                        Err(_) => self.fail("Agent unavailable. Press Ctrl+R to choose another."),
                     }
                     if self.conversation.is_none() {
                         return false;
@@ -1409,7 +1421,7 @@ User: {message}"#
     }
 
     pub(super) fn agent_label(&self) -> &'static str {
-        self.reviewer.map_or("Reviewer", fix::Agent::reviewer_label)
+        self.reviewer.map_or("Reviewer", fix::Agent::label)
     }
 
     pub(super) fn status(&self) -> &str {
@@ -1440,10 +1452,16 @@ fn print_reviewers_keep_context_and_reject_failed_turns() -> Result<(), Box<dyn 
 input=$(cat)
 case "$input" in
   *fail*) echo 'do not display'; exit 1 ;;
-  *first*answer*second*) echo 'kept context' ;;
-  *first*) echo 'answer' ;;
+  *first*answer*second*) reply='kept context' ;;
+  *first*) reply='answer' ;;
   *) exit 2 ;;
 esac
+if [[ "$*" == *stream-json* ]]; then
+  echo '{{"event":"init"}}'
+  printf '{{"event":"result","result":{{"status":"SUCCESS","response":"%s"}}}}\n' "$reply"
+else
+  echo "$reply"
+fi
 "#
             ),
         )?;

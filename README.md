@@ -37,25 +37,17 @@ Failed tool calls are not failed tasks. Risk and PII flags are potential matches
 
 ## AI reviewers
 
-All five session sources support background review and inline discussion. The reviewer can be different from the agent that created the sessions. Scanning alone needs none of these tools or credentials.
+**Inline discussion uses your installed CLI.** Sign in as usual with Claude Code (`claude`), Codex (`codex`), pi, omp, or Antigravity (`agy`). No separate SDK or Gentrail API key is needed. You can discuss a suggestion with a different agent from the one that produced the session. Your provider’s usual usage limits and charges apply.
 
-| Reviewer | Requirements for both review modes |
+**Background review is separate and off by default.** Choose a reviewer in **Settings → Analysis** to send aggregate findings on future scans. Gentrail runs the reviewer in a temporary directory with tools and project instructions disabled. If it can’t start that way, Gentrail keeps the local suggestions and never switches agents or starts an interactive session.
+
+| Agent | Background review |
 | --- | --- |
-| Claude Code | `claude` with `--safe-mode` and a configured provider. Tested with 2.1.348. |
-| Codex | `codex` and `CODEX_API_KEY`. Tested with 0.175.0. A temporary Codex home keeps global instructions out of reviews, so your ChatGPT login is not used. |
-| pi | `pi` with a configured provider. Tested with 1.10.0. |
-| omp | `omp` with a configured provider and support for tool-free print mode. Tested with 19.7.0. |
-| Antigravity SDK | A dedicated Python environment with Google’s `google-antigravity` SDK and `GEMINI_API_KEY`. The native `agy` login is not used. |
-
-To enable the Antigravity reviewer, set `GEMINI_API_KEY` in your environment and run:
-
-```sh
-python3 -m venv "$HOME/.gentrail-antigravity"
-"$HOME/.gentrail-antigravity/bin/python" -m pip install google-antigravity==0.1.24
-export GENTRAIL_ANTIGRAVITY_PYTHON="$HOME/.gentrail-antigravity/bin/python"
-```
-
-Start Gentrail from the same shell. Open **Settings → Analysis** to select a reviewer. API usage may incur charges. If the chosen reviewer is unavailable or fails, local suggestions remain available. Choose **Local analysis** to stop background requests.
+| Claude Code | Configured provider and `--safe-mode` support (tested with 2.1.348) |
+| Codex | `CODEX_API_KEY` (tested with 0.175.0). An isolated Codex home excludes global instructions and your ChatGPT login. |
+| pi | Configured provider (tested with 1.10.0) |
+| omp | Configured provider and tool-free print mode (tested with 19.7.0) |
+| Antigravity | Unavailable. `agy` doesn’t offer a tool-free mode. Use inline discussion instead. |
 
 ## Approve changes individually
 
@@ -63,7 +55,7 @@ Gentrail previews an instructions update, a skill, or an eligible Gentrail rule.
 
 Where available, `Ctrl+G` switches between guidance and a rule. Rules offer **Remind agent**, **Block command**, or **Track only**. Enabling enforcement activates all enabled rules for that agent in the selected scope, not just the new rule. Restart the agent after hook installation or mode changes.
 
-Opening a preview does not launch an agent. **Message agent** lets you discuss or revise the proposal. Press `Ctrl+R` in the message field to choose a reviewer before your first message, then Enter to send. This choice does not enable background review. The provider receives the proposal, evidence and conversation, so don’t paste secrets. `Ctrl+C` stops the conversation but does not undo approved edits.
+Opening a preview does not launch an agent. **Message agent** lets you discuss or revise the proposal. Press `Ctrl+R` in the message field to choose a reviewer before your first message, then Enter to send. This choice does not enable background review. The CLI runs in the selected project (the current directory for user scope). It can load instructions and skills and send project context, your proposal, evidence and conversation to its provider. Use only trusted projects and don’t paste secrets. Gentrail requests read-only discussion and does not approve commands or MCP actions. `Ctrl+C` stops the conversation but does not undo approved edits.
 
 Verified changes appear in **Tracked changes**. Rescan to compare later observations. A lower match rate alone does not prove that a change caused an improvement.
 
@@ -111,7 +103,7 @@ Restart the agent and review its native trust prompt. Remove with `gentrail hook
 Gentrail runs offline by default. These actions have separate opt-in boundaries:
 
 - **Saved background review:** Gentrail sends aggregate findings, not raw transcripts. Reviewers run with tools disabled and without project context files. Organization-managed policies may still apply. Choose **Local analysis** in Settings to turn off future reviews.
-- **Interactive agent handoff:** Explicitly requesting a native agent review or launching `gentrail fix` is separate from the saved background choice. Handoffs use aggregate evidence rather than raw transcripts. The interactive harness still has its own permissions and may read files or contact its provider. Inline discussion uses the isolated reviewer instead.
+- **Interactive agent handoff:** Explicitly requesting a native agent review or launching `gentrail fix` is separate from the saved background choice. Handoffs use aggregate evidence rather than raw transcripts. The interactive harness still has its own permissions and may read files or contact its provider. Inline discussion uses the native CLI with restricted permissions instead.
 - **Summary upload:** `gentrail connect` saves and previews aggregate JSON locally. Upload requires an explicit HTTPS endpoint and confirmation, or `--yes`. `gentrail connect --dry-run --output summary.json` writes a preview without sending it. There is no default receiver or background sync.
 - **Updates:** `gentrail update --check` contacts GitHub without installing. `gentrail update` downloads and verifies a release before replacing the executable. Use Homebrew for Homebrew installations. The TUI’s confirmed update check does not install anything.
 - **Presidio:** Only [enabled uses](#optional-presidio-detection) or a one-time `--presidio-url` send text to your loopback analyzer. The text is not redacted before it reaches that service.

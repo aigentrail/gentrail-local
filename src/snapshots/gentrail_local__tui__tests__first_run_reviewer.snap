@@ -22,7 +22,7 @@ Buffer {
         "                                                                                                    ",
         "   ( ) Local analysis + omp                                                                         ",
         "                                                                                                    ",
-        "   ( ) Local analysis + Antigravity SDK (Gemini API)                                                ",
+        "                                                                                                    ",
         "                                                                                                    ",
         "                                                                                                    ",
         "                                                                                                    ",
@@ -51,8 +51,6 @@ Buffer {
         x: 7, y: 13, fg: Rgb(242, 243, 246), bg: Reset, modifier: NONE,
         x: 3, y: 15, fg: Rgb(200, 202, 210), bg: Reset, modifier: NONE,
         x: 7, y: 15, fg: Rgb(242, 243, 246), bg: Reset, modifier: NONE,
-        x: 3, y: 17, fg: Rgb(200, 202, 210), bg: Reset, modifier: NONE,
-        x: 7, y: 17, fg: Rgb(242, 243, 246), bg: Reset, modifier: NONE,
         x: 1, y: 22, fg: Rgb(200, 202, 210), bg: Reset, modifier: NONE,
         x: 50, y: 22, fg: Rgb(242, 243, 246), bg: Reset, modifier: NONE,
     ]

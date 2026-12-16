@@ -59,7 +59,7 @@ struct Job {
 impl Job {
     fn start(handoff: &fix::Handoff) -> std::io::Result<Self> {
         let (sender, response) = mpsc::sync_channel(32);
-        let (process, stdout) = fix::ReviewProcess::start(handoff, handoff.prompt().to_owned())?;
+        let (process, stdout) = fix::ReviewProcess::start(handoff)?;
         std::thread::Builder::new()
             .name("gentrail-review".into())
             .spawn(move || read_records(stdout, sender))?;

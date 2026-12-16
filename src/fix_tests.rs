@@ -3,7 +3,53 @@ use crate::records::{CallPhase, RecordState};
 use crate::report::Counts;
 
 #[test]
-fn review_adapters_disable_project_access_and_only_pi_supports_rpc() -> std::io::Result<()> {
+fn discussion_uses_native_project_context_without_granting_edits()
+-> Result<(), Box<dyn std::error::Error>> {
+    let root = PathBuf::from("/test/project");
+    for agent in Agent::ALL {
+        let executable = PathBuf::from("/test/bin").join(agent.name());
+        let installed = InstalledAgent {
+            agent,
+            executable: executable.clone(),
+        };
+        let handoff = Handoff::with_prompt(installed, String::new(), &Scope::Dir(root.clone()));
+        let command = handoff.discussion_command();
+        assert_eq!(command.get_program(), executable);
+        assert_eq!(command.get_current_dir(), Some(root.as_path()));
+        assert!(
+            command
+                .get_envs()
+                .all(|(key, _)| key != "HOME" && key != "CODEX_HOME")
+        );
+        let args: Vec<_> = command.get_args().collect();
+        let required = match agent {
+            Agent::Claude => "Read,Grep,Glob",
+            Agent::Pi => "read,grep,find,ls",
+            Agent::Omp => "read,grep,glob",
+            Agent::Codex => "read-only",
+            Agent::Agy => {
+                let settings = args
+                    .windows(2)
+                    .find(|pair| pair[0] == "--settings")
+                    .ok_or("missing agy settings")?[1];
+                let settings: serde_json::Value =
+                    serde_json::from_slice(settings.as_encoded_bytes())?;
+                let denied = settings["permissions"]["deny"]
+                    .as_array()
+                    .ok_or("missing deny rules")?;
+                for action in ["write_file(*)", "command(*)", "mcp(*)"] {
+                    assert!(denied.iter().any(|rule| rule == action));
+                }
+                "plan"
+            }
+        };
+        assert!(args.iter().any(|arg| *arg == required));
+    }
+    Ok(())
+}
+
+#[test]
+fn background_review_requires_isolation() -> std::io::Result<()> {
     let workspace = tempfile::tempdir()?;
     for agent in Agent::ALL {
         let installed = InstalledAgent {
@@ -11,10 +57,13 @@ fn review_adapters_disable_project_access_and_only_pi_supports_rpc() -> std::io:
             executable: PathBuf::from("/test/bin").join(agent.name()),
         };
         let handoff = Handoff::with_prompt(installed, "review".into(), &Scope::User);
+        if agent == Agent::Agy {
+            assert!(review_command(&handoff, workspace.path()).is_err());
+            continue;
+        }
         let command = review_command(&handoff, workspace.path())?;
         assert_eq!(command.get_current_dir(), Some(workspace.path()));
         let args: Vec<_> = command.get_args().collect();
-        assert_eq!(handoff.pi_rpc().is_ok(), agent == Agent::Pi);
         let required: &[&str] = match agent {
             Agent::Claude => &[
                 "--safe-mode",
@@ -59,7 +108,7 @@ fn review_adapters_disable_project_access_and_only_pi_supports_rpc() -> std::io:
                 "--no-prompt-templates",
                 "--no-skills",
             ],
-            Agent::Agy => &["-I", "-c", ANTIGRAVITY],
+            Agent::Agy => unreachable!(),
         };
         for flag in required {
             assert!(args.iter().any(|arg| arg == flag), "{agent:?} {flag}");
