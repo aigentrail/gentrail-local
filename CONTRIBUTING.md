@@ -53,6 +53,21 @@ Apply formatting with `cargo fmt --all` before rerunning the checks. CI runs for
 
 The Linux Nix job caches the store in GitHub Actions by default. To share binaries with Nix users, configure a public Cachix cache, set the repository variable `CACHIX_CACHE_NAME` and add a cache-scoped write token as `CACHIX_AUTH_TOKEN`. Only successful package checks on pushes to `main` can upload the package and Crane dependencies. Pull requests only read the cache. Users can opt in with `cachix use CACHE_NAME` after verifying the cache and its signing key.
 
+## Build experimental macOS binaries on Linux
+
+From the repository root, use the separate Zig shell. It pins Zig and cargo-zigbuild through Nix. Rustup downloads the matching upstream compiler and target libraries. No Xcode SDK is required.
+
+```sh
+nix develop .#darwin
+rustup toolchain install 1.99.1 --profile minimal --no-self-update \
+  --target aarch64-apple-darwin,x86_64-apple-darwin
+cargo zigbuild --release --locked --bin gentrail \
+  --target aarch64-apple-darwin --target x86_64-apple-darwin
+objdump --macho --private-headers target/zig-darwin/*-apple-darwin/release/gentrail
+```
+
+Rust may warn that it cannot find `xcrun`. Zig supplies the system library stubs. Check the Mach-O deployment targets against the native builds: macOS 11.0 for Apple Silicon and 10.12 for Intel. These headers don't prove runtime compatibility. Run each binary on its matching Mac architecture before considering it for distribution. Release CI still builds on macOS.
+
 ## Change and test expectations
 
 - Keep patches focused. Describe the behavior changed, why it matters, and the checks you ran, including any platform limitations.
