@@ -262,9 +262,12 @@ impl History {
             CREATE TABLE IF NOT EXISTS sync_cursors (target_key TEXT PRIMARY KEY, revision INTEGER NOT NULL);
             CREATE INDEX IF NOT EXISTS sessions_revision ON sessions(revision);
             CREATE INDEX IF NOT EXISTS events_timestamp ON tool_events(session_key,timestamp);
-            PRAGMA application_id=1196708424;
-            PRAGMA user_version=1;
         ")?;
+        // Don't advance SQLite's change counter merely by opening a current database.
+        if application == 0 || version == 0 {
+            transaction
+                .execute_batch("PRAGMA application_id=1196708424; PRAGMA user_version=1;")?;
+        }
         transaction.commit()
     }
 

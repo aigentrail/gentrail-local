@@ -3,6 +3,7 @@ mod agy_database;
 mod agy_proto;
 pub mod analysis;
 mod artifact;
+pub mod backup;
 pub mod cel;
 pub mod connect;
 pub mod fix;

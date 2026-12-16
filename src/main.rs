@@ -34,6 +34,8 @@ fn main() -> ExitCode {
 const HELP: &str = "Gentrail local edition. Offline by default. No account or service required.
 
 Usage:
+  gentrail backup NEW_FILE [--home DIRECTORY]
+  gentrail restore FILE [--home DIRECTORY] [--replace]
   gentrail mcp [--scope repo|dir|user] [--home DIRECTORY]
   gentrail verify [--agent claude|codex|pi|omp|agy|all] [--home DIRECTORY]
   gentrail hooks install|remove|status --protection --agent claude|codex|pi|omp|agy [--home DIRECTORY]
@@ -100,6 +102,15 @@ enum Command {
         agent: hooks::Agent,
         action: hooks::Action,
         home: Option<PathBuf>,
+    },
+    Backup {
+        path: PathBuf,
+        home: Option<PathBuf>,
+    },
+    Restore {
+        path: PathBuf,
+        home: Option<PathBuf>,
+        replace: bool,
     },
     Mcp {
         home: Option<PathBuf>,
@@ -321,6 +332,20 @@ fn run(arguments: impl Iterator<Item = OsString>) -> Result<ExitCode, String> {
         } => {
             let state = guard::configure(agent, action, home.as_deref())?;
             write_json(&serde_json::json!({"agent":agent,"protection":state,"scope":"user"}))?;
+        }
+        Command::Backup { home, path } => {
+            gentrail_local::backup::save(&scan_inputs(home, None)?.0, &path)?;
+            write_output(b"Private backup saved. Keep this unencrypted file secure.\n")?;
+        }
+        Command::Restore {
+            home,
+            path,
+            replace,
+        } => {
+            gentrail_local::backup::restore(&scan_inputs(home, None)?.0, &path, replace)?;
+            write_output(
+                b"Restored local state. Review Agent hooks and Settings on this machine.\n",
+            )?;
         }
         Command::Mcp { home, scope } => {
             gentrail_local::mcp::run(&scan_inputs(home, None)?.0, &scope)?
@@ -606,7 +631,9 @@ fn parse(arguments: impl Iterator<Item = OsString>) -> Result<Command, String> {
     }
     if !matches!(
         command,
-        "mcp"
+        "backup"
+            | "restore"
+            | "mcp"
             | "verify"
             | "hook"
             | "hooks"
@@ -622,6 +649,8 @@ fn parse(arguments: impl Iterator<Item = OsString>) -> Result<Command, String> {
                 .into(),
         );
     }
+    let mut archive = None;
+    let mut replace = false;
     let mut history_target = None;
     let mut connect_options = connect::Options::default();
     let mut dry_run = false;
@@ -644,6 +673,17 @@ fn parse(arguments: impl Iterator<Item = OsString>) -> Result<Command, String> {
         .iter()
         .skip(if command == "hooks" { 2 } else { 1 });
     while let Some(argument) = arguments.next() {
+        if matches!(command, "backup" | "restore")
+            && archive.is_none()
+            && !argument.as_encoded_bytes().starts_with(b"-")
+        {
+            archive = Some(PathBuf::from(argument));
+            continue;
+        }
+        if command == "restore" && argument == "--replace" && !replace {
+            replace = true;
+            continue;
+        }
         let text = argument.to_str().ok_or("option names must be UTF-8")?;
         if text == "--help" || text == "-h" {
             return if command == "hook" {
@@ -711,7 +751,8 @@ fn parse(arguments: impl Iterator<Item = OsString>) -> Result<Command, String> {
                 );
             }
             (command, "--mode")
-                if !matches!(command, "mcp" | "verify" | "fix") && mode.is_none() =>
+                if !matches!(command, "backup" | "restore" | "mcp" | "verify" | "fix")
+                    && mode.is_none() =>
             {
                 mode = Some(match value.to_str() {
                     Some("observe") => Mode::Observe,
@@ -752,7 +793,8 @@ fn parse(arguments: impl Iterator<Item = OsString>) -> Result<Command, String> {
                 });
             }
             (
-                "mcp" | "verify" | "hook" | "hooks" | "scan" | "tui" | "connect" | "fix",
+                "backup" | "restore" | "mcp" | "verify" | "hook" | "hooks" | "scan" | "tui"
+                | "connect" | "fix",
                 "--home",
             ) if home.is_none() => home = Some(PathBuf::from(value)),
             ("scan" | "tui" | "connect" | "fix", "--as-of") if end.is_none() => {
@@ -784,6 +826,18 @@ fn parse(arguments: impl Iterator<Item = OsString>) -> Result<Command, String> {
             ("eval", "--event") if event.is_none() => event = Some(PathBuf::from(value)),
             _ => return Err("unknown, duplicate, or conflicting option".into()),
         }
+    }
+    if matches!(command, "backup" | "restore") {
+        let path = archive.ok_or("specify a backup file")?;
+        return Ok(if command == "backup" {
+            Command::Backup { path, home }
+        } else {
+            Command::Restore {
+                path,
+                home,
+                replace,
+            }
+        });
     }
     if command == "mcp" {
         return Ok(Command::Mcp {

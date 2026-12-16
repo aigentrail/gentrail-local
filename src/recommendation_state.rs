@@ -215,7 +215,7 @@ pub(crate) fn invalidate_reports(tx: &rusqlite::Transaction<'_>) -> Result<(), S
         .map_err(|_| ERROR.into())
 }
 
-fn initialize(connection: &Connection) -> rusqlite::Result<()> {
+pub(crate) fn initialize(connection: &Connection) -> rusqlite::Result<()> {
     connection.execute_batch("
         CREATE TABLE IF NOT EXISTS scan_reports (scope TEXT PRIMARY KEY, snapshot TEXT NOT NULL);
         CREATE TABLE IF NOT EXISTS recommendation_scans (

@@ -97,7 +97,8 @@ CLI scans default to user-wide logs, unlike the terminal interface.
 | Save aggregate counts as JSON                         | `gentrail scan --json > scan.json`  |
 | Preview an agent handoff without launching it         | `gentrail fix --dry-run`            |
 | Mask supported personal data without editing the file | `gentrail redact notes.txt`         |
-| Check installed hooks                                 | `gentrail hooks status`             |
+| Check installed rule hooks                            | `gentrail hooks status`             |
+| Test configured protection hooks                      | `gentrail verify`                   |
 
 Rule hooks observe Claude Code, Codex, pi, omp and Antigravity (agy) tool calls locally. Choose one agent or use `--agent all` for all five:
 
@@ -172,6 +173,23 @@ gentrail detokenize --map "$private/map.json" reply.txt > "$private/restored.txt
 **The map contains the original values in plaintext.** Gentrail creates a new owner-only file and won’t overwrite an existing map. Keep it outside your project and out of agent context. Never upload it. Delete it when you no longer need to restore values.
 
 Repeated values get the same random token within one invocation. Each new invocation creates different tokens. Only intact tokens from the matching map are restored. A malformed or unknown `[GT_` token stops restoration before any output is written. Treat restored text as sensitive and review where the reply placed each value.
+
+## Back up and restore Local
+
+Close the TUI first. Back up to a **new file** in a private directory:
+
+```sh
+gentrail backup local.gt
+# On the destination machine, using a trusted copy of the file:
+chmod 600 local.gt
+gentrail restore local.gt
+```
+
+The file includes local history summaries, saved findings, work and priority preferences, recommendation tracking and user rules (`~/.config/gentrail/rules.json`). It is **not encrypted**. Rules can contain private text. The checksum detects corruption, not malicious changes. Only restore your own trusted files (up to 512 MiB). This format is separate from Go deployment snapshots.
+
+Restore refuses to overwrite local data by default. Back up the destination before using `gentrail restore local.gt --replace`. This replaces the covered data rather than merging it, including removing user rules if the backup has none. Existing user hooks can apply restored rules immediately. Upload cursors reset. Project histories use path-based keys, so a moved repository may need a fresh scan.
+
+Transcripts, project files and rules, token maps, hook installations, AI review consent and Presidio settings don’t transfer. Check **Settings** and **Agent hooks** on the destination. Run `gentrail verify` after installing protection.
 
 ## Local MCP tools
 
