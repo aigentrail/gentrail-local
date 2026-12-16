@@ -4,6 +4,22 @@ Work from this standalone `gentrail-local` repository. Its Cargo build and tests
 
 For a bug report, include the commit or version, operating system, exact command, expected behavior, and a minimal synthetic reproduction. For a substantial behavior change, discuss the scope in an issue first. Report vulnerabilities privately as described in [SECURITY.md](SECURITY.md).
 
+## Source sync and releases
+
+External pull requests are welcome. Maintainers must carry changes to `src/`, `tests/`, `Cargo.toml`, `Cargo.lock` and `README.md` upstream before the next sync. The mirror updates those paths on `main` directly. This repository owns its workflows, packaging and demo.
+
+After Linux and macOS CI pass on public `main`, a maintainer can tag that commit manually. From a clean checkout of this repository:
+
+```sh
+git switch main
+git pull --ff-only
+version=$(cargo metadata --no-deps --format-version 1 | jq -r '.packages[0].version')
+git tag "v$version"
+git push origin "refs/tags/v$version"
+```
+
+Only a matching release tag starts the four-platform release. The workflow signs and publishes the archives, then updates the Homebrew tap and the checksums in [INSTALL.md](INSTALL.md). If distribution fails, rerun the failed job without moving the tag.
+
 ## Development checks
 
 Install Rust 1.99.1, Cargo, rustfmt, Clippy, and a native C compiler. On Nix:

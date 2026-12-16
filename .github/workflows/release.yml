@@ -11,7 +11,30 @@ env:
   CARGO_BUILD_JOBS: 8
 
 jobs:
+  qualify:
+    if: github.event.created && !github.event.deleted
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    permissions:
+      contents: read
+      actions: read
+    steps:
+      - name: Require a matching version and green public main CI
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ github.ref_name }}
+        run: |
+          set -euo pipefail
+          [[ $TAG =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]]
+          repo="repos/$GITHUB_REPOSITORY"
+          test "$(gh api "$repo/commits/main" --jq .sha)" = "$GITHUB_SHA"
+          gh api "$repo/contents/Cargo.toml?ref=$GITHUB_SHA" --jq .content | base64 -d > Cargo.toml
+          test "$(sed -nE 's/^version = "([0-9]+\.[0-9]+\.[0-9]+)"$/v\1/p' Cargo.toml)" = "$TAG"
+          gh api "$repo/actions/workflows/ci.yml/runs?branch=main&event=push&head_sha=$GITHUB_SHA&per_page=1" \
+            --jq '.workflow_runs[0].conclusion' | grep -qx success
+
   build:
+    needs: qualify
     strategy:
       fail-fast: false
       matrix:
@@ -133,3 +156,69 @@ jobs:
           cmp dist/SHA256SUMS.sigstore.json downloaded/SHA256SUMS.sigstore.json
           (cd downloaded && sha256sum --check SHA256SUMS)
           gh release edit "$TAG" --draft=false
+
+  distribute:
+    needs: publish
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    environment: homebrew
+    permissions:
+      contents: write
+    concurrency: gentrail-distribution
+    steps:
+      - name: Read published checksums and install instructions
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+        run: |
+          set -euo pipefail
+          test "$(gh release view --json tagName --jq .tagName)" = "$GITHUB_REF_NAME"
+          gh release download "$GITHUB_REF_NAME" --pattern SHA256SUMS
+          gh api "repos/$GH_REPO/contents/INSTALL.md?ref=main" > install.json
+          jq -r .content install.json | base64 -d > INSTALL.md
+      - name: Pin the four published archives in Homebrew and the installer
+        env:
+          TAP_KEY: ${{ secrets.HOMEBREW_TAP_SSH_KEY }}
+        run: |
+          set -euo pipefail
+          : "${TAP_KEY:?Missing tap deploy key}"
+          umask 077
+          ssh_dir=$(mktemp -d)
+          trap 'rm -rf "$ssh_dir"' EXIT
+          printf '%s\n' "$TAP_KEY" > "$ssh_dir/key"
+          unset TAP_KEY
+          printf '%s\n' 'github.com ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIOMqqnkVzrm0SdG6UOoqKLsabgH5C9okWi0dh2l9GKJl' > "$ssh_dir/known_hosts"
+          export GIT_SSH_COMMAND="ssh -i $ssh_dir/key -o IdentitiesOnly=yes -o UserKnownHostsFile=$ssh_dir/known_hosts -o StrictHostKeyChecking=yes"
+          git clone --depth 1 --branch main git@github.com:aigentrail/homebrew-tap.git tap
+          formula=tap/Formula/gentrail.rb
+          test -f "$formula"
+          test ! -L "$formula"
+          version=${GITHUB_REF_NAME#v}
+          old=$(sed -nE 's/^  version "([0-9]+\.[0-9]+\.[0-9]+)"$/\1/p' "$formula")
+          [[ $old =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]
+          test "$(printf '%s\n' "$old" "$version" | sort -V | tail -1)" = "$version"
+          sed -i -E "s/^  version .*/  version \"$version\"/" "$formula"
+          sed -i -E "s/v[0-9]+\.[0-9]+\.[0-9]+/$GITHUB_REF_NAME/g; s|release.yml@refs/heads/main|release.yml@refs/tags/$GITHUB_REF_NAME|g" INSTALL.md
+          for target in darwin-arm64 darwin-x86_64 linux-aarch64 linux-x86_64; do
+            digest=$(awk -v archive="gentrail-$target.tar.gz" '$2 == archive {print $1}' SHA256SUMS)
+            [[ $digest =~ ^[0-9a-f]{64}$ ]]
+            sed -i -E "/gentrail-$target\.tar\.gz/ {n;s/[0-9a-f]{64}/$digest/;}" "$formula"
+            sed -i -E "/target=$target;/s/digest=[0-9a-f]{64}/digest=$digest/" INSTALL.md
+            grep -F -A1 "gentrail-$target.tar.gz" "$formula" | grep -Fq "sha256 \"$digest\""
+            grep -Eq "target=$target; +digest=$digest" INSTALL.md
+          done
+          git -C tap add Formula/gentrail.rb
+          if ! git -C tap diff --cached --quiet; then
+            git -C tap -c user.name='Gentrail Releases' -c user.email=team@gentrail.ai commit -m "chore: update gentrail to $GITHUB_REF_NAME"
+            git -C tap push origin HEAD:refs/heads/main
+          fi
+      - name: Publish matching install instructions
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          if ! jq -r .content install.json | base64 -d | cmp -s - INSTALL.md; then
+            gh api --method PUT "repos/$GITHUB_REPOSITORY/contents/INSTALL.md" \
+              -f branch=main -f sha="$(jq -r .sha install.json)" \
+              -f message="docs: pin $GITHUB_REF_NAME downloads" -f content="$(base64 -w0 INSTALL.md)" --silent
+          fi
