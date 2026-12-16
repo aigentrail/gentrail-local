@@ -29,7 +29,8 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        os: [ubuntu-24.04, macos-15]
+        # Native ARM64 coverage stays in the release matrix.
+        os: [ubuntu-24.04, macos-15-intel]
     runs-on: ${{ matrix.os }}
     timeout-minutes: 30
     steps:
@@ -51,3 +52,30 @@ jobs:
           cargo +1.99.1 build --locked --bin gentrail
           target/debug/gentrail --version | grep -E '^gentrail [0-9]+\.[0-9]+\.[0-9]+'
           test "$(printf 'hello\n' | target/debug/gentrail redact -)" = hello
+      - name: Upgrade history from the checksum-pinned public release
+        if: runner.os == 'Linux'
+        shell: bash
+        run: |
+          set -euo pipefail
+          version=$(sed -nE 's|.*releases/download/v([0-9]+\.[0-9]+\.[0-9]+)/.*|\1|p' INSTALL.md)
+          digest=$(sed -nE 's/.*target=linux-x86_64; +digest=([0-9a-f]{64}).*/\1/p' INSTALL.md)
+          [[ $version =~ ^[0-9]+\.[0-9]+\.[0-9]+$ && $digest =~ ^[0-9a-f]{64}$ ]]
+          work=$(mktemp -d)
+          curl --fail --silent --show-error --location --retry 3 --proto '=https' \
+            "https://github.com/aigentrail/gentrail-local/releases/download/v$version/gentrail-linux-x86_64.tar.gz" -o "$work/old.tar.gz"
+          echo "$digest  $work/old.tar.gz" | sha256sum --check
+          tar -xzf "$work/old.tar.gz" -C "$work" gentrail
+          test "$("$work/gentrail" --version)" = "gentrail $version"
+          export HOME="$work/home"
+          mkdir -p "$HOME/.claude/projects/demo"
+          cp tests/fixtures/claude.jsonl "$HOME/.claude/projects/demo/session.jsonl"
+          scan=(scan --scope user --as-of 2026-02-01T00:00:00Z --json)
+          export_history=(connect --history-target upgrade --dry-run --output)
+          "$work/gentrail" "${scan[@]}" >/dev/null
+          "$work/gentrail" "${export_history[@]}" "$work/before.json" >/dev/null
+          jq -e '(.sessions | length) == 1 and (.sessions[0].events | length) > 0' "$work/before.json"
+          target/debug/gentrail "${export_history[@]}" "$work/after.json" >/dev/null
+          cmp "$work/before.json" "$work/after.json"
+          target/debug/gentrail "${scan[@]}" >/dev/null
+          target/debug/gentrail "${export_history[@]}" "$work/rescan.json" >/dev/null
+          cmp "$work/before.json" "$work/rescan.json"

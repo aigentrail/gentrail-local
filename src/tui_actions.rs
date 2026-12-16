@@ -34,6 +34,7 @@ enum Command {
 enum Confirmation {
     Install(Mode),
     Send(fix::Handoff),
+    Review(fix::Handoff),
     Remove,
     Update,
 }
@@ -44,6 +45,7 @@ pub(super) enum ScreenAction {
     ChooseAgent,
     Back,
     Launch(fix::Handoff),
+    Review(fix::Handoff),
 }
 
 pub(super) enum Implementation {
@@ -54,7 +56,7 @@ pub(super) enum Implementation {
     },
 }
 
-enum UpdateState {
+enum TaskState {
     Idle,
     Loading(Receiver<Result<String, String>>),
 }
@@ -70,7 +72,8 @@ pub(super) struct Screen {
     input: String,
     editing: bool,
     confirmation: Option<Confirmation>,
-    update: UpdateState,
+    task: TaskState,
+    presidio: Result<Option<crate::presidio::Client>, String>,
     output: String,
     targets: Vec<(Rect, usize, Command)>,
     agents: Vec<fix::InstalledAgent>,
@@ -101,13 +104,18 @@ impl Screen {
             input: String::new(),
             editing: false,
             confirmation: None,
-            update: UpdateState::Idle,
+            task: TaskState::Idle,
+            presidio: if page == Page::Pii {
+                crate::presidio::Client::for_text(&configuration.home)
+            } else {
+                Ok(None)
+            },
             output: String::new(),
             targets: Vec::new(),
             review: None,
             implementation: None,
             agents: if page == Page::Agent {
-                fix::detect(std::env::var_os("PATH").as_deref())
+                fix::native_agents()
             } else {
                 Vec::new()
             },
@@ -118,11 +126,13 @@ impl Screen {
         prompt: String,
         configuration: &Configuration,
         preferred: Option<fix::Agent>,
+        implementation: Option<Implementation>,
     ) -> Self {
         let mut screen = Self::new(Page::Agent, configuration);
-        screen
-            .agents
-            .retain(|installed| installed.agent == fix::Agent::Pi);
+        if implementation.is_none() {
+            screen.agents = fix::reviewers();
+        }
+        screen.implementation = implementation;
         screen.review = Some(prompt);
         if let Some(agent) = preferred {
             screen.agents.retain(|installed| installed.agent == agent);
@@ -143,7 +153,7 @@ impl Screen {
             let label = match confirmation {
                 Confirmation::Install(_) => "Apply hooks",
                 Confirmation::Remove => "Confirm removal",
-                Confirmation::Send(_) => "Start agent",
+                Confirmation::Send(_) | Confirmation::Review(_) => "Start agent",
                 Confirmation::Update => "Check for updates",
             };
             return vec![(label, Command::Confirm), ("Cancel", Command::Cancel)];
@@ -168,7 +178,16 @@ impl Screen {
             Page::Agent => self
                 .agents
                 .iter()
-                .map(|installed| (installed.agent.label(), Command::Send(installed.agent)))
+                .map(|installed| {
+                    (
+                        if self.review.is_some() && self.implementation.is_none() {
+                            installed.agent.reviewer_label()
+                        } else {
+                            installed.agent.label()
+                        },
+                        Command::Send(installed.agent),
+                    )
+                })
                 .collect(),
         };
         commands.push((
@@ -197,16 +216,16 @@ impl Screen {
     }
 
     pub(super) fn poll(&mut self) {
-        let UpdateState::Loading(receiver) = &self.update else {
+        let TaskState::Loading(receiver) = &self.task else {
             return;
         };
         let result = match receiver.try_recv() {
             Ok(result) => result,
             Err(TryRecvError::Empty) => return,
-            Err(TryRecvError::Disconnected) => Err("Update check stopped unexpectedly.".into()),
+            Err(TryRecvError::Disconnected) => Err("Background check stopped unexpectedly.".into()),
         };
         self.output = result.unwrap_or_else(|error| error);
-        self.update = UpdateState::Idle;
+        self.task = TaskState::Idle;
     }
 
     pub(super) fn invalidate(&mut self) {
@@ -332,6 +351,9 @@ impl Screen {
         configuration: &Configuration,
         scan: &ScanState,
     ) -> ScreenAction {
+        if matches!(self.task, TaskState::Loading(_)) && !matches!(command, Command::Back) {
+            return ScreenAction::Continue;
+        }
         let result = match command {
             Command::Back => return ScreenAction::Back,
             Command::ChooseAgent => {
@@ -356,7 +378,12 @@ impl Screen {
                 match handoff {
                     Ok(handoff) => {
                         self.output.clear();
-                        self.confirmation = Some(Confirmation::Send(handoff));
+                        self.confirmation =
+                            Some(if self.implementation.is_none() && self.review.is_some() {
+                                Confirmation::Review(handoff)
+                            } else {
+                                Confirmation::Send(handoff)
+                            });
                         self.selected = 0;
                         self.scroll = 0;
                     }
@@ -422,10 +449,8 @@ impl Screen {
                 return ScreenAction::Continue;
             }
             Command::Update => {
-                if !matches!(self.update, UpdateState::Loading(_)) {
-                    self.confirmation = Some(Confirmation::Update);
-                    self.selected = 0;
-                }
+                self.confirmation = Some(Confirmation::Update);
+                self.selected = 0;
                 return ScreenAction::Continue;
             }
             Command::Edit => {
@@ -436,6 +461,7 @@ impl Screen {
                 let confirmation = self.confirmation.take();
                 self.selected = 0;
                 match confirmation {
+                    Some(Confirmation::Review(handoff)) => return ScreenAction::Review(handoff),
                     Some(Confirmation::Send(handoff)) => return ScreenAction::Launch(handoff),
                     Some(Confirmation::Install(mode)) => {
                         self.hooks(hooks::Action::Install, mode, configuration)
@@ -456,7 +482,7 @@ impl Screen {
                                 }));
                             }) {
                             Ok(_) => {
-                                self.update = UpdateState::Loading(receiver);
+                                self.task = TaskState::Loading(receiver);
                                 Ok("Checking release metadata…".into())
                             }
                             Err(_) => Err("Cannot start update check.".into()),
@@ -465,11 +491,38 @@ impl Screen {
                     None => return ScreenAction::Continue,
                 }
             }
-            Command::Detect => pii::detect(&self.input).and_then(|findings| {
-                serde_json::to_string_pretty(&findings)
-                    .map_err(|_| "Cannot format findings.".into())
-            }),
-            Command::Redact => pii::redact(&self.input),
+            Command::Detect | Command::Redact => {
+                let detect = matches!(command, Command::Detect);
+                let format = |findings: Vec<pii::Finding>| {
+                    serde_json::to_string_pretty(&findings)
+                        .map_err(|_| "Cannot format findings.".to_string())
+                };
+                match self.presidio.clone() {
+                    Err(error) => Err(error),
+                    Ok(None) if detect => pii::detect(&self.input).and_then(format),
+                    Ok(None) => pii::redact(&self.input),
+                    Ok(Some(client)) => {
+                        let input = self.input.clone();
+                        let (sender, receiver) = mpsc::sync_channel(1);
+                        match std::thread::Builder::new()
+                            .name("gentrail-presidio".into())
+                            .spawn(move || {
+                                let result = if detect {
+                                    client.detect(&input).and_then(format)
+                                } else {
+                                    client.redact(&input)
+                                };
+                                let _ = sender.send(result);
+                            }) {
+                            Ok(_) => {
+                                self.task = TaskState::Loading(receiver);
+                                Ok("Checking with Presidio…".into())
+                            }
+                            Err(_) => Err("Cannot start Presidio check.".into()),
+                        }
+                    }
+                }
+            }
             Command::Preview => match scan {
                 ScanState::Ready(report) => serde_json::to_string_pretty(&report.report)
                     .map_err(|_| "Cannot format summary.".into()),
@@ -547,7 +600,16 @@ impl Screen {
         let muted = Style::default().fg(palette.muted);
         if self.confirmation.is_some() {
             let question = match &self.confirmation {
-                Some(Confirmation::Send(handoff)) => format!("Start {}?", handoff.agent().label()),
+                Some(Confirmation::Send(handoff) | Confirmation::Review(handoff)) => {
+                    format!(
+                        "Start {}?",
+                        if self.review.is_some() && self.implementation.is_none() {
+                            handoff.agent().reviewer_label()
+                        } else {
+                            handoff.agent().label()
+                        }
+                    )
+                }
                 Some(Confirmation::Install(mode)) => format!("Apply {} hooks?", mode_label(*mode)),
                 Some(Confirmation::Remove) => "Remove Gentrail hooks?".into(),
                 Some(Confirmation::Update) => "Check release metadata on api.github.com?".into(),
@@ -618,23 +680,31 @@ impl Screen {
             Page::Agent => vec![
                 Line::raw(
                     if self.implementation.is_some() && self.confirmation.is_some() {
-                        "Review the proposal here. Approve edits separately."
+                        "The agent can read project files. Approve edits separately."
                     } else if self.review.is_some() && self.confirmation.is_some() {
                         "Review the scan summary here, without opening another terminal."
                     } else if self.implementation.is_some() {
-                        "Choose pi to discuss your selection before approving it."
+                        "Choose a reviewer to discuss your selection before approval."
                     } else {
                         "Choose an agent to review your scan."
                     },
                 ),
-                Line::raw(if self.review.is_some() {
-                    "pi sends the review to its provider. Tools are disabled."
+                Line::raw(if self.implementation.is_some() {
+                    "Your provider may receive project context and the proposal."
+                } else if self.review.is_some() {
+                    "The agent sends the review to its provider. Tools are disabled."
                 } else {
                     "The agent can use its own permissions, tools and provider."
                 }),
             ],
             Page::Pii => vec![
-                Line::raw("Enter text locally. Input is hidden. Esc / Enter finishes editing."),
+                Line::raw(match self.presidio {
+                    Ok(Some(_)) => "Check and redact send the full input to local Presidio.",
+                    Ok(None) => {
+                        "Enter text locally. Input is hidden. Esc / Enter finishes editing."
+                    }
+                    Err(_) => "Cannot read PII settings. Checks unavailable.",
+                }),
                 Line::raw(format!(
                     "Input: {} bytes{}",
                     self.input.len(),

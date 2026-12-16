@@ -135,7 +135,7 @@ fn every_agent_receives_one_exact_prompt_without_shell_interpolation()
             .collect();
         let mut expected: Vec<&[u8]> = Vec::new();
         if agent == Agent::Agy {
-            expected.push(b"chat");
+            expected.push(b"--prompt-interactive");
         }
         expected.push(&preview.stdout);
         assert_eq!(arguments, expected);

@@ -126,6 +126,7 @@ fn scan_impl(
         .canonicalize()
         .map_err(|_| "cannot open scan home directory")?;
     let mut cache = ScanCache {
+        presidio: None,
         history: match mode {
             ScanMode::ReadOnly => None,
             ScanMode::Cached | ScanMode::Analyze(_) => {
@@ -135,6 +136,14 @@ fn scan_impl(
         observations: matches!(mode, ScanMode::Analyze(_)).then(Observations::default),
         relative: std::path::PathBuf::new(),
     };
+    let settings = match &cache.history {
+        Some(history) => crate::presidio::Settings::load(&history.connection)?,
+        None => crate::presidio::Settings::read(&canonical_home)?,
+    };
+    cache.presidio = settings
+        .scan_origin()
+        .map(crate::presidio::Client::new)
+        .transpose()?;
     let home = open_home(&canonical_home).map_err(|_| "cannot open scan home directory")?;
     // Avoid a durable SQLite commit for every changed transcript.
     if let Some(history) = &cache.history {
@@ -233,6 +242,7 @@ struct Budget {
 
 #[derive(Default)]
 struct ScanCache {
+    presidio: Option<crate::presidio::Client>,
     history: Option<crate::history::History>,
     relative: std::path::PathBuf,
     observations: Option<Observations>,
@@ -360,8 +370,17 @@ fn scan_directory(
                 &opened,
                 matches!(format, TranscriptFormat::Sqlite),
             )?;
+            // Reuse a whole-file classification across windows. If any outputs
+            // were outside consent, only the identical window can reuse it.
+            let mut cache_key = fingerprint.clone();
+            let mut window_key = None;
+            if cache.presidio.is_some() {
+                cache_key.push_str(":presidio");
+                window_key = Some(format!("{cache_key}:{}", report.window_end_exclusive));
+            }
             if let Some(history) = cache.history.as_ref()
-                && let Some((coverage, events)) = history.load(&key, &fingerprint, report)?
+                && let Some((coverage, events)) =
+                    history.load(&key, &cache_key, window_key.as_deref(), report)?
             {
                 cache.apply(report, source, &key, &coverage, &events);
                 continue;
@@ -379,6 +398,15 @@ fn scan_directory(
                 file_report.window_end_exclusive = DateTime::<Utc>::MAX_UTC;
             }
             let mut events = cache.history.as_ref().map(|_| Vec::new());
+            let partial = std::rc::Rc::new(std::cell::Cell::new(false));
+            let detector = cache
+                .presidio
+                .clone()
+                .map(|client| crate::records::ScanDetector {
+                    client,
+                    window: report.window_start..report.window_end_exclusive,
+                    partial: partial.clone(),
+                });
             let target = &mut file_report;
             match format {
                 TranscriptFormat::JsonLines => {
@@ -390,9 +418,17 @@ fn scan_directory(
                             &mut budget.bytes,
                             scope,
                             &mut events,
+                            detector,
                         )?;
                     } else {
-                        scan_file(&mut transcript, source, target, &mut budget.bytes, scope)?;
+                        scan_file(
+                            &mut transcript,
+                            source,
+                            target,
+                            &mut budget.bytes,
+                            scope,
+                            detector,
+                        )?;
                     }
                 }
                 TranscriptFormat::Sqlite => {
@@ -444,7 +480,7 @@ fn scan_directory(
                         Err(error) if error.kind() == io::ErrorKind::NotFound => None,
                         Err(_) => return Err("cannot inspect conversation journal".into()),
                     };
-                    crate::agy_database::scan(data, wal.as_deref(), target, &mut events)?;
+                    crate::agy_database::scan(data, wal.as_deref(), target, &mut events, detector)?;
                 }
             }
             if let Some(history) = cache.history.as_mut() {
@@ -488,9 +524,14 @@ fn scan_directory(
                     cache.apply(report, source, &key, &file_report.coverage, &events);
                     continue;
                 }
+                if partial.get()
+                    && let Some(window_key) = window_key
+                {
+                    cache_key = window_key;
+                }
                 history.replace(
                     &key,
-                    &fingerprint,
+                    &cache_key,
                     source,
                     &file_report.coverage,
                     matches!(scope, Scope::User),
@@ -627,6 +668,7 @@ fn scan_file(
     report: &mut Report,
     total_bytes: &mut u64,
     scope: &Scope,
+    detector: Option<crate::records::ScanDetector>,
 ) -> Result<(), String> {
     // A bounded file cannot prove that all attribution metadata stayed in scope.
     // Commit its counts only for user-wide scans, or after complete admission.
@@ -638,6 +680,7 @@ fn scan_file(
         total_bytes,
         scope,
         &mut None,
+        detector,
     )?;
     if !matches!(scope, Scope::User) && file_report.coverage.bounded != report.coverage.bounded {
         let skipped_before = report
@@ -660,6 +703,7 @@ fn scan_file_records(
     total_bytes: &mut u64,
     scope: &Scope,
     history: &mut Option<Vec<crate::history::Event>>,
+    detector: Option<crate::records::ScanDetector>,
 ) -> Result<(), String> {
     if *total_bytes > TOTAL_BYTES_MAX {
         report.coverage.bound().skipped_files += 1;
@@ -668,6 +712,7 @@ fn scan_file_records(
     let mut selected = matches!(scope, Scope::User);
     let mut state = crate::records::RecordState::default();
     state.history = history.take();
+    state.detector = detector;
     let mut file_bytes = 0_u64;
     let mut buffer = [0_u8; 8192];
     let mut record = Vec::new();
@@ -715,9 +760,11 @@ fn scan_file_records(
                 }
                 record.clear();
                 let events = state.history.take();
+                let detector = state.detector.take();
                 state.finish(report);
                 state = crate::records::RecordState::default();
                 state.history = events;
+                state.detector = detector;
                 skipping_record = true;
             }
             if skipping_record {

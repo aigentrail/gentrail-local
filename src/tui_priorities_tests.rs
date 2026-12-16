@@ -7,7 +7,7 @@ fn key(picker: &mut Picker, code: KeyCode) -> Option<Choice> {
 }
 
 #[test]
-fn analysis_defaults_local_and_settings_preserve_only_saved_pi() {
+fn analysis_defaults_local_and_settings_preserve_supported_reviewers() {
     for agent in std::iter::once(None).chain(fix::Agent::ALL.into_iter().map(Some)) {
         for purpose in [Purpose::Setup, Purpose::Settings] {
             let mut profile = Profile {
@@ -15,12 +15,12 @@ fn analysis_defaults_local_and_settings_preserve_only_saved_pi() {
                 ..Profile::default()
             };
             let mut picker = Picker::new(Field::Analysis, &profile, purpose, &fix::Agent::ALL);
-            assert_eq!(picker.agents, [fix::Agent::Pi]);
+            assert_eq!(picker.agents, fix::Agent::ALL);
             picker.apply(&mut profile);
             assert_eq!(
                 profile.agent,
                 if purpose == Purpose::Settings {
-                    agent.filter(|agent| *agent == fix::Agent::Pi)
+                    agent
                 } else {
                     None
                 }
@@ -29,7 +29,7 @@ fn analysis_defaults_local_and_settings_preserve_only_saved_pi() {
             key(&mut picker, KeyCode::Down);
             key(&mut picker, KeyCode::Char(' '));
             picker.apply(&mut profile);
-            assert_eq!(profile.agent, Some(fix::Agent::Pi));
+            assert_eq!(profile.agent, Some(fix::Agent::Claude));
         }
     }
 }

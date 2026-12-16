@@ -1,7 +1,6 @@
 use super::*;
 use serde::Deserialize;
 use std::io::{BufRead, BufReader, Read};
-use std::process::Child;
 
 // Pi emits a JSON event envelope around each text delta. Bound both layers.
 const STREAM_MAX: u64 = 8 * 1024 * 1024;
@@ -52,34 +51,23 @@ pub(super) struct Review {
 }
 
 struct Job {
-    child: Child,
+    _process: fix::ReviewProcess,
     started: Instant,
     response: Receiver<Record>,
-}
-
-impl Drop for Job {
-    fn drop(&mut self) {
-        fix::stop_review(&mut self.child);
-    }
 }
 
 impl Job {
     fn start(handoff: &fix::Handoff) -> std::io::Result<Self> {
         let (sender, response) = mpsc::sync_channel(32);
-        let mut job = Self {
-            child: fix::review_command(handoff)?.spawn()?,
-            started: Instant::now(),
-            response,
-        };
-        let stdout = job
-            .child
-            .stdout
-            .take()
-            .ok_or_else(|| std::io::Error::other("missing agent output"))?;
+        let (process, stdout) = fix::ReviewProcess::start(handoff)?;
         std::thread::Builder::new()
             .name("gentrail-review".into())
             .spawn(move || read_records(stdout, sender))?;
-        Ok(job)
+        Ok(Self {
+            _process: process,
+            started: Instant::now(),
+            response,
+        })
     }
 }
 

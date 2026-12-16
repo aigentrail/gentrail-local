@@ -58,14 +58,14 @@ Mode defaults to observe: record-only, never block, warn, redact, or modify an a
 eval binds a JSON event object to e. Evaluation errors are non-matches.
 Explicit eval --mode enforce exits 1 for a match, 0 for a non-match.
 hook reads one PreToolUse JSON event from stdin. Errors fail open.
-Observe hooks only record locally. Enforce: BLOCK exits 2, WARN adds agent context with exit 0.
+Observe hooks never enforce rules. Enforce: BLOCK exits 2, WARN adds agent context with exit 0.
 status reports invocation settings and capabilities without reading transcripts.
 With no arguments, interactive stdin/stdout launch the TUI. Otherwise help is printed.
 TUI: Home 1-4 actions, Enter activate, Tab views, arrows select, r scan, q quit. Esc returns from actions, Ctrl-C quits anywhere.
 TUI theme defaults to auto: COLORFGBG hint, otherwise dark. Canvas inherits terminal background.
 hooks install defaults to observe. Restart agents and review their native hook/project trust prompts.
 pii prints types and byte offsets, never matched values. redact writes masked text, never edits files.
---presidio-url explicitly sends this input to a trusted local Presidio /analyze service (English). No network otherwise.
+--presidio-url explicitly sends this input to a trusted local Presidio /analyze service (English). Settings → PII detection can also opt scans, text checks and hooks into Presidio.
 Both accept UTF-8 stdin or one regular file within one MiB. Supported: normalized email, SSNs, Luhn cards, IBANs, phones and placeholders.
 connect --history-target TARGET exports new redacted session summaries locally and advances that target's export cursor after saving.
 It cannot upload. --dry-run leaves the export cursor unchanged.
@@ -319,6 +319,10 @@ fn run(arguments: impl Iterator<Item = OsString>) -> Result<ExitCode, String> {
                 bytes
             };
             let text = std::str::from_utf8(&bytes).map_err(|_| "PII input must be UTF-8")?;
+            let presidio = match (presidio, std::env::var_os("HOME")) {
+                (None, Some(home)) => presidio::Client::for_text(Path::new(&home))?,
+                (explicit, _) => explicit,
+            };
             match action {
                 PiiAction::Detect => {
                     let findings = match &presidio {

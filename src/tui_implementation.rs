@@ -1,11 +1,11 @@
-//! Pi may propose replacement text. Only Gentrail selects targets and applies approved changes.
+//! Reviewers may propose replacement text. Only Gentrail selects targets and applies approved changes.
 use super::*;
 use crate::artifact::{self, Preview};
 use crate::hooks::{self, Activation};
 use crate::test_rule::{ExactTest, Policy, Stage, Tool, Trigger};
 use serde_json::{Value, json};
 use std::io::{BufRead, BufReader, Read, Write};
-use std::process::{Child, Stdio};
+use std::process::Child;
 
 const CHAT_MAX: usize = 64 * 1024;
 const FRAME_MAX: u64 = 1024 * 1024;
@@ -26,6 +26,7 @@ impl Drop for Rpc {
 enum Update {
     Text(String),
     Settled,
+    Complete(String),
     Failed(&'static str),
 }
 
@@ -112,12 +113,7 @@ fn only_settlement_completes_a_turn(tc: hegel::TestCase) {
 
 impl Rpc {
     fn start(handoff: &fix::Handoff) -> std::io::Result<Self> {
-        let child = handoff
-            .pi_rpc()?
-            .stdin(Stdio::piped())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::null())
-            .spawn()?;
+        let child = handoff.discussion_command().spawn()?;
         let (send, output) = mpsc::sync_channel(32);
         let (input, requests) = mpsc::sync_channel::<String>(4);
         let mut rpc = Self {
@@ -148,6 +144,127 @@ impl Rpc {
                 }
             })?;
         Ok(rpc)
+    }
+}
+
+fn discussion_reply(stdout: impl Read, agent: fix::Agent) -> std::io::Result<String> {
+    let mut reply = String::new();
+    if agent == fix::Agent::Agy {
+        // Only the final response is chat text. Never display tool events or diagnostics.
+        for line in BufReader::new(stdout.take(FRAME_MAX)).lines() {
+            let event: Value = serde_json::from_str(&line?)?;
+            if event["event"] == "result" && event["result"]["status"] == "SUCCESS" {
+                return event["result"]["response"]
+                    .as_str()
+                    .map(String::from)
+                    .ok_or_else(|| std::io::Error::other("missing agy reply"));
+            }
+        }
+        return Err(std::io::Error::other("agy discussion failed"));
+    }
+    stdout
+        .take(CHAT_MAX as u64 + 1)
+        .read_to_string(&mut reply)?;
+    Ok(reply)
+}
+
+// Pi keeps an RPC session. Other adapters get a fresh process for
+// each turn and only the bounded conversation held by this preview.
+enum Conversation {
+    Pi(Rpc),
+    Print {
+        handoff: fix::Handoff,
+        history: String,
+        pending: Option<PrintTurn>,
+    },
+}
+
+struct PrintTurn {
+    process: fix::ReviewProcess,
+    output: Receiver<std::io::Result<String>>,
+    reply: Option<String>,
+}
+
+impl Conversation {
+    fn start(handoff: &fix::Handoff) -> std::io::Result<Self> {
+        if handoff.agent() == fix::Agent::Pi {
+            return Rpc::start(handoff).map(Self::Pi);
+        }
+        Ok(Self::Print {
+            handoff: handoff.clone(),
+            history: String::new(),
+            pending: None,
+        })
+    }
+
+    fn send(&mut self, message: String) -> std::io::Result<()> {
+        match self {
+            Self::Pi(rpc) => rpc
+                .input
+                .try_send(json!({"type":"prompt","message":message}).to_string())
+                .map_err(|_| std::io::Error::other("pi disconnected")),
+            Self::Print {
+                handoff,
+                history,
+                pending,
+            } => {
+                if pending.is_some() || history.len() + message.len() + 20 > CHAT_MAX {
+                    return Err(std::io::Error::other("conversation limit reached"));
+                }
+                history.push_str("User: ");
+                history.push_str(&message);
+                history.push_str("\nAssistant: ");
+                let (process, stdout) = fix::ReviewProcess::discuss(handoff, history.clone())?;
+                let agent = handoff.agent();
+                let (send, output) = mpsc::sync_channel(1);
+                std::thread::Builder::new()
+                    .name("review-reply".into())
+                    .spawn(move || {
+                        let _ = send.send(discussion_reply(stdout, agent));
+                    })?;
+                *pending = Some(PrintTurn {
+                    process,
+                    output,
+                    reply: None,
+                });
+                Ok(())
+            }
+        }
+    }
+
+    fn poll(&mut self) -> Result<Update, TryRecvError> {
+        match self {
+            Self::Pi(rpc) => rpc.output.try_recv(),
+            Self::Print {
+                history, pending, ..
+            } => {
+                let Some(turn) = pending else {
+                    return Err(TryRecvError::Empty);
+                };
+                if turn.reply.is_none() {
+                    let Ok(reply) = turn.output.try_recv()? else {
+                        return Ok(Update::Failed("Could not read the agent reply."));
+                    };
+                    if reply.trim().is_empty() || history.len() + reply.len() + 1 > CHAT_MAX {
+                        return Ok(Update::Failed("Empty or oversized agent reply."));
+                    }
+                    turn.reply = Some(reply);
+                }
+                match turn.process.finished() {
+                    None => Err(TryRecvError::Empty),
+                    Some(false) => Ok(Update::Failed(
+                        "Agent failed. Check its version and credentials.",
+                    )),
+                    Some(true) => {
+                        let reply = turn.reply.take().ok_or(TryRecvError::Disconnected)?;
+                        history.push_str(&reply);
+                        history.push('\n');
+                        *pending = None;
+                        Ok(Update::Complete(reply))
+                    }
+                }
+            }
+        }
     }
 }
 
@@ -325,7 +442,8 @@ pub(super) struct Session {
     method: Option<Method>,
     rule: Option<RuleReview>,
     alternative_rule: Option<RuleReview>,
-    rpc: Option<Rpc>,
+    conversation: Option<Conversation>,
+    pub(super) reviewer: Option<fix::Agent>,
     turn: Turn,
     transcript: Vec<Message>,
     transcript_bytes: usize,
@@ -353,22 +471,23 @@ impl Session {
         configuration: &Configuration,
     ) -> Self {
         let mut session = Self::prepare(indices, Turn::Ready, analysis, configuration);
+        session.reviewer = Some(handoff.agent());
         if session.preview.is_none() {
             return session;
         }
-        match Rpc::start(handoff) {
+        match Conversation::start(handoff) {
             Ok(rpc) => {
-                session.rpc = Some(rpc);
+                session.conversation = Some(rpc);
                 let items: Vec<_> = session
                     .indices
                     .iter()
                     .map(|&i| &analysis.recommendations[i])
                     .collect();
                 let mut prompt = fix::implementation_items(&items, &configuration.scope);
-                prompt.push_str("\nGentrail already shows the changes. Explain the evidence and expected benefit in one short sentence per distinct suggestion. Combine duplicate targets. Do not number your response or repeat the diff, path, instructions or approval steps. You have no tools. Never claim edits, invent evidence or request secrets. Only propose wording revisions when explicitly asked in a follow-up.");
+                prompt.push_str("\nGentrail already shows the changes. Explain the evidence and expected benefit in one short sentence per distinct suggestion. Combine duplicate targets. Do not number your response or repeat the diff, path, instructions or approval steps. Read only relevant project guidance. Do not edit files or run commands. Never claim edits, invent evidence or request secrets. Only propose wording revisions when explicitly asked in a follow-up.");
                 session.send(prompt);
             }
-            Err(_) => session.fail("Could not start pi."),
+            Err(_) => session.fail("Could not start the reviewer."),
         }
         session
     }
@@ -382,19 +501,19 @@ impl Session {
         Self::prepare(indices, Turn::Local(operation), analysis, configuration)
     }
 
-    pub(super) fn rule_chat(&mut self, handoff: &fix::Handoff) {
+    fn rule_chat(&mut self, handoff: &fix::Handoff) {
         if self.preview.is_some()
             || self
                 .rule
                 .as_ref()
                 .is_some_and(|rule| !matches!(rule.stage, Stage::Disabled | Stage::Remove))
         {
-            match Rpc::start(handoff) {
+            match Conversation::start(handoff) {
                 Ok(rpc) => {
-                    self.rpc = Some(rpc);
+                    self.conversation = Some(rpc);
                     self.turn = Turn::Ready;
                 }
-                Err(_) => self.fail("Could not start pi."),
+                Err(_) => self.fail("Could not start the reviewer."),
             }
         }
     }
@@ -422,7 +541,8 @@ impl Session {
                 .then_some(Method::Automatic),
             rule: None,
             alternative_rule: None,
-            rpc: None,
+            conversation: None,
+            reviewer: None,
             turn,
             transcript: Vec::new(),
             transcript_bytes: 0,
@@ -450,7 +570,7 @@ impl Session {
     }
 
     fn fail(&mut self, message: &'static str) {
-        self.rpc = None;
+        self.conversation = None;
         if matches!(self.transcript.last(), Some(Message::Reply(_))) {
             self.transcript.pop();
         }
@@ -463,17 +583,16 @@ impl Session {
     }
 
     fn send(&mut self, message: String) {
-        let request = json!({"type":"prompt","message":message}).to_string();
         if self
-            .rpc
-            .as_ref()
-            .is_some_and(|rpc| rpc.input.try_send(request).is_ok())
+            .conversation
+            .as_mut()
+            .is_some_and(|rpc| rpc.send(message).is_ok())
         {
             self.turn = Turn::Working(Instant::now());
             self.transcript.push(Message::Reply(String::new()));
             self.chat.offset = u16::MAX;
         } else {
-            self.fail("Could not send the message to pi.");
+            self.fail("Could not send the message. Check the reviewer and conversation size.");
         }
     }
 
@@ -504,13 +623,13 @@ impl Session {
                 let body = self.preview.as_ref().and_then(|preview| preview.revision.as_deref())
                     .unwrap_or(&item.action);
                 format!(
-                    "Review this guidance for {}: {}\nEvidence: {} ({} matches across {} sessions). Do not use tools or choose files. ",
+                    "Review this guidance for {}: {}\nEvidence: {} ({} matches across {} sessions). ",
                     item.agent, body, item.reason(), item.count, item.sessions
                 )
             });
         let feedback = self.rule_feedback(analysis);
         let prompt = format!(
-            r#"{context}{feedback}The current change is {number}. Answer briefly. Only if asked to propose or revise a change, end with a line in this format. Replace body with the complete new text. Include a trigger only if explicitly allowed above. No policy code, paths, or extra fields:
+            r#"Discussion only. Read only relevant project files. Never read secrets or transcripts, run commands or change files. {context}{feedback}The current change is {number}. Answer briefly. Only if asked to propose or revise a change, end with a line in this format. Replace body with the complete new text. Include a trigger only if explicitly allowed above. No policy code, paths, or extra fields:
 {REVISION}{{"change":{number},"body":"Replacement guidance"}}
 User: {message}"#
         );
@@ -711,7 +830,7 @@ User: {message}"#
         } else {
             self.transcript.pop();
             if retry.is_none()
-                && self.rpc.is_some()
+                && self.conversation.is_some()
                 && let Some(reason) = rejection.as_ref()
             {
                 let feedback = self.rule_feedback(analysis);
@@ -732,11 +851,22 @@ User: {message}"#
 
     pub(super) fn poll(&mut self, analysis: &Analysis, configuration: &Configuration) {
         if matches!(self.turn, Turn::Working(start) if start.elapsed() > TURN_TIMEOUT) {
-            self.fail("pi timed out. Check its connection.");
+            self.fail("Reviewer timed out. Check its connection.");
         }
         for _ in 0..64 {
-            let Some(rpc) = &self.rpc else { break };
-            match rpc.output.try_recv() {
+            let Some(rpc) = &mut self.conversation else {
+                break;
+            };
+            match rpc.poll() {
+                Ok(Update::Complete(text)) => {
+                    if matches!(self.turn, Turn::Working(_))
+                        && let Some(Message::Reply(reply)) = self.transcript.last_mut()
+                    {
+                        self.transcript_bytes += text.len();
+                        *reply = text;
+                        self.settle(analysis, configuration);
+                    }
+                }
                 Ok(Update::Text(text)) if matches!(self.turn, Turn::Working(_)) => {
                     self.transcript_bytes += text.len();
                     if self.transcript_bytes > CHAT_MAX {
@@ -756,7 +886,7 @@ User: {message}"#
                 Ok(Update::Settled | Update::Text(_)) => {}
                 Ok(Update::Failed(message)) => self.fail(message),
                 Err(TryRecvError::Empty) => break,
-                Err(TryRecvError::Disconnected) => self.fail("pi disconnected."),
+                Err(TryRecvError::Disconnected) => self.fail("Reviewer disconnected."),
             }
         }
     }
@@ -830,7 +960,7 @@ User: {message}"#
             self.results
                 .push(ResultKind::Unavailable(format!("{}: {reason}", item.agent)));
         }
-        self.rpc = None;
+        self.conversation = None;
         self.chat.offset = u16::MAX;
     }
 
@@ -1160,6 +1290,20 @@ User: {message}"#
         let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
         match key.code {
             KeyCode::Char('c') if ctrl => return true,
+            KeyCode::Char('r')
+                if ctrl && self.focus == Focus::Chat && self.conversation.is_none() =>
+            {
+                let installed = fix::native_agents();
+                if installed.is_empty() {
+                    self.fail("No agent CLI found on PATH.");
+                } else {
+                    let next = installed
+                        .iter()
+                        .position(|item| Some(item.agent) == self.reviewer)
+                        .map_or(0, |index| (index + 1) % installed.len());
+                    self.reviewer = Some(installed[next].agent);
+                }
+            }
             code if self.focus == Focus::Chat
                 && key
                     .modifiers
@@ -1211,19 +1355,20 @@ User: {message}"#
                     && !matches!(self.turn, Turn::Working(_))
                     && !self.input.trim().is_empty() =>
             {
-                if self.rpc.is_none() {
-                    match fix::select(
-                        &fix::detect(std::env::var_os("PATH").as_deref()),
-                        Some(fix::Agent::Pi),
-                    ) {
+                if self.conversation.is_none() {
+                    let Some(reviewer) = self.reviewer else {
+                        self.fail("Choose a reviewer with Ctrl+R first.");
+                        return false;
+                    };
+                    match fix::select(&fix::native_agents(), Some(reviewer)) {
                         Ok(agent) => self.rule_chat(&fix::Handoff::with_prompt(
                             agent,
                             String::new(),
                             &configuration.scope,
                         )),
-                        Err(_) => self.fail("Install pi to message an agent here."),
+                        Err(_) => self.fail("Agent unavailable. Press Ctrl+R to choose another."),
                     }
-                    if self.rpc.is_none() {
+                    if self.conversation.is_none() {
                         return false;
                     }
                 }
@@ -1275,6 +1420,10 @@ User: {message}"#
         Some((tracked, notice))
     }
 
+    pub(super) fn agent_label(&self) -> &'static str {
+        self.reviewer.map_or("Reviewer", fix::Agent::label)
+    }
+
     pub(super) fn status(&self) -> &str {
         match self.turn {
             Turn::Working(_) => "Working",
@@ -1282,6 +1431,62 @@ User: {message}"#
             Turn::Failed | Turn::Local(_) => "Local review",
         }
     }
+}
+
+#[cfg(all(test, unix))]
+#[test]
+fn print_reviewers_keep_context_and_reject_failed_turns() -> Result<(), Box<dyn std::error::Error>>
+{
+    use std::os::unix::fs::PermissionsExt;
+    let home = crate::test_home()?;
+    let shell = std::env::var("SHELL")?;
+    for agent in fix::Agent::ALL
+        .into_iter()
+        .filter(|agent| *agent != fix::Agent::Pi)
+    {
+        let executable = home.path().join(agent.name());
+        std::fs::write(
+            &executable,
+            format!(
+                r#"#!{shell}
+input=$(cat)
+case "$input" in
+  *fail*) echo 'do not display'; exit 1 ;;
+  *first*answer*second*) reply='kept context' ;;
+  *first*) reply='answer' ;;
+  *) exit 2 ;;
+esac
+if [[ "$*" == *stream-json* ]]; then
+  echo '{{"event":"init"}}'
+  printf '{{"event":"result","result":{{"status":"SUCCESS","response":"%s"}}}}\n' "$reply"
+else
+  echo "$reply"
+fi
+"#
+            ),
+        )?;
+        std::fs::set_permissions(&executable, std::fs::Permissions::from_mode(0o700))?;
+        let installed = fix::select(&fix::detect(Some(home.path().as_os_str())), Some(agent))?;
+        let handoff = fix::Handoff::with_prompt(installed, String::new(), &Scope::User);
+        let mut chat = Conversation::start(&handoff)?;
+        let mut turn = |message: &str| -> Result<Update, Box<dyn std::error::Error>> {
+            chat.send(message.into())?;
+            let deadline = Instant::now() + Duration::from_secs(5);
+            loop {
+                match chat.poll() {
+                    Ok(update) => return Ok(update),
+                    Err(TryRecvError::Empty) if Instant::now() < deadline => {
+                        std::thread::sleep(Duration::from_millis(5))
+                    }
+                    Err(error) => return Err(error.into()),
+                }
+            }
+        };
+        assert!(matches!(turn("first")?, Update::Complete(text) if text.trim() == "answer"));
+        assert!(matches!(turn("second")?, Update::Complete(text) if text.trim() == "kept context"));
+        assert!(matches!(turn("fail")?, Update::Failed(_)));
+    }
+    Ok(())
 }
 
 #[cfg(all(test, unix))]
@@ -1315,7 +1520,7 @@ fn agent_replies_cannot_approve_or_redirect_a_change(tc: hegel::TestCase) {
     } else {
         Session::prepare(vec![0], Turn::Ready, &analysis, &configuration)
     };
-    assert!(session.can_message() && session.rpc.is_none());
+    assert!(session.can_message() && session.conversation.is_none());
     let target = session.preview.as_ref().unwrap().target.clone();
     let width = tc.draw(gs::integers::<u16>().min_value(68).max_value(82));
     let height = tc.draw(gs::integers::<u16>().min_value(10).max_value(52));
@@ -1393,7 +1598,7 @@ fn agent_replies_cannot_approve_or_redirect_a_change(tc: hegel::TestCase) {
     session.navigate(KeyCode::Up);
     assert!(session.focus == Focus::Chat);
     assert_eq!(session.input, draft.iter().collect::<String>());
-    assert!(session.rpc.is_none());
+    assert!(session.conversation.is_none());
     session.navigate(KeyCode::Up);
     assert!(session.focus == Focus::Approve);
     let number = tc.draw(gs::integers::<u8>().min_value(1).max_value(2));
@@ -1452,7 +1657,7 @@ fn agent_replies_cannot_approve_or_redirect_a_change(tc: hegel::TestCase) {
     assert_eq!(session.controls.skip.y, session.controls.input.y + 1);
     session.fail("Agent unavailable.");
     draw(&mut session);
-    assert!(session.can_message() && session.rpc.is_none());
+    assert!(session.can_message() && session.conversation.is_none());
     assert!(session.results.is_empty());
     assert!(session.focus == Focus::Chat && session.controls.skip.width > 0);
     assert!(!std::path::Path::new(&target).exists());

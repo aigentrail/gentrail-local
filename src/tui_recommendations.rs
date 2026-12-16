@@ -400,8 +400,13 @@ impl Panel {
                     format!("Review rule · {} → {}", current.label(), next.label()),
                     Command::Rule(next),
                 ));
-                if self.reviewer == Some(fix::Agent::Pi) && current != Stage::Disabled {
-                    actions.push(("Edit reminder with pi".into(), Command::Rule(current)));
+                if let Some(agent) = self.reviewer
+                    && current != Stage::Disabled
+                {
+                    actions.push((
+                        format!("Edit reminder with {}", agent.label()),
+                        Command::Rule(current),
+                    ));
                 }
                 if current == Stage::Warn {
                     actions.push(("Track only…".into(), Command::Rule(Stage::Observe)));
@@ -462,7 +467,7 @@ impl Panel {
                 ("Save draft".into(), Command::Draft)
             };
             if !actions.is_empty() {
-                if self.reviewer != Some(fix::Agent::Pi) {
+                if self.reviewer.is_none() {
                     actions.push(agent);
                 }
                 if !review.preview.as_ref().is_ok_and(|p| p.owned) {

@@ -42,12 +42,10 @@ fn assert_no_connection(listener: &TcpListener) {
     );
 }
 
-fn exchange(command: &str, input: &str, response: String, file: bool) -> Output {
+fn analyzer(response: String) -> (String, thread::JoinHandle<serde_json::Value>) {
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     listener.set_nonblocking(true).unwrap();
     let url = format!("http://{}", listener.local_addr().unwrap());
-    let proxy = TcpListener::bind("127.0.0.1:0").unwrap();
-    let proxy_url = format!("http://{}", proxy.local_addr().unwrap());
     let server = thread::spawn(move || {
         let deadline = Instant::now() + Duration::from_secs(5);
         let stream = loop {
@@ -104,6 +102,13 @@ fn exchange(command: &str, input: &str, response: String, file: bool) -> Output 
         assert_no_connection(&listener);
         serde_json::from_slice::<serde_json::Value>(&body).unwrap()
     });
+    (url, server)
+}
+
+fn exchange(command: &str, input: &str, response: String, file: bool) -> Output {
+    let (url, server) = analyzer(response);
+    let proxy = TcpListener::bind("127.0.0.1:0").unwrap();
+    let proxy_url = format!("http://{}", proxy.local_addr().unwrap());
     let directory = tempfile::tempdir().unwrap();
     let path = directory.path().join("private input.txt");
     let result = if file {
@@ -193,6 +198,105 @@ fn explicit_analysis_merges_ner_with_rust_without_disclosing_values() {
     // Presidio misses must not erase a deterministic finding.
     let result = exchange("redact", "a@example.com", response("[]"), false);
     assert_eq!(result.stdout, b"[EMAIL]");
+}
+
+#[test]
+fn saved_permissions_isolate_scan_text_and_hook_inputs() -> Result<(), Box<dyn std::error::Error>> {
+    use gentrail_local::{history::History, scan, scope::Scope};
+    use std::fs;
+    let home = tempfile::tempdir()?;
+    let root = home.path();
+    let end = "2026-02-01T00:00:00Z".parse()?;
+    let sessions = root.join(".claude/projects/test");
+    fs::create_dir_all(&sessions)?;
+    fs::write(
+        sessions.join("scan.jsonl"),
+        concat!(
+            r#"{"timestamp":"2025-12-01T00:00:00Z","type":"assistant","message":{"content":"outside window"}}"#,
+            "\n",
+            r#"{"timestamp":"2026-01-12T00:00:00Z","type":"user","message":{"content":"private prompt"}}"#,
+            "\n",
+            r#"{"timestamp":"2026-01-13T00:00:00Z","type":"assistant","message":{"content":"Alice"}}"#,
+            "\n",
+            r#"{"timestamp":"2026-02-01T00:00:00Z","type":"assistant","message":{"content":"future"}}"#
+        ),
+    )?;
+    let scan = || scan::scan_cached(root, end, &Scope::User);
+    assert_eq!(scan()?.claude.potential_pii_outputs, 0);
+    let enable = |origin: &str, scans: bool, text: bool, hooks: bool| -> rusqlite::Result<()> {
+        rusqlite::Connection::open(root.join(".gentrail/history.db"))?.execute(
+            "INSERT OR REPLACE INTO local_presidio VALUES(1,?,?,?,?)",
+            rusqlite::params![origin, scans, text, hooks],
+        )?;
+        Ok(())
+    };
+    let run = |args: &[&str], input: &[u8]| -> std::io::Result<Output> {
+        let mut child = Command::new(env!("CARGO_BIN_EXE_gentrail"))
+            .env_clear()
+            .env("HOME", root)
+            .args(args)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()?;
+        child.stdin.take().unwrap().write_all(input)?;
+        child.wait_with_output()
+    };
+    let entity = response(r#"[{"entity_type":"PERSON","start":0,"end":5,"score":0.96}]"#);
+    let (url, server) = analyzer(entity.clone());
+    enable(&url, true, false, false)?;
+    assert_eq!(run(&["redact"], b"Alice")?.stdout, b"Alice");
+    assert_eq!(scan()?.claude.potential_pii_outputs, 1);
+    assert_eq!(server.join().unwrap()["text"], "Alice");
+    assert_eq!(scan()?.claude.potential_pii_outputs, 1);
+    // A window shift admits the future output. The old coverage must not be reused.
+    assert!(scan::scan_cached(root, end + chrono::Duration::seconds(1), &Scope::User).is_err());
+    assert_eq!(scan()?.claude.potential_pii_outputs, 1);
+    fs::write(
+        sessions.join("scan.jsonl"),
+        br#"{"timestamp":"2026-01-13T00:00:00Z","type":"assistant","message":{"content":"Alice"}}"#,
+    )?;
+    let (url, server) = analyzer(entity.clone());
+    enable(&url, true, false, false)?;
+    assert_eq!(scan()?.claude.potential_pii_outputs, 1);
+    assert_eq!(server.join().unwrap()["text"], "Alice");
+    assert_eq!(
+        scan::scan_cached(root, end + chrono::Duration::seconds(1), &Scope::User)?
+            .claude
+            .potential_pii_outputs,
+        1
+    );
+    let (url, server) = analyzer(entity);
+    enable(&url, false, true, false)?;
+    assert_eq!(scan()?.claude.potential_pii_outputs, 0);
+    assert_eq!(run(&["redact"], b"Alice")?.stdout, b"[PERSON]");
+    assert_eq!(server.join().unwrap()["text"], "Alice");
+    let failed = run(&["redact"], b"Alice")?;
+    assert!(!failed.status.success() && failed.stdout.is_empty());
+    let rules = root.join(".config/gentrail");
+    fs::create_dir_all(&rules)?;
+    fs::write(
+        rules.join("rules.json"),
+        r#"{"rules":[{"action":"BLOCK","condition":{"cel":"e.pii_detected == true || e.tool_name == 'Always'"}}]}"#,
+    )?;
+    let hook = ["hook", "--scope", "user", "--mode", "enforce"];
+    let event =
+        br#"{"hook_event_name":"PreToolUse","tool_name":"Read","tool_input":{"name":"Alice"}}"#;
+    assert!(run(&hook, event)?.status.success());
+    let (url, server) = analyzer(response(
+        r#"[{"entity_type":"PERSON","start":9,"end":14,"score":0.96}]"#,
+    ));
+    enable(&url, false, false, true)?;
+    let _history = History::open(root)?;
+    assert_eq!(run(&hook, event)?.status.code(), Some(2));
+    assert_eq!(server.join().unwrap()["text"], r#"{"name":"Alice"}"#);
+    let fallback = run(
+        &hook,
+        br#"{"hook_event_name":"PreToolUse","tool_name":"Always","tool_input":{}}"#,
+    )?;
+    assert_eq!(fallback.status.code(), Some(2));
+    assert!(String::from_utf8(fallback.stderr)?.contains("Presidio unavailable"));
+    Ok(())
 }
 
 #[test]

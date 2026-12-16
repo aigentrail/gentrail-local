@@ -448,7 +448,7 @@ struct App {
 fn analysis_label(agent: Option<fix::Agent>) -> String {
     agent.map_or_else(
         || "Local analysis".to_owned(),
-        |a| format!("Local analysis + {}", a.label()),
+        |a| format!("Local analysis + {}", a.reviewer_label()),
     )
 }
 
@@ -504,10 +504,7 @@ impl App {
                 self.preferred = profile.as_ref().and_then(|p| p.agent);
                 self.recommendations.reviewer = self.preferred;
                 if profile.is_none() {
-                    let agents = fix::detect(std::env::var_os("PATH").as_deref())
-                        .into_iter()
-                        .map(|a| a.agent)
-                        .collect();
+                    let agents = fix::reviewers().into_iter().map(|a| a.agent).collect();
                     self.setup = Some(onboarding::Setup::new(agents));
                 }
             }
@@ -542,6 +539,7 @@ impl App {
             prompt,
             &self.configuration,
             self.recommendations.reviewer,
+            None,
         ));
     }
 
@@ -598,13 +596,7 @@ impl App {
         // Bind the executable to this scan, not a later settings change.
         progress.reviewer = self
             .preferred
-            .filter(|agent| *agent == fix::Agent::Pi)
-            .map(|agent| {
-                fix::select(
-                    &fix::detect(std::env::var_os("PATH").as_deref()),
-                    Some(agent),
-                )
-            });
+            .map(|agent| fix::select(&fix::reviewers(), Some(agent)));
         let worker = std::thread::Builder::new()
             .name("gentrail-scan".into())
             .spawn(move || {
@@ -699,8 +691,7 @@ impl App {
                 {
                     match progress.reviewer.take() {
                         Some(Ok(installed))
-                            if installed.agent == fix::Agent::Pi
-                                && Some(installed.agent) == self.preferred
+                            if Some(installed.agent) == self.preferred
                                 && report
                                     .recommendations
                                     .iter()
@@ -772,7 +763,8 @@ impl App {
             return Action::Quit;
         }
         if let Some(settings) = &mut self.settings {
-            if matches!(&event, Event::Key(key) if key.kind == KeyEventKind::Press && key.code == KeyCode::Char('q'))
+            if !settings.editing_endpoint()
+                && matches!(&event, Event::Key(key) if key.kind == KeyEventKind::Press && key.code == KeyCode::Char('q'))
             {
                 return Action::Quit;
             }
@@ -787,9 +779,19 @@ impl App {
                         settings.error = Some(error);
                         return Action::Continue;
                     }
+                    let refresh = settings.scan_changed();
+                    if refresh {
+                        self.scan = ScanState::Idle;
+                        self.view = View::Home;
+                        self.recommendations = recommendations::Panel::default();
+                    }
                     self.apply_profile(profile);
                     self.settings = None;
-                    self.notice = Some(Notice::Info("Settings saved."));
+                    self.notice = Some(Notice::Info(if refresh {
+                        "PII detection changed. Press r to rescan."
+                    } else {
+                        "Settings saved."
+                    }));
                 }
             }
             return Action::Continue;
@@ -840,13 +842,15 @@ impl App {
                     self.screen = None;
                     Action::Continue
                 }
-                actions::ScreenAction::Launch(handoff) => {
-                    // A confirmed choice belongs to this scan, not future automatic reviews.
+                actions::ScreenAction::Review(handoff) => {
                     self.recommendations.reviewer = Some(handoff.agent());
-                    if handoff.agent() == fix::Agent::Pi
-                        && let ScanState::Ready(analysis) = &self.scan
+                    Action::Review(handoff)
+                }
+                actions::ScreenAction::Launch(handoff) => {
+                    if let ScanState::Ready(analysis) = &self.scan
                         && let Some(indices) = screen.take_indices()
                     {
+                        self.recommendations.reviewer = Some(handoff.agent());
                         self.screen = None;
                         self.focus = None;
                         self.implementation = Some(implementation::Session::start(
@@ -856,10 +860,8 @@ impl App {
                             &self.configuration,
                         ));
                         Action::Continue
-                    } else if screen.implementation.is_some() || handoff.agent() != fix::Agent::Pi {
-                        Action::LaunchAgent(handoff)
                     } else {
-                        Action::Review(handoff)
+                        Action::LaunchAgent(handoff)
                     }
                 }
             };
@@ -1047,12 +1049,13 @@ impl App {
                     session.minimized = false;
                 } else if let ScanState::Ready(analysis) = &self.scan {
                     self.focus = None;
-                    let session = implementation::Session::direct(
+                    let mut session = implementation::Session::direct(
                         indices,
                         operation,
                         analysis,
                         &self.configuration,
                     );
+                    session.reviewer = self.recommendations.reviewer;
                     self.implementation = Some(session);
                 }
             }
@@ -1061,12 +1064,12 @@ impl App {
                     session.minimized = false;
                     return;
                 }
-                let mut screen = actions::Screen::for_review(
+                let screen = actions::Screen::for_review(
                     prompt,
                     &self.configuration,
                     self.recommendations.reviewer,
+                    Some(task),
                 );
-                screen.implementation = Some(task);
                 self.screen = Some(screen);
             }
             recommendations::Outcome::View(view) => {
@@ -1391,9 +1394,13 @@ impl App {
         draw_header(palette, frame, header, heading);
         if let Some(session) = &self.implementation {
             frame.render_widget(
-                Paragraph::new(format!("^G pi · {}", session.status()))
-                    .style(palette.primary_action(false))
-                    .alignment(Alignment::Right),
+                Paragraph::new(format!(
+                    "^G {} · {}",
+                    session.agent_label(),
+                    session.status()
+                ))
+                .style(palette.primary_action(false))
+                .alignment(Alignment::Right),
                 header,
             );
         }

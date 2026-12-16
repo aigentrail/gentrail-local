@@ -251,8 +251,10 @@ fn launcher_stays_idle_until_an_explicit_scan() -> Result<(), Box<dyn std::error
     app.onboarding();
     assert!(app.setup.is_some());
     app.setup = Some(onboarding::Setup::new(vec![
+        fix::Agent::Claude,
         fix::Agent::Pi,
         fix::Agent::Codex,
+        fix::Agent::Omp,
     ]));
     let mut terminal = Terminal::new(TestBackend::new(100, 24))?;
     terminal.draw(|frame| app.draw(frame))?;
@@ -430,6 +432,7 @@ fn settings_persistence_and_feedback() -> Result<(), Box<dyn std::error::Error>>
     press(&mut app, KeyCode::Enter);
     press(&mut app, KeyCode::Down);
     press(&mut app, KeyCode::Down);
+    press(&mut app, KeyCode::Down);
     press(&mut app, KeyCode::Enter);
     assert!(app.settings.is_none());
     let saved = load()?.ok_or("settings not saved")?;
@@ -442,6 +445,7 @@ fn settings_persistence_and_feedback() -> Result<(), Box<dyn std::error::Error>>
     let blocked = home.path().join("blocked");
     std::fs::write(&blocked, "not a directory")?;
     app.configuration.home = blocked;
+    press(&mut app, KeyCode::Down);
     press(&mut app, KeyCode::Down);
     press(&mut app, KeyCode::Down);
     press(&mut app, KeyCode::Down);
@@ -1331,6 +1335,7 @@ fn progress_keeps_tracked_changes_visible_without_comparisons()
     let blocked = home.path().join("not-a-directory");
     std::fs::write(&blocked, "fixture")?;
     app.configuration.home = blocked;
+
     app.progress.invalidate_status();
     terminal.draw(|frame| app.draw(frame))?;
     insta::assert_debug_snapshot!("progress_tracking_unavailable", terminal.backend().buffer());
