@@ -1,0 +1,25 @@
+{
+  "name": "gentrail-local",
+  "description": "Review coding agent sessions and protect sensitive data locally",
+  "license": "Elastic-2.0",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/aigentrail/gentrail-local.git"
+  },
+  "os": [
+    "darwin",
+    "linux"
+  ],
+  "cpu": [
+    "arm64",
+    "x64"
+  ],
+  "bin": {
+    "gentrail": "launch",
+    "gentrail-local": "launch"
+  },
+  "files": [
+    "launch",
+    "bin"
+  ]
+}

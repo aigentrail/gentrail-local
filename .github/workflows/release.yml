@@ -220,5 +220,6 @@ jobs:
           set -euo pipefail
           export GENTRAIL_BIN_DIR="$RUNNER_TEMP/gentrail-bin"
           curl -fsSL --retry 3 "https://raw.githubusercontent.com/aigentrail/gentrail-local/$REVISION/install.sh" | sh
+          test "$("$GENTRAIL_BIN_DIR/gentrail-local" --version)" = "gentrail ${GITHUB_REF_NAME#v}"
           test "$("$GENTRAIL_BIN_DIR/gentrail" --version)" = "gentrail ${GITHUB_REF_NAME#v}"
           test "$(printf 'demo@example.com' | "$GENTRAIL_BIN_DIR/gentrail" redact -)" = '[EMAIL]'

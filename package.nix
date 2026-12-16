@@ -53,6 +53,7 @@ craneLib.buildPackage (
   // {
     inherit cargoArtifacts;
     postInstall = ''
+      ln -s gentrail "$out/bin/gentrail-local"
       install -Dm644 LICENSE "$out/share/licenses/gentrail-local/LICENSE"
     '';
     postCheck = ''

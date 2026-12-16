@@ -28,7 +28,7 @@ curl -fsSL https://raw.githubusercontent.com/aigentrail/gentrail-local/main/inst
 ~/.local/bin/gentrail
 ```
 
-The [installer](install.sh) verifies the download and won’t overwrite an existing executable. If `~/.local/bin` is on your `PATH`, you can run `gentrail` from any project.
+The [installer](install.sh) verifies the download and won’t overwrite an existing executable. With `~/.local/bin` on your `PATH`, run `gentrail` or use `gentrail-local` to distinguish it from the older CLI.
 
 [Verify the release](INSTALL.md) · [Switch from Homebrew](INSTALL.md#switch-from-homebrew) · [Build from source](CONTRIBUTING.md) · [Seeing the old CLI?](docs/guide.md#which-gentrail-is-running)
 

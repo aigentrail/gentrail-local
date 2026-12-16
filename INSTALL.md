@@ -11,9 +11,15 @@ sh install.sh
 
 The installer selects the Apple Silicon, Intel Mac, Linux ARM64 or Linux x86-64 archive and checks its pinned SHA-256 digest before extraction. It needs `curl`, `tar` and either `sha256sum` or `shasum`. It doesn’t use sudo or change your shell configuration.
 
-If `~/.local/bin/gentrail` already exists, the installer stops. To keep a separate copy, run `GENTRAIL_BIN_DIR="$HOME/.local/gentrail/bin" sh install.sh`. Use the full path printed by the installer if [another CLI](docs/guide.md#which-gentrail-is-running) has the same name.
+If `~/.local/bin/gentrail` or its alias `~/.local/bin/gentrail-local` already exists, the installer stops. To keep a separate copy, run `GENTRAIL_BIN_DIR="$HOME/.local/gentrail/bin" sh install.sh`. Use the full path printed by the installer if [another CLI](docs/guide.md#which-gentrail-is-running) has the same name.
 
-To update the standalone copy, run `~/.local/bin/gentrail update`. To uninstall it, remove that executable.
+To update the standalone copy, run `~/.local/bin/gentrail update`. To uninstall it, remove the executable and its `gentrail-local` symlink.
+
+## Package managers
+
+The npm and PyPI package name is `gentrail-local`. **These packages are not published yet.** Use the installer above until the [release notes](https://github.com/aigentrail/gentrail-local/releases) announce registry availability. The `gentrail` package on PyPI is a separate SDK.
+
+Both package formats provide `gentrail` and `gentrail-local`. Use a permanent installation for hooks because agents store the executable path. Temporary environments created by npx and uvx may be removed. Update registry installs with the same package manager, not `gentrail update`.
 
 ## Switch from Homebrew
 

@@ -16,10 +16,12 @@
     /*) ;;
     *) echo 'GENTRAIL_BIN_DIR must be an absolute path.' >&2; exit 1 ;;
   esac
-  if [ -e "$dir/gentrail" ] || [ -L "$dir/gentrail" ]; then
-    echo "Refusing to replace $dir/gentrail. Set GENTRAIL_BIN_DIR to another directory." >&2
-    exit 1
-  fi
+  for name in gentrail gentrail-local; do
+    if [ -e "$dir/$name" ] || [ -L "$dir/$name" ]; then
+      echo "Refusing to replace $dir/$name. Set GENTRAIL_BIN_DIR to another directory." >&2
+      exit 1
+    fi
+  done
   mkdir -p "$dir"
   tmp=$(mktemp -d "$dir/.gentrail.XXXXXXXX")
   trap 'rm -rf "$tmp"' EXIT
@@ -35,5 +37,6 @@
   chmod 755 gentrail
   ./gentrail --version
   ln gentrail "$dir/"
+  ln -s gentrail "$dir/gentrail-local"
   printf 'Installed Gentrail Local. Run: "%s/gentrail"\n' "$dir"
 )

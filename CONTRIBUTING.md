@@ -20,6 +20,14 @@ git push origin "refs/tags/v$version"
 
 Only a matching release tag starts the four-platform release. The workflow signs and publishes the archives, then updates the version and checksums in [install.sh](install.sh). If distribution fails, rerun the failed job without moving the tag.
 
+### Registry packages
+
+Run [Registry packages](.github/workflows/packages.yml) from `main` in **preview** mode after the installer pins the latest release. It verifies the signed checksums before extracting the four native executables. One npm tarball includes all targets. Each Python wheel contains one target. No install script fetches additional binaries.
+
+Check the workflow artifacts before publishing. For the first release, configure [PyPI trusted publishing](https://docs.pypi.org/trusted-publishers/) for the pending project `gentrail-local` and [npm trusted publishing](https://docs.npmjs.com/trusted-publishers/) for the same name. If npm needs an initial publication before trust can be configured, publish the reviewed preview tarball from the authorized maintainer account. Use repository `aigentrail/gentrail-local`, workflow `packages.yml` and the matching GitHub environment (`pypi` or `npm`). Restrict each environment to `main` with required approval.
+
+Dispatch with `npm`, `pypi` or `both` to publish only missing versions. After publication, verify `npx gentrail-local --version` and `uvx gentrail-local --version` against the release. For persistent installs, test `npm install -g gentrail-local`, `uv tool install gentrail-local` or `pip install gentrail-local` in separate environments. Both command names must resolve to the same version.
+
 ## Development checks
 
 Install Rust 1.99.1, Cargo, rustfmt, Clippy, and a native C compiler. On Nix:
