@@ -19,6 +19,8 @@ enum Command {
     Refresh,
     Verify,
     Manage,
+    ChooseAskAgent,
+    Ask(hooks::Agent),
     Tokenize(hooks::Agent),
     Scope,
     ChooseAgent,
@@ -38,6 +40,8 @@ enum Command {
 }
 
 enum Confirmation {
+    ChooseAskAgent,
+    Ask(hooks::Agent),
     Tokenize(hooks::Agent),
     Install(Mode),
     Protection(hooks::Agent, hooks::Action),
@@ -124,6 +128,7 @@ fn activity_lines(
                 legacy = true;
                 "Reinstall"
             }
+            Health::Ask => "Ask",
             Health::Block => "Block",
             Health::Warn => "Warn",
             Health::Tokenize => "Tokenize",
@@ -166,6 +171,12 @@ fn activity_lines(
         "Rule blocks {} · Warnings {} · Redactions {} · Token matches {}",
         data.rule_blocks, totals.warned, totals.redacted, totals.tokenization_matches
     )));
+    if totals.approval_requests > 0 {
+        lines.push(Line::raw(format!(
+            "Approval requests {}",
+            totals.approval_requests
+        )));
+    }
     if !totals.findings.is_empty() {
         lines.push(Line::raw(
             totals
@@ -278,6 +289,16 @@ impl Screen {
     fn commands(&self) -> Vec<(&'static str, Command)> {
         if let Some(confirmation) = &self.confirmation {
             let label = match confirmation {
+                Confirmation::ChooseAskAgent => {
+                    return vec![
+                        ("pi", Command::Ask(hooks::Agent::Pi)),
+                        ("omp", Command::Ask(hooks::Agent::Omp)),
+                        ("Claude Code", Command::Ask(hooks::Agent::Claude)),
+                        ("agy", Command::Ask(hooks::Agent::Agy)),
+                        ("Cancel", Command::Cancel),
+                    ];
+                }
+                Confirmation::Ask(_) => "Enable Ask mode",
                 Confirmation::Tokenize(_) => "Use session tokens",
                 Confirmation::Install(_) => "Apply hooks",
                 Confirmation::Protection(_, hooks::Action::Install) => "Enable protection",
@@ -295,6 +316,7 @@ impl Screen {
                 ("Manage agent hooks", Command::Manage),
                 ("Tokenize in pi…", Command::Tokenize(hooks::Agent::Pi)),
                 ("Tokenize in omp…", Command::Tokenize(hooks::Agent::Omp)),
+                ("Ask before sharing…", Command::ChooseAskAgent),
             ],
             Page::Hooks => vec![
                 ("Scope", Command::Scope),
@@ -523,8 +545,18 @@ impl Screen {
                 );
                 return ScreenAction::Continue;
             }
-            Command::Tokenize(agent) => {
-                self.confirmation = Some(Confirmation::Tokenize(agent));
+            Command::ChooseAskAgent => {
+                self.confirmation = Some(Confirmation::ChooseAskAgent);
+                self.selected = 0;
+                self.scroll = 0;
+                return ScreenAction::Continue;
+            }
+            Command::Tokenize(agent) | Command::Ask(agent) => {
+                self.confirmation = Some(if matches!(command, Command::Ask(_)) {
+                    Confirmation::Ask(agent)
+                } else {
+                    Confirmation::Tokenize(agent)
+                });
                 self.selected = 1;
                 return ScreenAction::Continue;
             }
@@ -678,6 +710,13 @@ impl Screen {
                             }
                             _ => "Protection removed. Restart the agent.".into(),
                         }),
+                    Some(Confirmation::Ask(agent)) => {
+                        crate::guard::ask(agent, configuration.hook_home(), || Ok(())).map(|()| {
+                            self.activity =
+                                Some(crate::guard::dashboard(configuration.hook_home()));
+                            format!("Restart {} to use Ask mode.", agent.label())
+                        })
+                    }
                     Some(Confirmation::Tokenize(agent)) => {
                         crate::guard::tokenize(agent, configuration.hook_home()).map(|()| {
                             self.activity =
@@ -710,7 +749,7 @@ impl Screen {
                             Err(_) => Err("Cannot start update check.".into()),
                         }
                     }
-                    None => return ScreenAction::Continue,
+                    None | Some(Confirmation::ChooseAskAgent) => return ScreenAction::Continue,
                 }
             }
             Command::Detect | Command::Redact => {
@@ -846,6 +885,12 @@ impl Screen {
                         }
                     )
                 }
+                Some(Confirmation::ChooseAskAgent) => {
+                    "Which agent should ask before sharing?".into()
+                }
+                Some(Confirmation::Ask(agent)) => {
+                    format!("Use Ask mode in {} across all projects?", agent.label())
+                }
                 Some(Confirmation::Tokenize(agent)) => format!(
                     "Use session tokens in {} across all projects?",
                     agent.label()
@@ -930,6 +975,30 @@ impl Screen {
             }
         }
         let details = match self.page {
+            Page::Activity if matches!(self.confirmation, Some(Confirmation::ChooseAskAgent)) => {
+                vec![
+                    Line::raw("pi and omp can ask about prompts, tool calls and results."),
+                    Line::raw(
+                        "Claude Code and agy can ask about tool calls only. Codex doesn't support Ask mode.",
+                    ),
+                ]
+            }
+            Page::Activity if matches!(self.confirmation, Some(Confirmation::Ask(_))) => vec![
+                Line::raw(
+                    "Replaces current protection. Approved data is shared unchanged and can stay in history.",
+                ),
+                Line::raw(
+                    if matches!(
+                        self.confirmation,
+                        Some(Confirmation::Ask(hooks::Agent::Pi | hooks::Agent::Omp))
+                    ) {
+                        "Review sensitive prompts, tool calls and results. Without an interactive UI, matches are withheld. Shared profiles affect both agents."
+                    } else {
+                        "Review sensitive tool calls. Matching prompts and supported results stay blocked."
+                    },
+                ),
+                Line::raw("Restart the agent after saving."),
+            ],
             Page::Activity if self.confirmation.is_some() => vec![
                 Line::raw(
                     "Replaces current protection. Masks matching prompt and tool result text, not tool arguments. Use rule hooks to block calls.",

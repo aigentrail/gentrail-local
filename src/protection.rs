@@ -10,17 +10,19 @@ pub(crate) enum Mode {
     Off,
     Warn,
     Block,
+    Ask,
     Redact,
     Tokenize,
 }
 
 impl Mode {
-    pub const ALL: [Self; 5] = [
+    pub const ALL: [Self; 6] = [
         Self::Off,
         Self::Warn,
         Self::Block,
         Self::Redact,
         Self::Tokenize,
+        Self::Ask,
     ];
 
     pub fn label(self) -> &'static str {
@@ -28,6 +30,7 @@ impl Mode {
             Self::Off => "Off",
             Self::Warn => "Warn (send unchanged)",
             Self::Block => "Block sensitive text",
+            Self::Ask => "Ask before sharing (interactive)",
             Self::Redact => "Redact (irreversible)",
             Self::Tokenize => "Tokenize (session only)",
         }
@@ -93,10 +96,10 @@ fn extension_v1(config: &LegacyConfigV1) -> Result<Vec<u8>, String> {
 fn extension_v2(config: &ConfigV2) -> Result<Vec<u8>, String> {
     let json =
         serde_json::to_string(config).map_err(|_| "Cannot encode session protection settings.")?;
-    let adapter = if config.mode == Mode::Block {
-        BLOCK_ADAPTER_V2
-    } else {
-        ADAPTER_V2
+    let adapter = match config.mode {
+        Mode::Ask => ASK_ADAPTER,
+        Mode::Block => BLOCK_ADAPTER_V2,
+        _ => ADAPTER_V2,
     };
     Ok(format!("{HEADER_V2}{json};\n{adapter}").into_bytes())
 }
@@ -130,7 +133,7 @@ fn installed(bytes: Option<&[u8]>) -> Result<Mode, String> {
     if let Some(rest) = text.strip_prefix(HEADER_V1) {
         let json = rest.split_once(";\n").ok_or(MODIFIED)?.0;
         let config: LegacyConfigV1 = serde_json::from_str(json).map_err(|_| MODIFIED)?;
-        if config.mode == Mode::Off
+        if matches!(config.mode, Mode::Off | Mode::Ask)
             || !config.executable.is_absolute()
             || (config.home.is_some() && config.mode != Mode::Block)
             || extension_v1(&config)? != bytes
@@ -447,6 +450,75 @@ export default function (pi) {
       messages[i] = { ...message, content: [{type: "text", text: reason}] };
       return { messages };
     }
+  });
+}
+"#;
+
+const ASK_ADAPTER: &str = r#"import { spawnSync } from "node:child_process";
+import { createHash } from "node:crypto";
+export default function (pi) {
+  let accepted;
+  const digest = text => createHash("sha256").update(text).digest("hex");
+  pi.on("session_start", () => { accepted = undefined; });
+  pi.on("session_shutdown", () => { accepted = undefined; });
+  const reason = "Gentrail withheld sensitive or uncheckable text.";
+  const textOf = content => typeof content === "string" ? content :
+    content.filter(part => part.type === "text").map(part => {
+      if (typeof part.text !== "string") throw Error();
+      return part.text;
+    }).join("");
+  async function allowed(check, payload, ctx, question) {
+    try {
+      const input = JSON.stringify(payload);
+      if (Buffer.byteLength(input) > 1048576) return false;
+      const interactive = ctx?.mode === "tui" && ctx.hasUI;
+      const event = config.agent + ":" + (interactive ? "ask-" : "") + check;
+      const result = spawnSync(config.executable, ["guard", event, config.home], {
+        input, encoding: "utf8", env: {}, timeout: 1500, killSignal: "SIGKILL", maxBuffer: 65536,
+      });
+      if (result.error || result.signal || result.status !== 0) return false;
+      if (!result.stdout) return true;
+      if (!interactive || JSON.parse(result.stdout).decision !== "ask") return false;
+      const choice = await ctx.ui.select("Gentrail: sensitive data. " + question, ["Withhold", "Allow once"]);
+      return choice === "Allow once";
+    } catch { return false; }
+  }
+  const prompt = (text, ctx) => allowed("prompt", { hook_event_name: "UserPromptSubmit", prompt: text }, ctx,
+    "Send this prompt unchanged? It can stay in history.");
+  pi.on("input", async (event, ctx) => {
+    accepted = undefined;
+    if (typeof event.text === "string" && await prompt(event.text, ctx)) {
+      accepted = digest(event.text);
+      return;
+    }
+    if (ctx.hasUI) ctx.ui.notify(reason, "warning");
+    else console.error(reason);
+    return { action: "handled", handled: true };
+  });
+  // Some paths skip input. Recheck changed text, but don't ask twice for the same turn.
+  pi.on("context", async (event, ctx) => {
+    const messages = event.messages.slice();
+    for (let i = messages.length - 1; i >= 0; i--) {
+      const message = messages[i];
+      if (message.role !== "user") continue;
+      try {
+        const text = textOf(message.content);
+        if (accepted === digest(text) || await prompt(text, ctx)) return;
+      } catch {}
+      messages[i] = { ...message, content: [{type: "text", text: reason}] };
+      return { messages };
+    }
+  });
+  pi.on("tool_call", async (event, ctx) => {
+    if (!await allowed("input", { hook_event_name: "PreToolUse", tool_input: event.input }, ctx,
+      "Let this tool run with sensitive arguments this time?")) return { block: true, reason };
+  });
+  pi.on("tool_result", async (event, ctx) => {
+    try {
+      if (await allowed("output", { hook_event_name: "PostToolUse", tool_response: textOf(event.content) }, ctx,
+        "Send this result unchanged? It can stay in history.")) return;
+    } catch {}
+    return { content: [{ type: "text", text: reason }], details: null, isError: true };
   });
 }
 "#;

@@ -82,7 +82,7 @@ The built-in detector runs offline without setup. To add an English-language Pre
 
 - **Session scans** can send full assistant and tool outputs within the selected scope and 30-day window. This also applies to scans run by other commands, including `fix` and `connect`. Changing scan detection or the active endpoint invalidates saved scan results. Press `r` to rescan.
 - **Text checks and redaction** send the complete selected text from the TUI, `gentrail pii`, or `gentrail redact`. An explicit `--presidio-url` overrides the saved endpoint for that command only.
-- **Hooks** can send complete tool inputs, even in observe mode. Block-mode protection hooks can also send prompt text and tool results. If Presidio fails or exceeds the 250 ms request timeout, rule hooks warn and continue with built-in detection. Protection hooks withhold the event instead. Pi’s Warn, Redact and Tokenize modes use only built-in detection.
+- **Hooks** can send complete tool inputs, even in observe mode. Block and Ask protection hooks can also send prompt text and tool results. If Presidio fails or exceeds the 250 ms request timeout, rule hooks warn and continue with built-in detection. Protection hooks withhold the event instead. Pi’s Warn, Redact and Tokenize modes use only built-in detection.
 
 Scans and hooks skip the request when built-in detection already flagged that output or input. If a required Presidio check fails, scans and text commands report an error instead of returning incomplete results. Uncheck a use and save to stop future requests for it.
 
@@ -122,7 +122,7 @@ gentrail hooks status --protection --agent codex
 gentrail hooks remove --protection --agent codex
 ```
 
-Run `gentrail verify` to check all configured protection hooks or `gentrail verify --agent pi` to require one. It checks the installed configuration against this executable and sends clean and synthetic sensitive samples through the local CLI. Block mode exercises prompt, tool input and result checks, including your hook Presidio setting. Other pi modes test the detector or redactor, not the in-session token map. Exit 1 means a check failed or nothing was installed. It doesn’t launch agents or run extension code.
+Run `gentrail verify` to check all configured protection hooks or `gentrail verify --agent pi` to require one. It checks the installed configuration against this executable and sends clean and synthetic sensitive samples through the local CLI. Block and Ask modes exercise prompt, tool input and result checks, including your hook Presidio setting. Other pi modes test the detector or redactor, not the in-session token map. Exit 1 means a check failed or nothing was installed. It doesn’t launch agents or run extension code.
 
 Restart the agent after changes. Review the commands in its hooks menu (`/hooks` in Codex) and trust only the ones you intend to run. **Configured** means the entries are present, not that the agent trusts or runs them. Test with a synthetic prompt like `Email test@example.com` before relying on the hooks.
 
@@ -142,13 +142,32 @@ The default protection mode **blocks rather than tokenizes**. To send a masked p
 
 Gentrail checks for personal data and secrets and treats malformed events or events over 1 MiB as blocked. Detection can miss values. Older agents, disabled hooks, execution failures, timeouts and context outside these events can bypass protection. Tested with Claude Code 2.1.348 and Codex 0.175.0 against a local provider.
 
+## Ask before sharing
+
+Choose **Ask** during onboarding or **Protection activity → Ask before sharing**, or run one of these commands and restart the agent:
+
+```sh
+gentrail hooks install --agent pi --protection --ask
+gentrail hooks install --agent omp --protection --ask
+gentrail hooks install --agent claude --protection --ask
+gentrail hooks install --agent agy --protection --ask
+```
+
+Ask replaces the selected agent’s protection mode across projects. **Allow once** shares the original text, which can remain in history and later model requests. It doesn’t turn off detection or override rule hooks.
+
+- **pi and omp:** Interactive sessions offer **Withhold** (the default) or **Allow once** for each matching prompt, tool call and text result. Esc withholds. Without an interactive UI, matches stay blocked.
+- **Claude Code and agy:** Gentrail requests native approval for sensitive tool calls. Claude Code must report default, accept-edits or plan mode. agy uses `force_ask` to ignore cached grants. The harness controls the final decision. Matching prompts and supported results stay blocked.
+- **Codex:** Use Block. [Codex doesn’t support an Ask decision for PreToolUse](https://developers.openai.com/codex/hooks/) and can continue the call instead, so Gentrail rejects `--ask`.
+
+Failed checks don’t offer an override. To return to blocking, remove protection in **Agent hooks**, enable it again and restart.
+
 ## Protection activity
 
 Open **Protection activity** on Home (`6`) or run `gentrail activity` for JSON. The screen shows seven UTC calendar days across all projects, including today. Choose **Refresh activity** after using an agent. No scan or background service is needed.
 
 - **Mode** describes the current configuration. **Last check** means a protection hook reached Gentrail, not that every request is protected. A dash means no checks were recorded in this window. **Verify protection** runs synthetic checks separately and doesn't advance the timestamp.
 - **Review** means the configuration needs attention. For **Reinstall**, reapply the intended mode to upgrade older hooks. If pi and omp share `PI_CODING_AGENT_DIR`, one extension handles both and checks are attributed to the installed agent. Use separate profiles for separate counts.
-- Checks count hook invocations, not unique prompts or model requests. Context checks can repeat. Token matches count checks with detected values, not confirmed delivery. Rule blocks count enforced denials separately from sensitive-data blocks. Errors include malformed or uncheckable events.
+- Checks count hook invocations, not unique prompts or model requests. Context checks can repeat. Approval requests count gates requested, not approvals granted. Token matches count checks with detected values, not confirmed delivery. Rule blocks count enforced denials separately from sensitive-data blocks. Errors include malformed or uncheckable events.
 
 Counters and the latest check time per agent per day stay in `~/.config/gentrail/protection-activity-v1.json`. Gentrail doesn't put prompt text, arguments, results, token values or session IDs in this file. It prunes old days on the next write. Delete the file while agents are stopped to clear it. The counters aren't included in backups or uploads. Busy or unwritable storage can drop counts without changing protection decisions.
 
@@ -174,10 +193,11 @@ Choose a mode during setup or in **Settings → Pi protection**, save, then rest
 | Off (default) | No changes. Gentrail installs nothing. |
 | Warn | The original text, even when Gentrail warns you. |
 | Block | Reject matching prompts and tool calls. A notice replaces a matching tool result. |
+| Ask | Withhold matching text unless you approve it in the interactive session. |
 | Redact | Labels such as `[EMAIL]` instead of matched values. |
 | Tokenize | A random token for each distinct value, reused within the session. |
 
-All modes use built-in personal data and secret detection on prompts and tool text. Block also honors the optional Presidio hook setting. If a check fails or the text exceeds 1 MiB, it withholds that prompt or result. Detection can miss sensitive data. This isn’t a filter on every provider request. It doesn’t cover images, prior history, project instructions, command or template expansion, other extensions, or other agents. Local input history may still contain originals.
+All modes use built-in personal data and secret detection on prompts and tool text. Block and Ask also honor the optional Presidio hook setting. If a check fails or the text exceeds 1 MiB, it withholds that prompt or result. Detection can miss sensitive data. This isn’t a filter on every provider request. It doesn’t cover images, prior history, project instructions, command or template expansion, other extensions, or other agents. Local input history may still contain originals.
 
 ## Reversible local tokenization
 

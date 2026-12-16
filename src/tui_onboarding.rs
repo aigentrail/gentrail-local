@@ -98,6 +98,7 @@ impl Profile {
 pub(super) enum Protection {
     Keep,
     Block(Vec<crate::hooks::Agent>),
+    Ask(crate::hooks::Agent),
     Session(crate::hooks::Agent, crate::protection::Mode),
 }
 
@@ -123,11 +124,23 @@ impl Protection {
                 crate::protection::Mode::Tokenize,
             ));
         }
+        choices.extend(
+            agents
+                .into_iter()
+                .filter(|agent| *agent != crate::hooks::Agent::Codex)
+                .map(Self::Ask),
+        );
         choices
     }
     fn label(&self) -> String {
         match self {
             Self::Keep => "No changes".into(),
+            Self::Ask(agent) => match agent {
+                crate::hooks::Agent::Pi | crate::hooks::Agent::Omp => {
+                    format!("{}: ask before sharing", agent.label())
+                }
+                _ => format!("{}: ask on tool calls, block other matches", agent.label()),
+            },
             Self::Block(agents) if agents.len() == 1 => format!("Block in {}", agents[0].label()),
             Self::Block(agents) => format!("Block in all {} listed agents", agents.len()),
             Self::Session(agent, mode) => format!("{} only: {}", agent.label(), mode.label()),
@@ -137,6 +150,7 @@ impl Protection {
         let save = || profile.save(&configuration.home);
         match self {
             Self::Keep => save(),
+            Self::Ask(agent) => crate::guard::ask(*agent, configuration.hook_home(), save),
             Self::Block(agents) => {
                 crate::guard::enable_missing(agents, configuration.hook_home(), save)
             }

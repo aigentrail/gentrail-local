@@ -76,6 +76,7 @@ pub fn verify(selection: Option<Selection>, home: Option<&Path>) -> Result<(Valu
 fn probe(agent: Agent, home_override: Option<&Path>) -> Result<Mode, &'static str> {
     let (home, path) = paths(agent, home_override).map_err(|_| "invalid protection home")?;
     let mut events = checks(agent);
+    let mut mode = Mode::Block;
     if matches!(agent, Agent::Pi | Agent::Omp) {
         let error = "stale or modified extension";
         let bytes = Target::open(&path, false, false)
@@ -84,8 +85,8 @@ fn probe(agent: Agent, home_override: Option<&Path>) -> Result<Mode, &'static st
             .read()
             .map_err(|_| error)?
             .ok_or(error)?;
-        let mode = crate::protection::verified_mode(&bytes, &home).map_err(|_| error)?;
-        if mode != Mode::Block {
+        mode = crate::protection::verified_mode(&bytes, &home).map_err(|_| error)?;
+        if !matches!(mode, Mode::Block | Mode::Ask) {
             let command = if mode == Mode::Redact {
                 "redact"
             } else {
@@ -111,13 +112,26 @@ fn probe(agent: Agent, home_override: Option<&Path>) -> Result<Mode, &'static st
             return Ok(mode);
         }
         events = checks(Agent::Codex);
+    } else if matches!(health(agent, home_override), Ok(Health::Ask)) {
+        mode = Mode::Ask;
     }
     for &event in events {
+        let argument = match (mode, agent, event) {
+            (Mode::Ask, Agent::Claude, Check::Input) => "ask-claude-input",
+            (Mode::Ask, Agent::Agy, Check::AgyInput) => "ask-agy-input",
+            (Mode::Ask, Agent::Pi | Agent::Omp, Check::Input) => "ask-input",
+            (Mode::Ask, Agent::Pi | Agent::Omp, Check::Prompt) => "ask-prompt",
+            (Mode::Ask, Agent::Pi | Agent::Omp, Check::Output) => "ask-output",
+            _ => event.binding().1,
+        };
+        let gate = Request::parse(argument)
+            .map_err(|_| "invalid guard event")?
+            .gate;
         for text in [CLEAN, SENSITIVE] {
             let payload = sample(event, text);
             let out = invoke(
                 Command::new(executable()?)
-                    .args(["guard", event.binding().1])
+                    .args(["guard", argument])
                     .arg(&home),
                 payload.to_string().as_bytes(),
             )?;
@@ -133,7 +147,15 @@ fn probe(agent: Agent, home_override: Option<&Path>) -> Result<Mode, &'static st
                     out.is_empty()
                 }
             } else {
-                withheld(event, &response) && !out.contains(text)
+                !out.contains(text)
+                    && match &gate {
+                        Some(Gate::Claude) => {
+                            response["hookSpecificOutput"]["permissionDecision"] == "ask"
+                        }
+                        Some(Gate::Agy) => response["decision"] == "force_ask",
+                        Some(Gate::Extension) => response["decision"] == "ask",
+                        None => withheld(event, &response),
+                    }
             };
             if !ok {
                 return Err(if text == CLEAN {
@@ -144,7 +166,7 @@ fn probe(agent: Agent, home_override: Option<&Path>) -> Result<Mode, &'static st
             }
         }
     }
-    Ok(Mode::Block)
+    Ok(mode)
 }
 
 fn executable() -> Result<PathBuf, &'static str> {
@@ -173,7 +195,9 @@ fn sample(check: Check, text: &str) -> Value {
         AgyInput => json!({"hookEventName":"PreToolUse","toolCall":{"args":{"text":text}}}),
         AgyOutput => json!({"hookEventName":"PostToolUse","result":text}),
         Prompt => json!({"hook_event_name":"UserPromptSubmit","prompt":text}),
-        Input => json!({"hook_event_name":"PreToolUse","tool_input":{"text":text}}),
+        Input => {
+            json!({"hook_event_name":"PreToolUse","permission_mode":"default","tool_name":"Bash","tool_input":{"text":text}})
+        }
         Output | Bash | ReadFile => {
             json!({"hook_event_name":"PostToolUse","tool_name":check.binding().2.unwrap_or("shell"),"tool_response":{"text":text}})
         }

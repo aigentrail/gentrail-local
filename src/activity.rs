@@ -18,6 +18,8 @@ pub struct Counts {
     pub inputs: u64,
     pub outputs: u64,
     pub blocked: u64,
+    #[serde(default)]
+    pub approval_requests: u64,
     pub errors: u64,
     pub warned: u64,
     pub redacted: u64,
@@ -37,6 +39,7 @@ impl Counts {
             (&mut self.inputs, other.inputs),
             (&mut self.outputs, other.outputs),
             (&mut self.blocked, other.blocked),
+            (&mut self.approval_requests, other.approval_requests),
             (&mut self.errors, other.errors),
             (&mut self.warned, other.warned),
             (&mut self.redacted, other.redacted),
@@ -108,6 +111,7 @@ pub(crate) enum Event {
 }
 #[derive(Clone, Copy)]
 pub(crate) enum Action {
+    Ask,
     Block,
     Warn,
     Redact,
@@ -135,6 +139,7 @@ pub(crate) fn record(
         }
         if !delta.findings.is_empty() {
             match action {
+                Action::Ask => delta.approval_requests = 1,
                 Action::Block => delta.blocked = 1,
                 Action::Warn => delta.warned = 1,
                 Action::Redact => delta.redacted = 1,

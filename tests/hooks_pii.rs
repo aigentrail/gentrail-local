@@ -64,6 +64,107 @@ fn verify_requires_real_protection_and_rejects_drift() -> Result<(), Box<dyn std
 }
 
 #[test]
+fn ask_only_gates_supported_events_and_never_approves_errors()
+-> Result<(), Box<dyn std::error::Error>> {
+    let temp = TempDir::new()?;
+    let home = temp.path().canonicalize()?;
+    let run = |args: &[&str]| {
+        cli(&home, &home)
+            .args(args)
+            .arg("--home")
+            .arg(&home)
+            .output()
+    };
+    for agent in ["claude", "agy", "pi", "omp", "codex"] {
+        let install = ["hooks", "install", "--agent", agent, "--protection"];
+        success(run(&install)?);
+        let ask = run(&[
+            "hooks",
+            "install",
+            "--agent",
+            agent,
+            "--protection",
+            "--ask",
+        ])?;
+        if agent == "codex" {
+            assert!(!ask.status.success());
+            continue;
+        }
+        success(ask);
+    }
+    let report: Value = serde_json::from_slice(&success(run(&["verify"])?))?;
+    assert_eq!(report["checks"].as_array().map(Vec::len), Some(5));
+    for check in report["checks"].as_array().ok_or("missing checks")? {
+        assert_eq!(
+            check["mode"],
+            if check["agent"] == "codex" {
+                "block"
+            } else {
+                "ask"
+            }
+        );
+    }
+    for (file, pointer, payload, decision, expected) in [
+        (
+            ".claude/settings.json",
+            "/hooks/PreToolUse/0/hooks/0/command",
+            json!({"hook_event_name":"PreToolUse","tool_name":"Bash","permission_mode":"default","tool_input":{"text":"test@example.com"}}),
+            "/hookSpecificOutput/permissionDecision",
+            "ask",
+        ),
+        (
+            ".gemini/config/hooks.json",
+            "/gentrail-protection-v1/PreToolUse/0/hooks/0/command",
+            json!({"hookEventName":"PreToolUse","toolCall":{"args":{"text":"test@example.com"}}}),
+            "/decision",
+            "force_ask",
+        ),
+    ] {
+        let settings: Value = serde_json::from_slice(&fs::read(home.join(file))?)?;
+        let command = settings
+            .pointer(pointer)
+            .and_then(Value::as_str)
+            .ok_or("missing handler")?;
+        let mut cases = vec![(payload.to_string(), expected), ("{".into(), "deny")];
+        if expected == "ask" {
+            let mut automatic = payload;
+            automatic["permission_mode"] = json!("auto");
+            cases.push((automatic.to_string(), "deny"));
+        }
+        for (input, outcome) in cases {
+            let mut child = Command::new("sh")
+                .args(["-c", command])
+                .stdin(Stdio::piped())
+                .stdout(Stdio::piped())
+                .spawn()?;
+            child
+                .stdin
+                .take()
+                .ok_or("stdin")?
+                .write_all(input.as_bytes())?;
+            let response: Value = serde_json::from_slice(&success(child.wait_with_output()?))?;
+            assert_eq!(
+                response.pointer(decision).and_then(Value::as_str),
+                Some(outcome)
+            );
+        }
+    }
+    let activity = success(run(&["activity"])?);
+    assert!(!String::from_utf8_lossy(&activity).contains("test@example.com"));
+    let report: Value = serde_json::from_slice(&activity)?;
+    for row in report["agents"].as_array().ok_or("missing agents")? {
+        let agent = row["agent"].as_str().ok_or("missing agent")?;
+        if matches!(agent, "claude" | "agy") {
+            assert_eq!(row["counts"]["approval_requests"], 1);
+            assert_eq!(row["counts"]["blocked"], u64::from(agent == "claude"));
+            assert_eq!(row["counts"]["errors"], 1);
+        }
+        success(run(&["hooks", "remove", "--agent", agent, "--protection"])?);
+    }
+    Ok(())
+}
+
+#[test]
 fn session_activity_never_stores_inputs_or_changes_guard_decisions()
 -> Result<(), Box<dyn std::error::Error>> {
     let temp = TempDir::new()?;
