@@ -82,7 +82,7 @@ The built-in detector runs offline without setup. To add an English-language Pre
 
 - **Session scans** can send full assistant and tool outputs within the selected scope and 30-day window. This also applies to scans run by other commands, including `fix` and `connect`. Changing scan detection or the active endpoint invalidates saved scan results. Press `r` to rescan.
 - **Text checks and redaction** send the complete selected text from the TUI, `gentrail pii`, or `gentrail redact`. An explicit `--presidio-url` overrides the saved endpoint for that command only.
-- **Hooks** can send complete tool inputs, even in observe mode. Claude Code and Codex protection hooks can also send prompt text and tool results. If Presidio fails or exceeds the 250 ms request timeout, rule hooks warn and continue with built-in detection. Protection hooks withhold the event instead. The separate pi protection extension uses only built-in detection.
+- **Hooks** can send complete tool inputs, even in observe mode. Block-mode protection hooks can also send prompt text and tool results. If Presidio fails or exceeds the 250 ms request timeout, rule hooks warn and continue with built-in detection. Protection hooks withhold the event instead. Pi’s Warn, Redact and Tokenize modes use only built-in detection.
 
 Scans and hooks skip the request when built-in detection already flagged that output or input. If a required Presidio check fails, scans and text commands report an error instead of returning incomplete results. Uncheck a use and save to stop future requests for it.
 
@@ -99,7 +99,7 @@ CLI scans default to user-wide logs, unlike the terminal interface.
 | Mask supported personal data without editing the file | `gentrail redact notes.txt`         |
 | Check installed hooks                                 | `gentrail hooks status`             |
 
-Optional hooks observe Claude Code, Codex, and pi tool calls locally:
+Rule hooks observe Claude Code, Codex, pi, omp and Antigravity (agy) tool calls locally. Choose one agent or use `--agent all` for all five:
 
 ```sh
 gentrail hooks install --agent claude --scope user --mode observe
@@ -107,24 +107,33 @@ gentrail hooks install --agent claude --scope user --mode observe
 
 Restart the agent and review its native trust prompt. Remove with `gentrail hooks remove --agent claude --scope user`, then restart again. Observe mode does not block calls. Enforcement requires rules, fails open on operational errors, and is not a sandbox.
 
-## Claude Code and Codex protection
+## Agent protection hooks
 
-Open **Agent hooks** on Home, select **Claude Code protection** or **Codex protection**, and confirm. Protection is off by default. It applies to all projects for that agent, independently of rule hooks, the selected project scope, and AI review. Select the same option again to remove it.
+Open **Agent hooks** on Home, select the agent’s **protection** option, and confirm. Protection is off by default. It applies to all projects for that agent, independently of rule hooks, the selected project scope, and AI review. Select the same option again to remove it.
 
 ```sh
 gentrail hooks install --protection --agent claude
 gentrail hooks install --protection --agent codex
+gentrail hooks install --protection --agent pi
+gentrail hooks install --protection --agent omp
+gentrail hooks install --protection --agent agy
 gentrail hooks status --protection --agent codex
 gentrail hooks remove --protection --agent codex
 ```
 
 Restart the agent after changes. Review the commands in its hooks menu (`/hooks` in Codex) and trust only the ones you intend to run. **Configured** means the entries are present, not that the agent trusts or runs them. Test with a synthetic prompt like `Email test@example.com` before relying on the hooks.
 
-| Event | Claude Code | Codex |
+Block mode denies tool calls with sensitive arguments. How it handles matching prompts and results depends on the agent:
+
+| Agent | Prompt | Tool result |
 | --- | --- | --- |
-| Prompt submitted | Reject a matching prompt | Reject a matching prompt |
-| Before a tool runs | Deny calls with sensitive arguments | Deny calls with sensitive arguments |
-| After a tool runs | Replace matching Bash and Read results with a notice | Withhold matching results for calls that fire PostToolUse |
+| Claude Code | Reject submission | Replace Bash and Read results with a notice |
+| Codex | Reject submission | Withhold results for calls that fire PostToolUse |
+| pi | Reject submission | Replace text results with a notice |
+| omp | Reject interactive input. Print mode can send a notice instead of the prompt | Replace text results with a notice |
+| Antigravity (agy) | Stop before model invocation | Replace the result text using PostToolUse (CLI 1.5.22 or newer) |
+
+Antigravity uses named hooks in `~/.gemini/config/hooks.json`, which other Antigravity clients may also load. Project rule hooks use `.agents/hooks.json`. In enforce mode an agy warning requests approval. The pi and omp extensions normally live under `~/.pi/agent/extensions` and `~/.omp/agent/extensions`. Both read `PI_CODING_AGENT_DIR`, so a shared override also shares the installed hooks. These paths target the default profile. Use [pi settings](#pi-data-protection) to change an existing pi mode.
 
 These hooks **block rather than tokenize**. To send a masked prompt instead, use `gentrail redact` or [tokenize it locally](#reversible-local-tokenization) before pasting. The hooks never approve a tool call. Denying a call stops execution, but the model may already have generated its arguments and the agent can repeat them in later requests. Withholding output doesn’t undo tool side effects or remove originals from local logs, history or the terminal.
 
@@ -138,13 +147,13 @@ Choose a mode during setup or in **Settings → Pi protection**, save, then rest
 | --- | --- |
 | Off (default) | No changes. Gentrail installs nothing. |
 | Warn | The original text, even when Gentrail warns you. |
-| Block | No prompt if it contains a match. A notice replaces a matching tool result. |
+| Block | Reject matching prompts and tool calls. A notice replaces a matching tool result. |
 | Redact | Labels such as `[EMAIL]` instead of matched values. |
 | Tokenize | A random token for each distinct value, reused within the session. |
 
 In interactive pi, run `/gentrail-reveal [GT_…]` with an exact token and confirm to see its value on your terminal. The map lives in memory. Restarting pi or changing sessions loses it. Gentrail doesn’t restore values in tool calls or model messages.
 
-The extension checks prompt text at pi’s input event and text from tool results using the built-in personal data and secret detectors, not Presidio. If a check fails or the text exceeds 1 MiB, it withholds that prompt or result. Detection can miss sensitive data. This isn’t a filter on every provider request. It doesn’t cover images, prior history, project instructions, command or template expansion, other extensions, or other agents. Local input history may still contain originals.
+All modes use built-in personal data and secret detection on prompts and tool text. Block also honors the optional Presidio hook setting. If a check fails or the text exceeds 1 MiB, it withholds that prompt or result. Detection can miss sensitive data. This isn’t a filter on every provider request. It doesn’t cover images, prior history, project instructions, command or template expansion, other extensions, or other agents. Local input history may still contain originals.
 
 ## Reversible local tokenization
 

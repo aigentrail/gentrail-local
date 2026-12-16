@@ -251,6 +251,85 @@ fn protection_bindings_withhold_sensitive_events_and_preserve_rule_hooks()
 }
 
 #[test]
+fn agy_uses_named_hooks_and_native_decisions() -> Result<(), Box<dyn std::error::Error>> {
+    let tmp = TempDir::new_in(std::env::temp_dir().canonicalize()?)?;
+    let home = tmp.path();
+    let file = home.join(".gemini/config/hooks.json");
+    fs::create_dir_all(file.parent().ok_or("parent")?)?;
+    let original = json!({"custom":{"enabled":false}});
+    fs::write(&file, serde_json::to_vec(&original)?)?;
+    let configure = |action: &str, flags: &[&str]| -> Result<(), Box<dyn std::error::Error>> {
+        success(
+            cli(home, home)
+                .args(["hooks", action, "--agent", "agy", "--home"])
+                .arg(home)
+                .args(flags)
+                .output()?,
+        );
+        Ok(())
+    };
+    configure("install", &["--mode", "enforce"])?;
+    configure("install", &["--protection"])?;
+    let settings: Value = serde_json::from_slice(&fs::read(&file)?)?;
+    let bindings = &settings["gentrail-protection-v1"];
+    let invoke = |handler: &Value, event: Value| -> Result<Value, Box<dyn std::error::Error>> {
+        let command = handler["command"].as_str().ok_or("missing agy command")?;
+        let mut child = Command::new("sh")
+            .args(["-c", command])
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()?;
+        serde_json::to_writer(child.stdin.take().ok_or("stdin")?, &event)?;
+        Ok(serde_json::from_slice(&success(child.wait_with_output()?))?)
+    };
+    let prompt = &bindings["PreInvocation"][0];
+    assert_eq!(
+        invoke(
+            prompt,
+            json!({"hookEventName":"PreInvocation","lastUserInput":"ordinary"})
+        )?,
+        json!({})
+    );
+    let denied = invoke(
+        prompt,
+        json!({"hookEventName":"PreInvocation","lastUserInput":"test@example.com"}),
+    )?;
+    assert_eq!(denied["terminationBehavior"], "terminate");
+    let call = json!({"hookEventName":"PreToolUse","toolCall":{"name":"run_command","args":{"CommandLine":"echo test@example.com"}}});
+    assert_eq!(
+        invoke(&bindings["PreToolUse"][0]["hooks"][0], call.clone())?["decision"],
+        "deny"
+    );
+    let output = invoke(
+        &bindings["PostToolUse"][0]["hooks"][0],
+        json!({"hookEventName":"PostToolUse","result":"test@example.com"}),
+    )?;
+    assert!(
+        output["overwriteResult"]
+            .as_str()
+            .is_some_and(|text| !text.contains("test@example.com"))
+    );
+    let policy = home.join(".config/gentrail");
+    fs::create_dir_all(&policy)?;
+    fs::write(
+        policy.join("rules.json"),
+        br#"{"rules":[{"action":"BLOCK","condition":{"cel":"e.pii_detected == true"}}]}"#,
+    )?;
+    assert_eq!(
+        invoke(
+            &settings["gentrail-local-hooks-v1:user"]["PreToolUse"][0]["hooks"][0],
+            call
+        )?["decision"],
+        "deny"
+    );
+    configure("remove", &["--protection"])?;
+    configure("remove", &[])?;
+    assert_eq!(serde_json::from_slice::<Value>(&fs::read(file)?)?, original);
+    Ok(())
+}
+
+#[test]
 fn malformed_or_unsafe_targets_never_overwrite_other_settings()
 -> Result<(), Box<dyn std::error::Error>> {
     let temp = TempDir::new_in(std::env::temp_dir().canonicalize()?)?;
@@ -486,7 +565,10 @@ fn status_is_read_only_custom_homes_are_explicit_and_bad_flags_never_install()
     ] {
         assert!(custom.join(file).is_file());
     }
-    assert_eq!(fs::read_dir(&home)?.count(), 0);
+    // Antigravity has no custom home override and keeps its own named hooks.
+    assert!(home.join(".gemini/config/hooks.json").is_file());
+    assert!(!home.join(".pi").exists());
+    assert!(!home.join(".omp").exists());
     success(invoke("remove")?);
     assert!(!custom.join("pi/extensions/gentrail-local-user.js").exists());
     // Explicit home must win over every ambient agent override.

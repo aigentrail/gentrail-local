@@ -80,6 +80,25 @@ struct Evaluation {
 
 // stdin is one bounded JSON document, terminated by the agent closing its pipe.
 // No input-supplied cwd, path or identity selects a policy or an audit target.
+pub fn agy(scope: &Scope, home: Option<&Path>, mode: Mode, input: &mut impl Read) -> Value {
+    let Some(payload) = read_bounded(input)
+        .ok()
+        .and_then(|bytes| serde_json::from_slice::<Value>(&bytes).ok())
+    else {
+        return json!({});
+    };
+    if payload["hookEventName"] != "PreToolUse" {
+        return json!({});
+    }
+    let call = &payload["toolCall"];
+    let event = json!({"hook_event_name":"PreToolUse","tool_name":call["name"],"tool_input":call["args"],"session_id":payload["conversationId"]});
+    match run(scope, home, mode, &mut event.to_string().as_bytes()) {
+        Outcome::Block(reason) => json!({"decision":"deny","reason":reason}),
+        Outcome::Warn(reason) => json!({"decision":"ask","reason":reason}),
+        Outcome::Allow => json!({}),
+    }
+}
+
 pub fn run(scope: &Scope, home: Option<&Path>, mode: Mode, input: &mut impl Read) -> Outcome {
     run_checked(scope, home, mode, input).unwrap_or(Outcome::Allow)
 }

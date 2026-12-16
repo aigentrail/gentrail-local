@@ -1,4 +1,4 @@
-//! Pi data protection is independent of scan consent and PreToolUse enforcement.
+//! Pi and omp data protection is independent of scan consent and PreToolUse enforcement.
 use crate::{hook_files::Target, hooks, scope::Scope};
 use serde::{Deserialize, Serialize};
 use std::path::{Path, PathBuf};
@@ -38,6 +38,8 @@ impl Mode {
 struct Config {
     mode: Mode,
     executable: PathBuf,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    home: Option<PathBuf>,
 }
 
 fn path(home: &Path) -> Result<PathBuf, String> {
@@ -53,12 +55,17 @@ fn path(home: &Path) -> Result<PathBuf, String> {
 
 const HEADER: &str = "// Gentrail Local pi protection v1\nconst config = ";
 const MODIFIED: &str =
-    "Check gentrail-protection.js in pi extensions. Gentrail won't overwrite a modified file.";
+    "Check gentrail-protection.js in agent extensions. Gentrail won't overwrite a modified file.";
 
 fn extension(config: &Config) -> Result<Vec<u8>, String> {
     let json =
         serde_json::to_string(config).map_err(|_| "Cannot encode pi protection settings.")?;
-    Ok(format!("{HEADER}{json};\n{ADAPTER}").into_bytes())
+    let adapter = if config.home.is_some() {
+        BLOCK_ADAPTER
+    } else {
+        ADAPTER
+    };
+    Ok(format!("{HEADER}{json};\n{adapter}").into_bytes())
 }
 
 fn installed(bytes: Option<&[u8]>) -> Result<Mode, String> {
@@ -72,11 +79,60 @@ fn installed(bytes: Option<&[u8]>) -> Result<Mode, String> {
         .ok_or(MODIFIED)?
         .0;
     let config: Config = serde_json::from_str(json).map_err(|_| MODIFIED)?;
-    if config.mode == Mode::Off || !config.executable.is_absolute() || extension(&config)? != bytes
+    if config.mode == Mode::Off
+        || !config.executable.is_absolute()
+        || (config.home.is_some() && config.mode != Mode::Block)
+        || extension(&config)? != bytes
     {
         return Err(MODIFIED.into());
     }
     Ok(config.mode)
+}
+
+pub(crate) fn configure(
+    path: &Path,
+    agent: hooks::Agent,
+    action: hooks::Action,
+    home: &Path,
+) -> Result<hooks::State, String> {
+    use hooks::{Action, State};
+    let Some(target) = Target::open(path, action == Action::Install, action != Action::Status)?
+    else {
+        return Ok(State::Absent);
+    };
+    let before = target.read()?;
+    let mode = installed(before.as_deref())?;
+    if agent == hooks::Agent::Omp && !matches!(mode, Mode::Off | Mode::Block) {
+        return Err(
+            "This extension directory has pi-specific protection. Use separate agent directories."
+                .into(),
+        );
+    }
+    if action == Action::Status {
+        return Ok(if mode == Mode::Off {
+            State::Absent
+        } else {
+            State::Configured
+        });
+    }
+    if action == Action::Install && !matches!(mode, Mode::Off | Mode::Block) {
+        return Err("Pi already has another protection mode. Use Settings to change it.".into());
+    }
+    let after = if action == Action::Install {
+        Some(extension(&Config {
+            mode: Mode::Block,
+            home: Some(home.to_owned()),
+            executable: std::env::current_exe().map_err(|_| "Cannot locate Gentrail.")?,
+        })?)
+    } else {
+        None
+    };
+    target.replace(&before, &after)?;
+    Ok(if after.is_some() {
+        State::Configured
+    } else {
+        State::Absent
+    })
 }
 
 pub(crate) fn load(home: &Path) -> Result<Mode, String> {
@@ -100,6 +156,14 @@ pub(crate) fn save(
     let after = if enabled {
         Some(extension(&Config {
             mode,
+            home: if mode == Mode::Block {
+                Some(
+                    home.canonicalize()
+                        .map_err(|_| "Cannot locate protection home.")?,
+                )
+            } else {
+                None
+            },
             executable: std::env::current_exe().map_err(|_| "Cannot locate Gentrail.")?,
         })?)
     } else {
@@ -117,6 +181,54 @@ pub(crate) fn save(
 
 // Pi exposes these events only to a native extension. Never put original values
 // in a session message, argument, environment variable or settings file.
+const BLOCK_ADAPTER: &str = r#"import { spawnSync } from "node:child_process";
+export default function (pi) {
+  const reason = "Gentrail withheld sensitive or uncheckable text.";
+  function allowed(check, payload) {
+    try {
+      const input = JSON.stringify(payload);
+      if (Buffer.byteLength(input) > 1048576) return false;
+      const r = spawnSync(config.executable, ["guard", check, config.home], {
+        input, encoding: "utf8", env: {}, timeout: 1500, killSignal: "SIGKILL", maxBuffer: 65536,
+      });
+      return !r.error && !r.signal && r.status === 0 && !r.stdout;
+    } catch { return false; }
+  }
+  const textOf = content => typeof content === "string" ? content :
+    content.filter(part => part.type === "text").map(part => part.text).join("");
+  const safePrompt = prompt => allowed("prompt", { hook_event_name: "UserPromptSubmit", prompt });
+  pi.on("input", (event, ctx) => {
+    if (safePrompt(event.text)) return;
+    if (ctx.hasUI) ctx.ui.notify(reason, "error");
+    else console.error(reason);
+    return { action: "handled", handled: true };
+  });
+  pi.on("tool_call", event => {
+    if (!allowed("input", { hook_event_name: "PreToolUse", tool_input: event.input })) {
+      return { block: true, reason };
+    }
+  });
+  pi.on("tool_result", event => {
+    const text = textOf(event.content);
+    if (!allowed("output", { hook_event_name: "PostToolUse", tool_response: text })) {
+      return { content: [{ type: "text", text: reason }], details: null, isError: true };
+    }
+  });
+  // omp print mode skips input. Replace sensitive user text in the model-facing context.
+  pi.on("context", event => {
+    const messages = event.messages.slice();
+    for (let i = messages.length - 1; i >= 0; i--) {
+      const message = messages[i];
+      if (message.role !== "user") continue;
+      const text = textOf(message.content);
+      if (safePrompt(text)) return;
+      messages[i] = { ...message, content: [{type: "text", text: reason}] };
+      return { messages };
+    }
+  });
+}
+"#;
+
 const ADAPTER: &str = r#"import { spawnSync } from "node:child_process";
 import { randomBytes } from "node:crypto";
 

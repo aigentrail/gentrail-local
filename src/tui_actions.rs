@@ -94,7 +94,7 @@ impl Screen {
             mode: configuration.mode,
             scope: configuration.scope.clone(),
             protection: if page == Page::Hooks {
-                [hooks::Agent::Claude, hooks::Agent::Codex]
+                hooks::Agent::ALL
                     .into_iter()
                     .map(|agent| {
                         (
@@ -193,6 +193,18 @@ impl Screen {
                 (
                     "Codex protection (user)",
                     Command::Protection(hooks::Agent::Codex),
+                ),
+                (
+                    "pi protection (user)",
+                    Command::Protection(hooks::Agent::Pi),
+                ),
+                (
+                    "omp protection (user)",
+                    Command::Protection(hooks::Agent::Omp),
+                ),
+                (
+                    "agy protection (user)",
+                    Command::Protection(hooks::Agent::Agy),
                 ),
             ],
             Page::Pii => vec![
@@ -685,11 +697,7 @@ impl Screen {
                     } else {
                         "Remove"
                     };
-                    let name = if *agent == hooks::Agent::Claude {
-                        "Claude Code"
-                    } else {
-                        "Codex"
-                    };
+                    let name = agent.label();
                     format!("{verb} {name} protection for all projects?")
                 }
                 Some(Confirmation::Update) => "Check release metadata on api.github.com?".into(),
@@ -702,12 +710,8 @@ impl Screen {
         }
         if self.page == Page::Hooks && self.confirmation.is_none() {
             let mut rows: Vec<Vec<(String, Color)>> = Vec::new();
-            for agent in [hooks::Agent::Claude, hooks::Agent::Codex, hooks::Agent::Pi] {
-                let name = match agent {
-                    hooks::Agent::Claude => "Claude Code",
-                    hooks::Agent::Codex => "Codex",
-                    hooks::Agent::Pi => "pi",
-                };
+            for agent in hooks::Agent::ALL {
+                let name = agent.label();
                 let status = self
                     .hook_status
                     .as_ref()
@@ -735,10 +739,10 @@ impl Screen {
                     (mode.into(), color),
                 ]);
             }
-            if content.height < 7 {
+            if content.height < 9 || !self.output.is_empty() && content.height < 11 {
                 for row in rows {
                     lines.push(Line::from(vec![
-                        Span::styled(format!("{:<14}", row[0].0), bold),
+                        Span::styled(format!("{:<19}", row[0].0), bold),
                         Span::styled(format!("{:<16}", row[1].0), Style::default().fg(row[1].1)),
                         Span::styled(row[2].0.clone(), muted),
                     ]));
@@ -819,8 +823,10 @@ impl Screen {
                     lines.push(Line::raw("Block sensitive prompts and tool calls. Tool inputs may already be in model history."));
                     lines.push(Line::raw(if *agent == hooks::Agent::Claude {
                         "Withhold matching Bash and Read results. Other outputs are not covered."
+                    } else if *agent == hooks::Agent::Omp {
+                        "Withhold sensitive tool text. In print mode the model may receive a notice instead of the prompt."
                     } else {
-                        "Withhold matching tool results where Codex runs PostToolUse."
+                        "Withhold sensitive tool result text before the model sees it."
                     }));
                     lines.push(Line::raw(
                         "If enabled for hooks, Presidio receives text for checking.",
@@ -883,7 +889,13 @@ impl Screen {
         };
         self.height = content.height;
         draw_scrolled(palette, frame, content, lines, &mut self.scroll);
-        for (index, (label, command)) in commands.into_iter().enumerate() {
+        let first = (self.selected + 1).saturating_sub(usize::from(controls.height));
+        for (index, (label, command)) in commands
+            .into_iter()
+            .enumerate()
+            .skip(first)
+            .take(usize::from(controls.height))
+        {
             let label = match command {
                 Command::Protection(agent) => {
                     let status = match self
@@ -903,11 +915,17 @@ impl Screen {
                 Command::Mode => format!("Mode: {}", mode_label(self.mode)),
                 _ => label.into(),
             };
-            let line =
-                palette.action_line(index == self.selected, &format!("{}. {label}", index + 1));
+            let line = palette.action_line(
+                index == self.selected,
+                &if index < 9 {
+                    format!("{}. {label}", index + 1)
+                } else {
+                    format!("   {label}")
+                },
+            );
             let target = Rect::new(
                 controls.x,
-                controls.y + index as u16,
+                controls.y + (index - first) as u16,
                 line.width() as u16,
                 1,
             )

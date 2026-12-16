@@ -20,5 +20,17 @@ expression: "String::from_utf8(installed)?"
     "scope": "user",
     "state": "configured",
     "mode": "observe"
+  },
+  {
+    "agent": "omp",
+    "scope": "user",
+    "state": "configured",
+    "mode": "observe"
+  },
+  {
+    "agent": "agy",
+    "scope": "user",
+    "state": "configured",
+    "mode": "observe"
   }
 ]

@@ -27,7 +27,8 @@ pub fn configure(
     let checks: &[Check] = match agent {
         Agent::Claude => &[Prompt, Input, Bash, ReadFile],
         Agent::Codex => &[Prompt, Input, Output],
-        Agent::Pi => return Err("Use Settings for pi protection".into()),
+        Agent::Agy => &[Invocation, AgyInput, AgyOutput],
+        Agent::Pi | Agent::Omp => &[],
     };
     let home = home_override
         .map(Path::to_owned)
@@ -39,11 +40,56 @@ pub fn configure(
         .map_err(|_| "cannot resolve protection home")?;
     hooks::validate_path(&home)?;
     let path = hooks::target(agent, &Scope::User, &home, home_override.is_none())?;
+    if matches!(agent, Agent::Pi | Agent::Omp) {
+        return crate::protection::configure(
+            &path.with_file_name("gentrail-protection.js"),
+            agent,
+            action,
+            &home,
+        );
+    }
     let Some(target) = Target::open(&path, action == Action::Install, action != Action::Status)?
     else {
         return Ok(State::Absent);
     };
     let before = target.read()?;
+    let executable = std::env::current_exe().map_err(|_| "cannot locate Gentrail")?;
+    hooks::validate_path(&executable)?;
+    let command = |argument: &str| -> Result<String, String> {
+        Ok(format!(
+            "exec {} guard {argument} {}{MARKER}",
+            hooks::quote(&executable)?,
+            hooks::quote(&home)?
+        ))
+    };
+    if agent == Agent::Agy {
+        let mut definition = json!({});
+        for &check in checks {
+            let (event, arg, _) = check.binding();
+            let handler = json!({"type":"command","command":command(arg)?,"timeout":3});
+            definition[event] = if matches!(check, Invocation) {
+                json!([handler])
+            } else {
+                json!([{"matcher":"*","hooks":[handler]}])
+            };
+        }
+        let update = hooks::agy_settings(
+            before.as_deref(),
+            action,
+            "gentrail-protection-v1",
+            &definition,
+            &[],
+        )?;
+        if action == Action::Status {
+            return Ok(update.state);
+        }
+        target.replace(&before, &update.bytes)?;
+        return Ok(if action == Action::Install {
+            State::Configured
+        } else {
+            State::Absent
+        });
+    }
     let mut root: Value = match &before {
         Some(bytes) => serde_json::from_slice(bytes).map_err(|_| "invalid agent JSON")?,
         None => json!({}),
@@ -58,8 +104,6 @@ pub fn configure(
         .or_insert_with(|| json!({}))
         .as_object_mut()
         .ok_or("invalid hooks")?;
-    let executable = std::env::current_exe().map_err(|_| "cannot locate Gentrail")?;
-    hooks::validate_path(&executable)?;
     let mut found = 0;
     let marked = groups
         .values()
@@ -71,11 +115,7 @@ pub fn configure(
         .count();
     for &check in checks {
         let (event, argument, matcher) = check.binding();
-        let command = format!(
-            "exec {} guard {argument} {}{MARKER}",
-            hooks::quote(&executable)?,
-            hooks::quote(&home)?
-        );
+        let command = command(argument)?;
         let mut expected = json!({"hooks":[{"type":"command","command":command,"timeout":3}]});
         if let Some(matcher) = matcher {
             expected["matcher"] = json!(matcher);
@@ -141,11 +181,17 @@ pub enum Check {
     Output,
     Bash,
     ReadFile,
+    Invocation,
+    AgyInput,
+    AgyOutput,
 }
 
 impl Check {
     fn binding(self) -> (&'static str, &'static str, Option<&'static str>) {
         match self {
+            Self::Invocation => ("PreInvocation", "invocation", None),
+            Self::AgyInput => ("PreToolUse", "agy-input", None),
+            Self::AgyOutput => ("PostToolUse", "agy-output", None),
             Self::Prompt => ("UserPromptSubmit", "prompt", None),
             Self::Input => ("PreToolUse", "input", None),
             Self::Output => ("PostToolUse", "output", None),
@@ -161,6 +207,9 @@ impl Check {
             Self::Output,
             Self::Bash,
             Self::ReadFile,
+            Self::Invocation,
+            Self::AgyInput,
+            Self::AgyOutput,
         ]
         .into_iter()
         .find(|check| check.binding().1 == name)
@@ -172,22 +221,39 @@ impl Check {
         let payload = hook::read_bounded(input)
             .ok()
             .and_then(|bytes| serde_json::from_slice::<Value>(&bytes).ok());
+        let agy = matches!(self, Self::Invocation | Self::AgyInput | Self::AgyOutput);
         if let Some(payload) = payload
-            && payload["hook_event_name"] == event
+            && payload[if agy {
+                "hookEventName"
+            } else {
+                "hook_event_name"
+            }] == event
             && matcher.is_none_or(|name| payload["tool_name"] == name)
         {
             let allowed = match self {
                 Self::Prompt => payload["prompt"]
                     .as_str()
                     .is_some_and(|text| safe(home, text)),
+                Self::Invocation => payload["lastUserInput"]
+                    .as_str()
+                    .is_some_and(|text| safe(home, text)),
+                Self::AgyInput => safe_value(home, &payload["toolCall"]["args"]),
+                Self::AgyOutput => payload["result"]
+                    .as_str()
+                    .is_some_and(|text| safe(home, text)),
                 Self::Input => safe_value(home, &payload["tool_input"]),
                 _ => safe_value(home, &payload["tool_response"]),
             };
             if allowed {
-                return None;
+                return agy.then(|| json!({}));
             }
         }
         Some(match self {
+            Self::Invocation => {
+                json!({"terminationBehavior":"terminate","injectSteps":[{"errorMessage":{"userMessage":BLOCKED}}]})
+            }
+            Self::AgyInput => json!({"decision":"deny","reason":BLOCKED}),
+            Self::AgyOutput => json!({"overwriteResult":BLOCKED}),
             Self::Prompt | Self::Output => json!({"decision":"block","reason":BLOCKED}),
             Self::Input => {
                 json!({"hookSpecificOutput":{"hookEventName":"PreToolUse","permissionDecision":"deny","permissionDecisionReason":BLOCKED}})

@@ -34,8 +34,8 @@ fn main() -> ExitCode {
 const HELP: &str = "Gentrail local edition. Offline by default. No account or service required.
 
 Usage:
-  gentrail hooks install|remove|status --protection --agent claude|codex [--home DIRECTORY]
-  gentrail hooks install|remove|status [--agent claude|codex|pi|all] [--scope repo|dir|user] [--mode observe|enforce] [--home DIRECTORY]
+  gentrail hooks install|remove|status --protection --agent claude|codex|pi|omp|agy [--home DIRECTORY]
+  gentrail hooks install|remove|status [--agent claude|codex|pi|omp|agy|all] [--scope repo|dir|user] [--mode observe|enforce] [--home DIRECTORY]
   gentrail hook [--scope repo|dir|user] [--mode observe|enforce] [--home DIRECTORY]
   gentrail pii [FILE|-] [--presidio-url LOOPBACK_ORIGIN]
   gentrail redact [FILE|-] [--presidio-url LOOPBACK_ORIGIN]
@@ -69,7 +69,7 @@ With no arguments, interactive stdin/stdout launch the TUI. Otherwise help is pr
 TUI: Home 1-4 actions, Enter activate, Tab views, arrows select, r scan, q quit. Esc returns from actions, Ctrl-C quits anywhere.
 TUI theme defaults to auto: COLORFGBG hint, otherwise dark. Canvas inherits terminal background.
 Rule hooks default to observe. Separate --protection hooks block sensitive prompts and tool calls
-and withhold matching results (Claude Bash/Read or Codex PostToolUse). Restart and review hook trust.
+and withhold matching text results (Claude Bash/Read only). Restart and review hook trust.
 pii prints types and byte offsets, never matched values. redact writes masked text, never edits files.
 --presidio-url explicitly sends this input to a trusted local Presidio /analyze service (English). Settings → PII detection can also opt scans, text checks and hooks into Presidio.
 tokenize uses built-in detection only. Keep the new plaintext map private. detokenize restores exact tokens locally.
@@ -134,6 +134,7 @@ enum Command {
         recommendation: Option<String>,
     },
     Hook {
+        agy: bool,
         home: Option<PathBuf>,
         scope: Scope,
         mode: Mode,
@@ -377,8 +378,22 @@ fn run(arguments: impl Iterator<Item = OsString>) -> Result<ExitCode, String> {
                 }
             }
         }
-        Command::Hook { home, scope, mode } => {
+        Command::Hook {
+            home,
+            scope,
+            mode,
+            agy,
+        } => {
             let home = home.or_else(|| std::env::var_os("HOME").map(PathBuf::from));
+            if agy {
+                write_json(&hook::agy(
+                    &scope,
+                    home.as_deref(),
+                    mode,
+                    &mut std::io::stdin().lock(),
+                ))?;
+                return Ok(ExitCode::SUCCESS);
+            }
             match hook::run(&scope, home.as_deref(), mode, &mut std::io::stdin().lock()) {
                 hook::Outcome::Allow => {}
                 hook::Outcome::Block(reason) => {
@@ -585,6 +600,7 @@ fn parse(arguments: impl Iterator<Item = OsString>) -> Result<Command, String> {
     let mut scope = None;
     let mut selection = None;
     let mut protection = false;
+    let mut agy = false;
     let mut agent = None;
     let mut recommendation = None;
     let mut recommendations = false;
@@ -610,6 +626,10 @@ fn parse(arguments: impl Iterator<Item = OsString>) -> Result<Command, String> {
         let (name, inline) = text
             .split_once('=')
             .map_or((text, None), |(name, value)| (name, Some(value)));
+        if command == "hook" && name == "--agy" && !agy && inline.is_none() {
+            agy = true;
+            continue;
+        }
         if command == "hooks" && name == "--protection" && !protection && inline.is_none() {
             protection = true;
             continue;
@@ -686,7 +706,9 @@ fn parse(arguments: impl Iterator<Item = OsString>) -> Result<Command, String> {
                     Some("claude") => hooks::Selection::One(hooks::Agent::Claude),
                     Some("codex") => hooks::Selection::One(hooks::Agent::Codex),
                     Some("pi") => hooks::Selection::One(hooks::Agent::Pi),
-                    _ => return Err("--agent must be claude, codex, pi, or all".into()),
+                    Some("omp") => hooks::Selection::One(hooks::Agent::Omp),
+                    Some("agy") => hooks::Selection::One(hooks::Agent::Agy),
+                    _ => return Err("--agent must be claude, codex, pi, omp, agy, or all".into()),
                 });
             }
             ("tui", "--theme") if theme.is_none() => {
@@ -731,14 +753,13 @@ fn parse(arguments: impl Iterator<Item = OsString>) -> Result<Command, String> {
         }
     }
     if protection {
-        let (
-            Some(action),
-            Some(hooks::Selection::One(agent @ (hooks::Agent::Claude | hooks::Agent::Codex))),
-            None,
-            None,
-        ) = (hook_action, selection, mode, scope.as_ref())
+        let (Some(action), Some(hooks::Selection::One(agent)), None, None) =
+            (hook_action, selection, mode, scope.as_ref())
         else {
-            return Err("--protection requires --agent claude or codex and uses user scope without --mode or --scope".into());
+            return Err(
+                "--protection requires one --agent and uses user scope without --mode or --scope"
+                    .into(),
+            );
         };
         return Ok(Command::Guard {
             agent,
@@ -794,6 +815,7 @@ fn parse(arguments: impl Iterator<Item = OsString>) -> Result<Command, String> {
         })
     } else if command == "hook" {
         Ok(Command::Hook {
+            agy,
             home,
             scope: Scope::resolve(scope.as_deref().unwrap_or("user"))?,
             mode,
