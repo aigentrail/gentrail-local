@@ -24,6 +24,35 @@ fn success(output: Output) -> Vec<u8> {
     output.stdout
 }
 
+#[test]
+fn verify_requires_real_protection_and_rejects_drift() -> Result<(), Box<dyn std::error::Error>> {
+    let temp = TempDir::new()?;
+    let home = temp.path().canonicalize()?;
+    let run = |args: &[&str]| {
+        cli(&home, &home)
+            .args(args)
+            .arg("--home")
+            .arg(&home)
+            .output()
+    };
+    assert_eq!(run(&["verify"])?.status.code(), Some(1));
+    for agent in ["pi", "omp", "agy", "claude", "codex"] {
+        success(run(&[
+            "hooks",
+            "install",
+            "--agent",
+            agent,
+            "--protection",
+        ])?);
+    }
+    let report: Value = serde_json::from_slice(&success(run(&["verify"])?))?;
+    assert_eq!(report["checks"].as_array().map(Vec::len), Some(5));
+    fs::write(home.join(".claude/settings.json"), "{")?;
+    assert_eq!(run(&["verify"])?.status.code(), Some(1));
+    success(run(&["verify", "--agent", "codex"])?);
+    Ok(())
+}
+
 fn hooks(
     home: &Path,
     cwd: &Path,

@@ -34,6 +34,7 @@ fn main() -> ExitCode {
 const HELP: &str = "Gentrail local edition. Offline by default. No account or service required.
 
 Usage:
+  gentrail verify [--agent claude|codex|pi|omp|agy|all] [--home DIRECTORY]
   gentrail hooks install|remove|status --protection --agent claude|codex|pi|omp|agy [--home DIRECTORY]
   gentrail hooks install|remove|status [--agent claude|codex|pi|omp|agy|all] [--scope repo|dir|user] [--mode observe|enforce] [--home DIRECTORY]
   gentrail hook [--scope repo|dir|user] [--mode observe|enforce] [--home DIRECTORY]
@@ -97,6 +98,10 @@ enum Command {
     Guard {
         agent: hooks::Agent,
         action: hooks::Action,
+        home: Option<PathBuf>,
+    },
+    Verify {
+        selection: Option<hooks::Selection>,
         home: Option<PathBuf>,
     },
     GuardEvent {
@@ -311,6 +316,13 @@ fn run(arguments: impl Iterator<Item = OsString>) -> Result<ExitCode, String> {
         } => {
             let state = guard::configure(agent, action, home.as_deref())?;
             write_json(&serde_json::json!({"agent":agent,"protection":state,"scope":"user"}))?;
+        }
+        Command::Verify { selection, home } => {
+            let (report, passed) = guard::verify(selection, home.as_deref())?;
+            write_json(&report)?;
+            if !passed {
+                return Ok(ExitCode::from(1));
+            }
         }
         Command::GuardEvent { check, home } => {
             if let Some(response) = check.run(&home, &mut std::io::stdin().lock()) {
@@ -586,7 +598,7 @@ fn parse(arguments: impl Iterator<Item = OsString>) -> Result<Command, String> {
     }
     if !matches!(
         command,
-        "hook" | "hooks" | "scan" | "eval" | "status" | "tui" | "connect" | "fix"
+        "verify" | "hook" | "hooks" | "scan" | "eval" | "status" | "tui" | "connect" | "fix"
     ) {
         return Err(
             "expected hook, scan, eval, status, tui, connect, fix, update, --help, or --version"
@@ -680,7 +692,7 @@ fn parse(arguments: impl Iterator<Item = OsString>) -> Result<Command, String> {
                         .to_owned(),
                 );
             }
-            (command, "--mode") if command != "fix" && mode.is_none() => {
+            (command, "--mode") if !matches!(command, "verify" | "fix") && mode.is_none() => {
                 mode = Some(match value.to_str() {
                     Some("observe") => Mode::Observe,
                     Some("enforce") => Mode::Enforce,
@@ -700,7 +712,7 @@ fn parse(arguments: impl Iterator<Item = OsString>) -> Result<Command, String> {
                     value.to_str().ok_or("--agent must be UTF-8")?,
                 )?);
             }
-            ("hooks", "--agent") if selection.is_none() => {
+            ("hooks" | "verify", "--agent") if selection.is_none() => {
                 selection = Some(match value.to_str() {
                     Some("all") => hooks::Selection::All,
                     Some("claude") => hooks::Selection::One(hooks::Agent::Claude),
@@ -719,7 +731,9 @@ fn parse(arguments: impl Iterator<Item = OsString>) -> Result<Command, String> {
                     _ => return Err("--theme must be auto, dark, or light".into()),
                 });
             }
-            ("hook" | "hooks" | "scan" | "tui" | "connect" | "fix", "--home") if home.is_none() => {
+            ("verify" | "hook" | "hooks" | "scan" | "tui" | "connect" | "fix", "--home")
+                if home.is_none() =>
+            {
                 home = Some(PathBuf::from(value))
             }
             ("scan" | "tui" | "connect" | "fix", "--as-of") if end.is_none() => {
@@ -751,6 +765,9 @@ fn parse(arguments: impl Iterator<Item = OsString>) -> Result<Command, String> {
             ("eval", "--event") if event.is_none() => event = Some(PathBuf::from(value)),
             _ => return Err("unknown, duplicate, or conflicting option".into()),
         }
+    }
+    if command == "verify" {
+        return Ok(Command::Verify { selection, home });
     }
     if protection {
         let (Some(action), Some(hooks::Selection::One(agent)), None, None) =

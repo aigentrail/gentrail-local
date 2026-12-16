@@ -121,6 +121,8 @@ gentrail hooks status --protection --agent codex
 gentrail hooks remove --protection --agent codex
 ```
 
+Run `gentrail verify` to check all configured protection hooks or `gentrail verify --agent pi` to require one. It checks the installed configuration against this executable and sends clean and synthetic sensitive samples through the local CLI. Block mode exercises prompt, tool input and result checks, including your hook Presidio setting. Other pi modes test the detector or redactor, not the in-session token map. Exit 1 means a check failed or nothing was installed. It doesn’t launch agents or run extension code.
+
 Restart the agent after changes. Review the commands in its hooks menu (`/hooks` in Codex) and trust only the ones you intend to run. **Configured** means the entries are present, not that the agent trusts or runs them. Test with a synthetic prompt like `Email test@example.com` before relying on the hooks.
 
 Block mode denies tool calls with sensitive arguments. How it handles matching prompts and results depends on the agent:

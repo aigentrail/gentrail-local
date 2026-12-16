@@ -89,6 +89,19 @@ fn installed(bytes: Option<&[u8]>) -> Result<Mode, String> {
     Ok(config.mode)
 }
 
+pub(crate) fn verified_mode(bytes: &[u8], home: &Path) -> Result<Mode, String> {
+    let mode = installed(Some(bytes))?;
+    let expected = extension(&Config {
+        mode,
+        executable: std::env::current_exe().map_err(|_| MODIFIED)?,
+        home: (mode == Mode::Block).then(|| home.to_owned()),
+    })?;
+    if expected != bytes {
+        return Err(MODIFIED.into());
+    }
+    Ok(mode)
+}
+
 pub(crate) fn update(
     before: Option<&[u8]>,
     agent: hooks::Agent,

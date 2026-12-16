@@ -18,6 +18,10 @@ const MARKER: &str = " # gentrail-protection-v1";
 const BLOCKED: &str =
     "Gentrail withheld sensitive or uncheckable text. Remove sensitive values before retrying.";
 
+#[path = "verify.rs"]
+mod verification;
+pub use verification::verify;
+
 pub fn configure(
     agent: Agent,
     action: Action,
@@ -66,19 +70,7 @@ fn prepare(
     home_override: Option<&Path>,
     plans: &mut Vec<crate::hook_files::Plan>,
 ) -> Result<State, String> {
-    let home = home_override
-        .map(Path::to_owned)
-        .or_else(|| std::env::var_os("HOME").map(PathBuf::from))
-        .ok_or("missing protection home")?;
-    hooks::validate_path(&home)?;
-    let home = home
-        .canonicalize()
-        .map_err(|_| "cannot resolve protection home")?;
-    hooks::validate_path(&home)?;
-    let mut path = hooks::target(agent, &Scope::User, &home, home_override.is_none())?;
-    if matches!(agent, Agent::Pi | Agent::Omp) {
-        path.set_file_name("gentrail-protection.js");
-    }
+    let (home, path) = paths(agent, home_override)?;
     let Some(target) = Target::open(&path, action == Action::Install, action != Action::Status)?
     else {
         return Ok(State::Absent);
@@ -94,7 +86,32 @@ fn prepare(
     }
     Ok(state)
 }
+fn paths(agent: Agent, home_override: Option<&Path>) -> Result<(PathBuf, PathBuf), String> {
+    let home = home_override
+        .map(Path::to_owned)
+        .or_else(|| std::env::var_os("HOME").map(PathBuf::from))
+        .ok_or("missing protection home")?;
+    hooks::validate_path(&home)?;
+    let home = home
+        .canonicalize()
+        .map_err(|_| "cannot resolve protection home")?;
+    hooks::validate_path(&home)?;
+    let mut path = hooks::target(agent, &Scope::User, &home, home_override.is_none())?;
+    if matches!(agent, Agent::Pi | Agent::Omp) {
+        path.set_file_name("gentrail-protection.js");
+    }
+    Ok((home, path))
+}
 
+fn checks(agent: Agent) -> &'static [Check] {
+    use Check::*;
+    match agent {
+        Agent::Claude => &[Prompt, Input, Bash, ReadFile],
+        Agent::Codex => &[Prompt, Input, Output],
+        Agent::Agy => &[Invocation, AgyInput, AgyOutput],
+        Agent::Pi | Agent::Omp => &[],
+    }
+}
 fn json_update(
     agent: Agent,
     action: Action,
@@ -102,12 +119,7 @@ fn json_update(
     before: Option<&[u8]>,
 ) -> Result<(State, Option<Vec<u8>>), String> {
     use Check::*;
-    let checks: &[Check] = match agent {
-        Agent::Claude => &[Prompt, Input, Bash, ReadFile],
-        Agent::Codex => &[Prompt, Input, Output],
-        Agent::Agy => &[Invocation, AgyInput, AgyOutput],
-        Agent::Pi | Agent::Omp => &[],
-    };
+    let checks = checks(agent);
     let executable = std::env::current_exe().map_err(|_| "cannot locate Gentrail")?;
     hooks::validate_path(&executable)?;
     let command = |argument: &str| -> Result<String, String> {
