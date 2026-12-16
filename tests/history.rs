@@ -258,7 +258,13 @@ fn private_files_reject_symlinks_hardlinks_busy_and_unknown_schemas() -> TestRes
     connection.execute_batch("PRAGMA user_version=99;")?;
     drop(connection);
     assert!(History::open(home.path()).is_err());
+    let lock_path = home.path().join(".gentrail/history.lock");
+    assert_eq!(
+        fs::metadata(&lock_path)?.permissions().mode() & 0o777,
+        0o600
+    );
     fs::remove_file(&path)?;
+    fs::remove_file(&lock_path)?;
     fs::remove_dir(home.path().join(".gentrail"))?;
     symlink(home.path(), home.path().join(".gentrail"))?;
     assert!(History::open(home.path()).is_err());

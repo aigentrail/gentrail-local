@@ -111,14 +111,16 @@ impl History {
             .follow(FollowSymlinks::No)
             .custom_flags(libc::O_NONBLOCK | libc::O_NOCTTY);
         let lock = directory
-            .open_with("history.db", &options)
-            .map_err(|_| "cannot open private history database")?
+            .open_with("history.lock", &options)
+            .map_err(|_| "cannot open private history lock")?
             .into_std();
-        let metadata = lock.metadata().map_err(|_| DATABASE_ERROR)?;
-        if !metadata.is_file() || metadata.nlink() != 1 || metadata.uid() != owner {
-            return Err("history database must be a regular file with one link".into());
+        let lock_metadata = lock.metadata().map_err(|_| DATABASE_ERROR)?;
+        if !lock_metadata.is_file() || lock_metadata.nlink() != 1 || lock_metadata.uid() != owner {
+            return Err("history lock must be a regular file with one link".into());
         }
         // Another process can briefly inherit a closing file description before exec.
+        // Lock a dedicated lockfile rather than history.db so BSD flock does not
+        // conflict with SQLite's own file locks on macOS.
         for attempt in 0..=5 {
             match lock.try_lock() {
                 Ok(()) => break,
@@ -133,6 +135,18 @@ impl History {
         }
         lock.set_permissions(std::fs::Permissions::from_mode(0o600))
             .map_err(|_| DATABASE_ERROR)?;
+        let database_file = directory
+            .open_with("history.db", &options)
+            .map_err(|_| "cannot open private history database")?
+            .into_std();
+        let metadata = database_file.metadata().map_err(|_| DATABASE_ERROR)?;
+        if !metadata.is_file() || metadata.nlink() != 1 || metadata.uid() != owner {
+            return Err("history database must be a regular file with one link".into());
+        }
+        database_file
+            .set_permissions(std::fs::Permissions::from_mode(0o600))
+            .map_err(|_| DATABASE_ERROR)?;
+        drop(database_file);
         // All components were checked without symlinks. SQLite also refuses leaf links.
         let connection = Connection::open_with_flags(
             database_path,
