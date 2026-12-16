@@ -1,6 +1,4 @@
-//! Bounded local detection and typed-placeholder redaction. Not a full Go detector port.
-//! Covers normalized emails, SSNs, Luhn cards, IBANs, phones and placeholders.
-//! Does not implement Go's vendored secret rules or local name/address NER.
+//! Bounded local detection and typed-placeholder redaction for PII and secrets.
 
 use std::sync::LazyLock;
 
@@ -8,7 +6,7 @@ use crate::pii_normalize::NormalizedText;
 use regex::Regex;
 
 pub const TEXT_BYTES_MAX: usize = 1 << 20;
-pub(crate) const FINDINGS_MAX: u32 = 4096;
+pub const FINDINGS_MAX: u32 = 4096;
 
 // Static patterns are program invariants, never caller-provided expressions.
 #[allow(clippy::expect_used)]
@@ -27,6 +25,8 @@ static DIGIT_RUN: LazyLock<Regex> =
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, serde::Serialize)]
 #[serde(rename_all = "snake_case")]
 pub enum Kind {
+    AwsKey,
+    Secret,
     Email,
     Ssn,
     CreditCard,
@@ -70,6 +70,7 @@ fn detect_text(original: &str) -> Result<Vec<Finding>, String> {
     for placeholder in PLACEHOLDER.find_iter(text) {
         normalized.push_finding(&mut findings, Kind::Placeholder, placeholder.range())?;
     }
+    crate::pii_secrets::detect(&normalized, &mut findings)?;
     for email in EMAIL.find_iter(text) {
         let domain = email
             .as_str()
@@ -203,7 +204,8 @@ pub(crate) fn redact_findings(text: &str, findings: &[Finding]) -> String {
             Kind::CreditCard => "[CREDIT_CARD]",
             Kind::Iban => "[IBAN]",
             Kind::Placeholder => &text[start..end],
-            Kind::Mixed | Kind::Entity => "[SECRET]",
+            Kind::AwsKey => "[AWS_KEY]",
+            Kind::Secret | Kind::Mixed | Kind::Entity => "[SECRET]",
             Kind::Person => "[PERSON]",
             Kind::Location => "[LOCATION]",
             Kind::Phone => "[PHONE]",

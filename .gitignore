@@ -18,6 +18,7 @@
 !/docs/gentrail.gif
 !/package.nix
 !/src/*.rs
+!/src/gitleaks_rules.json
 !/src/snapshots/*.snap
 !/tests/*.rs
 !/tests/snapshots/*.snap

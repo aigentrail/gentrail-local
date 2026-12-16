@@ -574,7 +574,7 @@ fn fingerprint(
         ))
     }
     // Reclassify cached calls for the local test-rule replay.
-    let mut result = format!("analysis-v10:{}", stamp(metadata)?);
+    let mut result = format!("analysis-v11:{}", stamp(metadata)?);
     if sqlite {
         for suffix in ["-wal", "-journal"] {
             let mut sidecar = name.clone();

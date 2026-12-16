@@ -19,6 +19,7 @@ mod network;
 pub mod pii;
 mod pii_normalize;
 mod pii_numbers;
+mod pii_secrets;
 mod preferences;
 pub mod presidio;
 mod recommendation_state;

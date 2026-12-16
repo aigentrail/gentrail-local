@@ -2,11 +2,15 @@
 
 [![CI](https://github.com/aigentrail/gentrail-local/actions/workflows/ci.yml/badge.svg)](https://github.com/aigentrail/gentrail-local/actions/workflows/ci.yml) [![Latest release](https://img.shields.io/github/v/release/aigentrail/gentrail-local)](https://github.com/aigentrail/gentrail-local/releases/latest)
 
-Find recurring problems in your coding-agent sessions and review changes to prevent them. Gentrail Local v0.2.0 scans the last 30 days of Claude Code, Codex, pi, omp, and Antigravity logs for failed tool calls, retry loops, repeated corrections, and potential sensitive data in tool output.
+Gentrail Local finds recurring problems in your coding agents’ sessions and suggests changes you can review, apply, and undo. It scans the last 30 days of **Claude Code, Codex, pi, omp, and Antigravity** sessions on your machine.
 
-**Local analysis needs no account or AI provider.** Gentrail reads your logs without editing them and stores summaries and settings locally. There is no telemetry or background update check. Agent-assisted analysis is optional and may contact the agent’s provider.
+In the demo, nine Claude Code commands failed because a tool was missing. Gentrail suggests adding a dependency check to `CLAUDE.md`. You can ask pi why, approve the exact edit, then remove it from **Tracked changes**.
 
-![Gentrail finds repeated failures in sample sessions and previews a change to Claude Code instructions](https://raw.githubusercontent.com/aigentrail/gentrail-local/main/docs/gentrail.gif)
+![Gentrail Local onboarding, local scan, discussion with pi, approval of a Claude Code instruction and undo](docs/gentrail.gif)
+
+*Recorded in the terminal with sample sessions and a simulated provider reply.*
+
+**Local analysis works offline without an account.** Gentrail leaves session logs unchanged and saves summaries and preferences locally. There’s no telemetry or automatic update check.
 
 ## Install
 
@@ -14,17 +18,22 @@ On macOS or Linux with [Homebrew](https://brew.sh):
 
 ```sh
 brew install aigentrail/tap/gentrail
+gentrail
 ```
 
 Update with `brew upgrade gentrail`. Without Homebrew, [install a verified binary](https://github.com/aigentrail/gentrail-local/blob/main/INSTALL.md) for Apple Silicon, Intel Mac, Linux ARM64, or Linux x86-64. You can also [build from source](https://github.com/aigentrail/gentrail-local/blob/main/CONTRIBUTING.md).
 
 ## Scan and review
 
-```sh
-gentrail
-```
+On first launch, choose your work and priorities, then select **Local analysis** and **Start scan**. **Scan later** saves your choices without reading sessions.
 
-On first launch, choose your work, priorities, and analysis method. **Local analysis** is the default. It uses no AI provider. Choose an available [reviewer](#ai-reviewers) to send aggregate summaries to its provider on subsequent scans. Gentrail never switches to another reviewer automatically. **Scan later** saves your choices without scanning.
+| Choice | What happens |
+| --- | --- |
+| Local analysis (default) | Gentrail finds patterns such as repeated failed commands, recurring corrections and possible personal data in tool output. No AI provider is involved. |
+| Message agent | You choose an installed CLI to discuss one proposal. Its provider can receive your message, the evidence and project context. This doesn’t enable future reviews. |
+| Local analysis + [reviewer](#ai-reviewers) | Each subsequent scan sends aggregate findings to that reviewer’s provider with tools disabled. Switch back to **Local analysis** in Settings to stop. |
+
+[Presidio](#optional-presidio-detection) is a separate option for detecting personal data. You can enable it independently for scans, text checks and hooks. It receives the full text it checks, not just counts.
 
 The terminal interface defaults to the nearest Git worktree, or the current directory outside Git. Use `gentrail tui --scope user` to review all projects together.
 
@@ -97,6 +106,32 @@ gentrail hooks install --agent claude --scope user --mode observe
 ```
 
 Restart the agent and review its native trust prompt. Remove with `gentrail hooks remove --agent claude --scope user`, then restart again. Observe mode does not block calls. Enforcement requires rules, fails open on operational errors, and is not a sandbox.
+
+## Reversible local tokenization
+
+Use `redact` when you never need the original values back. Use `tokenize` when you want to restore detected values in a reply. Both token commands run locally with no provider or Presidio requests. Tokenization uses only the built-in detector, even when you’ve enabled Presidio for text checks.
+
+```sh
+umask 077
+private=$(mktemp -d)
+gentrail tokenize --map "$private/map.json" notes.txt > "$private/masked.txt"
+# Review masked.txt before sharing it. Save the reply as reply.txt.
+gentrail detokenize --map "$private/map.json" reply.txt > "$private/restored.txt"
+```
+
+**The map contains the original values in plaintext.** Gentrail creates a new owner-only file and won’t overwrite an existing map. Keep it outside your project and out of agent context. Never upload it. Delete it when you no longer need to restore values.
+
+Repeated values get the same random token within one invocation. Each new invocation creates different tokens. Only intact tokens from the matching map are restored. A malformed or unknown `[GT_` token stops restoration before any output is written. Treat restored text as sensitive and review where the reply placed each value.
+
+## Moving from the Go CLI
+
+Both programs use the name `gentrail`. Check `gentrail --help` before reusing scripts. Local handles standalone scans and common PII masking. It does not run a server or manage deployments.
+
+- Use `gentrail scan --json` for machine-readable output. The old `connect --send --approve-sha256` flags don’t carry over. Use `gentrail connect --dry-run` to review the payload before choosing an endpoint.
+- Local `pii` reports matches and `redact` masks them. The built-in detector checks common personal data and uses 217 Gitleaks rules for secrets including AWS access keys, GitHub tokens, private keys and API key assignments. Example values and low-entropy strings can be excluded. Review the result before sharing it.
+- The Go CLI’s connected token references and enterprise PII documents are not interchangeable with local token maps.
+- Local hooks evaluate rules on this machine. They don’t replace a connected agent’s server policy checks.
+- Keep the Go CLI for `serve`, snapshots, MCP, account setup and deployment management. Local `update` updates the executable, not a deployment.
 
 ## What can leave your machine?
 

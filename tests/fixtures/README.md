@@ -3,7 +3,7 @@
 The standalone tests use synthetic inputs and reviewed reference results. They
 do not require a Go checkout. The CEL and regex corpora capture reference
 behavior, and the Claude and Codex logs have matching scan expectations.
-The PII corpus omits the unsupported AWS access key, GitHub token, and private
+The PII corpus omits the AWS access key, GitHub token, and private
 key block cases to avoid distributing credential-shaped samples.
 
 The CEL corpus includes all 48 per-event cases. PII tests select all 38 non-secret
@@ -15,7 +15,10 @@ masked output from Go `pii.Redact` at base `2e3adecce`. It excludes the eight
 credential/secret-related cases, including the opaque AWS placeholder case.
 Tests check exact classes from the shared corpus, raw spans and redaction from
 this independent reference, and redaction idempotence. Existing placeholder
-recognition remains separately covered. No secret rules were ported.
+recognition remains separately covered. Secret tests construct synthetic keys and
+private key blocks at runtime. The local detector uses the 217 Gitleaks v8.30.1
+rules in `src/gitleaks_rules.json` (MIT notice in `LICENSE`). Four allowlist
+patterns escape literal opening braces for Rust regex syntax.
 
 `iban_registry.json` is an exact copy of
 `product/common/ruledsl/pii/iban_registry.json` at that base. It retains release
