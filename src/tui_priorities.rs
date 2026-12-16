@@ -38,11 +38,7 @@ impl Picker {
         purpose: Purpose,
         agents: &[fix::Agent],
     ) -> Self {
-        let agents: Vec<_> = agents
-            .iter()
-            .copied()
-            .filter(fix::Agent::supports_review)
-            .collect();
+        let agents = agents.to_vec();
         let (labels, selected): (Vec<_>, Vec<_>) = match field {
             Field::Work => WORK
                 .iter()

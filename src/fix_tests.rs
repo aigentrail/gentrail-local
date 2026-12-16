@@ -4,42 +4,52 @@ use crate::report::Counts;
 
 #[test]
 fn review_adapters_disable_project_access_and_only_pi_supports_rpc() -> std::io::Result<()> {
+    let workspace = tempfile::tempdir()?;
     for agent in Agent::ALL {
         let installed = InstalledAgent {
             agent,
             executable: PathBuf::from("/test/bin").join(agent.name()),
         };
         let handoff = Handoff::with_prompt(installed, "review".into(), &Scope::User);
-        if agent == Agent::Claude {
-            assert!(handoff.pi_rpc().is_err());
-            let command = review_command(&handoff)?;
-            assert_eq!(command.get_current_dir(), Some(std::path::Path::new("/")));
-            assert_eq!(
-                command.get_args().collect::<Vec<_>>(),
-                [
-                    "--safe-mode",
-                    "--settings",
-                    r#"{"disableAllHooks":true}"#,
-                    "--tools",
-                    "",
-                    "--strict-mcp-config",
-                    "--disable-slash-commands",
-                    "--no-session-persistence",
-                    "--print",
-                    "--output-format",
-                    "text",
-                    "review"
+        let command = review_command(&handoff, workspace.path())?;
+        assert_eq!(command.get_current_dir(), Some(workspace.path()));
+        let args: Vec<_> = command.get_args().collect();
+        assert_eq!(handoff.pi_rpc().is_ok(), agent == Agent::Pi);
+        let required: &[&str] = match agent {
+            Agent::Claude => &[
+                "--safe-mode",
+                "--settings",
+                r#"{"disableAllHooks":true}"#,
+                "--tools",
+                "",
+                "--strict-mcp-config",
+                "--disable-slash-commands",
+                "--no-session-persistence",
+            ],
+            Agent::Codex => {
+                assert!(command.get_envs().any(|(key, value)| key == "CODEX_HOME"
+                    && value == Some(workspace.path().as_os_str())));
+                &[
+                    "--ignore-user-config",
+                    "--ignore-rules",
+                    "--ephemeral",
+                    "read-only",
+                    "shell_tool",
+                    "hooks",
+                    "plugins",
+                    "project_doc_max_bytes=0",
+                    "skip_host_skill_discovery",
                 ]
-            );
-            continue;
-        }
-        for result in [review_command(&handoff), handoff.pi_rpc()] {
-            if agent != Agent::Pi {
-                assert!(result.is_err());
-                continue;
             }
-            let command = result?;
-            for flag in [
+            Agent::Omp => &[
+                "--no-tools",
+                "--no-extensions",
+                "--no-rules",
+                "--no-skills",
+                "--no-context-files",
+                "--no-session",
+            ],
+            Agent::Pi => &[
                 "--no-tools",
                 "--no-mcp",
                 "--no-extensions",
@@ -48,9 +58,11 @@ fn review_adapters_disable_project_access_and_only_pi_supports_rpc() -> std::io:
                 "--no-context-files",
                 "--no-prompt-templates",
                 "--no-skills",
-            ] {
-                assert!(command.get_args().any(|arg| arg == flag), "{flag}");
-            }
+            ],
+            Agent::Agy => &["-I", "-c", ANTIGRAVITY],
+        };
+        for flag in required {
+            assert!(args.iter().any(|arg| arg == flag), "{agent:?} {flag}");
         }
     }
     Ok(())

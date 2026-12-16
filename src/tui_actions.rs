@@ -129,10 +129,7 @@ impl Screen {
         implementation: Option<Implementation>,
     ) -> Self {
         let mut screen = Self::new(Page::Agent, configuration);
-        screen.agents.retain(|installed| match implementation {
-            Some(_) => installed.agent == fix::Agent::Pi,
-            None => installed.agent.supports_review(),
-        });
+        screen.agents = fix::reviewers();
         screen.implementation = implementation;
         screen.review = Some(prompt);
         if let Some(agent) = preferred {
@@ -179,7 +176,16 @@ impl Screen {
             Page::Agent => self
                 .agents
                 .iter()
-                .map(|installed| (installed.agent.label(), Command::Send(installed.agent)))
+                .map(|installed| {
+                    (
+                        if self.review.is_some() {
+                            installed.agent.reviewer_label()
+                        } else {
+                            installed.agent.label()
+                        },
+                        Command::Send(installed.agent),
+                    )
+                })
                 .collect(),
         };
         commands.push((
@@ -596,7 +602,14 @@ impl Screen {
         if self.confirmation.is_some() {
             let question = match &self.confirmation {
                 Some(Confirmation::Send(handoff) | Confirmation::Review(handoff)) => {
-                    format!("Start {}?", handoff.agent().label())
+                    format!(
+                        "Start {}?",
+                        if self.review.is_some() {
+                            handoff.agent().reviewer_label()
+                        } else {
+                            handoff.agent().label()
+                        }
+                    )
                 }
                 Some(Confirmation::Install(mode)) => format!("Apply {} hooks?", mode_label(*mode)),
                 Some(Confirmation::Remove) => "Remove Gentrail hooks?".into(),
@@ -672,7 +685,7 @@ impl Screen {
                     } else if self.review.is_some() && self.confirmation.is_some() {
                         "Review the scan summary here, without opening another terminal."
                     } else if self.implementation.is_some() {
-                        "Choose pi to discuss your selection before approving it."
+                        "Choose a reviewer to discuss your selection before approval."
                     } else {
                         "Choose an agent to review your scan."
                     },

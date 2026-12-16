@@ -26,8 +26,12 @@ pub enum Agent {
 }
 
 impl Agent {
-    pub(crate) fn supports_review(&self) -> bool {
-        matches!(self, Self::Claude | Self::Pi)
+    pub(crate) fn reviewer_label(self) -> &'static str {
+        match self {
+            Self::Agy => "Antigravity SDK (Gemini API)",
+            Self::Codex => "Codex (OpenAI API)",
+            _ => self.label(),
+        }
     }
 
     pub const ALL: [Self; 5] = [Self::Claude, Self::Codex, Self::Pi, Self::Omp, Self::Agy];
@@ -111,7 +115,7 @@ pub fn select(
     }
 }
 
-#[derive(Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Handoff {
     agent: InstalledAgent,
     prompt: String,
@@ -192,19 +196,56 @@ pub(crate) fn stop_review(child: &mut std::process::Child) {
     let _ = child.wait();
 }
 
-/// Scan reviews never inherit the terminal or use the interactive implementation path.
-pub(crate) fn review_command(handoff: &Handoff) -> std::io::Result<Command> {
+/// Native handoffs and isolated reviewers have different prerequisites. Never
+/// pass the SDK interpreter to the native launcher.
+pub(crate) fn reviewers() -> Vec<InstalledAgent> {
+    let mut agents = detect(std::env::var_os("PATH").as_deref());
+    agents.retain(|installed| match installed.agent {
+        Agent::Agy => false,
+        Agent::Codex => std::env::var_os("CODEX_API_KEY").is_some_and(|key| !key.is_empty()),
+        _ => true,
+    });
+    if let Some(python) = std::env::var_os("GENTRAIL_ANTIGRAVITY_PYTHON").map(PathBuf::from)
+        && python.is_absolute()
+        && python.is_file()
+        && std::env::var_os("GEMINI_API_KEY").is_some_and(|key| !key.is_empty())
+    {
+        agents.push(InstalledAgent {
+            agent: Agent::Agy,
+            executable: python,
+        });
+    }
+    agents
+}
+
+// The agy CLI has no tool-free print mode. Use Google's local inference SDK
+// with an explicit empty allowlist, no subagents and a disposable workspace.
+const ANTIGRAVITY: &str = r#"
+import asyncio, os, sys
+from google.antigravity import Agent, CapabilitiesConfig, LocalAgentConfig
+
+async def review():
+    config = LocalAgentConfig(
+        workspaces=[os.getcwd()], app_data_dir=os.getcwd(),
+        capabilities=CapabilitiesConfig(enabled_tools=[], enable_subagents=False),
+    )
+    async with Agent(config) as agent:
+        response = await agent.chat(sys.stdin.buffer.read().decode('utf-8'))
+        sys.stdout.buffer.write((await response.text()).encode('utf-8'))
+
+asyncio.run(review())
+"#;
+
+fn review_command(handoff: &Handoff, workspace: &std::path::Path) -> std::io::Result<Command> {
     use std::process::Stdio;
-    let mut command = match handoff.agent() {
+    let mut command = Command::new(&handoff.agent.executable);
+    match handoff.agent() {
         Agent::Pi => {
-            let mut command = handoff.isolated_pi()?;
-            command.args(["--mode", "json"]);
-            command
+            command = handoff.isolated_pi()?;
+            command.args(["--mode", "json", handoff.prompt()]);
         }
         Agent::Claude => {
-            let mut command = Command::new(&handoff.agent.executable);
-            // Safe mode preserves login but skips user and project customizations.
-            command.current_dir("/").args([
+            command.args([
                 "--safe-mode",
                 "--settings",
                 r#"{"disableAllHooks":true}"#,
@@ -217,21 +258,135 @@ pub(crate) fn review_command(handoff: &Handoff) -> std::io::Result<Command> {
                 "--output-format",
                 "text",
             ]);
-            #[cfg(unix)]
-            std::os::unix::process::CommandExt::process_group(&mut command, 0);
+        }
+        Agent::Omp => {
+            command.args([
+                "--no-tools",
+                "--no-extensions",
+                "--no-rules",
+                "--no-skills",
+                "--no-context-files",
+                "--no-session",
+                "--no-title",
+                "--no-prewalk",
+                "--print",
+            ]);
+        }
+        Agent::Codex => {
+            // Ignoring config alone still loads global AGENTS.md. Keep the real
+            // Codex home, login files and workspace out of this invocation.
             command
+                .env("CODEX_HOME", workspace)
+                .env("HOME", workspace)
+                .args([
+                    "exec",
+                    "--ephemeral",
+                    "--ignore-user-config",
+                    "--ignore-rules",
+                    "--skip-git-repo-check",
+                    "--sandbox",
+                    "read-only",
+                    "-c",
+                    "project_doc_max_bytes=0",
+                    "-c",
+                    "tools.experimental_request_user_input.enabled=false",
+                    "-c",
+                    "tools.update_plan.enabled=false",
+                    "-c",
+                    r#"web_search="disabled""#,
+                    "--enable",
+                    "skip_host_skill_discovery",
+                ]);
+            for feature in [
+                "goals",
+                "shell_tool",
+                "unified_exec",
+                "apply_patch_freeform",
+                "view_image",
+                "multi_agent",
+                "hooks",
+                "plugins",
+                "memories",
+                "image_generation",
+                "apps",
+                "tool_search",
+                "request_permissions_tool",
+                "skill_search",
+                "shell_snapshot",
+            ] {
+                command.args(["--disable", feature]);
+            }
+            command.arg("-");
         }
-        Agent::Codex | Agent::Omp | Agent::Agy => {
-            return Err(std::io::Error::other("No isolated review adapter"));
+        Agent::Agy => {
+            command
+                .env("HOME", workspace)
+                .env_remove("GOOGLE_API_KEY")
+                .env_remove("GOOGLE_GENAI_USE_VERTEXAI")
+                .args(["-I", "-c", ANTIGRAVITY]);
         }
-    };
+    }
+    #[cfg(unix)]
+    std::os::unix::process::CommandExt::process_group(&mut command, 0);
     command
-        .arg(handoff.prompt())
+        .current_dir(workspace)
         .env("NO_COLOR", "1")
-        .stdin(Stdio::null())
+        .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::null());
     Ok(command)
+}
+
+pub(crate) struct ReviewProcess {
+    child: Option<std::process::Child>,
+    _workspace: tempfile::TempDir,
+}
+
+impl Drop for ReviewProcess {
+    fn drop(&mut self) {
+        if let Some(child) = &mut self.child {
+            stop_review(child);
+        }
+    }
+}
+
+impl ReviewProcess {
+    pub fn start(
+        handoff: &Handoff,
+        prompt: String,
+    ) -> std::io::Result<(Self, std::process::ChildStdout)> {
+        use std::io::Write;
+        let workspace = tempfile::tempdir()?;
+        let mut child = review_command(handoff, workspace.path())?.spawn()?;
+        let stdin = child.stdin.take();
+        let stdout = child.stdout.take();
+        let process = Self {
+            child: Some(child),
+            _workspace: workspace,
+        };
+        if handoff.agent() != Agent::Pi {
+            let mut stdin = stdin.ok_or_else(|| std::io::Error::other("missing reviewer input"))?;
+            std::thread::Builder::new()
+                .name("review-input".into())
+                .spawn(move || stdin.write_all(prompt.as_bytes()))?;
+        }
+        Ok((
+            process,
+            stdout.ok_or_else(|| std::io::Error::other("missing reviewer output"))?,
+        ))
+    }
+
+    pub fn finished(&mut self) -> Option<bool> {
+        let child = self.child.as_mut()?;
+        match child.try_wait() {
+            Ok(None) => None,
+            Ok(Some(status)) => {
+                self.child = None;
+                Some(status.success())
+            }
+            Err(_) => Some(false),
+        }
+    }
 }
 
 /// Start an interactive harness with one initial prompt argument. Do not bypass approvals.

@@ -8,8 +8,7 @@ fn press(app: &mut App, code: KeyCode) -> Action {
 }
 
 #[test]
-fn background_review_never_launches_legacy_native_reviewers()
--> Result<(), Box<dyn std::error::Error>> {
+fn changed_consent_never_launches_a_stale_reviewer() -> Result<(), Box<dyn std::error::Error>> {
     let home = tempfile::tempdir()?;
     for agent in fix::Agent::ALL {
         let executable = home.path().join(agent.name());
@@ -17,10 +16,7 @@ fn background_review_never_launches_legacy_native_reviewers()
         std::fs::set_permissions(executable, std::fs::Permissions::from_mode(0o700))?;
     }
     let installed = fix::detect(Some(home.path().as_os_str()));
-    for agent in fix::Agent::ALL
-        .into_iter()
-        .filter(|agent| !agent.supports_review())
-    {
+    for agent in fix::Agent::ALL {
         let mut app = App::new(Configuration {
             home: home.path().to_owned(),
             use_agent_dirs: false,
@@ -29,7 +25,7 @@ fn background_review_never_launches_legacy_native_reviewers()
             theme: Theme::Dark,
             end: None,
         });
-        app.preferred = Some(agent);
+        app.preferred = None;
         app.view = View::Recommendations;
         let (sender, receiver) = mpsc::sync_channel(1);
         let mut progress = ScanProgress::new(Instant::now()).1;
@@ -58,11 +54,8 @@ fn background_review_never_launches_legacy_native_reviewers()
 fn review_uses_aggregates_and_only_launches_the_confirmed_prompt(tc: hegel::TestCase) {
     use hegel::generators as gs;
     let home = tempfile::tempdir().unwrap();
-    let reviewer = if tc.draw(gs::booleans()) {
-        fix::Agent::Claude
-    } else {
-        fix::Agent::Pi
-    };
+    let reviewer =
+        fix::Agent::ALL[tc.draw(gs::integers::<usize>().max_value(fix::Agent::ALL.len() - 1))];
     let executable = home.path().join(reviewer.name());
     std::fs::write(&executable, "not executed by UI dispatch").unwrap();
     std::fs::set_permissions(executable, std::fs::Permissions::from_mode(0o700)).unwrap();
@@ -269,6 +262,7 @@ fn agent_picker_requires_a_report_and_confirmation_and_freezes_the_request()
             return Err("confirm did not request handoff".into());
         };
         assert_eq!(handoff.agent(), fix::Agent::Agy);
+        assert_eq!(app.recommendations.reviewer, None);
 
         assert_eq!(handoff.prompt(), expected);
         app.screen

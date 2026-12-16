@@ -33,7 +33,7 @@ fn old_saved_reviewers_load_as_local() -> Result<(), String> {
         assert_eq!(profile.agent, None);
     }
     drop(history);
-    for agent in [fix::Agent::Pi, fix::Agent::Claude] {
+    for agent in fix::Agent::ALL {
         let profile = onboarding::Profile {
             agent: Some(agent),
             ..Default::default()

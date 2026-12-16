@@ -31,12 +31,10 @@ pub(super) struct Settings {
 }
 
 impl Settings {
-    pub(super) fn new(mut profile: onboarding::Profile) -> Self {
-        profile.agent = profile.agent.filter(fix::Agent::supports_review);
-        let reviewers: Vec<_> = fix::detect(std::env::var_os("PATH").as_deref())
+    pub(super) fn new(profile: onboarding::Profile) -> Self {
+        let reviewers: Vec<_> = fix::reviewers()
             .into_iter()
             .map(|installed| installed.agent)
-            .filter(fix::Agent::supports_review)
             .collect();
         Self {
             original: profile.clone(),

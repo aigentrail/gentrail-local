@@ -297,10 +297,6 @@ impl Default for Panel {
 }
 
 impl Panel {
-    pub(super) fn discussion_agent(&self) -> Option<fix::Agent> {
-        self.reviewer.filter(|agent| *agent == fix::Agent::Pi)
-    }
-
     pub(super) fn verify(&mut self, analysis: &mut Analysis, configuration: &Configuration) {
         let Some(index) = self.selected_index(analysis) else {
             return;
@@ -404,8 +400,13 @@ impl Panel {
                     format!("Review rule · {} → {}", current.label(), next.label()),
                     Command::Rule(next),
                 ));
-                if self.reviewer == Some(fix::Agent::Pi) && current != Stage::Disabled {
-                    actions.push(("Edit reminder with pi".into(), Command::Rule(current)));
+                if let Some(agent) = self.reviewer
+                    && current != Stage::Disabled
+                {
+                    actions.push((
+                        format!("Edit reminder with {}", agent.label()),
+                        Command::Rule(current),
+                    ));
                 }
                 if current == Stage::Warn {
                     actions.push(("Track only…".into(), Command::Rule(Stage::Observe)));
@@ -456,8 +457,7 @@ impl Panel {
             let agent = (
                 format!(
                     "Implement with {}",
-                    self.discussion_agent()
-                        .map_or("an agent", fix::Agent::label)
+                    self.reviewer.map_or("an agent", fix::Agent::label)
                 ),
                 Command::Fix,
             );
@@ -467,7 +467,7 @@ impl Panel {
                 ("Save draft".into(), Command::Draft)
             };
             if !actions.is_empty() {
-                if self.reviewer != Some(fix::Agent::Pi) {
+                if self.reviewer.is_none() {
                     actions.push(agent);
                 }
                 if !review.preview.as_ref().is_ok_and(|p| p.owned) {
@@ -1566,11 +1566,10 @@ impl Panel {
                     Line::styled(
                         format!(
                             "Press {key} to implement {selected_count} selected {noun}{}",
-                            self.discussion_agent()
-                                .map_or_else(String::new, |agent| format!(
-                                    " with {}",
-                                    agent.label()
-                                ))
+                            self.reviewer.map_or_else(String::new, |agent| format!(
+                                " with {}",
+                                agent.label()
+                            ))
                         ),
                         palette.primary_action(focused),
                     )

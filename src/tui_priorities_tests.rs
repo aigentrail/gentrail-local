@@ -15,12 +15,12 @@ fn analysis_defaults_local_and_settings_preserve_supported_reviewers() {
                 ..Profile::default()
             };
             let mut picker = Picker::new(Field::Analysis, &profile, purpose, &fix::Agent::ALL);
-            assert_eq!(picker.agents, [fix::Agent::Claude, fix::Agent::Pi]);
+            assert_eq!(picker.agents, fix::Agent::ALL);
             picker.apply(&mut profile);
             assert_eq!(
                 profile.agent,
                 if purpose == Purpose::Settings {
-                    agent.filter(fix::Agent::supports_review)
+                    agent
                 } else {
                     None
                 }

@@ -448,7 +448,7 @@ struct App {
 fn analysis_label(agent: Option<fix::Agent>) -> String {
     agent.map_or_else(
         || "Local analysis".to_owned(),
-        |a| format!("Local analysis + {}", a.label()),
+        |a| format!("Local analysis + {}", a.reviewer_label()),
     )
 }
 
@@ -504,10 +504,7 @@ impl App {
                 self.preferred = profile.as_ref().and_then(|p| p.agent);
                 self.recommendations.reviewer = self.preferred;
                 if profile.is_none() {
-                    let agents = fix::detect(std::env::var_os("PATH").as_deref())
-                        .into_iter()
-                        .map(|a| a.agent)
-                        .collect();
+                    let agents = fix::reviewers().into_iter().map(|a| a.agent).collect();
                     self.setup = Some(onboarding::Setup::new(agents));
                 }
             }
@@ -599,13 +596,7 @@ impl App {
         // Bind the executable to this scan, not a later settings change.
         progress.reviewer = self
             .preferred
-            .filter(fix::Agent::supports_review)
-            .map(|agent| {
-                fix::select(
-                    &fix::detect(std::env::var_os("PATH").as_deref()),
-                    Some(agent),
-                )
-            });
+            .map(|agent| fix::select(&fix::reviewers(), Some(agent)));
         let worker = std::thread::Builder::new()
             .name("gentrail-scan".into())
             .spawn(move || {
@@ -700,8 +691,7 @@ impl App {
                 {
                     match progress.reviewer.take() {
                         Some(Ok(installed))
-                            if installed.agent.supports_review()
-                                && Some(installed.agent) == self.preferred
+                            if Some(installed.agent) == self.preferred
                                 && report
                                     .recommendations
                                     .iter()
@@ -857,12 +847,10 @@ impl App {
                     Action::Review(handoff)
                 }
                 actions::ScreenAction::Launch(handoff) => {
-                    // A confirmed choice belongs to this scan, not future automatic reviews.
-                    self.recommendations.reviewer = Some(handoff.agent());
-                    if handoff.agent() == fix::Agent::Pi
-                        && let ScanState::Ready(analysis) = &self.scan
+                    if let ScanState::Ready(analysis) = &self.scan
                         && let Some(indices) = screen.take_indices()
                     {
+                        self.recommendations.reviewer = Some(handoff.agent());
                         self.screen = None;
                         self.focus = None;
                         self.implementation = Some(implementation::Session::start(
@@ -1061,12 +1049,13 @@ impl App {
                     session.minimized = false;
                 } else if let ScanState::Ready(analysis) = &self.scan {
                     self.focus = None;
-                    let session = implementation::Session::direct(
+                    let mut session = implementation::Session::direct(
                         indices,
                         operation,
                         analysis,
                         &self.configuration,
                     );
+                    session.reviewer = self.recommendations.reviewer;
                     self.implementation = Some(session);
                 }
             }
@@ -1078,7 +1067,7 @@ impl App {
                 let screen = actions::Screen::for_review(
                     prompt,
                     &self.configuration,
-                    self.recommendations.discussion_agent(),
+                    self.recommendations.reviewer,
                     Some(task),
                 );
                 self.screen = Some(screen);
@@ -1405,9 +1394,13 @@ impl App {
         draw_header(palette, frame, header, heading);
         if let Some(session) = &self.implementation {
             frame.render_widget(
-                Paragraph::new(format!("^G pi · {}", session.status()))
-                    .style(palette.primary_action(false))
-                    .alignment(Alignment::Right),
+                Paragraph::new(format!(
+                    "^G {} · {}",
+                    session.agent_label(),
+                    session.status()
+                ))
+                .style(palette.primary_action(false))
+                .alignment(Alignment::Right),
                 header,
             );
         }

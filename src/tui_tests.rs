@@ -254,6 +254,8 @@ fn launcher_stays_idle_until_an_explicit_scan() -> Result<(), Box<dyn std::error
         fix::Agent::Claude,
         fix::Agent::Pi,
         fix::Agent::Codex,
+        fix::Agent::Omp,
+        fix::Agent::Agy,
     ]));
     let mut terminal = Terminal::new(TestBackend::new(100, 24))?;
     terminal.draw(|frame| app.draw(frame))?;

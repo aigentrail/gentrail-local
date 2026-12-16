@@ -141,9 +141,9 @@ impl Session {
                 frame.render_widget(
                     Line::styled(
                         if count == 1 {
-                            "Why pi recommends this"
+                            format!("Why {} recommends this", self.agent_label())
                         } else {
-                            "Why pi recommends these changes"
+                            format!("Why {} recommends these changes", self.agent_label())
                         },
                         bold,
                     ),
@@ -666,11 +666,11 @@ impl Session {
                 Message::Reply(text) => {
                     let (prose, _) = split_reply(text);
                     let label = if prose.is_empty() && matches!(self.turn, Turn::Working(_)) {
-                        "pi · Thinking…"
+                        format!("{} · Thinking…", self.agent_label())
                     } else if index == 0 {
-                        "Why pi recommends this"
+                        format!("Why {} recommends this", self.agent_label())
                     } else {
-                        "pi"
+                        self.agent_label().to_owned()
                     };
                     let mut reply = markdown::render(prose, palette, area.width);
                     if area.height == 1 && !reply.is_empty() {
@@ -680,9 +680,13 @@ impl Session {
                     if area.height < 5
                         && let Some(first) = reply.first_mut()
                     {
-                        first
-                            .spans
-                            .insert(0, Span::styled("pi: ", bold.fg(palette.accent)));
+                        first.spans.insert(
+                            0,
+                            Span::styled(
+                                format!("{}: ", self.agent_label()),
+                                bold.fg(palette.accent),
+                            ),
+                        );
                     } else {
                         lines.push(Line::styled(label, bold.fg(palette.accent)));
                     }
@@ -815,8 +819,9 @@ impl Session {
                     }
                     let note = if let Turn::Working(start) = self.turn {
                         format!(
-                            "{} pi · {}s",
+                            "{} {} · {}s",
                             spinner(start.elapsed()),
+                            self.agent_label(),
                             start.elapsed().as_secs()
                         )
                     } else if more && self.rule.is_some() {
@@ -866,8 +871,22 @@ impl Session {
             }
             frame.render_widget(line, row);
         }
+        let chat_help;
         let help = if self.focus == Focus::Chat {
-            "Enter Send message and proposal to pi’s provider   Esc Back   ^C Stop"
+            chat_help = if self.reviewer.is_none() {
+                "Ctrl+R Choose a reviewer   Esc Back".to_owned()
+            } else {
+                format!(
+                    "Enter Send message + proposal to {}{}  Esc Back",
+                    self.agent_label(),
+                    if self.conversation.is_none() {
+                        "  ^R Change"
+                    } else {
+                        "  ^C Stop"
+                    }
+                )
+            };
+            &chat_help
         } else if self.method == Some(Method::Guidance) {
             "↑↓ Move   Enter Select   ^G Review rule   Esc Back"
         } else if let Some(rule) = &self.rule

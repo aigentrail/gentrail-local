@@ -24,7 +24,7 @@ Update with `brew upgrade gentrail`. Without Homebrew, [install a verified binar
 gentrail
 ```
 
-On first launch, choose your work, priorities, and analysis method. **Local analysis** is the default. It uses no AI provider. If you have **Claude Code** or **pi** installed, you can opt into background review. Saving a reviewer sends summaries to that agent’s configured provider on subsequent scans. Gentrail never switches to another reviewer automatically. **Scan later** saves your choices without scanning.
+On first launch, choose your work, priorities, and analysis method. **Local analysis** is the default. It uses no AI provider. Choose an available [reviewer](#ai-reviewers) to send aggregate summaries to its provider on subsequent scans. Gentrail never switches to another reviewer automatically. **Scan later** saves your choices without scanning.
 
 The terminal interface defaults to the nearest Git worktree, or the current directory outside Git. Use `gentrail tui --scope user` to review all projects together.
 
@@ -35,13 +35,35 @@ The terminal interface defaults to the nearest Git worktree, or the current dire
 
 Failed tool calls are not failed tasks. Risk and PII flags are potential matches, not proof of a violation or complete detection. Antigravity support covers a subset of records and is available only in user-wide scans. Check coverage before drawing conclusions.
 
+## AI reviewers
+
+All five session sources support background review and inline discussion. The reviewer can be different from the agent that created the sessions. Scanning alone needs none of these tools or credentials.
+
+| Reviewer | Requirements for both review modes |
+| --- | --- |
+| Claude Code | `claude` with `--safe-mode` and a configured provider. Tested with 2.1.348. |
+| Codex | `codex` and `CODEX_API_KEY`. Tested with 0.175.0. A temporary Codex home keeps global instructions out of reviews, so your ChatGPT login is not used. |
+| pi | `pi` with a configured provider. Tested with 1.10.0. |
+| omp | `omp` with a configured provider and support for tool-free print mode. Tested with 19.7.0. |
+| Antigravity SDK | A dedicated Python environment with Google’s `google-antigravity` SDK and `GEMINI_API_KEY`. The native `agy` login is not used. |
+
+To enable the Antigravity reviewer, set `GEMINI_API_KEY` in your environment and run:
+
+```sh
+python3 -m venv "$HOME/.gentrail-antigravity"
+"$HOME/.gentrail-antigravity/bin/python" -m pip install google-antigravity==0.1.24
+export GENTRAIL_ANTIGRAVITY_PYTHON="$HOME/.gentrail-antigravity/bin/python"
+```
+
+Start Gentrail from the same shell. Open **Settings → Analysis** to select a reviewer. API usage may incur charges. If the chosen reviewer is unavailable or fails, local suggestions remain available. Choose **Local analysis** to stop background requests.
+
 ## Approve changes individually
 
 Gentrail previews an instructions update, a skill, or an eligible Gentrail rule. Direct instruction and skill changes support Claude Code, Codex, and pi. Review the destination and full diff with `Ctrl+D`, then scroll to the end before approving. **Approve change** applies only the displayed change. Each target in a batch needs separate approval. Skipping or cancelling does not approve the rest.
 
 Where available, `Ctrl+G` switches between guidance and a rule. Rules offer **Remind agent**, **Block command**, or **Track only**. Enabling enforcement activates all enabled rules for that agent in the selected scope, not just the new rule. Restart the agent after hook installation or mode changes.
 
-Opening a preview does not launch an agent. **Message agent** starts an optional inline pi conversation to discuss or revise it. Pi must be installed and may contact its configured provider. Gentrail disables tools, extensions, MCP, skills, and project context files for that conversation. Follow-up messages go to the provider too, so don’t paste secrets. `Ctrl+C` stops the conversation but does not undo approved edits.
+Opening a preview does not launch an agent. **Message agent** lets you discuss or revise the proposal. Press `Ctrl+R` in the message field to choose a reviewer before your first message, then Enter to send. This choice does not enable background review. The provider receives the proposal, evidence and conversation, so don’t paste secrets. `Ctrl+C` stops the conversation but does not undo approved edits.
 
 Verified changes appear in **Tracked changes**. Rescan to compare later observations. A lower match rate alone does not prove that a change caused an improvement.
 
@@ -88,8 +110,8 @@ Restart the agent and review its native trust prompt. Remove with `gentrail hook
 
 Gentrail runs offline by default. These actions have separate opt-in boundaries:
 
-- **Saved background review:** Gentrail sends aggregate findings, not raw transcripts. Claude Code requires `--safe-mode` support and runs with tools disabled. Organization-managed policies may still apply. Pi runs without tools, extensions, MCP, skills, or project context. Choose **Local analysis** in Settings to turn off future reviews.
-- **Interactive agent handoff:** Explicitly requesting a native agent review or launching `gentrail fix` is separate from the saved background choice. Handoffs use aggregate evidence rather than raw transcripts. The interactive harness still has its own permissions and may read files or contact its provider. Inline pi discussion has the restrictions described above.
+- **Saved background review:** Gentrail sends aggregate findings, not raw transcripts. Reviewers run with tools disabled and without project context files. Organization-managed policies may still apply. Choose **Local analysis** in Settings to turn off future reviews.
+- **Interactive agent handoff:** Explicitly requesting a native agent review or launching `gentrail fix` is separate from the saved background choice. Handoffs use aggregate evidence rather than raw transcripts. The interactive harness still has its own permissions and may read files or contact its provider. Inline discussion uses the isolated reviewer instead.
 - **Summary upload:** `gentrail connect` saves and previews aggregate JSON locally. Upload requires an explicit HTTPS endpoint and confirmation, or `--yes`. `gentrail connect --dry-run --output summary.json` writes a preview without sending it. There is no default receiver or background sync.
 - **Updates:** `gentrail update --check` contacts GitHub without installing. `gentrail update` downloads and verifies a release before replacing the executable. Use Homebrew for Homebrew installations. The TUI’s confirmed update check does not install anything.
 - **Presidio:** Only [enabled uses](#optional-presidio-detection) or a one-time `--presidio-url` send text to your loopback analyzer. The text is not redacted before it reaches that service.
