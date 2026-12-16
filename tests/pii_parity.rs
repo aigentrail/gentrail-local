@@ -245,3 +245,34 @@ fn existing_history_reclassifies_legacy_fingerprints_once() {
         .unwrap();
     assert_eq!(revision, reused);
 }
+
+#[derive(serde::Deserialize)]
+struct SharedIbanSuite {
+    version: u32,
+    cases: Vec<SharedIbanCase>,
+}
+
+#[derive(serde::Deserialize)]
+struct SharedIbanCase {
+    name: String,
+    input: String,
+    expected_matches: Vec<String>,
+}
+
+#[test]
+fn shared_iban_conformance_matches_go_semantics() {
+    let suite: SharedIbanSuite =
+        serde_json::from_str(include_str!("fixtures/iban_conformance.json")).unwrap();
+    assert_eq!(suite.version, 1);
+    assert!(!suite.cases.is_empty());
+    for case in suite.cases {
+        let findings = pii::detect(&case.input).unwrap();
+        let got: Vec<&str> = findings
+            .iter()
+            .filter(|finding| finding.kind == pii::Kind::Iban)
+            .map(|finding| &case.input[finding.start_byte as usize..finding.end_byte as usize])
+            .collect();
+        let expected: Vec<&str> = case.expected_matches.iter().map(String::as_str).collect();
+        assert_eq!(got, expected, "case {}", case.name);
+    }
+}

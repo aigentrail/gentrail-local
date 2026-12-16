@@ -1,8 +1,8 @@
-use std::collections::BTreeMap;
 use std::sync::LazyLock;
 
 use regex::Regex;
 
+use crate::iban_validator_gen::{iban_checksum_valid, iban_country_length};
 use crate::pii::{Finding, Kind};
 use crate::pii_normalize::NormalizedText;
 
@@ -19,29 +19,6 @@ static PHONE_INTERNATIONAL: LazyLock<Regex> =
 #[allow(clippy::expect_used)]
 static PHONE_NATIONAL: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(r"\(?[0-9]{3}\)?[ .-]?[0-9]{3}[ .-][0-9]{4}").expect("static phone pattern")
-});
-
-#[derive(serde::Deserialize)]
-struct IBANRegistry {
-    length_by_country: BTreeMap<String, usize>,
-}
-
-// Same vendored country lengths and provenance as the Go detector, no lookup.
-#[allow(clippy::expect_used)]
-static IBAN_LENGTHS: LazyLock<BTreeMap<String, usize>> = LazyLock::new(|| {
-    let registry: IBANRegistry =
-        serde_json::from_str(include_str!("../tests/fixtures/iban_registry.json"))
-            .expect("vendored IBAN registry");
-    assert!(!registry.length_by_country.is_empty());
-    assert!(
-        registry
-            .length_by_country
-            .iter()
-            .all(|(country, length)| country.len() == 2
-                && country.bytes().all(|byte| byte.is_ascii_uppercase())
-                && (15..=34).contains(length))
-    );
-    registry.length_by_country
 });
 
 pub(crate) fn detect(text: &NormalizedText<'_>, findings: &mut Vec<Finding>) -> Result<(), String> {
@@ -110,7 +87,7 @@ fn detect_ibans(text: &NormalizedText<'_>, findings: &mut Vec<Finding>) -> Resul
             continue;
         }
         // Country bytes are proven ASCII, so these are UTF-8 boundaries.
-        let Some(&length) = IBAN_LENGTHS.get(&text.text[start..start + 2]) else {
+        let Some(length) = iban_country_length(&text.text[start..start + 2]) else {
             continue;
         };
         let mut compact = Vec::with_capacity(length);
@@ -127,23 +104,9 @@ fn detect_ibans(text: &NormalizedText<'_>, findings: &mut Vec<Finding>) -> Resul
                 break;
             }
         }
-        if compact.len() == length && !text.alphanumeric_at(end) && iban_checksum(&compact) {
+        if compact.len() == length && !text.alphanumeric_at(end) && iban_checksum_valid(&compact) {
             text.push_finding(findings, Kind::Iban, start..end)?;
         }
     }
     Ok(())
-}
-
-fn iban_checksum(compact: &[u8]) -> bool {
-    debug_assert!((15..=34).contains(&compact.len()));
-    let mut remainder = 0_u32;
-    for byte in compact[4..].iter().chain(&compact[..4]) {
-        remainder = if byte.is_ascii_digit() {
-            (remainder * 10 + u32::from(byte - b'0')) % 97
-        } else {
-            debug_assert!(byte.is_ascii_uppercase());
-            (remainder * 100 + u32::from(byte - b'A') + 10) % 97
-        };
-    }
-    remainder == 1
 }
