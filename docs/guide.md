@@ -4,7 +4,7 @@
 
 ## Scan and review
 
-On first launch, choose your work and priorities, then select **Local analysis**. On **Protect sensitive data?**, leave **No changes** selected or press ↓ then Enter to enable [blocking](protection.md#agent-protection-hooks) for every listed agent and start scanning. You can also choose one agent or use [session tokens in pi or omp](protection.md#session-tokens-in-pi-and-omp). Restart protected agents and review their hook trust prompts. **Scan later** saves your choices without reading sessions.
+On first launch, choose your work and priorities, then select **Local analysis**. On **Protect sensitive data?**, leave **No changes** selected or press ↓ then Enter to enable [blocking](protection.md#agent-protection-hooks) for every listed agent and start scanning. Choose **Customize by agent** to set each mode with ←/→, including [session tokens in pi or omp](protection.md#session-tokens-in-pi-and-omp). Restart protected agents and review their hook trust prompts. **Scan later** saves your choices without reading sessions.
 
 | Choice | What happens |
 | --- | --- |

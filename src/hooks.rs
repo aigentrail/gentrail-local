@@ -170,8 +170,7 @@ fn run_unix(
         Scope::Repo(root) | Scope::Dir(root) => root,
     };
     validate_path(root)?;
-    let executable = std::env::current_exe().map_err(|_| "cannot resolve Gentrail executable")?;
-    validate_path(&executable)?;
+    let executable = executable_path()?;
     let agents: &[Agent] = match &selection {
         Selection::All => &Agent::ALL,
         Selection::One(agent) => std::slice::from_ref(agent),
@@ -321,6 +320,18 @@ fn run_unix(
         crate::hook_files::commit(&plans, finish)?;
     }
     Ok(statuses)
+}
+
+pub(crate) fn executable_path() -> Result<PathBuf, String> {
+    let path = std::env::current_exe().map_err(|_| "cannot resolve Gentrail executable")?;
+    validate_path(&path)?;
+    // On Linux a running process can outlive its unlinked executable.
+    if !path.is_file() {
+        return Err(
+            "Gentrail moved or was replaced. Restart Gentrail before changing hooks.".into(),
+        );
+    }
+    Ok(path)
 }
 
 pub(super) fn validate_path(path: &Path) -> Result<(), String> {

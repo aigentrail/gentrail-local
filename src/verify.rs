@@ -17,11 +17,12 @@ fn results(
             if matches!(selection,Some(Selection::One(wanted)) if agent!=wanted) {
                 return None;
             }
-            let result = match configure(agent, Action::Status, home) {
-                Ok(State::Configured) => probe(agent, home),
-                Ok(State::Absent) if selection.is_none() => return None,
-                Ok(State::Absent) => Err("not installed"),
-                _ => Err("modified, disabled or unreadable settings"),
+            let result = match health(agent, home) {
+                Ok(Health::Off) if selection.is_none() => return None,
+                Ok(Health::Off) => Err("not installed"),
+                Ok(Health::Stale) => Err("executable changed. Repair in Protection activity or run gentrail verify --repair --agent <agent>"),
+                Ok(Health::Review) | Err(_) => Err("modified, disabled or unreadable settings"),
+                Ok(status) => probe(agent, home, status),
             };
             Some((agent, result))
         })
@@ -65,7 +66,7 @@ pub fn verify(selection: Option<Selection>, home: Option<&Path>) -> Result<(Valu
     let next = if passed {
         "Restart agents and review hook trust. Agent loading is not tested."
     } else {
-        "Review protection in Agent hooks, then retry."
+        "Open Protection activity to review affected agents, then retry."
     };
     Ok((
         json!({"passed":passed,"checks":results,"scope":"installed configuration and local CLI only","next":next}),
@@ -73,7 +74,7 @@ pub fn verify(selection: Option<Selection>, home: Option<&Path>) -> Result<(Valu
     ))
 }
 
-fn probe(agent: Agent, home_override: Option<&Path>) -> Result<Mode, &'static str> {
+fn probe(agent: Agent, home_override: Option<&Path>, status: Health) -> Result<Mode, &'static str> {
     let (home, path) = paths(agent, home_override).map_err(|_| "invalid protection home")?;
     let mut events = checks(agent);
     let mut mode = Mode::Block;
@@ -112,7 +113,7 @@ fn probe(agent: Agent, home_override: Option<&Path>) -> Result<Mode, &'static st
             return Ok(mode);
         }
         events = checks(Agent::Codex);
-    } else if matches!(health(agent, home_override), Ok(Health::Ask)) {
+    } else if matches!(status, Health::Ask) {
         mode = Mode::Ask;
     }
     for &event in events {
@@ -170,7 +171,7 @@ fn probe(agent: Agent, home_override: Option<&Path>) -> Result<Mode, &'static st
 }
 
 fn executable() -> Result<PathBuf, &'static str> {
-    std::env::current_exe().map_err(|_| "cannot locate Gentrail")
+    hooks::executable_path().map_err(|_| "cannot locate Gentrail. Restart Gentrail")
 }
 fn invoke(command: &mut Command, input: &[u8]) -> Result<String, &'static str> {
     let error = "could not run protection check";

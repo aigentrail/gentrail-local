@@ -20,6 +20,8 @@ enum Command {
     Verify,
     Manage,
     ChooseAskAgent,
+    ChooseRepairAgent,
+    Repair(hooks::Agent),
     Ask(hooks::Agent),
     Tokenize(hooks::Agent),
     Scope,
@@ -41,6 +43,8 @@ enum Command {
 
 enum Confirmation {
     ChooseAskAgent,
+    ChooseRepairAgent,
+    Repair(hooks::Agent),
     Ask(hooks::Agent),
     Tokenize(hooks::Agent),
     Install(Mode),
@@ -124,6 +128,7 @@ fn activity_lines(
         let mode = match row.health {
             Health::Off => "Off",
             Health::Review => "Review",
+            Health::Stale => "Repair",
             Health::Legacy => {
                 legacy = true;
                 "Reinstall"
@@ -157,7 +162,7 @@ fn activity_lines(
             )
         };
         let color = match row.health {
-            Health::Review | Health::Legacy => palette.warning,
+            Health::Review | Health::Stale | Health::Legacy => palette.warning,
             Health::Off => palette.muted,
             _ => palette.text,
         };
@@ -286,6 +291,15 @@ impl Screen {
         screen
     }
 
+    fn stale_agents(&self) -> impl Iterator<Item = hooks::Agent> + '_ {
+        self.activity
+            .iter()
+            .flatten()
+            .flat_map(|data| &data.agents)
+            .filter(|row| matches!(row.health, crate::guard::Health::Stale))
+            .map(|row| row.agent)
+    }
+
     fn commands(&self) -> Vec<(&'static str, Command)> {
         if let Some(confirmation) = &self.confirmation {
             let label = match confirmation {
@@ -298,6 +312,14 @@ impl Screen {
                         ("Cancel", Command::Cancel),
                     ];
                 }
+                Confirmation::ChooseRepairAgent => {
+                    return self
+                        .stale_agents()
+                        .map(|agent| (agent.label(), Command::Repair(agent)))
+                        .chain([("Cancel", Command::Cancel)])
+                        .collect();
+                }
+                Confirmation::Repair(_) => "Repair protection",
                 Confirmation::Ask(_) => "Enable Ask mode",
                 Confirmation::Tokenize(_) => "Use session tokens",
                 Confirmation::Install(_) => "Apply hooks",
@@ -369,6 +391,15 @@ impl Screen {
                 })
                 .collect(),
         };
+        let mut stale = self.stale_agents();
+        if let Some(agent) = stale.next() {
+            let command = if stale.next().is_some() {
+                Command::ChooseRepairAgent
+            } else {
+                Command::Repair(agent)
+            };
+            commands.insert(2, ("Repair protection…", command));
+        }
         commands.push((
             if self.page == Page::Agent {
                 "Back"
@@ -545,6 +576,16 @@ impl Screen {
                 );
                 return ScreenAction::Continue;
             }
+            Command::ChooseRepairAgent => {
+                self.confirmation = Some(Confirmation::ChooseRepairAgent);
+                self.selected = 0;
+                return ScreenAction::Continue;
+            }
+            Command::Repair(agent) => {
+                self.confirmation = Some(Confirmation::Repair(agent));
+                self.selected = 1;
+                return ScreenAction::Continue;
+            }
             Command::ChooseAskAgent => {
                 self.confirmation = Some(Confirmation::ChooseAskAgent);
                 self.selected = 0;
@@ -710,6 +751,16 @@ impl Screen {
                             }
                             _ => "Protection removed. Restart the agent.".into(),
                         }),
+                    Some(Confirmation::Repair(agent)) => {
+                        let result = crate::guard::repair(agent, configuration.hook_home());
+                        self.activity = Some(crate::guard::dashboard(configuration.hook_home()));
+                        result.map(|()| {
+                            format!(
+                                "Repaired {}. Restart it, review trust and verify protection.",
+                                agent.label()
+                            )
+                        })
+                    }
                     Some(Confirmation::Ask(agent)) => {
                         crate::guard::ask(agent, configuration.hook_home(), || Ok(())).map(|()| {
                             self.activity =
@@ -749,7 +800,9 @@ impl Screen {
                             Err(_) => Err("Cannot start update check.".into()),
                         }
                     }
-                    None | Some(Confirmation::ChooseAskAgent) => return ScreenAction::Continue,
+                    None | Some(Confirmation::ChooseAskAgent | Confirmation::ChooseRepairAgent) => {
+                        return ScreenAction::Continue;
+                    }
                 }
             }
             Command::Detect | Command::Redact => {
@@ -888,6 +941,12 @@ impl Screen {
                 Some(Confirmation::ChooseAskAgent) => {
                     "Which agent should ask before sharing?".into()
                 }
+                Some(Confirmation::ChooseRepairAgent) => {
+                    "Which agent needs the new Gentrail path?".into()
+                }
+                Some(Confirmation::Repair(agent)) => {
+                    format!("Repair protection in {}?", agent.label())
+                }
                 Some(Confirmation::Ask(agent)) => {
                     format!("Use Ask mode in {} across all projects?", agent.label())
                 }
@@ -975,6 +1034,17 @@ impl Screen {
             }
         }
         let details = match self.page {
+            Page::Activity
+                if matches!(
+                    self.confirmation,
+                    Some(Confirmation::Repair(_) | Confirmation::ChooseRepairAgent)
+                ) =>
+            {
+                vec![
+                    Line::raw("Point protection at this Gentrail executable for all projects."),
+                    Line::raw("Keep the current mode. Restart the agent and review hook trust."),
+                ]
+            }
             Page::Activity if matches!(self.confirmation, Some(Confirmation::ChooseAskAgent)) => {
                 vec![
                     Line::raw("pi and omp can ask about prompts, tool calls and results."),

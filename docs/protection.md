@@ -4,6 +4,18 @@
 
 Ask mode, protection activity and the `--tokenize` hook option require v0.5.0 or later. After upgrading, reinstall older protection hooks to record activity and restart the affected agents.
 
+## After an upgrade
+
+Protection hooks store the full path to Gentrail. A Nix profile upgrade can change that path. Run `gentrail verify` with the new installation. It won’t change your hooks.
+
+If the executable changed, open **Protection activity** and confirm **Repair** for the affected agent. Or repair and check one agent from the CLI:
+
+```sh
+gentrail verify --repair --agent pi
+```
+
+Repair keeps the current mode and only updates recognized protection hooks for that agent. It doesn’t change rule hooks. If Gentrail reports modified settings, review them manually. Restart the agent and review its trust prompt. Send a synthetic sample such as `Email test@example.com` to check that the agent actually loaded the hook.
+
 ## Agent protection hooks
 
 Open **Agent hooks** on Home, select the agent’s **protection** option, and confirm. Protection is off by default. It applies to all projects for that agent, independently of rule hooks, the selected project scope, and AI review. Select the same option again to remove it.
@@ -40,7 +52,7 @@ Gentrail checks for personal data and secrets and treats malformed events or eve
 
 ## Ask before sharing
 
-Choose **Ask** during onboarding or **Protection activity → Ask before sharing**, or run one of these commands and restart the agent:
+Choose **Customize by agent → Ask** during onboarding or **Protection activity → Ask before sharing**, or run one of these commands and restart the agent:
 
 ```sh
 gentrail hooks install --agent pi --protection --ask

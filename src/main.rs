@@ -41,6 +41,7 @@ Usage:
   gentrail hooks install --protection --agent claude|agy|pi|omp --ask [--home DIRECTORY]
   gentrail hooks install --protection --agent pi|omp --tokenize [--home DIRECTORY]
   gentrail verify [--agent claude|codex|pi|omp|agy|all] [--home DIRECTORY]
+  gentrail verify --repair --agent claude|codex|pi|omp|agy [--home DIRECTORY]
   gentrail hooks install|remove|status --protection --agent claude|codex|pi|omp|agy [--home DIRECTORY]
   gentrail hooks install|remove|status [--agent claude|codex|pi|omp|agy|all] [--scope repo|dir|user] [--mode observe|enforce] [--home DIRECTORY]
   gentrail hook [--scope repo|dir|user] [--mode observe|enforce] [--home DIRECTORY]
@@ -130,6 +131,7 @@ enum Command {
         scope: Scope,
     },
     Verify {
+        repair: bool,
         selection: Option<hooks::Selection>,
         home: Option<PathBuf>,
     },
@@ -376,7 +378,17 @@ fn run(arguments: impl Iterator<Item = OsString>) -> Result<ExitCode, String> {
         Command::Mcp { home, scope } => {
             gentrail_local::mcp::run(&scan_inputs(home, None)?.0, &scope)?
         }
-        Command::Verify { selection, home } => {
+        Command::Verify {
+            selection,
+            home,
+            repair,
+        } => {
+            if repair {
+                let Some(hooks::Selection::One(agent)) = selection else {
+                    return Err("--repair requires one --agent".into());
+                };
+                guard::repair(agent, home.as_deref())?;
+            }
             let (report, passed) = guard::verify(selection, home.as_deref())?;
             write_json(&report)?;
             if !passed {
@@ -710,6 +722,7 @@ fn parse(arguments: impl Iterator<Item = OsString>) -> Result<Command, String> {
         );
     }
     let mut archive = None;
+    let mut repair = false;
     let mut replace = false;
     let mut history_target = None;
     let mut connect_options = connect::Options::default();
@@ -739,6 +752,10 @@ fn parse(arguments: impl Iterator<Item = OsString>) -> Result<Command, String> {
             && !argument.as_encoded_bytes().starts_with(b"-")
         {
             archive = Some(PathBuf::from(argument));
+            continue;
+        }
+        if command == "verify" && argument == "--repair" && !repair {
+            repair = true;
             continue;
         }
         if command == "restore" && argument == "--replace" && !replace {
@@ -916,7 +933,11 @@ fn parse(arguments: impl Iterator<Item = OsString>) -> Result<Command, String> {
         });
     }
     if command == "verify" {
-        return Ok(Command::Verify { selection, home });
+        return Ok(Command::Verify {
+            selection,
+            home,
+            repair,
+        });
     }
     if command == "activity" {
         return Ok(Command::Activity { home });

@@ -64,6 +64,95 @@ fn verify_requires_real_protection_and_rejects_drift() -> Result<(), Box<dyn std
 }
 
 #[test]
+fn moved_executable_repairs_only_intact_protection_for_the_selected_agent()
+-> Result<(), Box<dyn std::error::Error>> {
+    let temp = TempDir::new()?;
+    let home = temp.path().canonicalize()?;
+    let previous = home.join("old Gentrail's binary");
+    fs::copy(env!("CARGO_BIN_EXE_gentrail"), &previous)?;
+    let agents = [
+        ("claude", "ask"),
+        ("agy", "ask"),
+        ("codex", "block"),
+        ("pi", "ask"),
+        ("omp", "tokenize"),
+    ];
+    fs::create_dir(home.join(".claude"))?;
+    let settings = home.join(".claude/settings.json");
+    fs::write(
+        &settings,
+        r#"{"theme":"dark","hooks":{"PreToolUse":[{"hooks":[{"type":"command","command":"other"}]}]}}"#,
+    )?;
+    for (agent, mode) in agents {
+        let mut install = Command::new(&previous);
+        install
+            .args([
+                "hooks",
+                "install",
+                "--protection",
+                "--agent",
+                agent,
+                "--home",
+            ])
+            .arg(&home);
+        if mode != "block" {
+            install.arg(format!("--{mode}"));
+        }
+        success(install.output()?);
+    }
+    fs::remove_file(previous)?;
+    let run = |args: &[&str]| {
+        cli(&home, &home)
+            .args(args)
+            .arg("--home")
+            .arg(&home)
+            .output()
+    };
+    let before = fs::read_to_string(&settings)?;
+    assert_eq!(run(&["verify"])?.status.code(), Some(1));
+    assert!(
+        !run(&["verify", "--repair", "--agent", "all"])?
+            .status
+            .success()
+    );
+    let activity: Value = serde_json::from_slice(&success(run(&["activity"])?))?;
+    for row in activity["agents"].as_array().ok_or("missing agents")? {
+        assert_eq!(row["health"], "stale", "{row}");
+    }
+    assert_eq!(fs::read_to_string(&settings)?, before);
+    for (agent, mode) in agents {
+        assert_eq!(run(&["verify", "--agent", agent])?.status.code(), Some(1));
+        let result: Value =
+            serde_json::from_slice(&success(run(&["verify", "--agent", agent, "--repair"])?))?;
+        assert_eq!(result["checks"][0]["mode"], mode);
+    }
+    let after: Value = serde_json::from_slice(&fs::read(&settings)?)?;
+    assert_eq!(after["theme"], "dark");
+    assert_eq!(
+        after["hooks"]["PreToolUse"][0]["hooks"][0]["command"],
+        "other"
+    );
+    let edited = before.replacen("ask-claude-input", "unexpected", 1);
+    fs::write(&settings, &edited)?;
+    assert!(
+        !run(&["verify", "--agent", "claude", "--repair"])?
+            .status
+            .success()
+    );
+    assert_eq!(fs::read_to_string(&settings)?, edited);
+    let extension = home.join(".pi/agent/extensions/gentrail-protection.js");
+    let changed = format!("{}\n// local changes", fs::read_to_string(&extension)?);
+    fs::write(&extension, &changed)?;
+    assert!(
+        !run(&["verify", "--agent", "pi", "--repair"])?
+            .status
+            .success()
+    );
+    assert_eq!(fs::read_to_string(extension)?, changed);
+    Ok(())
+}
+
+#[test]
 fn ask_only_gates_supported_events_and_never_approves_errors()
 -> Result<(), Box<dyn std::error::Error>> {
     let temp = TempDir::new()?;
