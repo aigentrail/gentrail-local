@@ -703,6 +703,80 @@ export default function (pi) {
 mod tests {
     use super::*;
 
+    #[derive(Clone, Copy, Debug)]
+    enum Operation {
+        Save(Mode),
+        FailSave(Mode),
+        Reload,
+    }
+
+    #[allow(clippy::unwrap_used)]
+    fn replay(steps: &[Operation]) {
+        let home = crate::test_home().unwrap();
+        let home = home.path();
+        let file = path(home).unwrap();
+        let mut committed = Mode::Off;
+        for (index, &step) in steps.iter().enumerate() {
+            let trace = &steps[..=index];
+            let unchanged = !matches!(step, Operation::Save(_)) && committed != Mode::Off;
+            let before = unchanged.then(|| std::fs::read(&file).unwrap());
+            match step {
+                Operation::Save(mode) => {
+                    assert_eq!(
+                        save(home, mode, || Ok(())),
+                        Ok(()),
+                        "step {index}: {trace:?}"
+                    );
+                    committed = mode;
+                }
+                Operation::FailSave(mode) => {
+                    let result = save(home, mode, || Err("profile failed".into()));
+                    assert_eq!(
+                        result,
+                        Err("profile failed".into()),
+                        "step {index}: {trace:?}"
+                    );
+                }
+                Operation::Reload => {}
+            }
+            assert_eq!(
+                file.try_exists().unwrap(),
+                committed != Mode::Off,
+                "step {index}: {trace:?}"
+            );
+            assert_eq!(load(home), Ok(committed), "step {index}: {trace:?}");
+            if let Some(bytes) = before {
+                assert!(
+                    std::fs::read(&file).is_ok_and(|after| after == bytes),
+                    "extension bytes changed at step {index}: {trace:?}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn failed_mode_change_preserves_the_previous_mode() {
+        replay(&[
+            Operation::Save(Mode::Warn),
+            Operation::FailSave(Mode::Block),
+        ]);
+    }
+
+    #[hegel::test]
+    fn protection_lifecycle(tc: hegel::TestCase) {
+        use hegel::generators as gs;
+        let mut operations = vec![Operation::Reload];
+        for mode in Mode::ALL {
+            operations.extend([Operation::Save(mode), Operation::FailSave(mode)]);
+        }
+        let steps = tc.draw(
+            gs::vecs(gs::sampled_from(operations))
+                .min_size(1)
+                .max_size(32),
+        );
+        replay(&steps);
+    }
+
     #[test]
     fn changes_preserve_user_edits_and_roll_back_failed_saves()
     -> Result<(), Box<dyn std::error::Error>> {
