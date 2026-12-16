@@ -38,6 +38,28 @@
           formatter = pkgs.nixfmt;
           packages.default = package;
           checks.default = package;
+          devShells = pkgs.lib.optionalAttrs pkgs.stdenv.hostPlatform.isLinux {
+            darwin = pkgs.mkShell {
+              packages = with pkgs; [
+                rustup
+                cargo-zigbuild
+                llvmPackages.bintools
+                cmake
+                perl
+              ];
+              RUSTUP_TOOLCHAIN = "1.99.1";
+              CARGO_TARGET_DIR = "target/zig-darwin";
+              shellHook = ''
+                export CARGO_ZIGBUILD_CACHE_DIR="$PWD/$CARGO_TARGET_DIR/cache"
+              '';
+              # Zig defaults to macOS 15. cargo-zigbuild drops extra -target arguments,
+              # so set the native release minimums on its C and linker invocations.
+              CARGO_ZIGBUILD_ZIG_COMMAND = pkgs.writeShellScript "zig-darwin" ''
+                args=("''${@/#aarch64-macos-none/aarch64-macos.11.0-none}")
+                exec ${pkgs.zig}/bin/zig "''${args[@]/#x86_64-macos-none/x86_64-macos.10.12-none}"
+              '';
+            };
+          };
           devshells.default = {
             packages = with pkgs; [
               ast-grep
