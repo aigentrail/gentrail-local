@@ -773,7 +773,8 @@ impl App {
             return Action::Quit;
         }
         if let Some(settings) = &mut self.settings {
-            if matches!(&event, Event::Key(key) if key.kind == KeyEventKind::Press && key.code == KeyCode::Char('q'))
+            if !settings.editing_endpoint()
+                && matches!(&event, Event::Key(key) if key.kind == KeyEventKind::Press && key.code == KeyCode::Char('q'))
             {
                 return Action::Quit;
             }
@@ -788,9 +789,19 @@ impl App {
                         settings.error = Some(error);
                         return Action::Continue;
                     }
+                    let refresh = settings.scan_changed();
+                    if refresh {
+                        self.scan = ScanState::Idle;
+                        self.view = View::Home;
+                        self.recommendations = recommendations::Panel::default();
+                    }
                     self.apply_profile(profile);
                     self.settings = None;
-                    self.notice = Some(Notice::Info("Settings saved."));
+                    self.notice = Some(Notice::Info(if refresh {
+                        "PII detection changed. Press r to rescan."
+                    } else {
+                        "Settings saved."
+                    }));
                 }
             }
             return Action::Continue;

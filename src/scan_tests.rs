@@ -107,6 +107,7 @@ fn line_framing_and_record_budget() -> Result<(), Box<dyn std::error::Error>> {
             &mut report,
             &mut 0,
             &Scope::User,
+            None,
         )?;
         assert_eq!(report.claude.tasks, 1);
     }
@@ -123,6 +124,7 @@ fn line_framing_and_record_budget() -> Result<(), Box<dyn std::error::Error>> {
                 &mut report,
                 &mut 0,
                 &Scope::User,
+                None,
             )?;
             assert_eq!(
                 report
@@ -175,6 +177,7 @@ fn oversized_records_resume_at_line_boundaries_without_bridging_calls()
             &mut report,
             &mut 0,
             &Scope::User,
+            None,
         )?;
         assert_eq!(report.claude.tasks, 1);
         assert_eq!(report.claude.tool_calls, 1);
@@ -218,6 +221,7 @@ fn bounded_scope_files_are_excluded_atomically() -> Result<(), Box<dyn std::erro
                 &mut report,
                 &mut total_bytes,
                 &scope,
+                None,
             )?;
             assert_eq!(
                 report.claude.tasks, 7,
@@ -270,6 +274,7 @@ fn byte_budget_enforced_while_reading() -> Result<(), Box<dyn std::error::Error>
         &mut report,
         &mut total,
         &Scope::User,
+        None,
     )?;
     assert_eq!(
         report
@@ -288,6 +293,7 @@ fn byte_budget_enforced_while_reading() -> Result<(), Box<dyn std::error::Error>
         &mut empty_report(),
         &mut total,
         &Scope::User,
+        None,
     )?;
     assert_eq!(total, TOTAL_BYTES_MAX);
 
@@ -312,6 +318,7 @@ fn byte_budget_enforced_while_reading() -> Result<(), Box<dyn std::error::Error>
         &mut empty_report(),
         &mut total,
         &Scope::User,
+        None,
     )?;
     assert_eq!(total, FILE_BYTES_MAX);
     let mut total = 0;
@@ -322,6 +329,7 @@ fn byte_budget_enforced_while_reading() -> Result<(), Box<dyn std::error::Error>
         &mut report,
         &mut total,
         &Scope::User,
+        None,
     )?;
     assert_eq!(
         report

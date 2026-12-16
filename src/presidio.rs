@@ -1,19 +1,158 @@
-//! Explicit, invocation-only bridge to a trusted local Presidio analyzer.
-
+//! Opt-in bridge to a trusted loopback Presidio analyzer.
+use rusqlite::{Connection, OptionalExtension};
 use std::net::IpAddr;
+use std::path::Path;
 use std::time::Duration;
 
 use crate::pii::{self, Finding, Kind};
 
 const RESPONSE_BYTES_MAX: u64 = 1 << 20;
 
+const SETTINGS_ERROR: &str = "Cannot read Presidio settings. Check your local history.";
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct Settings {
+    pub origin: String,
+    pub scans: bool,
+    pub text_checks: bool,
+    pub hooks: bool,
+}
+
+impl Default for Settings {
+    fn default() -> Self {
+        Self {
+            origin: "http://127.0.0.1:5002".into(),
+            scans: false,
+            text_checks: false,
+            hooks: false,
+        }
+    }
+}
+
+impl Settings {
+    pub fn load(db: &Connection) -> Result<Self, String> {
+        let settings = db
+            .query_row(
+                "SELECT origin,scans,text_checks,hooks FROM local_presidio WHERE id=1",
+                [],
+                |row| {
+                    Ok(Self {
+                        origin: row.get(0)?,
+                        scans: row.get(1)?,
+                        text_checks: row.get(2)?,
+                        hooks: row.get(3)?,
+                    })
+                },
+            )
+            .optional()
+            .map_err(|_| SETTINGS_ERROR)?
+            .unwrap_or_default();
+        Client::endpoint(&settings.origin)?;
+        Ok(settings)
+    }
+
+    pub fn save(&self, tx: &rusqlite::Transaction<'_>) -> Result<(), String> {
+        Client::endpoint(&self.origin)?;
+        let previous = Self::load(tx)?;
+        if previous == *self {
+            return Ok(());
+        }
+        if previous.scan_origin() != self.scan_origin() {
+            crate::recommendation_state::invalidate_reports(tx)?;
+            tx.execute("UPDATE sessions SET fingerprint=''", [])
+                .map_err(|_| SETTINGS_ERROR)?;
+        }
+        tx.execute("INSERT OR REPLACE INTO local_presidio(id,origin,scans,text_checks,hooks) VALUES(1,?,?,?,?)",
+            rusqlite::params![self.origin, self.scans, self.text_checks, self.hooks]).map_err(|_| SETTINGS_ERROR)?;
+        Ok(())
+    }
+
+    pub fn scan_origin(&self) -> Option<&str> {
+        self.scans.then_some(&self.origin)
+    }
+
+    // Hook and text commands must not create history or wait for a scan's writer lock.
+    #[cfg(unix)]
+    pub fn read(home: &Path) -> Result<Self, String> {
+        use rusqlite::OpenFlags;
+        use std::os::unix::fs::MetadataExt;
+        if !home.is_absolute() {
+            return Err(SETTINGS_ERROR.into());
+        }
+        let home = home.canonicalize().map_err(|_| SETTINGS_ERROR)?;
+        let directory = home.join(".gentrail");
+        let path = directory.join("history.db");
+        let owner = home.metadata().map_err(|_| SETTINGS_ERROR)?.uid();
+        for entry in [&directory, &path] {
+            let metadata = match entry.symlink_metadata() {
+                Ok(metadata) => metadata,
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                    return Ok(Self::default());
+                }
+                Err(_) => return Err(SETTINGS_ERROR.into()),
+            };
+            if metadata.uid() != owner
+                || metadata.mode() & 0o077 != 0
+                || (if entry == &directory {
+                    !metadata.is_dir()
+                } else {
+                    !metadata.is_file() || metadata.nlink() != 1
+                })
+            {
+                return Err(SETTINGS_ERROR.into());
+            }
+        }
+        let db = Connection::open_with_flags(
+            path,
+            OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NOFOLLOW,
+        )
+        .map_err(|_| SETTINGS_ERROR)?;
+        db.busy_timeout(Duration::from_millis(20))
+            .map_err(|_| SETTINGS_ERROR)?;
+        db.execute_batch("PRAGMA trusted_schema=OFF")
+            .map_err(|_| SETTINGS_ERROR)?;
+        db.set_limit(rusqlite::limits::Limit::SQLITE_LIMIT_LENGTH, 8192)
+            .map_err(|_| SETTINGS_ERROR)?;
+        let application: u32 = db
+            .query_row("PRAGMA application_id", [], |row| row.get(0))
+            .map_err(|_| SETTINGS_ERROR)?;
+        if application != 0x47545248 {
+            return Err(SETTINGS_ERROR.into());
+        }
+        let present: bool = db.query_row("SELECT EXISTS(SELECT 1 FROM sqlite_schema WHERE type='table' AND name='local_presidio')", [], |row| row.get(0)).map_err(|_| SETTINGS_ERROR)?;
+        if !present {
+            return Ok(Self::default());
+        }
+        Self::load(&db)
+    }
+
+    #[cfg(not(unix))]
+    pub fn read(_home: &Path) -> Result<Self, String> {
+        Ok(Self::default())
+    }
+}
+
+#[derive(Clone)]
 pub struct Client {
     endpoint: String,
+    agent: ureq::Agent,
 }
 
 impl Client {
     /// Accept an HTTP(S) loopback origin only. No DNS, proxies, or redirects.
     pub fn new(url: &str) -> Result<Self, String> {
+        Self::with_timeout(url, Duration::from_secs(30))
+    }
+
+    pub fn for_text(home: &Path) -> Result<Option<Self>, String> {
+        let settings = Settings::read(home)?;
+        settings
+            .text_checks
+            .then(|| Self::new(&settings.origin))
+            .transpose()
+    }
+
+    fn endpoint(url: &str) -> Result<String, String> {
         let invalid = "Presidio URL must be an HTTP(S) loopback origin without credentials, path, query or fragment";
         if url.len() > 4096
             || !url.bytes().all(|byte| byte.is_ascii_graphic())
@@ -57,24 +196,27 @@ impl Client {
             IpAddr::V4(address) => format!("{address}:{port}"),
             IpAddr::V6(address) => format!("[{address}]:{port}"),
         };
-        Ok(Self {
-            endpoint: format!("{scheme}://{authority}/analyze"),
-        })
+        Ok(format!("{scheme}://{authority}/analyze"))
     }
 
-    pub fn detect(&self, text: &str) -> Result<Vec<Finding>, String> {
-        // Validate local limits before any text can leave this process.
-        let mut findings = pii::detect(text)?;
-        let payload = serde_json::to_vec(&serde_json::json!({"text": text, "language": "en"}))
-            .map_err(|_| "cannot encode Presidio request")?;
+    pub(crate) fn with_timeout(url: &str, timeout: Duration) -> Result<Self, String> {
+        let endpoint = Self::endpoint(url)?;
         let agent: ureq::Agent = ureq::Agent::config_builder()
             .proxy(None)
             .max_redirects(0)
             .max_response_header_size(16 * 1024)
-            .timeout_global(Some(Duration::from_secs(30)))
+            .timeout_global(Some(timeout))
             .build()
             .into();
-        let mut response = agent
+        Ok(Self { endpoint, agent })
+    }
+
+    pub fn detect(&self, text: &str) -> Result<Vec<Finding>, String> {
+        let mut findings = pii::detect(text)?;
+        let payload = serde_json::to_vec(&serde_json::json!({"text": text, "language": "en"}))
+            .map_err(|_| "cannot encode Presidio request")?;
+        let mut response = self
+            .agent
             .post(&self.endpoint)
             .header("Content-Type", "application/json")
             .header("Accept", "application/json")

@@ -56,7 +56,7 @@ pub(super) enum Implementation {
     },
 }
 
-enum UpdateState {
+enum TaskState {
     Idle,
     Loading(Receiver<Result<String, String>>),
 }
@@ -72,7 +72,8 @@ pub(super) struct Screen {
     input: String,
     editing: bool,
     confirmation: Option<Confirmation>,
-    update: UpdateState,
+    task: TaskState,
+    presidio: Result<Option<crate::presidio::Client>, String>,
     output: String,
     targets: Vec<(Rect, usize, Command)>,
     agents: Vec<fix::InstalledAgent>,
@@ -103,7 +104,12 @@ impl Screen {
             input: String::new(),
             editing: false,
             confirmation: None,
-            update: UpdateState::Idle,
+            task: TaskState::Idle,
+            presidio: if page == Page::Pii {
+                crate::presidio::Client::for_text(&configuration.home)
+            } else {
+                Ok(None)
+            },
             output: String::new(),
             targets: Vec::new(),
             review: None,
@@ -202,16 +208,16 @@ impl Screen {
     }
 
     pub(super) fn poll(&mut self) {
-        let UpdateState::Loading(receiver) = &self.update else {
+        let TaskState::Loading(receiver) = &self.task else {
             return;
         };
         let result = match receiver.try_recv() {
             Ok(result) => result,
             Err(TryRecvError::Empty) => return,
-            Err(TryRecvError::Disconnected) => Err("Update check stopped unexpectedly.".into()),
+            Err(TryRecvError::Disconnected) => Err("Background check stopped unexpectedly.".into()),
         };
         self.output = result.unwrap_or_else(|error| error);
-        self.update = UpdateState::Idle;
+        self.task = TaskState::Idle;
     }
 
     pub(super) fn invalidate(&mut self) {
@@ -337,6 +343,9 @@ impl Screen {
         configuration: &Configuration,
         scan: &ScanState,
     ) -> ScreenAction {
+        if matches!(self.task, TaskState::Loading(_)) && !matches!(command, Command::Back) {
+            return ScreenAction::Continue;
+        }
         let result = match command {
             Command::Back => return ScreenAction::Back,
             Command::ChooseAgent => {
@@ -435,10 +444,8 @@ impl Screen {
                 return ScreenAction::Continue;
             }
             Command::Update => {
-                if !matches!(self.update, UpdateState::Loading(_)) {
-                    self.confirmation = Some(Confirmation::Update);
-                    self.selected = 0;
-                }
+                self.confirmation = Some(Confirmation::Update);
+                self.selected = 0;
                 return ScreenAction::Continue;
             }
             Command::Edit => {
@@ -470,7 +477,7 @@ impl Screen {
                                 }));
                             }) {
                             Ok(_) => {
-                                self.update = UpdateState::Loading(receiver);
+                                self.task = TaskState::Loading(receiver);
                                 Ok("Checking release metadata…".into())
                             }
                             Err(_) => Err("Cannot start update check.".into()),
@@ -479,11 +486,38 @@ impl Screen {
                     None => return ScreenAction::Continue,
                 }
             }
-            Command::Detect => pii::detect(&self.input).and_then(|findings| {
-                serde_json::to_string_pretty(&findings)
-                    .map_err(|_| "Cannot format findings.".into())
-            }),
-            Command::Redact => pii::redact(&self.input),
+            Command::Detect | Command::Redact => {
+                let detect = matches!(command, Command::Detect);
+                let format = |findings: Vec<pii::Finding>| {
+                    serde_json::to_string_pretty(&findings)
+                        .map_err(|_| "Cannot format findings.".to_string())
+                };
+                match self.presidio.clone() {
+                    Err(error) => Err(error),
+                    Ok(None) if detect => pii::detect(&self.input).and_then(format),
+                    Ok(None) => pii::redact(&self.input),
+                    Ok(Some(client)) => {
+                        let input = self.input.clone();
+                        let (sender, receiver) = mpsc::sync_channel(1);
+                        match std::thread::Builder::new()
+                            .name("gentrail-presidio".into())
+                            .spawn(move || {
+                                let result = if detect {
+                                    client.detect(&input).and_then(format)
+                                } else {
+                                    client.redact(&input)
+                                };
+                                let _ = sender.send(result);
+                            }) {
+                            Ok(_) => {
+                                self.task = TaskState::Loading(receiver);
+                                Ok("Checking with Presidio…".into())
+                            }
+                            Err(_) => Err("Cannot start Presidio check.".into()),
+                        }
+                    }
+                }
+            }
             Command::Preview => match scan {
                 ScanState::Ready(report) => serde_json::to_string_pretty(&report.report)
                     .map_err(|_| "Cannot format summary.".into()),
@@ -650,7 +684,13 @@ impl Screen {
                 }),
             ],
             Page::Pii => vec![
-                Line::raw("Enter text locally. Input is hidden. Esc / Enter finishes editing."),
+                Line::raw(match self.presidio {
+                    Ok(Some(_)) => "Check and redact send the full input to local Presidio.",
+                    Ok(None) => {
+                        "Enter text locally. Input is hidden. Esc / Enter finishes editing."
+                    }
+                    Err(_) => "Cannot read PII settings. Checks unavailable.",
+                }),
                 Line::raw(format!(
                     "Input: {} bytes{}",
                     self.input.len(),

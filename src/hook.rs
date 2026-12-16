@@ -1,4 +1,4 @@
-//! Offline PreToolUse decisions. Hook errors fail open, including audit I/O.
+//! PreToolUse decisions. Hook errors fail open, including audit I/O.
 use crate::cel::{Condition, MatchResult, Matcher};
 use crate::scope::{Mode, Scope};
 use serde::{Deserialize, Serialize};
@@ -101,7 +101,7 @@ fn run_checked(
             }
             Err(_) => return Err("cannot open hook rules".into()),
         };
-        evaluate(&input, &rules, mode)
+        evaluate(&input, &rules, mode, home)
     })();
     let (evaluation, error) = match evaluation {
         Ok(evaluation) => (evaluation, false),
@@ -158,7 +158,24 @@ fn read_bounded(input: &mut impl Read) -> Result<Vec<u8>, String> {
     Ok(bytes)
 }
 
-fn evaluate(input: &[u8], rules: &[u8], mode: Mode) -> Result<Evaluation, String> {
+fn check_presidio(home: &Path, text: &str) -> Result<bool, String> {
+    let settings = crate::presidio::Settings::read(home)?;
+    if !settings.hooks {
+        return Ok(false);
+    }
+    let client = crate::presidio::Client::with_timeout(
+        &settings.origin,
+        std::time::Duration::from_millis(250),
+    )?;
+    Ok(!client.detect(text)?.is_empty())
+}
+
+fn evaluate(
+    input: &[u8],
+    rules: &[u8],
+    mode: Mode,
+    home: Option<&Path>,
+) -> Result<Evaluation, String> {
     let input: Input = serde_json::from_slice(input).map_err(|_| "invalid hook input")?;
     if input.hook_event_name != "PreToolUse"
         || input.tool_name.is_empty()
@@ -168,7 +185,17 @@ fn evaluate(input: &[u8], rules: &[u8], mode: Mode) -> Result<Evaluation, String
         return Err("unsupported hook event".into());
     }
     let text = serde_json::to_string(&input.tool_input).map_err(|_| "cannot analyze tool input")?;
-    let pii_detected = crate::pii::contains_pii(&text)?;
+    let pii_detected = crate::pii::contains_pii(&text)?
+        || match home.map(|root| check_presidio(root, &text)).transpose() {
+            Ok(detected) => detected.unwrap_or(false),
+            Err(_) => {
+                let _ = std::io::Write::write_all(
+                    &mut std::io::stderr().lock(),
+                    b"gentrail: Presidio unavailable. Hook used built-in PII detection only.\n",
+                );
+                false
+            }
+        };
     let operation = crate::analysis::Operation::detect(
         crate::fix::ToolClass::from_name(&input.tool_name),
         Some(&input.tool_input),
@@ -401,6 +428,7 @@ mod tests {
                 input,
                 &serde_json::to_vec(&rules).map_err(|_| "encode")?,
                 Mode::Observe,
+                None,
             )?;
             assert!(result.action == Action::Block);
             assert!(result.pii_detected);
@@ -417,7 +445,7 @@ mod tests {
             json!(null),
         ] {
             let rules = json!({"rules":[{"action":"BLOCK","condition":{"cel":"true"}},{"action":"WARN","condition":bad}]});
-            assert!(evaluate(input, rules.to_string().as_bytes(), Mode::Observe).is_err());
+            assert!(evaluate(input, rules.to_string().as_bytes(), Mode::Observe, None).is_err());
         }
     }
 }

@@ -9,6 +9,7 @@ pub(crate) fn scan(
     wal: Option<&[u8]>,
     report: &mut Report,
     history: &mut Option<Vec<crate::history::Event>>,
+    detector: Option<crate::records::ScanDetector>,
 ) -> Result<(), String> {
     let database = crate::sqlite_snapshot::materialize(database, wal)?;
     let mut connection =
@@ -67,6 +68,7 @@ pub(crate) fn scan(
         .map_err(|_| "cannot query conversation database")?;
     let mut state = RecordState::default();
     state.history = history.take();
+    state.detector = detector;
     let mut previous = None;
     while let Some(row) = rows
         .next()

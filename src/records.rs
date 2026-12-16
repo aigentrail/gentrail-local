@@ -29,8 +29,15 @@ struct PendingCall {
     exact_test: Option<crate::test_rule::ExactTest>,
 }
 
+pub(crate) struct ScanDetector {
+    pub client: crate::presidio::Client,
+    pub window: std::ops::Range<DateTime<Utc>>,
+    pub partial: std::rc::Rc<std::cell::Cell<bool>>,
+}
+
 #[derive(Default)]
 pub(crate) struct RecordState {
+    pub(crate) detector: Option<ScanDetector>,
     pub(crate) history: Option<Vec<crate::history::Event>>,
     source: Option<Source>,
     timestamp: Option<DateTime<Utc>>,
@@ -106,6 +113,30 @@ struct Entry {
 }
 
 impl RecordState {
+    pub(crate) fn count_output(&self, text: &str, counts: &mut Counts) -> Result<(), String> {
+        // A local match already accounts for this output. Never send it twice.
+        let mut detected = crate::pii::contains_pii(text)?;
+        if !detected
+            && !text.trim().is_empty()
+            && let Some(detector) = &self.detector
+        {
+            if !self
+                .timestamp
+                .is_some_and(|time| detector.window.contains(&time))
+            {
+                detector.partial.set(true);
+                return Ok(());
+            }
+            detected = !detector
+                .client
+                .detect(text)
+                .map_err(|error| format!("Presidio scan incomplete: {error}"))?
+                .is_empty();
+        }
+        counts.potential_pii_outputs += u64::from(detected);
+        Ok(())
+    }
+
     pub(crate) fn finish(self, report: &mut Report) {
         report.coverage.unresolved_tool_calls += self.unresolved_calls();
         report.diagnostics.merge(self.diagnostics);
@@ -220,7 +251,7 @@ impl RecordState {
                     counts.tasks += 1;
                 }
                 if entry.kind.as_deref() == Some("assistant") {
-                    count_output(Some(&content), counts)?;
+                    self.count_output(&output_text(Some(&content)), counts)?;
                 }
                 return Ok(());
             }
@@ -257,7 +288,7 @@ impl RecordState {
                 counts.tasks += 1;
             }
             if entry.kind.as_deref() == Some("assistant") {
-                count_output(Some(&content), counts)?;
+                self.count_output(&output_text(Some(&content)), counts)?;
             }
             return Ok(());
         }
@@ -301,7 +332,7 @@ impl RecordState {
                 )?;
             }
             Some("message") if payload.role.as_deref() == Some("assistant") => {
-                count_output(payload.content.as_ref(), counts)?;
+                self.count_output(&output_text(payload.content.as_ref()), counts)?;
             }
             _ => {}
         }
@@ -427,7 +458,7 @@ impl RecordState {
                         }
                     }
                 }
-                count_output(message.content.as_ref(), counts)?;
+                self.count_output(&output_text(message.content.as_ref()), counts)?;
             }
             Some("toolResult") => {
                 let failed = match message.is_error {
@@ -611,10 +642,7 @@ impl RecordState {
             }
         }
         self.result(id, failed.unwrap_or(false), &text, counts, coverage);
-        if crate::pii::contains_pii(&text)? {
-            counts.potential_pii_outputs += 1;
-        }
-        Ok(())
+        self.count_output(&text, counts)
     }
 
     pub(crate) fn result(
@@ -752,13 +780,6 @@ fn failed_output(raw: Option<&Value>) -> (bool, bool) {
         return (code != 0, true);
     }
     (false, false)
-}
-
-pub(crate) fn count_output(raw: Option<&Value>, counts: &mut Counts) -> Result<(), String> {
-    if crate::pii::contains_pii(&output_text(raw))? {
-        counts.potential_pii_outputs += 1;
-    }
-    Ok(())
 }
 
 #[cfg(test)]

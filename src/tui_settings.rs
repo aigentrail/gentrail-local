@@ -1,9 +1,16 @@
 use super::priorities::{Choice, Field, Picker, Purpose};
 use super::*;
+use crate::presidio::{Client, Settings as Detection};
 
 // Returning users edit a draft. Only the overview's Save changes writes it.
 enum Page {
     Overview,
+    Detection {
+        draft: Detection,
+        editing: bool,
+        probe: Option<Receiver<Result<(), String>>>,
+        status: &'static str,
+    },
     Edit(Field, Picker),
 }
 
@@ -45,10 +52,19 @@ impl Settings {
     pub(super) fn heading(&self) -> &'static str {
         match self.page {
             Page::Overview => "gentrail / Settings",
+            Page::Detection { .. } => "gentrail / Settings / PII detection",
             Page::Edit(Field::Work, _) => "gentrail / Settings / Work",
             Page::Edit(Field::Analysis, _) => "gentrail / Settings / Analysis",
             Page::Edit(Field::Priorities, _) => "gentrail / Settings / Priorities",
         }
+    }
+
+    pub(super) fn scan_changed(&self) -> bool {
+        self.profile.presidio.scan_origin() != self.original.presidio.scan_origin()
+    }
+
+    pub(super) fn editing_endpoint(&self) -> bool {
+        matches!(self.page, Page::Detection { editing: true, .. })
     }
 
     pub(super) fn event(&mut self, event: &Event) -> Outcome {
@@ -65,10 +81,43 @@ impl Settings {
             }
             return Outcome::Stay;
         }
-        let count = 5;
+        if let Page::Detection { draft, editing, .. } = &mut self.page
+            && *editing
+        {
+            if let Event::Key(key) = event
+                && key.kind == KeyEventKind::Press
+            {
+                match key.code {
+                    KeyCode::Enter | KeyCode::Esc => *editing = false,
+                    KeyCode::Backspace => {
+                        draft.origin.pop();
+                    }
+                    KeyCode::Char('u') if key.modifiers.contains(KeyModifiers::CONTROL) => {
+                        draft.origin.clear()
+                    }
+                    KeyCode::Char(c) if c.is_ascii_graphic() && draft.origin.len() < 4096 => {
+                        draft.origin.push(c)
+                    }
+                    _ => {}
+                }
+            } else if let Event::Paste(text) = event
+                && text.bytes().all(|b| b.is_ascii_graphic())
+                && draft.origin.len().saturating_add(text.len()) <= 4096
+            {
+                draft.origin.push_str(text);
+            }
+            return Outcome::Stay;
+        }
+        let count = 6;
         let focus = &mut self.focus;
         let activate = match event {
             Event::Key(key) if key.kind == KeyEventKind::Press => match key.code {
+                KeyCode::Esc if matches!(self.page, Page::Detection { .. }) => {
+                    self.page = Page::Overview;
+                    self.targets.clear();
+                    self.focus = 3;
+                    return Outcome::Stay;
+                }
                 KeyCode::Esc => return Outcome::Cancel,
                 KeyCode::Up | KeyCode::BackTab | KeyCode::Char('k') => {
                     *focus = (*focus + count - 1) % count;
@@ -107,12 +156,72 @@ impl Settings {
             return Outcome::Stay;
         }
         self.error = None;
+        if let Page::Detection {
+            draft,
+            editing,
+            probe,
+            status,
+        } = &mut self.page
+        {
+            match self.focus {
+                0 => {
+                    *editing = true;
+                    *status = "";
+                    *probe = None;
+                }
+                1 => draft.scans = !draft.scans,
+                2 => draft.text_checks = !draft.text_checks,
+                3 => draft.hooks = !draft.hooks,
+                4 if probe.is_none() => {
+                    let Ok(client) = Client::with_timeout(&draft.origin, Duration::from_secs(3))
+                    else {
+                        *status = "Enter a loopback URL, for example http://127.0.0.1:5002";
+                        return Outcome::Stay;
+                    };
+                    let (sender, receiver) = mpsc::sync_channel(1);
+                    if std::thread::Builder::new()
+                        .name("presidio-test".into())
+                        .spawn(move || {
+                            let _ =
+                                sender.send(client.detect("Gentrail connection test").map(|_| ()));
+                        })
+                        .is_ok()
+                    {
+                        *status = "Testing with sample text…";
+                        *probe = Some(receiver);
+                    } else {
+                        *status = "Cannot start connection test.";
+                    }
+                }
+                5 => {
+                    if Client::new(&draft.origin).is_err() {
+                        *status = "Enter a loopback URL, for example http://127.0.0.1:5002";
+                        return Outcome::Stay;
+                    }
+                    self.profile.presidio = draft.clone();
+                    self.page = Page::Overview;
+                    self.focus = 4;
+                }
+                _ => {}
+            }
+            return Outcome::Stay;
+        }
         let field = match self.focus {
             0 => Field::Work,
             1 => Field::Priorities,
             2 => Field::Analysis,
-            3 => return Outcome::Save(self.profile.clone()),
-            4 => return Outcome::Cancel,
+            3 => {
+                self.page = Page::Detection {
+                    draft: self.profile.presidio.clone(),
+                    editing: false,
+                    probe: None,
+                    status: "",
+                };
+                self.focus = 0;
+                return Outcome::Stay;
+            }
+            4 => return Outcome::Save(self.profile.clone()),
+            5 => return Outcome::Cancel,
             _ => unreachable!("settings control"),
         };
         self.page = Page::Edit(
@@ -130,6 +239,78 @@ impl Settings {
             return;
         }
 
+        if let Page::Detection {
+            draft,
+            editing,
+            probe,
+            status,
+        } = &mut self.page
+        {
+            if let Some(receiver) = probe {
+                match receiver.try_recv() {
+                    Err(TryRecvError::Empty) => {}
+                    result => {
+                        *status = if matches!(result, Ok(Ok(()))) {
+                            "Connected to Presidio."
+                        } else {
+                            "Connection failed. Check the URL and analyzer."
+                        };
+                        *probe = None;
+                    }
+                }
+            }
+            let mark = |enabled| if enabled { "[x]" } else { "[ ]" };
+            let controls = [
+                format!(
+                    "Endpoint: {}{}",
+                    draft.origin,
+                    if *editing { "_" } else { "" }
+                ),
+                format!(
+                    "{} Session scans (assistant and tool outputs)",
+                    mark(draft.scans)
+                ),
+                format!(
+                    "{} Text checks and redaction (CLI and TUI)",
+                    mark(draft.text_checks)
+                ),
+                format!("{} Real-time hooks (tool inputs)", mark(draft.hooks)),
+                "Test connection".into(),
+                "Done".into(),
+            ];
+            let row = |offset| Rect::new(body.x, body.y + offset, body.width, 1).intersection(body);
+            frame.render_widget(
+                Span::styled(
+                    "Checked items send full text to Presidio. Built-in checks stay on.",
+                    muted,
+                ),
+                row(0),
+            );
+            let visible = usize::from(body.height.saturating_sub(2));
+            let first = (self.focus + 1).saturating_sub(visible);
+            for (i, label) in controls.iter().enumerate().skip(first).take(visible) {
+                let area = row((i - first + 1) as u16);
+                let line = palette.action_line(self.focus == i, label);
+                let scroll = if i == 0 {
+                    line.width().saturating_sub(area.width as usize) as u16
+                } else {
+                    0
+                };
+                frame.render_widget(Paragraph::new(line).scroll((0, scroll)), area);
+                self.targets.push((area, i));
+            }
+            frame.render_widget(
+                Span::styled(*status, muted),
+                row(body.height.saturating_sub(1)),
+            );
+            let hint = if *editing {
+                "Ctrl+U Clear  Enter Finish editing"
+            } else {
+                "↑↓ Move  Enter Select  Esc Discard  Done returns to Settings"
+            };
+            frame.render_widget(Span::styled(hint, muted), footer);
+            return;
+        }
         let work = self
             .profile
             .work
@@ -148,9 +329,15 @@ impl Settings {
             Some(a) if !self.reviewers.contains(&a) => format!("{} unavailable", a.label()),
             agent => analysis_label(agent),
         };
+        let detection = &self.profile.presidio;
+        let label = if detection.scans || detection.text_checks || detection.hooks {
+            "Built-in + Presidio"
+        } else {
+            "Built-in"
+        };
         let (body, buttons) = action_layout(body, 2);
         let gap = u16::from(body.height >= 10);
-        let height = (body.height.saturating_sub(1 + 3 * gap) / 3).clamp(1, 4);
+        let height = (body.height.saturating_sub(1 + 4 * gap) / 4).clamp(1, 4);
         let mut y = body.y;
         for (index, (label, value)) in [
             (
@@ -170,13 +357,14 @@ impl Settings {
                 },
             ),
             ("Analysis", analysis.as_str()),
+            ("PII detection", label),
         ]
         .into_iter()
         .enumerate()
         {
             let lines = Paragraph::new(value)
                 .wrap(Wrap { trim: true })
-                .line_count(body.width.saturating_sub(14));
+                .line_count(body.width.saturating_sub(17));
             let summary;
             let (value, lines) = if lines > usize::from(height) {
                 summary = format!(
@@ -221,7 +409,7 @@ impl Settings {
             status,
         );
         for (row, label) in ["Save changes", "Cancel"].into_iter().enumerate() {
-            let index = 3 + row;
+            let index = 4 + row;
             let line = palette.action_line(self.focus == index, label);
             let target = Rect::new(buttons.x, buttons.y + row as u16, line.width() as u16, 1);
             frame.render_widget(line, target);
@@ -251,7 +439,7 @@ impl Settings {
                 Modifier::empty()
             });
         let [label_area, value_area] =
-            Layout::horizontal([Constraint::Length(14), Constraint::Min(0)]).areas(area);
+            Layout::horizontal([Constraint::Length(17), Constraint::Min(0)]).areas(area);
         frame.render_widget(
             Paragraph::new(format!("{} {label}", if selected { "›" } else { " " })).style(style),
             label_area,

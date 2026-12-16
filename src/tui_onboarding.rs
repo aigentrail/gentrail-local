@@ -10,6 +10,7 @@ pub(super) struct Profile {
     pub work: Vec<preferences::Work>,
     pub goals: Vec<Goal>,
     pub agent: Option<fix::Agent>,
+    pub presidio: crate::presidio::Settings,
 }
 
 impl Profile {
@@ -44,6 +45,7 @@ impl Profile {
         Ok(Some(Self {
             work,
             goals: goals.unwrap_or_default(),
+            presidio: crate::presidio::Settings::load(db)?,
             agent: agent
                 .as_deref()
                 .and_then(|name| fix::Agent::parse(name).ok())
@@ -54,6 +56,7 @@ impl Profile {
     pub fn save(&self, home: &std::path::Path) -> Result<(), String> {
         let mut history = History::open(home)?;
         let tx = history.connection.transaction().map_err(|_| ERROR)?;
+        self.presidio.save(&tx)?;
         preferences::save_work(&tx, &self.work)?;
         preferences::save_goals(&tx, &self.goals)?;
         tx.execute(

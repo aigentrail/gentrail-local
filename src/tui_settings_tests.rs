@@ -12,6 +12,7 @@ fn fixture() -> Settings {
         work: vec![Work::Development],
         agent: Some(fix::Agent::Pi),
         goals: GOALS.to_vec(),
+        presidio: Default::default(),
     };
     let mut settings = Settings::new(profile);
     settings.reviewers = vec![fix::Agent::Pi];
@@ -48,6 +49,83 @@ fn old_saved_reviewers_load_as_local() -> Result<(), String> {
         onboarding::Profile::load(&history)?.and_then(|profile| profile.agent),
         None
     );
+    Ok(())
+}
+
+#[test]
+fn detection_is_opt_in_and_scan_changes_invalidate_saved_results()
+-> Result<(), Box<dyn std::error::Error>> {
+    let home = tempfile::tempdir()?;
+    let mut settings = fixture();
+    let root = home.path();
+    let _ = onboarding::Profile::load(&crate::history::History::open(root)?)?;
+    let end = "2026-02-01T00:00:00Z".parse()?;
+    let transcript = root.join(".claude/projects/p/session.jsonl");
+    std::fs::create_dir_all(transcript.parent().ok_or("missing parent")?)?;
+    std::fs::write(
+        &transcript,
+        br#"{"timestamp":"2026-01-12T00:00:00Z","type":"assistant","message":{"content":"Alice"}}"#,
+    )?;
+    crate::scan::analyze(root, end, &Scope::User)?;
+    let previous = || -> Result<bool, String> {
+        let history = crate::history::History::open(root)?;
+        Ok(crate::recommendation_state::previous_scan(&history, &Scope::User, None)?.is_some())
+    };
+    assert!(previous()?);
+    for code in [KeyCode::Down, KeyCode::Down, KeyCode::Down, KeyCode::Enter] {
+        key(&mut settings, code);
+    }
+    let mut terminal = Terminal::new(TestBackend::new(70, 10))?;
+    terminal.draw(|frame| {
+        settings.draw(
+            &Palette::DARK,
+            frame,
+            Rect::new(0, 1, 70, 8),
+            Rect::new(0, 9, 70, 1),
+        )
+    })?;
+    insta::assert_debug_snapshot!("presidio_defaults", terminal.backend().buffer());
+    for code in [KeyCode::Down, KeyCode::Enter, KeyCode::Esc] {
+        key(&mut settings, code);
+    }
+    assert!(!settings.scan_changed());
+    for code in [KeyCode::Enter, KeyCode::Enter] {
+        key(&mut settings, code);
+    }
+    settings.event(&Event::Key(KeyEvent::new(
+        KeyCode::Char('u'),
+        KeyModifiers::CONTROL,
+    )));
+    settings.event(&Event::Paste("https://example.org".into()));
+    for code in [KeyCode::Enter, KeyCode::End, KeyCode::Enter] {
+        key(&mut settings, code);
+    }
+    assert!(matches!(settings.page, Page::Detection { .. }));
+    for code in [
+        KeyCode::Esc,
+        KeyCode::Enter,
+        KeyCode::Down,
+        KeyCode::Enter,
+        KeyCode::End,
+        KeyCode::Enter,
+    ] {
+        key(&mut settings, code);
+    }
+    assert!(settings.scan_changed() && previous()?);
+    let Outcome::Save(profile) = key(&mut settings, KeyCode::Enter) else {
+        return Err("expected save".into());
+    };
+    profile.save(root)?;
+    assert!(!previous()?);
+    let saved = Detection::read(root)?;
+    assert!(saved.scans && !saved.hooks && !saved.text_checks);
+    let history = crate::history::History::open(root)?;
+    let invalid: i64 = history.connection.query_row(
+        "SELECT count(*) FROM sessions WHERE fingerprint=''",
+        [],
+        |row| row.get(0),
+    )?;
+    assert_eq!(invalid, 1);
     Ok(())
 }
 
@@ -110,6 +188,7 @@ fn settings_snapshots_and_input_agreement() -> Result<(), Box<dyn std::error::Er
             let settings = app.settings.as_mut().ok_or("missing settings")?;
             key(settings, KeyCode::Down);
             key(settings, KeyCode::Down);
+            key(settings, KeyCode::Down);
             let Outcome::Save(profile) = key(settings, KeyCode::Enter) else {
                 return Err("save missing".into());
             };
@@ -120,7 +199,7 @@ fn settings_snapshots_and_input_agreement() -> Result<(), Box<dyn std::error::Er
             let area = settings
                 .targets
                 .iter()
-                .find(|(_, index)| *index == 4)
+                .find(|(_, index)| *index == 5)
                 .ok_or("cancel invisible")?
                 .0;
             assert!(matches!(

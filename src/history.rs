@@ -187,6 +187,10 @@ impl History {
         }
         let transaction = self.connection.transaction()?;
         transaction.execute_batch("
+            CREATE TABLE IF NOT EXISTS local_presidio (
+                id INTEGER PRIMARY KEY CHECK(id=1), origin TEXT NOT NULL,
+                scans INTEGER NOT NULL, text_checks INTEGER NOT NULL, hooks INTEGER NOT NULL
+            );
             CREATE TABLE IF NOT EXISTS revisions (revision INTEGER PRIMARY KEY AUTOINCREMENT);
             CREATE TABLE IF NOT EXISTS sessions (
                 session_key TEXT PRIMARY KEY, source INTEGER NOT NULL CHECK(source BETWEEN 0 AND 4),
@@ -230,13 +234,14 @@ impl History {
         &self,
         key: &str,
         fingerprint: &str,
+        window_fingerprint: Option<&str>,
         report: &Report,
     ) -> Result<Option<(Coverage, Vec<Event>)>, String> {
         let summary: Option<String> = self
             .connection
             .query_row(
-                "SELECT summary FROM sessions WHERE session_key=? AND fingerprint=?",
-                params![key, fingerprint],
+                "SELECT summary FROM sessions WHERE session_key=? AND fingerprint IN (?,?)",
+                params![key, fingerprint, window_fingerprint],
                 |row| row.get(0),
             )
             .optional()

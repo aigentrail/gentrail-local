@@ -197,6 +197,12 @@ pub(crate) fn previous_scan(
     Ok(Some(analysis))
 }
 
+pub(crate) fn invalidate_reports(tx: &rusqlite::Transaction<'_>) -> Result<(), String> {
+    initialize(tx).map_err(|_| ERROR)?;
+    tx.execute_batch("DELETE FROM scan_reports; DELETE FROM recommendation_scans;")
+        .map_err(|_| ERROR.into())
+}
+
 fn initialize(connection: &Connection) -> rusqlite::Result<()> {
     connection.execute_batch("
         CREATE TABLE IF NOT EXISTS scan_reports (scope TEXT PRIMARY KEY, snapshot TEXT NOT NULL);

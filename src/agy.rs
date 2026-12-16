@@ -6,7 +6,7 @@ use prost::Message;
 use serde::Deserialize;
 use serde_json::Value;
 
-use crate::records::{CallPhase, RecordState, count_output};
+use crate::records::{CallPhase, RecordState};
 use crate::report::{Counts, Report};
 use proto::{Body, Step};
 
@@ -112,7 +112,7 @@ fn record_inner(step: Step, state: &mut RecordState, report: &mut Report) -> Res
             if text.is_empty() && !body.steps.is_empty() {
                 report.coverage.unsupported_records += 1;
             }
-            output(&text, counts)?;
+            state.count_output(&text, counts)?;
             for call in &body.tool_calls {
                 record_call(call, state, counts, CallPhase::Requested)?;
             }
@@ -137,21 +137,21 @@ fn record_inner(step: Step, state: &mut RecordState, report: &mut Report) -> Res
                         .or_else(|| command_output(body.combined_output_snapshot.as_ref()));
                     if let Some(text) = combined {
                         failure_output = text;
-                        output(text, counts)?;
+                        state.count_output(text, counts)?;
                     } else {
                         let stdout =
                             command_output(body.stdout_output.as_ref()).unwrap_or(&body.stdout);
                         let stderr =
                             command_output(body.stderr_output.as_ref()).unwrap_or(&body.stderr);
                         failure_output = stderr;
-                        output(&format!("{stdout}\n{stderr}"), counts)?;
+                        state.count_output(&format!("{stdout}\n{stderr}"), counts)?;
                     }
                     true
                 }
                 (38, Some(Body::McpTool(body))) => {
                     rejected = body.user_rejected;
                     if let Some(text) = &body.result_string {
-                        output(text, counts)?;
+                        state.count_output(text, counts)?;
                         true
                     } else {
                         false
@@ -163,7 +163,7 @@ fn record_inner(step: Step, state: &mut RecordState, report: &mut Report) -> Res
                         .as_ref()
                         .filter(|result| !result.result.is_empty())
                     {
-                        output(&result.result, counts)?;
+                        state.count_output(&result.result, counts)?;
                         true
                     } else {
                         false
@@ -206,10 +206,6 @@ fn command_output(output: Option<&proto::CommandOutput>) -> Option<&str> {
             None
         }
     })
-}
-
-fn output(text: &str, counts: &mut Counts) -> Result<(), String> {
-    count_output(Some(&Value::String(text.to_owned())), counts)
 }
 
 fn record_call(
