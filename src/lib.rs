@@ -16,6 +16,7 @@ mod hook_files;
 pub mod hooks;
 mod iban_validator_gen;
 mod impact;
+pub mod mcp;
 mod network;
 pub mod pii;
 mod pii_normalize;

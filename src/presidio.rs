@@ -74,51 +74,10 @@ impl Settings {
     // Hook and text commands must not create history or wait for a scan's writer lock.
     #[cfg(unix)]
     pub fn read(home: &Path) -> Result<Self, String> {
-        use rusqlite::OpenFlags;
-        use std::os::unix::fs::MetadataExt;
-        if !home.is_absolute() {
-            return Err(SETTINGS_ERROR.into());
-        }
-        let home = home.canonicalize().map_err(|_| SETTINGS_ERROR)?;
-        let directory = home.join(".gentrail");
-        let path = directory.join("history.db");
-        let owner = home.metadata().map_err(|_| SETTINGS_ERROR)?.uid();
-        for entry in [&directory, &path] {
-            let metadata = match entry.symlink_metadata() {
-                Ok(metadata) => metadata,
-                Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
-                    return Ok(Self::default());
-                }
-                Err(_) => return Err(SETTINGS_ERROR.into()),
-            };
-            if metadata.uid() != owner
-                || metadata.mode() & 0o077 != 0
-                || (if entry == &directory {
-                    !metadata.is_dir()
-                } else {
-                    !metadata.is_file() || metadata.nlink() != 1
-                })
-            {
-                return Err(SETTINGS_ERROR.into());
-            }
-        }
-        let db = Connection::open_with_flags(
-            path,
-            OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NOFOLLOW,
-        )
-        .map_err(|_| SETTINGS_ERROR)?;
-        db.busy_timeout(Duration::from_millis(20))
-            .map_err(|_| SETTINGS_ERROR)?;
-        db.execute_batch("PRAGMA trusted_schema=OFF")
-            .map_err(|_| SETTINGS_ERROR)?;
-        db.set_limit(rusqlite::limits::Limit::SQLITE_LIMIT_LENGTH, 8192)
-            .map_err(|_| SETTINGS_ERROR)?;
-        let application: u32 = db
-            .query_row("PRAGMA application_id", [], |row| row.get(0))
-            .map_err(|_| SETTINGS_ERROR)?;
-        if application != 0x47545248 {
-            return Err(SETTINGS_ERROR.into());
-        }
+        let Some(db) = crate::history::open_readonly(home, 8192).map_err(|_| SETTINGS_ERROR)?
+        else {
+            return Ok(Self::default());
+        };
         let present: bool = db.query_row("SELECT EXISTS(SELECT 1 FROM sqlite_schema WHERE type='table' AND name='local_presidio')", [], |row| row.get(0)).map_err(|_| SETTINGS_ERROR)?;
         if !present {
             return Ok(Self::default());

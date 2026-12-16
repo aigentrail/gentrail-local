@@ -173,15 +173,33 @@ gentrail detokenize --map "$private/map.json" reply.txt > "$private/restored.txt
 
 Repeated values get the same random token within one invocation. Each new invocation creates different tokens. Only intact tokens from the matching map are restored. A malformed or unknown `[GT_` token stops restoration before any output is written. Treat restored text as sensitive and review where the reply placed each value.
 
+## Local MCP tools
+
+Run `gentrail scan --recommendations` once, then add this stdio server to an MCP client that uses `mcpServers`:
+
+```json
+{
+  "mcpServers": {
+    "gentrail": { "command": "gentrail", "args": ["mcp", "--scope", "user"] }
+  }
+}
+```
+
+- `latest_findings` reads the last saved aggregate report and recommendations. It omits session evidence and never starts a scan. Use `--scope repo` or `--scope dir` on **both** commands to limit results to the working tree or directory where the client starts Gentrail.
+- `check_pii` returns match types and byte ranges. `redact_pii` returns masked text. Both use built-in detection only.
+- `evaluate_cel` tests a supplied expression against a supplied JSON event. It doesn't run tools or change rules.
+
+The server uses stdin and stdout, not a network port. It doesn't contact providers or Presidio. **Your MCP client may share tool arguments and results with its model.** Don't give a model a secret to have it call the redactor. Use `gentrail redact` before pasting instead.
+
 ## Moving from the Go CLI
 
-Both programs use the name `gentrail`. Check `gentrail --help` before reusing scripts. Local handles standalone scans and common PII masking. It does not run a server or manage deployments.
+Both programs use the name `gentrail`. Check `gentrail --help` before reusing scripts. Local handles standalone scans and common PII masking. It does not host a network service or manage deployments.
 
 - Use `gentrail scan --json` for machine-readable output. The old `connect --send --approve-sha256` flags don’t carry over. Use `gentrail connect --dry-run` to review the payload before choosing an endpoint.
 - Local `pii` reports matches and `redact` masks them. The built-in detector checks common personal data and uses 217 Gitleaks rules for secrets including AWS access keys, GitHub tokens, private keys and API key assignments. Example values and low-entropy strings can be excluded. Review the result before sharing it.
 - The Go CLI’s connected token references and enterprise PII documents are not interchangeable with local token maps.
 - Local hooks evaluate rules on this machine. They don’t replace a connected agent’s server policy checks.
-- Keep the Go CLI for `serve`, snapshots, MCP, account setup and deployment management. Local `update` updates the executable, not a deployment.
+- Keep the Go CLI for `serve`, snapshots, account setup and deployment management. Local `update` updates the executable, not a deployment.
 
 ## What can leave your machine?
 

@@ -75,6 +75,56 @@ pub struct History {
     _lock: std::fs::File,
 }
 
+#[cfg(unix)]
+pub(crate) fn open_readonly(home: &Path, limit: i32) -> Result<Option<Connection>, String> {
+    use rusqlite::OpenFlags;
+    use std::os::unix::fs::MetadataExt;
+    if !home.is_absolute() {
+        return Err(DATABASE_ERROR.into());
+    }
+    let home = home.canonicalize().map_err(|_| DATABASE_ERROR)?;
+    let directory = home.join(".gentrail");
+    let path = directory.join("history.db");
+    let owner = home.metadata().map_err(|_| DATABASE_ERROR)?.uid();
+    for entry in [&directory, &path] {
+        let metadata = match entry.symlink_metadata() {
+            Ok(metadata) => metadata,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                return Ok(None);
+            }
+            Err(_) => return Err(DATABASE_ERROR.into()),
+        };
+        if metadata.uid() != owner
+            || metadata.mode() & 0o077 != 0
+            || (if entry == &directory {
+                !metadata.is_dir()
+            } else {
+                !metadata.is_file() || metadata.nlink() != 1
+            })
+        {
+            return Err(DATABASE_ERROR.into());
+        }
+    }
+    let db = Connection::open_with_flags(
+        path,
+        OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NOFOLLOW,
+    )
+    .map_err(|_| DATABASE_ERROR)?;
+    db.busy_timeout(std::time::Duration::from_millis(20))
+        .map_err(|_| DATABASE_ERROR)?;
+    db.execute_batch("PRAGMA query_only=ON; PRAGMA trusted_schema=OFF")
+        .map_err(|_| DATABASE_ERROR)?;
+    db.set_limit(rusqlite::limits::Limit::SQLITE_LIMIT_LENGTH, limit)
+        .map_err(|_| DATABASE_ERROR)?;
+    let application: u32 = db
+        .query_row("PRAGMA application_id", [], |row| row.get(0))
+        .map_err(|_| DATABASE_ERROR)?;
+    if application != 0x47545248 {
+        return Err(DATABASE_ERROR.into());
+    }
+    Ok(Some(db))
+}
+
 impl History {
     #[cfg(unix)]
     pub fn open(home: &Path) -> Result<Self, String> {

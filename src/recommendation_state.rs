@@ -149,6 +149,23 @@ pub(crate) fn previous_scan(
 ) -> Result<Option<crate::analysis::Analysis>, String> {
     let db = &history.connection;
     initialize(db).map_err(|_| ERROR)?;
+    let Some(mut analysis) = saved_report(db, scope, end)? else {
+        return Ok(None);
+    };
+    analysis.sessions_by_agent =
+        crate::impact::sessions_by_agent(history, scope, &analysis.report)?;
+    analysis.ranking.priorities = crate::preferences::load(history)?;
+    analysis.ranking.work = crate::preferences::load_work(history)?;
+    analysis.ranking.applied = crate::impact::applied(history, scope)?;
+    analysis.ranking.learn(&analysis.recommendations);
+    Ok(Some(analysis))
+}
+
+pub(crate) fn saved_report(
+    db: &Connection,
+    scope: &Scope,
+    end: Option<DateTime<Utc>>,
+) -> Result<Option<crate::analysis::Analysis>, String> {
     let key = scope_key(scope);
     let row: Option<(i64, u32, Option<String>)> = db
         .query_row(
@@ -182,18 +199,13 @@ pub(crate) fn previous_scan(
     }
     report.diagnostics = diagnostics;
     let mut analysis = crate::analysis::Analysis::from(report);
-    analysis.sessions_by_agent =
-        crate::impact::sessions_by_agent(history, scope, &analysis.report)?;
+
     let mut stored = load(db, &key)?;
     for id in ids {
         analysis
             .recommendations
             .push(stored.remove(&id).ok_or(ERROR)?);
     }
-    analysis.ranking.priorities = crate::preferences::load(history)?;
-    analysis.ranking.work = crate::preferences::load_work(history)?;
-    analysis.ranking.applied = crate::impact::applied(history, scope)?;
-    analysis.ranking.learn(&analysis.recommendations);
     Ok(Some(analysis))
 }
 

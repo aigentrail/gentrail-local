@@ -34,6 +34,7 @@ fn main() -> ExitCode {
 const HELP: &str = "Gentrail local edition. Offline by default. No account or service required.
 
 Usage:
+  gentrail mcp [--scope repo|dir|user] [--home DIRECTORY]
   gentrail verify [--agent claude|codex|pi|omp|agy|all] [--home DIRECTORY]
   gentrail hooks install|remove|status --protection --agent claude|codex|pi|omp|agy [--home DIRECTORY]
   gentrail hooks install|remove|status [--agent claude|codex|pi|omp|agy|all] [--scope repo|dir|user] [--mode observe|enforce] [--home DIRECTORY]
@@ -99,6 +100,10 @@ enum Command {
         agent: hooks::Agent,
         action: hooks::Action,
         home: Option<PathBuf>,
+    },
+    Mcp {
+        home: Option<PathBuf>,
+        scope: Scope,
     },
     Verify {
         selection: Option<hooks::Selection>,
@@ -316,6 +321,9 @@ fn run(arguments: impl Iterator<Item = OsString>) -> Result<ExitCode, String> {
         } => {
             let state = guard::configure(agent, action, home.as_deref())?;
             write_json(&serde_json::json!({"agent":agent,"protection":state,"scope":"user"}))?;
+        }
+        Command::Mcp { home, scope } => {
+            gentrail_local::mcp::run(&scan_inputs(home, None)?.0, &scope)?
         }
         Command::Verify { selection, home } => {
             let (report, passed) = guard::verify(selection, home.as_deref())?;
@@ -598,7 +606,16 @@ fn parse(arguments: impl Iterator<Item = OsString>) -> Result<Command, String> {
     }
     if !matches!(
         command,
-        "verify" | "hook" | "hooks" | "scan" | "eval" | "status" | "tui" | "connect" | "fix"
+        "mcp"
+            | "verify"
+            | "hook"
+            | "hooks"
+            | "scan"
+            | "eval"
+            | "status"
+            | "tui"
+            | "connect"
+            | "fix"
     ) {
         return Err(
             "expected hook, scan, eval, status, tui, connect, fix, update, --help, or --version"
@@ -682,9 +699,10 @@ fn parse(arguments: impl Iterator<Item = OsString>) -> Result<Command, String> {
             .or_else(|| arguments.next())
             .ok_or("option requires a value")?;
         match (command, name) {
-            ("hook" | "hooks" | "scan" | "status" | "tui" | "connect" | "fix", "--scope")
-                if scope.is_none() =>
-            {
+            (
+                "mcp" | "hook" | "hooks" | "scan" | "status" | "tui" | "connect" | "fix",
+                "--scope",
+            ) if scope.is_none() => {
                 scope = Some(
                     value
                         .to_str()
@@ -692,7 +710,9 @@ fn parse(arguments: impl Iterator<Item = OsString>) -> Result<Command, String> {
                         .to_owned(),
                 );
             }
-            (command, "--mode") if !matches!(command, "verify" | "fix") && mode.is_none() => {
+            (command, "--mode")
+                if !matches!(command, "mcp" | "verify" | "fix") && mode.is_none() =>
+            {
                 mode = Some(match value.to_str() {
                     Some("observe") => Mode::Observe,
                     Some("enforce") => Mode::Enforce,
@@ -731,11 +751,10 @@ fn parse(arguments: impl Iterator<Item = OsString>) -> Result<Command, String> {
                     _ => return Err("--theme must be auto, dark, or light".into()),
                 });
             }
-            ("verify" | "hook" | "hooks" | "scan" | "tui" | "connect" | "fix", "--home")
-                if home.is_none() =>
-            {
-                home = Some(PathBuf::from(value))
-            }
+            (
+                "mcp" | "verify" | "hook" | "hooks" | "scan" | "tui" | "connect" | "fix",
+                "--home",
+            ) if home.is_none() => home = Some(PathBuf::from(value)),
             ("scan" | "tui" | "connect" | "fix", "--as-of") if end.is_none() => {
                 end = Some(value.to_str().ok_or("--as-of must be RFC3339")?.to_owned())
             }
@@ -765,6 +784,12 @@ fn parse(arguments: impl Iterator<Item = OsString>) -> Result<Command, String> {
             ("eval", "--event") if event.is_none() => event = Some(PathBuf::from(value)),
             _ => return Err("unknown, duplicate, or conflicting option".into()),
         }
+    }
+    if command == "mcp" {
+        return Ok(Command::Mcp {
+            home,
+            scope: Scope::resolve(scope.as_deref().unwrap_or("user"))?,
+        });
     }
     if command == "verify" {
         return Ok(Command::Verify { selection, home });
