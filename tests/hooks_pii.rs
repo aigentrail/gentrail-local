@@ -68,8 +68,12 @@ fn moved_executable_repairs_only_intact_protection_for_the_selected_agent()
 -> Result<(), Box<dyn std::error::Error>> {
     let temp = TempDir::new()?;
     let home = temp.path().canonicalize()?;
-    let previous = home.join("old Gentrail's binary");
-    fs::copy(env!("CARGO_BIN_EXE_gentrail"), &previous)?;
+    // Give the same executable a removable path without opening it for writing.
+    // A concurrent fork can inherit a copy's writer and cause ETXTBSY on Linux.
+    let binary = Path::new(env!("CARGO_BIN_EXE_gentrail"));
+    let old_install = TempDir::new_in(binary.parent().ok_or("missing binary directory")?)?;
+    let previous = old_install.path().join("old Gentrail's binary");
+    fs::hard_link(binary, &previous)?;
     let agents = [
         ("claude", "ask"),
         ("agy", "ask"),
