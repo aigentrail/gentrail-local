@@ -77,15 +77,15 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
-          version=$(sed -nE 's|.*releases/download/v([0-9]+\.[0-9]+\.[0-9]+)/.*|\1|p' INSTALL.md)
-          digest=$(sed -nE 's/.*target=linux-x86_64; +digest=([0-9a-f]{64}).*/\1/p' INSTALL.md)
-          [[ $version =~ ^[0-9]+\.[0-9]+\.[0-9]+$ && $digest =~ ^[0-9a-f]{64}$ ]]
+          version=$(sed -nE 's|.*releases/download/v([0-9]+\.[0-9]+\.[0-9]+)/.*|\1|p' install.sh)
+          [[ $version =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]
           work=$(mktemp -d)
-          curl --fail --silent --show-error --location --retry 3 --proto '=https' \
-            "https://github.com/aigentrail/gentrail-local/releases/download/v$version/gentrail-linux-x86_64.tar.gz" -o "$work/old.tar.gz"
-          echo "$digest  $work/old.tar.gz" | sha256sum --check
-          tar -xzf "$work/old.tar.gz" -C "$work" gentrail
+          GENTRAIL_BIN_DIR="$work" sh install.sh
           test "$("$work/gentrail" --version)" = "gentrail $version"
+          if GENTRAIL_BIN_DIR="$work" sh install.sh; then
+            echo 'Installer replaced an existing executable' >&2
+            exit 1
+          fi
           export HOME="$work/home"
           mkdir -p "$HOME/.claude/projects/demo"
           cp tests/fixtures/claude.jsonl "$HOME/.claude/projects/demo/session.jsonl"

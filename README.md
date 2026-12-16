@@ -17,7 +17,14 @@ gentrail
 
 Homebrew may ask you to trust the [Gentrail install recipe](https://github.com/aigentrail/homebrew-tap/blob/main/Formula/gentrail.rb). It comes from our own package repository, called a [tap](https://docs.brew.sh/Tap-Trust). The command above trusts only this recipe, not the entire tap.
 
-[Install without Homebrew](INSTALL.md) · [Build from source](CONTRIBUTING.md) · [Seeing the old CLI?](docs/guide.md#which-gentrail-is-running)
+**Without Homebrew**, install the verified release in `~/.local/bin`:
+
+```sh
+curl -fsSL https://raw.githubusercontent.com/aigentrail/gentrail-local/main/install.sh | sh
+~/.local/bin/gentrail
+```
+
+[Inspect the installer](install.sh) · [Verify the release](INSTALL.md) · [Build from source](CONTRIBUTING.md) · [Seeing the old CLI?](docs/guide.md#which-gentrail-is-running)
 
 ## Your first scan
 

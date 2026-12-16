@@ -166,7 +166,7 @@ jobs:
       contents: write
     concurrency: gentrail-distribution
     steps:
-      - name: Read published checksums and install instructions
+      - name: Read published checksums and installer
         env:
           GH_TOKEN: ${{ github.token }}
           GH_REPO: ${{ github.repository }}
@@ -174,8 +174,8 @@ jobs:
           set -euo pipefail
           test "$(gh release view --json tagName --jq .tagName)" = "$GITHUB_REF_NAME"
           gh release download "$GITHUB_REF_NAME" --pattern SHA256SUMS
-          gh api "repos/$GH_REPO/contents/INSTALL.md?ref=main" > install.json
-          jq -r .content install.json | base64 -d > INSTALL.md
+          gh api "repos/$GH_REPO/contents/install.sh?ref=main" > install.json
+          jq -r .content install.json | base64 -d > install.sh
       - name: Pin the four published archives in Homebrew and the installer
         env:
           TAP_KEY: ${{ secrets.HOMEBREW_TAP_SSH_KEY }}
@@ -198,29 +198,31 @@ jobs:
           [[ $old =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]
           test "$(printf '%s\n' "$old" "$version" | sort -V | tail -1)" = "$version"
           sed -i -E "s/^  version .*/  version \"$version\"/" "$formula"
-          sed -i -E "s/v[0-9]+\.[0-9]+\.[0-9]+/$GITHUB_REF_NAME/g; s|release.yml@refs/heads/main|release.yml@refs/tags/$GITHUB_REF_NAME|g" INSTALL.md
+          sed -i -E "s/v[0-9]+\.[0-9]+\.[0-9]+/$GITHUB_REF_NAME/g" install.sh
           for target in darwin-arm64 darwin-x86_64 linux-aarch64 linux-x86_64; do
             digest=$(awk -v archive="gentrail-$target.tar.gz" '$2 == archive {print $1}' SHA256SUMS)
             [[ $digest =~ ^[0-9a-f]{64}$ ]]
             sed -i -E "/gentrail-$target\.tar\.gz/ {n;s/[0-9a-f]{64}/$digest/;}" "$formula"
-            sed -i -E "/target=$target;/s/digest=[0-9a-f]{64}/digest=$digest/" INSTALL.md
+            sed -i -E "/target=$target;/s/digest=[0-9a-f]{64}/digest=$digest/" install.sh
             grep -F -A1 "gentrail-$target.tar.gz" "$formula" | grep -Fq "sha256 \"$digest\""
-            grep -Eq "target=$target; +digest=$digest" INSTALL.md
+            grep -Eq "target=$target; +digest=$digest" install.sh
           done
+          sh -n install.sh
+          grep -Fq "releases/download/$GITHUB_REF_NAME/" install.sh
           git -C tap add Formula/gentrail.rb
           if ! git -C tap diff --cached --quiet; then
             git -C tap -c user.name='Gentrail Releases' -c user.email=team@gentrail.ai commit -m "chore: update gentrail to $GITHUB_REF_NAME"
             git -C tap push origin HEAD:refs/heads/main
           fi
-      - name: Publish matching install instructions
+      - name: Publish the pinned installer
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
           set -euo pipefail
-          if ! jq -r .content install.json | base64 -d | cmp -s - INSTALL.md; then
-            gh api --method PUT "repos/$GITHUB_REPOSITORY/contents/INSTALL.md" \
+          if ! jq -r .content install.json | base64 -d | cmp -s - install.sh; then
+            gh api --method PUT "repos/$GITHUB_REPOSITORY/contents/install.sh" \
               -f branch=main -f sha="$(jq -r .sha install.json)" \
-              -f message="docs: pin $GITHUB_REF_NAME downloads" -f content="$(base64 -w0 INSTALL.md)" --silent
+              -f message="build: pin $GITHUB_REF_NAME downloads" -f content="$(base64 -w0 install.sh)" --silent
           fi
 
   verify-homebrew:
