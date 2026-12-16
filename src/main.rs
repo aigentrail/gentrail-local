@@ -1,3 +1,5 @@
+mod tokenize;
+
 use chrono::{DateTime, Utc};
 use gentrail_local::{
     analysis,
@@ -36,6 +38,8 @@ Usage:
   gentrail hook [--scope repo|dir|user] [--mode observe|enforce] [--home DIRECTORY]
   gentrail pii [FILE|-] [--presidio-url LOOPBACK_ORIGIN]
   gentrail redact [FILE|-] [--presidio-url LOOPBACK_ORIGIN]
+  gentrail tokenize --map NEW_FILE [FILE|-]
+  gentrail detokenize --map FILE [FILE|-]
   gentrail fix [--recommendation ID] [--agent claude|codex|pi|omp|agy] [--dry-run] [--scope repo|dir|user] [--home DIRECTORY] [--as-of RFC3339]
   gentrail scan [--scope repo|dir|user] [--mode observe] [--home DIRECTORY] [--as-of RFC3339] [--text|--json] [--recommendations]
   gentrail eval --condition FILE --event FILE [--mode observe|enforce]
@@ -66,7 +70,8 @@ TUI theme defaults to auto: COLORFGBG hint, otherwise dark. Canvas inherits term
 hooks install defaults to observe. Restart agents and review their native hook/project trust prompts.
 pii prints types and byte offsets, never matched values. redact writes masked text, never edits files.
 --presidio-url explicitly sends this input to a trusted local Presidio /analyze service (English). Settings → PII detection can also opt scans, text checks and hooks into Presidio.
-Both accept UTF-8 stdin or one regular file within one MiB. Supported: normalized email, SSNs, Luhn cards, IBANs, phones, AWS access keys, common secrets and placeholders.
+tokenize uses built-in detection only. Keep the new plaintext map private. detokenize restores exact tokens locally.
+Text commands accept UTF-8 stdin or one regular file within one MiB. Supported: normalized email, SSNs, Luhn cards, IBANs, phones, AWS access keys, common secrets and placeholders.
 connect --history-target TARGET exports new redacted session summaries locally and advances that target's export cursor after saving.
 It cannot upload. --dry-run leaves the export cursor unchanged.
 connect saves and prints an aggregate-only JSON summary. Without --endpoint, it stays local.
@@ -141,6 +146,8 @@ enum Command {
 }
 
 enum PiiAction {
+    Tokenize(PathBuf),
+    Detokenize(PathBuf),
     Detect,
     Redact,
 }
@@ -319,13 +326,17 @@ fn run(arguments: impl Iterator<Item = OsString>) -> Result<ExitCode, String> {
                 bytes
             };
             let text = std::str::from_utf8(&bytes).map_err(|_| "PII input must be UTF-8")?;
-            let presidio = match (presidio, std::env::var_os("HOME")) {
-                (None, Some(home)) => presidio::Client::for_text(Path::new(&home))?,
-                (explicit, _) => explicit,
+            let detector = || match (presidio, std::env::var_os("HOME")) {
+                (None, Some(home)) => presidio::Client::for_text(Path::new(&home)),
+                (explicit, _) => Ok(explicit),
             };
             match action {
+                PiiAction::Tokenize(path) => write_output(tokenize::save(text, &path)?.as_bytes())?,
+                PiiAction::Detokenize(path) => {
+                    write_output(tokenize::load(text, &path)?.as_bytes())?
+                }
                 PiiAction::Detect => {
-                    let findings = match &presidio {
+                    let findings = match detector()? {
                         Some(client) => client.detect(text)?,
                         None => pii::detect(text)?,
                     };
@@ -334,7 +345,7 @@ fn run(arguments: impl Iterator<Item = OsString>) -> Result<ExitCode, String> {
                     )?;
                 }
                 PiiAction::Redact => {
-                    let output = match &presidio {
+                    let output = match detector()? {
                         Some(client) => client.redact(text)?,
                         None => pii::redact(text)?,
                     };
@@ -424,6 +435,36 @@ fn parse(arguments: impl Iterator<Item = OsString>) -> Result<Command, String> {
             "--version" => return Ok(Command::Version),
             _ => {}
         }
+    }
+    if matches!(command, "tokenize" | "detokenize") {
+        if arguments.len() == 2 && matches!(arguments[1].to_str(), Some("--help" | "-h")) {
+            return Ok(Command::Help);
+        }
+        if !(3..=4).contains(&arguments.len())
+            || arguments[1] != "--map"
+            || arguments[2].is_empty()
+            || arguments[2].as_encoded_bytes().starts_with(b"-")
+        {
+            return Err("expected --map FILE followed by an optional input file or -".into());
+        }
+        let path = PathBuf::from(&arguments[2]);
+        let input = match arguments.get(3) {
+            None => None,
+            Some(value) if value == "-" => None,
+            Some(value) if value.as_encoded_bytes().starts_with(b"-") => {
+                return Err("unexpected tokenization flag".into());
+            }
+            Some(value) => Some(PathBuf::from(value)),
+        };
+        return Ok(Command::Pii {
+            action: if command == "tokenize" {
+                PiiAction::Tokenize(path)
+            } else {
+                PiiAction::Detokenize(path)
+            },
+            input,
+            presidio: None,
+        });
     }
     if matches!(command, "pii" | "redact") {
         if arguments.len() == 2 && matches!(arguments[1].to_str(), Some("--help" | "-h")) {

@@ -555,6 +555,7 @@ dependencies = [
  "chrono",
  "crossterm",
  "flate2",
+ "getrandom 0.4.4",
  "hegeltest",
  "insta",
  "libc",

@@ -6,7 +6,7 @@ use crate::pii_normalize::NormalizedText;
 use regex::Regex;
 
 pub const TEXT_BYTES_MAX: usize = 1 << 20;
-pub(crate) const FINDINGS_MAX: u32 = 4096;
+pub const FINDINGS_MAX: u32 = 4096;
 
 // Static patterns are program invariants, never caller-provided expressions.
 #[allow(clippy::expect_used)]

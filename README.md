@@ -107,12 +107,29 @@ gentrail hooks install --agent claude --scope user --mode observe
 
 Restart the agent and review its native trust prompt. Remove with `gentrail hooks remove --agent claude --scope user`, then restart again. Observe mode does not block calls. Enforcement requires rules, fails open on operational errors, and is not a sandbox.
 
+## Reversible local tokenization
+
+Use `redact` when you never need the original values back. Use `tokenize` when you want to restore detected values in a reply. Both token commands run locally with no provider or Presidio requests. Tokenization uses only the built-in detector, even when you’ve enabled Presidio for text checks.
+
+```sh
+umask 077
+private=$(mktemp -d)
+gentrail tokenize --map "$private/map.json" notes.txt > "$private/masked.txt"
+# Review masked.txt before sharing it. Save the reply as reply.txt.
+gentrail detokenize --map "$private/map.json" reply.txt > "$private/restored.txt"
+```
+
+**The map contains the original values in plaintext.** Gentrail creates a new owner-only file and won’t overwrite an existing map. Keep it outside your project and out of agent context. Never upload it. Delete it when you no longer need to restore values.
+
+Repeated values get the same random token within one invocation. Each new invocation creates different tokens. Only intact tokens from the matching map are restored. A malformed or unknown `[GT_` token stops restoration before any output is written. Treat restored text as sensitive and review where the reply placed each value.
+
 ## Moving from the Go CLI
 
 Both programs use the name `gentrail`. Check `gentrail --help` before reusing scripts. Local handles standalone scans and common PII masking. It does not run a server or manage deployments.
 
 - Use `gentrail scan --json` for machine-readable output. The old `connect --send --approve-sha256` flags don’t carry over. Use `gentrail connect --dry-run` to review the payload before choosing an endpoint.
 - Local `pii` reports matches and `redact` masks them. The built-in detector checks common personal data and uses 217 Gitleaks rules for secrets including AWS access keys, GitHub tokens, private keys and API key assignments. Example values and low-entropy strings can be excluded. Review the result before sharing it.
+- The Go CLI’s connected token references and enterprise PII documents are not interchangeable with local token maps.
 - Local hooks evaluate rules on this machine. They don’t replace a connected agent’s server policy checks.
 - Keep the Go CLI for `serve`, snapshots, MCP, account setup and deployment management. Local `update` updates the executable, not a deployment.
 

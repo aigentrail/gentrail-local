@@ -257,6 +257,45 @@ fn pii_redaction_spans_are_ordered_private_and_idempotent() -> Result<(), Box<dy
 }
 
 #[test]
+fn token_maps_are_private_session_specific_and_never_overwritten()
+-> Result<(), Box<dyn std::error::Error>> {
+    use std::os::unix::fs::PermissionsExt;
+    let dir = TempDir::new()?;
+    let home = dir.path();
+    let run = |command: &str, map: &str, input: &str| {
+        cli(home, home)
+            .args([command, "--map", map, input])
+            .output()
+    };
+    let original = format!("日本 alice@example.com AKIA{}", "Q7L4KVXZ2NF5S3PW");
+    fs::write(home.join("input"), &original)?;
+    let masked = String::from_utf8(success(run("tokenize", "first", "input")?))?;
+    assert_eq!(masked.matches("[GT_").count(), 2);
+    assert!(!masked.contains("alice") && !masked.contains("AKIA"));
+    let second = success(run("tokenize", "second", "input")?);
+    assert_ne!(second, masked.as_bytes());
+    fs::write(home.join("reply"), format!("Reply: {masked}"))?;
+    let first = home.join("first");
+    assert_eq!(fs::metadata(&first)?.permissions().mode() & 0o777, 0o600);
+    let reject = |result: Output| {
+        assert_eq!(result.status.code(), Some(2));
+        assert!(result.stdout.is_empty());
+        assert!(!String::from_utf8_lossy(&result.stderr).contains("alice"));
+    };
+    reject(run("tokenize", "first", "input")?);
+    reject(run("detokenize", "second", "reply")?);
+    assert_eq!(
+        success(run("detokenize", "first", "reply")?),
+        format!("Reply: {original}").as_bytes()
+    );
+    symlink(&first, home.join("link"))?;
+    reject(run("detokenize", "link", "reply")?);
+    fs::set_permissions(&first, fs::Permissions::from_mode(0o644))?;
+    reject(run("detokenize", "first", "reply")?);
+    Ok(())
+}
+
+#[test]
 fn pii_commands_accept_files_and_stdin_but_never_emit_partial_results()
 -> Result<(), Box<dyn std::error::Error>> {
     let temp = TempDir::new()?;
