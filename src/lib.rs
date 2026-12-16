@@ -13,6 +13,7 @@ pub mod hook;
 #[cfg(unix)]
 mod hook_files;
 pub mod hooks;
+mod iban_validator_gen;
 mod impact;
 mod network;
 pub mod pii;

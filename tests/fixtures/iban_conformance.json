@@ -1,0 +1,56 @@
+{
+    "version": 1,
+    "cases": [
+        {
+            "name": "valid_de_compact",
+            "input": "Transfer to DE89370400440532013000 now",
+            "expected_matches": [
+                "DE89370400440532013000"
+            ]
+        },
+        {
+            "name": "valid_de_spaced",
+            "input": "IBAN: DE89 3704 0044 0532 0130 00.",
+            "expected_matches": [
+                "DE89 3704 0044 0532 0130 00"
+            ]
+        },
+        {
+            "name": "valid_gb_compact",
+            "input": "Account GB29NWBK60161331926819 ready",
+            "expected_matches": [
+                "GB29NWBK60161331926819"
+            ]
+        },
+        {
+            "name": "invalid_checksum_rejected",
+            "input": "Bad DE89370400440532013001 end",
+            "expected_matches": []
+        },
+        {
+            "name": "wrong_length_rejected",
+            "input": "Short DE8937040044053201300 end",
+            "expected_matches": []
+        },
+        {
+            "name": "unknown_country_rejected",
+            "input": "Unknown ZZ89370400440532013000 end",
+            "expected_matches": []
+        },
+        {
+            "name": "adjacent_alnum_prefix_rejected",
+            "input": "XDE89370400440532013000",
+            "expected_matches": []
+        },
+        {
+            "name": "adjacent_alnum_suffix_rejected",
+            "input": "DE89370400440532013000X",
+            "expected_matches": []
+        },
+        {
+            "name": "double_space_breaks_candidate",
+            "input": "DE89  3704 0044 0532 0130 00",
+            "expected_matches": []
+        }
+    ]
+}
