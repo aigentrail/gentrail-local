@@ -35,6 +35,33 @@ impl Mode {
         }
     }
 
+    pub fn cycle(self, agent: hooks::Agent, backwards: bool) -> Self {
+        use Mode::*;
+        let mut modes = [Off, Block, Ask, Tokenize, Redact, Warn];
+        if backwards {
+            modes.reverse();
+        }
+        modes
+            .into_iter()
+            .cycle()
+            .take(modes.len() * 2)
+            .skip_while(|&m| m != self)
+            .skip(1)
+            .find(|m| m.supported_by(agent))
+            .unwrap_or(Off)
+    }
+
+    pub fn agent_label(self, agent: hooks::Agent) -> String {
+        let label = match self {
+            Self::Ask if matches!(agent, hooks::Agent::Claude | hooks::Agent::Agy) => {
+                "Ask on tool calls"
+            }
+            Self::Ask => "Ask before sharing",
+            _ => self.label(),
+        };
+        format!("{}: {label}", agent.label())
+    }
+
     pub fn label(self) -> &'static str {
         match self {
             Self::Off => "Off",

@@ -78,6 +78,36 @@ pub enum Health {
     Tokenize,
 }
 
+impl Health {
+    pub(crate) fn mode(&self) -> Option<Mode> {
+        Some(match self {
+            Self::Off => Mode::Off,
+            Self::Ask => Mode::Ask,
+            Self::Block => Mode::Block,
+            Self::Warn => Mode::Warn,
+            Self::Redact => Mode::Redact,
+            Self::Tokenize => Mode::Tokenize,
+            Self::Review | Self::Stale | Self::Legacy => return None,
+        })
+    }
+}
+
+pub(crate) fn change_mode(agent: Agent, home: Option<&Path>, mode: Mode) -> Result<(), String> {
+    if !mode.supported_by(agent) || health(agent, home)?.mode().is_none() {
+        return Err("Review this agent’s protection before changing modes.".into());
+    }
+    if matches!(agent, Agent::Pi | Agent::Omp) {
+        let (root, _) = paths(agent, home)?;
+        return crate::protection::set_mode(agent, &root, home.is_none(), mode, || Ok(()));
+    }
+    let action = match mode {
+        Mode::Ask => return ask(agent, home, || Ok(())),
+        Mode::Off => Action::Remove,
+        _ => Action::Install,
+    };
+    configure(agent, action, home).map(|_| ())
+}
+
 pub fn dashboard(home: Option<&Path>) -> Result<Dashboard, String> {
     let root = home
         .map(Path::to_owned)

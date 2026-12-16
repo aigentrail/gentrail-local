@@ -52,7 +52,7 @@ Gentrail checks for personal data and secrets and treats malformed events or eve
 
 ## Ask before sharing
 
-Choose **Customize by agent → Ask** during onboarding or **Protection activity → Ask before sharing**, or run one of these commands and restart the agent:
+Choose **Customize by agent → Ask** during onboarding or **Protection activity → Change protection modes → Ask**, or run one of these commands and restart the agent:
 
 ```sh
 gentrail hooks install --agent pi --protection --ask
@@ -67,11 +67,13 @@ Ask replaces the selected agent’s protection mode across projects. **Allow onc
 - **Claude Code and agy:** Gentrail requests native approval for sensitive tool calls. Claude Code must report default, accept-edits or plan mode. agy uses `force_ask` to ignore cached grants. The harness controls the final decision. Matching prompts and supported results stay blocked.
 - **Codex:** Use Block. [Codex doesn’t support an Ask decision for PreToolUse](https://developers.openai.com/codex/hooks/) and can continue the call instead, so Gentrail rejects `--ask`.
 
-Failed checks don’t offer an override. To return to blocking, remove protection in **Agent hooks**, enable it again and restart.
+Failed checks don’t offer an override. To return to blocking, choose **Block** in **Change protection modes** and restart the agent.
 
 ## Protection activity
 
 Open **Protection activity** on Home (`6`) or run `gentrail activity` for JSON. The screen shows seven UTC calendar days across all projects, including today. Choose **Refresh activity** after using an agent. No scan or background service is needed.
+
+Choose **Change protection modes** to edit an installed or configured agent. Use ↑/↓ to select the agent and ←/→ to cycle through its supported modes. Press Enter to review the change, then choose **Apply mode** to save just that agent. Restart it and review hook trust. Choose **Off** to remove protection without removing rule hooks.
 
 - **Mode** describes the current configuration. **Last check** means a protection hook reached Gentrail, not that every request is protected. A dash means no checks were recorded in this window. **Verify protection** runs synthetic checks separately and doesn't advance the timestamp.
 - **Review** means the configuration needs attention. For **Reinstall**, reapply the intended mode to upgrade older hooks. If pi and omp share `PI_CODING_AGENT_DIR`, one extension handles both and checks are attributed to the installed agent. Use separate profiles for separate counts.
@@ -81,7 +83,7 @@ Counters and the latest check time per agent per day stay in `~/.config/gentrail
 
 ## Session tokens in pi and omp
 
-Choose **Tokenize** during onboarding or open **Protection activity** and select the agent. From the CLI:
+Choose **Tokenize** during onboarding or in **Protection activity → Change protection modes**. From the CLI:
 
 ```sh
 gentrail hooks install --agent pi --protection --tokenize
@@ -90,7 +92,7 @@ gentrail hooks install --agent omp --protection --tokenize
 
 Restart the selected agent. This **replaces block mode** for that agent. The extension masks matching user prompt and tool result text with random tokens. It doesn't block or rewrite tool arguments. Keep rule hooks for tool-call restrictions. Tokenization uses built-in detection, not Presidio. In omp print mode, the extension checks the latest user message in model context because the normal input hook can be skipped.
 
-In an interactive session, run `/gentrail-reveal [GT_…]` with one exact token and confirm to see its value locally. The map lives only in memory. Changing sessions or restarting loses it. Gentrail never automatically restores values into tools or model messages. To switch back, remove protection in **Agent hooks**, enable blocking and restart.
+In an interactive session, run `/gentrail-reveal [GT_…]` with one exact token and confirm to see its value locally. The map lives only in memory. Changing sessions or restarting loses it. Gentrail never automatically restores values into tools or model messages. To switch back, select **Block** in **Change protection modes** and restart.
 
 ## Pi data protection
 
