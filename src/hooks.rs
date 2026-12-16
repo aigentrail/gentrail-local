@@ -17,6 +17,21 @@ pub enum Agent {
     Claude,
     Codex,
     Pi,
+    Omp,
+    Agy,
+}
+
+impl Agent {
+    pub const ALL: [Self; 5] = [Self::Claude, Self::Codex, Self::Pi, Self::Omp, Self::Agy];
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Claude => "Claude Code",
+            Self::Codex => "Codex",
+            Self::Pi => "pi",
+            Self::Omp => "omp",
+            Self::Agy => "Antigravity (agy)",
+        }
+    }
 }
 
 #[derive(Clone, Copy)]
@@ -33,9 +48,9 @@ pub enum State {
     Modified,
 }
 
-struct Update {
-    bytes: Option<Vec<u8>>,
-    state: State,
+pub(crate) struct Update {
+    pub(crate) bytes: Option<Vec<u8>>,
+    pub(crate) state: State,
     mode: Option<Mode>,
 }
 
@@ -143,13 +158,31 @@ fn run_unix(
     let executable = std::env::current_exe().map_err(|_| "cannot resolve Gentrail executable")?;
     validate_path(&executable)?;
     let agents: &[Agent] = match &selection {
-        Selection::All => &[Agent::Claude, Agent::Codex, Agent::Pi],
+        Selection::All => &Agent::ALL,
         Selection::One(agent) => std::slice::from_ref(agent),
     };
     let mut plans = Vec::new();
-    let mut statuses = Vec::new();
+    let mut statuses: Vec<Status> = Vec::new();
     for &agent in agents {
         let path = target(agent, scope, root, home_override.is_none())?;
+        // Both extension hosts honor PI_CODING_AGENT_DIR. In a shared directory
+        // the same generated file covers both, so only acquire the lock once.
+        if agent == Agent::Omp
+            && matches!(selection, Selection::All)
+            && path == target(Agent::Pi, scope, root, home_override.is_none())?
+        {
+            let pi = statuses
+                .iter()
+                .find(|s| s.agent == Agent::Pi)
+                .ok_or("missing pi hook plan")?;
+            statuses.push(Status {
+                agent,
+                scope: scope.name(),
+                state: pi.state,
+                mode: pi.mode,
+            });
+            continue;
+        }
         let target = crate::hook_files::Target::open(
             &path,
             action == Action::Install,
@@ -183,7 +216,7 @@ fn run_unix(
             Mode::Observe => &observe,
             Mode::Enforce => &enforce,
         };
-        let update = if agent == Agent::Pi {
+        let update = if matches!(agent, Agent::Pi | Agent::Omp) {
             let original = before.as_deref();
             if let Some(bytes) = original
                 && !bytes.starts_with(format!("// {marker}\n").as_bytes())
@@ -213,6 +246,18 @@ fn run_unix(
                 state,
                 mode: installed_mode,
             }
+        } else if agent == Agent::Agy {
+            let entry = |command: &str| json!({"PreToolUse":[{"matcher":"*","hooks":[{"type":"command","command":command,"timeout":2}]}]});
+            agy_settings(
+                before.as_deref(),
+                action,
+                &marker,
+                &entry(desired),
+                &[
+                    (entry(&observe), Mode::Observe),
+                    (entry(&enforce), Mode::Enforce),
+                ],
+            )?
         } else {
             rewrite(
                 before.as_deref(),
@@ -258,38 +303,12 @@ fn run_unix(
         }
     }
     if action != Action::Status {
-        // Admit every document before changing any. Roll back only bytes still
-        // equal to our update, never a concurrent writer's settings.
-        let mut changed = 0;
-        let result = plans
-            .iter()
-            .try_for_each(|(target, before, after)| {
-                changed += 1;
-                target.replace(before, after)
-            })
-            .and_then(|()| finish());
-        if let Err(error) = result {
-            let mut restored = true;
-            for (target, before, after) in plans[..changed].iter().rev() {
-                match target.read() {
-                    Ok(current) if &current == after => {
-                        restored &= target.replace(after, before).is_ok();
-                    }
-                    Ok(current) if &current == before => {}
-                    _ => restored = false,
-                }
-            }
-            return Err(if restored {
-                error
-            } else {
-                "hook update incomplete. Run hooks status before retrying".into()
-            });
-        }
+        crate::hook_files::commit(&plans, finish)?;
     }
     Ok(statuses)
 }
 
-fn validate_path(path: &Path) -> Result<(), String> {
+pub(super) fn validate_path(path: &Path) -> Result<(), String> {
     if !path.is_absolute()
         || path.as_os_str().len() > 4096
         || path
@@ -304,7 +323,12 @@ fn validate_path(path: &Path) -> Result<(), String> {
     Ok(())
 }
 
-fn target(agent: Agent, scope: &Scope, root: &Path, custom_home: bool) -> Result<PathBuf, String> {
+pub(crate) fn target(
+    agent: Agent,
+    scope: &Scope,
+    root: &Path,
+    custom_home: bool,
+) -> Result<PathBuf, String> {
     let user = matches!(scope, Scope::User);
     let (directory, variable, name) = match agent {
         Agent::Claude => (
@@ -317,13 +341,23 @@ fn target(agent: Agent, scope: &Scope, root: &Path, custom_home: bool) -> Result
             },
         ),
         Agent::Codex => (".codex", "CODEX_HOME", "hooks.json"),
+        Agent::Agy => (
+            if user { ".gemini/config" } else { ".agents" },
+            "",
+            "hooks.json",
+        ),
+        Agent::Omp => (
+            if user { ".omp/agent" } else { ".omp" },
+            "PI_CODING_AGENT_DIR",
+            "",
+        ),
         Agent::Pi => (
             if user { ".pi/agent" } else { ".pi" },
             "PI_CODING_AGENT_DIR",
             "",
         ),
     };
-    let directory = if user && custom_home {
+    let directory = if user && custom_home && !variable.is_empty() {
         std::env::var_os(variable)
             .map(PathBuf::from)
             .unwrap_or_else(|| root.join(directory))
@@ -331,7 +365,7 @@ fn target(agent: Agent, scope: &Scope, root: &Path, custom_home: bool) -> Result
         root.join(directory)
     };
     validate_path(&directory)?;
-    Ok(if agent == Agent::Pi {
+    Ok(if matches!(agent, Agent::Pi | Agent::Omp) {
         directory
             .join("extensions")
             .join(format!("gentrail-local-{}.js", scope.name()))
@@ -371,7 +405,7 @@ fn pi_mode(bytes: &[u8], scope: &Scope, root: &Path, home: &Path, marker: &str) 
         .then_some(mode)
 }
 
-fn quote(path: &Path) -> Result<String, String> {
+pub(super) fn quote(path: &Path) -> Result<String, String> {
     let path = path.to_str().ok_or("hook path must be UTF-8")?;
     Ok(format!("'{}'", path.replace('\'', "'\\''")))
 }
@@ -385,11 +419,12 @@ fn binding(
     home: &Path,
     marker: &str,
 ) -> Result<String, String> {
-    if agent != Agent::Pi {
+    if !matches!(agent, Agent::Pi | Agent::Omp) {
         return Ok(format!(
-            "cd {} && exec {} hook --scope {} --mode {} --home {} # {marker}",
+            "cd {} && exec {} hook {}--scope {} --mode {} --home {} # {marker}",
             quote(root)?,
             quote(executable)?,
+            if agent == Agent::Agy { "--agy " } else { "" },
             scope.name(),
             mode.name(),
             quote(home)?
@@ -426,6 +461,55 @@ export default function (pi) {
   });
 }
 "#;
+
+// Antigravity uses named top-level hook definitions rather than a shared event list.
+pub(crate) fn agy_settings(
+    before: Option<&[u8]>,
+    action: Action,
+    key: &str,
+    desired: &Value,
+    known: &[(Value, Mode)],
+) -> Result<Update, String> {
+    let mut root: Value = match before {
+        Some(bytes) => serde_json::from_slice(bytes).map_err(|_| "invalid agy hooks JSON")?,
+        None => json!({}),
+    };
+    let object = root.as_object_mut().ok_or("invalid agy hooks")?;
+    let previous = object.get(key);
+    let mode = known
+        .iter()
+        .find_map(|(entry, mode)| (Some(entry) == previous).then_some(*mode));
+    let state = match previous {
+        None => State::Absent,
+        Some(entry) if entry == desired || mode.is_some() => State::Configured,
+        _ => State::Modified,
+    };
+    if action == Action::Status
+        || (action == Action::Remove && previous.is_none())
+        || (action == Action::Install && previous == Some(desired))
+    {
+        return Ok(Update {
+            bytes: before.map(<[u8]>::to_vec),
+            state,
+            mode,
+        });
+    }
+    if state == State::Modified {
+        return Err("Review modified Gentrail hooks in agy before changing them".into());
+    }
+    if action == Action::Install {
+        object.insert(key.into(), desired.clone());
+    } else {
+        object.remove(key);
+    }
+    let mut bytes = serde_json::to_vec_pretty(&root).map_err(|_| "cannot encode agy hooks")?;
+    bytes.push(b'\n');
+    Ok(Update {
+        bytes: Some(bytes),
+        state,
+        mode,
+    })
+}
 
 fn rewrite(
     before: Option<&[u8]>,

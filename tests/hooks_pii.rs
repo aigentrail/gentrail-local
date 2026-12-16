@@ -24,6 +24,35 @@ fn success(output: Output) -> Vec<u8> {
     output.stdout
 }
 
+#[test]
+fn verify_requires_real_protection_and_rejects_drift() -> Result<(), Box<dyn std::error::Error>> {
+    let temp = TempDir::new()?;
+    let home = temp.path().canonicalize()?;
+    let run = |args: &[&str]| {
+        cli(&home, &home)
+            .args(args)
+            .arg("--home")
+            .arg(&home)
+            .output()
+    };
+    assert_eq!(run(&["verify"])?.status.code(), Some(1));
+    for agent in ["pi", "omp", "agy", "claude", "codex"] {
+        success(run(&[
+            "hooks",
+            "install",
+            "--agent",
+            agent,
+            "--protection",
+        ])?);
+    }
+    let report: Value = serde_json::from_slice(&success(run(&["verify"])?))?;
+    assert_eq!(report["checks"].as_array().map(Vec::len), Some(5));
+    fs::write(home.join(".claude/settings.json"), "{")?;
+    assert_eq!(run(&["verify"])?.status.code(), Some(1));
+    success(run(&["verify", "--agent", "codex"])?);
+    Ok(())
+}
+
 fn hooks(
     home: &Path,
     cwd: &Path,
@@ -165,6 +194,167 @@ fn scoped_install_update_remove_preserves_unrelated_settings_and_pins_policy()
         }
         assert!(!pi.exists());
     }
+    Ok(())
+}
+
+#[test]
+fn protection_bindings_withhold_sensitive_events_and_preserve_rule_hooks()
+-> Result<(), Box<dyn std::error::Error>> {
+    let temp = TempDir::new_in(std::env::temp_dir().canonicalize()?)?;
+    let home = temp.path().join("quoted ' home");
+    fs::create_dir(&home)?;
+    for (agent, file) in [
+        ("claude", ".claude/settings.json"),
+        ("codex", ".codex/hooks.json"),
+    ] {
+        let path = home.join(file);
+        let mut rules = cli(&home, &home);
+        success(
+            rules
+                .args(["hooks", "install", "--agent", agent, "--home"])
+                .arg(&home)
+                .output()?,
+        );
+        let original: Value = serde_json::from_slice(&fs::read(&path)?)?;
+        let protect = |action: &str| {
+            cli(&home, &home)
+                .args(["hooks", action, "--protection", "--agent", agent, "--home"])
+                .arg(&home)
+                .output()
+        };
+        success(protect("install")?);
+        let installed = fs::read(&path)?;
+        success(protect("install")?);
+        assert_eq!(installed, fs::read(&path)?);
+        let mut settings: Value = serde_json::from_slice(&installed)?;
+        for event in ["UserPromptSubmit", "PreToolUse", "PostToolUse"] {
+            let groups = settings["hooks"][event].as_array().ok_or("missing hooks")?;
+            for group in groups.iter().skip(usize::from(event == "PreToolUse")) {
+                let command = group["hooks"][0]["command"]
+                    .as_str()
+                    .ok_or("missing command")?;
+                let tool = group["matcher"].as_str().unwrap_or("Bash");
+                let invoke = |bytes: &[u8]| -> Result<Vec<u8>, Box<dyn std::error::Error>> {
+                    let mut child = Command::new("sh")
+                        .args(["-c", command])
+                        .stdin(Stdio::piped())
+                        .stdout(Stdio::piped())
+                        .stderr(Stdio::piped())
+                        .spawn()?;
+                    child
+                        .stdin
+                        .take()
+                        .ok_or("missing stdin")?
+                        .write_all(bytes)?;
+                    Ok(success(child.wait_with_output()?))
+                };
+                let payload = |text: &str| {
+                    json!({"hook_event_name":event,"tool_name":tool,"prompt":text,"tool_input":{"command":text},"tool_response":{"stdout":text}}).to_string()
+                };
+                assert!(invoke(payload("ordinary text").as_bytes())?.is_empty());
+                let denied = invoke(payload("test@example.com").as_bytes())?;
+                assert_eq!(denied, invoke(b"{")?);
+                assert!(!String::from_utf8_lossy(&denied).contains("test@example.com"));
+                let reply: Value = serde_json::from_slice(&denied)?;
+                match (event, agent) {
+                    ("PreToolUse", _) => {
+                        assert_eq!(reply["hookSpecificOutput"]["permissionDecision"], "deny")
+                    }
+                    ("PostToolUse", "claude") => {
+                        assert!(reply["hookSpecificOutput"]["updatedToolOutput"].is_object())
+                    }
+                    _ => assert_eq!(reply["decision"], "block"),
+                }
+            }
+        }
+        settings["hooks"]["PostToolUse"][0]["matcher"] = json!("custom");
+        let edited = serde_json::to_vec(&settings)?;
+        fs::write(&path, &edited)?;
+        assert!(!protect("remove")?.status.success());
+        assert_eq!(fs::read(&path)?, edited);
+        fs::write(&path, installed)?;
+        success(protect("remove")?);
+        assert_eq!(serde_json::from_slice::<Value>(&fs::read(path)?)?, original);
+    }
+    Ok(())
+}
+
+#[test]
+fn agy_uses_named_hooks_and_native_decisions() -> Result<(), Box<dyn std::error::Error>> {
+    let tmp = TempDir::new_in(std::env::temp_dir().canonicalize()?)?;
+    let home = tmp.path();
+    let file = home.join(".gemini/config/hooks.json");
+    fs::create_dir_all(file.parent().ok_or("parent")?)?;
+    let original = json!({"custom":{"enabled":false}});
+    fs::write(&file, serde_json::to_vec(&original)?)?;
+    let configure = |action: &str, flags: &[&str]| -> Result<(), Box<dyn std::error::Error>> {
+        success(
+            cli(home, home)
+                .args(["hooks", action, "--agent", "agy", "--home"])
+                .arg(home)
+                .args(flags)
+                .output()?,
+        );
+        Ok(())
+    };
+    configure("install", &["--mode", "enforce"])?;
+    configure("install", &["--protection"])?;
+    let settings: Value = serde_json::from_slice(&fs::read(&file)?)?;
+    let bindings = &settings["gentrail-protection-v1"];
+    let invoke = |handler: &Value, event: Value| -> Result<Value, Box<dyn std::error::Error>> {
+        let command = handler["command"].as_str().ok_or("missing agy command")?;
+        let mut child = Command::new("sh")
+            .args(["-c", command])
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()?;
+        serde_json::to_writer(child.stdin.take().ok_or("stdin")?, &event)?;
+        Ok(serde_json::from_slice(&success(child.wait_with_output()?))?)
+    };
+    let prompt = &bindings["PreInvocation"][0];
+    assert_eq!(
+        invoke(
+            prompt,
+            json!({"hookEventName":"PreInvocation","lastUserInput":"ordinary"})
+        )?,
+        json!({})
+    );
+    let denied = invoke(
+        prompt,
+        json!({"hookEventName":"PreInvocation","lastUserInput":"test@example.com"}),
+    )?;
+    assert_eq!(denied["terminationBehavior"], "terminate");
+    let call = json!({"hookEventName":"PreToolUse","toolCall":{"name":"run_command","args":{"CommandLine":"echo test@example.com"}}});
+    assert_eq!(
+        invoke(&bindings["PreToolUse"][0]["hooks"][0], call.clone())?["decision"],
+        "deny"
+    );
+    let output = invoke(
+        &bindings["PostToolUse"][0]["hooks"][0],
+        json!({"hookEventName":"PostToolUse","result":"test@example.com"}),
+    )?;
+    assert!(
+        output["overwriteResult"]
+            .as_str()
+            .is_some_and(|text| !text.contains("test@example.com"))
+    );
+    let policy = home.join(".config/gentrail");
+    fs::create_dir_all(&policy)?;
+    fs::write(
+        policy.join("rules.json"),
+        br#"{"rules":[{"action":"BLOCK","condition":{"cel":"e.pii_detected == true"}}]}"#,
+    )?;
+    assert_eq!(
+        invoke(
+            &settings["gentrail-local-hooks-v1:user"]["PreToolUse"][0]["hooks"][0],
+            call
+        )?["decision"],
+        "deny"
+    );
+    configure("remove", &["--protection"])?;
+    configure("remove", &[])?;
+    assert_eq!(serde_json::from_slice::<Value>(&fs::read(file)?)?, original);
     Ok(())
 }
 
@@ -404,7 +594,10 @@ fn status_is_read_only_custom_homes_are_explicit_and_bad_flags_never_install()
     ] {
         assert!(custom.join(file).is_file());
     }
-    assert_eq!(fs::read_dir(&home)?.count(), 0);
+    // Antigravity has no custom home override and keeps its own named hooks.
+    assert!(home.join(".gemini/config/hooks.json").is_file());
+    assert!(!home.join(".pi").exists());
+    assert!(!home.join(".omp").exists());
     success(invoke("remove")?);
     assert!(!custom.join("pi/extensions/gentrail-local-user.js").exists());
     // Explicit home must win over every ambient agent override.

@@ -417,7 +417,7 @@ pub(crate) fn untrack(home: &Path, scope: &Scope, item: &Recommendation) -> Resu
     transaction.commit().map_err(|_| ERROR.into())
 }
 
-fn initialize(connection: &rusqlite::Connection) -> Result<(), String> {
+pub(crate) fn initialize(connection: &rusqlite::Connection) -> Result<(), String> {
     connection
         .execute_batch(
             "

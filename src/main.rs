@@ -5,7 +5,7 @@ use gentrail_local::{
     analysis,
     cel::Condition,
     cel::Matcher,
-    connect, fix, hook, hooks, pii, presidio, scan,
+    connect, fix, guard, hook, hooks, pii, presidio, scan,
     scope::{Mode, Scope},
     tui, update,
 };
@@ -34,7 +34,12 @@ fn main() -> ExitCode {
 const HELP: &str = "Gentrail local edition. Offline by default. No account or service required.
 
 Usage:
-  gentrail hooks install|remove|status [--agent claude|codex|pi|all] [--scope repo|dir|user] [--mode observe|enforce] [--home DIRECTORY]
+  gentrail backup NEW_FILE [--home DIRECTORY]
+  gentrail restore FILE [--home DIRECTORY] [--replace]
+  gentrail mcp [--scope repo|dir|user] [--home DIRECTORY]
+  gentrail verify [--agent claude|codex|pi|omp|agy|all] [--home DIRECTORY]
+  gentrail hooks install|remove|status --protection --agent claude|codex|pi|omp|agy [--home DIRECTORY]
+  gentrail hooks install|remove|status [--agent claude|codex|pi|omp|agy|all] [--scope repo|dir|user] [--mode observe|enforce] [--home DIRECTORY]
   gentrail hook [--scope repo|dir|user] [--mode observe|enforce] [--home DIRECTORY]
   gentrail pii [FILE|-] [--presidio-url LOOPBACK_ORIGIN]
   gentrail redact [FILE|-] [--presidio-url LOOPBACK_ORIGIN]
@@ -67,7 +72,8 @@ status reports invocation settings and capabilities without reading transcripts.
 With no arguments, interactive stdin/stdout launch the TUI. Otherwise help is printed.
 TUI: Home 1-4 actions, Enter activate, Tab views, arrows select, r scan, q quit. Esc returns from actions, Ctrl-C quits anywhere.
 TUI theme defaults to auto: COLORFGBG hint, otherwise dark. Canvas inherits terminal background.
-hooks install defaults to observe. Restart agents and review their native hook/project trust prompts.
+Rule hooks default to observe. Separate --protection hooks block sensitive prompts and tool calls
+and withhold matching text results (Claude Bash/Read only). Restart and review hook trust.
 pii prints types and byte offsets, never matched values. redact writes masked text, never edits files.
 --presidio-url explicitly sends this input to a trusted local Presidio /analyze service (English). Settings → PII detection can also opt scans, text checks and hooks into Presidio.
 tokenize uses built-in detection only. Keep the new plaintext map private. detokenize restores exact tokens locally.
@@ -91,6 +97,32 @@ enum Command {
         scope: Scope,
         format: Option<ScanFormat>,
         recommendations: bool,
+    },
+    Guard {
+        agent: hooks::Agent,
+        action: hooks::Action,
+        home: Option<PathBuf>,
+    },
+    Backup {
+        path: PathBuf,
+        home: Option<PathBuf>,
+    },
+    Restore {
+        path: PathBuf,
+        home: Option<PathBuf>,
+        replace: bool,
+    },
+    Mcp {
+        home: Option<PathBuf>,
+        scope: Scope,
+    },
+    Verify {
+        selection: Option<hooks::Selection>,
+        home: Option<PathBuf>,
+    },
+    GuardEvent {
+        check: guard::Check,
+        home: PathBuf,
     },
     Hooks {
         action: hooks::Action,
@@ -123,6 +155,7 @@ enum Command {
         recommendation: Option<String>,
     },
     Hook {
+        agy: bool,
         home: Option<PathBuf>,
         scope: Scope,
         mode: Mode,
@@ -292,6 +325,43 @@ fn run(arguments: impl Iterator<Item = OsString>) -> Result<ExitCode, String> {
                 theme,
             })?;
         }
+        Command::Guard {
+            agent,
+            action,
+            home,
+        } => {
+            let state = guard::configure(agent, action, home.as_deref())?;
+            write_json(&serde_json::json!({"agent":agent,"protection":state,"scope":"user"}))?;
+        }
+        Command::Backup { home, path } => {
+            gentrail_local::backup::save(&scan_inputs(home, None)?.0, &path)?;
+            write_output(b"Private backup saved. Keep this unencrypted file secure.\n")?;
+        }
+        Command::Restore {
+            home,
+            path,
+            replace,
+        } => {
+            gentrail_local::backup::restore(&scan_inputs(home, None)?.0, &path, replace)?;
+            write_output(
+                b"Restored local state. Review Agent hooks and Settings on this machine.\n",
+            )?;
+        }
+        Command::Mcp { home, scope } => {
+            gentrail_local::mcp::run(&scan_inputs(home, None)?.0, &scope)?
+        }
+        Command::Verify { selection, home } => {
+            let (report, passed) = guard::verify(selection, home.as_deref())?;
+            write_json(&report)?;
+            if !passed {
+                return Ok(ExitCode::from(1));
+            }
+        }
+        Command::GuardEvent { check, home } => {
+            if let Some(response) = check.run(&home, &mut std::io::stdin().lock()) {
+                write_json(&response)?;
+            }
+        }
         Command::Hooks {
             action,
             selection,
@@ -353,8 +423,22 @@ fn run(arguments: impl Iterator<Item = OsString>) -> Result<ExitCode, String> {
                 }
             }
         }
-        Command::Hook { home, scope, mode } => {
+        Command::Hook {
+            home,
+            scope,
+            mode,
+            agy,
+        } => {
             let home = home.or_else(|| std::env::var_os("HOME").map(PathBuf::from));
+            if agy {
+                write_json(&hook::agy(
+                    &scope,
+                    home.as_deref(),
+                    mode,
+                    &mut std::io::stdin().lock(),
+                ))?;
+                return Ok(ExitCode::SUCCESS);
+            }
             match hook::run(&scope, home.as_deref(), mode, &mut std::io::stdin().lock()) {
                 hook::Outcome::Allow => {}
                 hook::Outcome::Block(reason) => {
@@ -518,6 +602,15 @@ fn parse(arguments: impl Iterator<Item = OsString>) -> Result<Command, String> {
     {
         return Ok(Command::Help);
     }
+    if command == "guard" {
+        let [_, event, home] = arguments.as_slice() else {
+            return Err("invalid protection arguments".into());
+        };
+        return Ok(Command::GuardEvent {
+            check: guard::Check::parse(event.to_str().ok_or("invalid protection event")?)?,
+            home: home.into(),
+        });
+    }
     let hook_action = if command == "hooks" {
         Some(match arguments.get(1).and_then(|value| value.to_str()) {
             Some("install") => hooks::Action::Install,
@@ -538,19 +631,34 @@ fn parse(arguments: impl Iterator<Item = OsString>) -> Result<Command, String> {
     }
     if !matches!(
         command,
-        "hook" | "hooks" | "scan" | "eval" | "status" | "tui" | "connect" | "fix"
+        "backup"
+            | "restore"
+            | "mcp"
+            | "verify"
+            | "hook"
+            | "hooks"
+            | "scan"
+            | "eval"
+            | "status"
+            | "tui"
+            | "connect"
+            | "fix"
     ) {
         return Err(
             "expected hook, scan, eval, status, tui, connect, fix, update, --help, or --version"
                 .into(),
         );
     }
+    let mut archive = None;
+    let mut replace = false;
     let mut history_target = None;
     let mut connect_options = connect::Options::default();
     let mut dry_run = false;
     let mut yes = false;
     let mut scope = None;
     let mut selection = None;
+    let mut protection = false;
+    let mut agy = false;
     let mut agent = None;
     let mut recommendation = None;
     let mut recommendations = false;
@@ -565,6 +673,17 @@ fn parse(arguments: impl Iterator<Item = OsString>) -> Result<Command, String> {
         .iter()
         .skip(if command == "hooks" { 2 } else { 1 });
     while let Some(argument) = arguments.next() {
+        if matches!(command, "backup" | "restore")
+            && archive.is_none()
+            && !argument.as_encoded_bytes().starts_with(b"-")
+        {
+            archive = Some(PathBuf::from(argument));
+            continue;
+        }
+        if command == "restore" && argument == "--replace" && !replace {
+            replace = true;
+            continue;
+        }
         let text = argument.to_str().ok_or("option names must be UTF-8")?;
         if text == "--help" || text == "-h" {
             return if command == "hook" {
@@ -576,6 +695,14 @@ fn parse(arguments: impl Iterator<Item = OsString>) -> Result<Command, String> {
         let (name, inline) = text
             .split_once('=')
             .map_or((text, None), |(name, value)| (name, Some(value)));
+        if command == "hook" && name == "--agy" && !agy && inline.is_none() {
+            agy = true;
+            continue;
+        }
+        if command == "hooks" && name == "--protection" && !protection && inline.is_none() {
+            protection = true;
+            continue;
+        }
         if command == "scan" && name == "--recommendations" && !recommendations && inline.is_none()
         {
             recommendations = true;
@@ -612,9 +739,10 @@ fn parse(arguments: impl Iterator<Item = OsString>) -> Result<Command, String> {
             .or_else(|| arguments.next())
             .ok_or("option requires a value")?;
         match (command, name) {
-            ("hook" | "hooks" | "scan" | "status" | "tui" | "connect" | "fix", "--scope")
-                if scope.is_none() =>
-            {
+            (
+                "mcp" | "hook" | "hooks" | "scan" | "status" | "tui" | "connect" | "fix",
+                "--scope",
+            ) if scope.is_none() => {
                 scope = Some(
                     value
                         .to_str()
@@ -622,7 +750,10 @@ fn parse(arguments: impl Iterator<Item = OsString>) -> Result<Command, String> {
                         .to_owned(),
                 );
             }
-            (command, "--mode") if command != "fix" && mode.is_none() => {
+            (command, "--mode")
+                if !matches!(command, "backup" | "restore" | "mcp" | "verify" | "fix")
+                    && mode.is_none() =>
+            {
                 mode = Some(match value.to_str() {
                     Some("observe") => Mode::Observe,
                     Some("enforce") => Mode::Enforce,
@@ -642,13 +773,15 @@ fn parse(arguments: impl Iterator<Item = OsString>) -> Result<Command, String> {
                     value.to_str().ok_or("--agent must be UTF-8")?,
                 )?);
             }
-            ("hooks", "--agent") if selection.is_none() => {
+            ("hooks" | "verify", "--agent") if selection.is_none() => {
                 selection = Some(match value.to_str() {
                     Some("all") => hooks::Selection::All,
                     Some("claude") => hooks::Selection::One(hooks::Agent::Claude),
                     Some("codex") => hooks::Selection::One(hooks::Agent::Codex),
                     Some("pi") => hooks::Selection::One(hooks::Agent::Pi),
-                    _ => return Err("--agent must be claude, codex, pi, or all".into()),
+                    Some("omp") => hooks::Selection::One(hooks::Agent::Omp),
+                    Some("agy") => hooks::Selection::One(hooks::Agent::Agy),
+                    _ => return Err("--agent must be claude, codex, pi, omp, agy, or all".into()),
                 });
             }
             ("tui", "--theme") if theme.is_none() => {
@@ -659,9 +792,11 @@ fn parse(arguments: impl Iterator<Item = OsString>) -> Result<Command, String> {
                     _ => return Err("--theme must be auto, dark, or light".into()),
                 });
             }
-            ("hook" | "hooks" | "scan" | "tui" | "connect" | "fix", "--home") if home.is_none() => {
-                home = Some(PathBuf::from(value))
-            }
+            (
+                "backup" | "restore" | "mcp" | "verify" | "hook" | "hooks" | "scan" | "tui"
+                | "connect" | "fix",
+                "--home",
+            ) if home.is_none() => home = Some(PathBuf::from(value)),
             ("scan" | "tui" | "connect" | "fix", "--as-of") if end.is_none() => {
                 end = Some(value.to_str().ok_or("--as-of must be RFC3339")?.to_owned())
             }
@@ -691,6 +826,42 @@ fn parse(arguments: impl Iterator<Item = OsString>) -> Result<Command, String> {
             ("eval", "--event") if event.is_none() => event = Some(PathBuf::from(value)),
             _ => return Err("unknown, duplicate, or conflicting option".into()),
         }
+    }
+    if matches!(command, "backup" | "restore") {
+        let path = archive.ok_or("specify a backup file")?;
+        return Ok(if command == "backup" {
+            Command::Backup { path, home }
+        } else {
+            Command::Restore {
+                path,
+                home,
+                replace,
+            }
+        });
+    }
+    if command == "mcp" {
+        return Ok(Command::Mcp {
+            home,
+            scope: Scope::resolve(scope.as_deref().unwrap_or("user"))?,
+        });
+    }
+    if command == "verify" {
+        return Ok(Command::Verify { selection, home });
+    }
+    if protection {
+        let (Some(action), Some(hooks::Selection::One(agent)), None, None) =
+            (hook_action, selection, mode, scope.as_ref())
+        else {
+            return Err(
+                "--protection requires one --agent and uses user scope without --mode or --scope"
+                    .into(),
+            );
+        };
+        return Ok(Command::Guard {
+            agent,
+            action,
+            home,
+        });
     }
     let mode = mode.unwrap_or(Mode::Observe);
     if matches!(command, "scan" | "connect") && mode == Mode::Enforce {
@@ -740,6 +911,7 @@ fn parse(arguments: impl Iterator<Item = OsString>) -> Result<Command, String> {
         })
     } else if command == "hook" {
         Ok(Command::Hook {
+            agy,
             home,
             scope: Scope::resolve(scope.as_deref().unwrap_or("user"))?,
             mode,

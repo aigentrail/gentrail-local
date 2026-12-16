@@ -209,10 +209,10 @@ fn scan_later_remembers_choices_without_starting_a_scan() -> Result<(), Box<dyn 
     std::fs::File::create(older.join("old.jsonl"))?
         .set_modified(std::time::SystemTime::UNIX_EPOCH + Duration::from_secs(10))?;
     std::fs::write(older.join("auth.jsonl"), b"{}")?;
-    app.setup = Some(onboarding::Setup::new(vec![
-        fix::Agent::Claude,
-        fix::Agent::Pi,
-    ]));
+    app.setup = Some(onboarding::Setup::new(
+        vec![fix::Agent::Claude, fix::Agent::Pi],
+        Vec::new(),
+    ));
     let mut terminal = Terminal::new(TestBackend::new(70, 10))?;
     for code in [
         KeyCode::Enter,
@@ -222,6 +222,7 @@ fn scan_later_remembers_choices_without_starting_a_scan() -> Result<(), Box<dyn 
         KeyCode::Enter,
         KeyCode::Esc,
         KeyCode::Tab,
+        KeyCode::Enter,
         KeyCode::Enter,
         KeyCode::End,
         KeyCode::Enter,
@@ -250,12 +251,15 @@ fn launcher_stays_idle_until_an_explicit_scan() -> Result<(), Box<dyn std::error
     app.configuration.home = home.path().to_owned();
     app.onboarding();
     assert!(app.setup.is_some());
-    app.setup = Some(onboarding::Setup::new(vec![
-        fix::Agent::Claude,
-        fix::Agent::Pi,
-        fix::Agent::Codex,
-        fix::Agent::Omp,
-    ]));
+    app.setup = Some(onboarding::Setup::new(
+        vec![
+            fix::Agent::Claude,
+            fix::Agent::Pi,
+            fix::Agent::Codex,
+            fix::Agent::Omp,
+        ],
+        Vec::new(),
+    ));
     let mut terminal = Terminal::new(TestBackend::new(100, 24))?;
     terminal.draw(|frame| app.draw(frame))?;
     insta::assert_debug_snapshot!("first_run_work", terminal.backend().buffer());
@@ -430,6 +434,7 @@ fn settings_persistence_and_feedback() -> Result<(), Box<dyn std::error::Error>>
     press(&mut app, KeyCode::Char(' '));
     press(&mut app, KeyCode::Tab);
     press(&mut app, KeyCode::Enter);
+    press(&mut app, KeyCode::Down);
     press(&mut app, KeyCode::Down);
     press(&mut app, KeyCode::Down);
     press(&mut app, KeyCode::Down);
@@ -655,6 +660,51 @@ fn mouse_targets_follow_tabs_list_offsets_and_home_selection()
 }
 
 #[test]
+fn setup_blocks_all_listed_agents_without_review_and_rolls_back_failed_saves()
+-> Result<(), Box<dyn std::error::Error>> {
+    use crate::hooks::{Action as HookAction, Agent, State};
+    let temp = tempfile::tempdir_in(std::env::temp_dir().canonicalize()?)?;
+    let home = temp.path();
+    let mut app = App::new(Configuration {
+        home: home.to_owned(),
+        ..app(Theme::Dark).configuration
+    });
+    app.onboarding();
+    app.setup = Some(onboarding::Setup::new(Vec::new(), Agent::ALL.to_vec()));
+    for key in [
+        KeyCode::Tab,
+        KeyCode::Enter,
+        KeyCode::Tab,
+        KeyCode::Enter,
+        KeyCode::Enter,
+        KeyCode::Down,
+    ] {
+        assert_eq!(press(&mut app, key), Action::Continue);
+    }
+    let status = |agent| crate::guard::configure(agent, HookAction::Status, Some(home));
+    assert!(
+        crate::guard::enable_missing(&Agent::ALL, Some(home), || Err("settings failed".into()))
+            .is_err()
+    );
+    for agent in Agent::ALL {
+        assert!(status(agent)? == State::Absent);
+    }
+    assert_eq!(press(&mut app, KeyCode::Enter), Action::Rescan);
+    for agent in Agent::ALL {
+        assert!(status(agent)? == State::Configured);
+    }
+    assert!(app.preferred.is_none());
+    let history = crate::history::History::open(home)?;
+    assert!(
+        onboarding::Profile::load(&history)?
+            .ok_or("missing setup")?
+            .agent
+            .is_none()
+    );
+    Ok(())
+}
+
+#[test]
 fn hook_controls_stay_local_and_do_not_scan() -> Result<(), Box<dyn std::error::Error>> {
     let home = tempfile::tempdir_in(std::env::temp_dir().canonicalize()?)?;
     let mut app = App::new(Configuration {
@@ -673,8 +723,10 @@ fn hook_controls_stay_local_and_do_not_scan() -> Result<(), Box<dyn std::error::
         "Codex",
         "pi",
         "Not installed",
-        "3. Apply hooks…",
-        "4. Remove hooks…",
+        "3. Apply rule hooks…",
+        "4. Remove rule hooks…",
+        "5. Claude Code protection (user): Off…",
+        "6. Codex protection (user): Off…",
     ] {
         assert!(text.contains(label), "{label}");
     }

@@ -17,7 +17,7 @@ enum Page {
 pub(super) enum Outcome {
     Stay,
     Cancel,
-    Save(onboarding::Profile),
+    Save(onboarding::Profile, bool),
 }
 
 pub(super) struct Settings {
@@ -54,6 +54,7 @@ impl Settings {
             Page::Edit(Field::Work, _) => "gentrail / Settings / Work",
             Page::Edit(Field::Analysis, _) => "gentrail / Settings / Analysis",
             Page::Edit(Field::Priorities, _) => "gentrail / Settings / Priorities",
+            Page::Edit(Field::Protection, _) => "gentrail / Settings / Data protection",
         }
     }
 
@@ -106,14 +107,18 @@ impl Settings {
             }
             return Outcome::Stay;
         }
-        let count = 6;
+        let count = if matches!(self.page, Page::Detection { .. }) {
+            6
+        } else {
+            7
+        };
         let focus = &mut self.focus;
         let activate = match event {
             Event::Key(key) if key.kind == KeyEventKind::Press => match key.code {
                 KeyCode::Esc if matches!(self.page, Page::Detection { .. }) => {
                     self.page = Page::Overview;
                     self.targets.clear();
-                    self.focus = 3;
+                    self.focus = 4;
                     return Outcome::Stay;
                 }
                 KeyCode::Esc => return Outcome::Cancel,
@@ -198,7 +203,7 @@ impl Settings {
                     }
                     self.profile.presidio = draft.clone();
                     self.page = Page::Overview;
-                    self.focus = 4;
+                    self.focus = 5;
                 }
                 _ => {}
             }
@@ -208,7 +213,8 @@ impl Settings {
             0 => Field::Work,
             1 => Field::Priorities,
             2 => Field::Analysis,
-            3 => {
+            3 => Field::Protection,
+            4 => {
                 self.page = Page::Detection {
                     draft: self.profile.presidio.clone(),
                     editing: false,
@@ -218,8 +224,11 @@ impl Settings {
                 self.focus = 0;
                 return Outcome::Stay;
             }
-            4 => return Outcome::Save(self.profile.clone()),
-            5 => return Outcome::Cancel,
+            5 => {
+                let changed = self.profile.protection != self.original.protection;
+                return Outcome::Save(self.profile.clone(), changed);
+            }
+            6 => return Outcome::Cancel,
             _ => unreachable!("settings control"),
         };
         self.page = Page::Edit(
@@ -272,7 +281,10 @@ impl Settings {
                     "{} Text checks and redaction (CLI and TUI)",
                     mark(draft.text_checks)
                 ),
-                format!("{} Real-time hooks (tool inputs)", mark(draft.hooks)),
+                format!(
+                    "{} Hooks (prompts, tool inputs and results)",
+                    mark(draft.hooks)
+                ),
                 "Test connection".into(),
                 "Done".into(),
             ];
@@ -334,10 +346,9 @@ impl Settings {
             "Built-in"
         };
         let (body, buttons) = action_layout(body, 2);
-        let gap = u16::from(body.height >= 10);
-        let height = (body.height.saturating_sub(1 + 4 * gap) / 4).clamp(1, 4);
-        let mut y = body.y;
-        for (index, (label, value)) in [
+        let fields_height = body.height.saturating_sub(1);
+        let gap = u16::from(fields_height >= 10);
+        let fields = [
             (
                 "Work",
                 if work.is_empty() {
@@ -355,11 +366,19 @@ impl Settings {
                 },
             ),
             ("Analysis", analysis.as_str()),
+            ("Pi protection", self.profile.protection.label()),
             ("PII detection", label),
-        ]
-        .into_iter()
-        .enumerate()
-        {
+        ];
+        let visible = usize::from(fields_height).min(fields.len()).max(1);
+        let first = (self.focus.min(fields.len() - 1) + 1).saturating_sub(visible);
+        let height =
+            (fields_height.saturating_sub(visible as u16 * gap) / visible as u16).clamp(1, 4);
+        let mut y = body.y;
+        let field_limit = body.bottom().saturating_sub(1);
+        for (index, (label, value)) in fields.into_iter().enumerate().skip(first).take(visible) {
+            if y >= field_limit {
+                break;
+            }
             let lines = Paragraph::new(value)
                 .wrap(Wrap { trim: true })
                 .line_count(body.width.saturating_sub(17));
@@ -377,6 +396,7 @@ impl Settings {
             } else {
                 (value, lines as u16)
             };
+            let lines = lines.min(field_limit - y);
             let area = Rect::new(body.x, y, body.width, lines);
             self.field(palette, frame, area, index, label, value);
             y = area.bottom() + gap;
@@ -407,7 +427,7 @@ impl Settings {
             status,
         );
         for (row, label) in ["Save changes", "Cancel"].into_iter().enumerate() {
-            let index = 4 + row;
+            let index = 5 + row;
             let line = palette.action_line(self.focus == index, label);
             let target = Rect::new(buttons.x, buttons.y + row as u16, line.width() as u16, 1);
             frame.render_widget(line, target);

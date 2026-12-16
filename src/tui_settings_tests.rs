@@ -13,6 +13,7 @@ fn fixture() -> Settings {
         agent: Some(fix::Agent::Pi),
         goals: GOALS.to_vec(),
         presidio: Default::default(),
+        protection: crate::protection::Mode::Off,
     };
     let mut settings = Settings::new(profile);
     settings.reviewers = vec![fix::Agent::Pi];
@@ -56,6 +57,10 @@ fn old_saved_reviewers_load_as_local() -> Result<(), String> {
 fn detection_is_opt_in_and_scan_changes_invalidate_saved_results()
 -> Result<(), Box<dyn std::error::Error>> {
     let home = tempfile::tempdir()?;
+    {
+        let history = crate::history::History::open(home.path())?;
+        let _ = onboarding::Profile::load(&history)?;
+    }
     let mut settings = fixture();
     let root = home.path();
     let _ = onboarding::Profile::load(&crate::history::History::open(root)?)?;
@@ -72,7 +77,13 @@ fn detection_is_opt_in_and_scan_changes_invalidate_saved_results()
         Ok(crate::recommendation_state::previous_scan(&history, &Scope::User, None)?.is_some())
     };
     assert!(previous()?);
-    for code in [KeyCode::Down, KeyCode::Down, KeyCode::Down, KeyCode::Enter] {
+    for code in [
+        KeyCode::Down,
+        KeyCode::Down,
+        KeyCode::Down,
+        KeyCode::Down,
+        KeyCode::Enter,
+    ] {
         key(&mut settings, code);
     }
     let mut terminal = Terminal::new(TestBackend::new(70, 10))?;
@@ -112,10 +123,11 @@ fn detection_is_opt_in_and_scan_changes_invalidate_saved_results()
         key(&mut settings, code);
     }
     assert!(settings.scan_changed() && previous()?);
-    let Outcome::Save(profile) = key(&mut settings, KeyCode::Enter) else {
+    let Outcome::Save(profile, write_protection) = key(&mut settings, KeyCode::Enter) else {
         return Err("expected save".into());
     };
-    profile.save(root)?;
+    assert!(!write_protection);
+    profile.save_with_protection(root, write_protection)?;
     assert!(!previous()?);
     let saved = Detection::read(root)?;
     assert!(saved.scans && !saved.hooks && !saved.text_checks);
@@ -189,7 +201,8 @@ fn settings_snapshots_and_input_agreement() -> Result<(), Box<dyn std::error::Er
             key(settings, KeyCode::Down);
             key(settings, KeyCode::Down);
             key(settings, KeyCode::Down);
-            let Outcome::Save(profile) = key(settings, KeyCode::Enter) else {
+            key(settings, KeyCode::Down);
+            let Outcome::Save(profile, _) = key(settings, KeyCode::Enter) else {
                 return Err("save missing".into());
             };
             assert_eq!(profile.agent, Some(fix::Agent::Pi));
@@ -199,7 +212,7 @@ fn settings_snapshots_and_input_agreement() -> Result<(), Box<dyn std::error::Er
             let area = settings
                 .targets
                 .iter()
-                .find(|(_, index)| *index == 5)
+                .find(|(_, index)| *index == 6)
                 .ok_or("cancel invisible")?
                 .0;
             assert!(matches!(
@@ -250,5 +263,135 @@ fn reviewer_focus_does_not_change_selection_and_resize_invalidates_clicks()
     key(&mut settings, KeyCode::Enter);
     assert_eq!(settings.profile.agent, Some(fix::Agent::Pi));
     assert!(matches!(key(&mut settings, KeyCode::Esc), Outcome::Cancel));
+    Ok(())
+}
+
+#[test]
+fn protection_setup_discloses_scope_preserves_existing_on_skip_and_saves_only_on_explicit_change()
+-> Result<(), Box<dyn std::error::Error>> {
+    // Skip setup must not overwrite or remove a preexisting pi extension.
+    let mut skip_setup = onboarding::Setup::new(Vec::new(), vec![crate::hooks::Agent::Pi]);
+    let outcome = skip_setup.event(&Event::Key(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE)));
+    let onboarding::Outcome::Finish(skipped_profile, Action::Continue, write_protection) = outcome
+    else {
+        return Err("expected skip setup finish".into());
+    };
+    assert!(matches!(write_protection, onboarding::Protection::Keep));
+    assert_eq!(skipped_profile.agent, None);
+
+    // The default keeps all hook files unchanged.
+    let mut default_setup = onboarding::Setup::new(Vec::new(), vec![crate::hooks::Agent::Pi]);
+    for code in [
+        KeyCode::Tab,
+        KeyCode::Enter,
+        KeyCode::Tab,
+        KeyCode::Enter,
+        KeyCode::Enter,
+    ] {
+        assert!(matches!(
+            default_setup.event(&Event::Key(KeyEvent::new(code, KeyModifiers::NONE))),
+            onboarding::Outcome::Stay
+        ));
+    }
+    let mut terminal = Terminal::new(TestBackend::new(44, 16))?;
+    terminal.draw(|frame| {
+        default_setup.draw(
+            &Palette::DARK,
+            frame,
+            Rect::new(0, 0, 44, 15),
+            Rect::new(0, 15, 44, 1),
+        )
+    })?;
+    let rendered: String = terminal
+        .backend()
+        .buffer()
+        .content
+        .iter()
+        .map(ratatui::buffer::Cell::symbol)
+        .collect();
+    assert!(rendered.contains("Protect sensitive data?"));
+    assert!(rendered.contains("4 of 4"));
+    assert!(rendered.contains("No changes"));
+    assert!(rendered.contains("Block in pi"));
+    assert!(rendered.contains("pi only: Tokenize"));
+    let outcome = default_setup.event(&Event::Key(KeyEvent::new(
+        KeyCode::Enter,
+        KeyModifiers::NONE,
+    )));
+    let onboarding::Outcome::Finish(default_profile, Action::Rescan, write_default) = outcome
+    else {
+        return Err("expected default setup finish".into());
+    };
+    assert!(matches!(write_default, onboarding::Protection::Keep));
+    assert_eq!(default_profile.protection, crate::protection::Mode::Off);
+    assert_eq!(default_profile.agent, None);
+
+    // Selecting Tokenize leaves AI review off.
+    let mut opt_in_setup = onboarding::Setup::new(Vec::new(), vec![crate::hooks::Agent::Pi]);
+    for code in [
+        KeyCode::Tab,
+        KeyCode::Enter,
+        KeyCode::Tab,
+        KeyCode::Enter,
+        KeyCode::Enter,
+        KeyCode::Down,
+        KeyCode::Down,
+        KeyCode::Down,
+        KeyCode::Down,
+    ] {
+        assert!(matches!(
+            opt_in_setup.event(&Event::Key(KeyEvent::new(code, KeyModifiers::NONE))),
+            onboarding::Outcome::Stay
+        ));
+    }
+    let outcome = opt_in_setup.event(&Event::Key(KeyEvent::new(
+        KeyCode::Enter,
+        KeyModifiers::NONE,
+    )));
+    let onboarding::Outcome::Finish(opt_in_profile, Action::Rescan, write_opt_in) = outcome else {
+        return Err("expected opt-in setup finish".into());
+    };
+    assert!(matches!(
+        write_opt_in,
+        onboarding::Protection::Pi(crate::protection::Mode::Tokenize)
+    ));
+    assert_eq!(opt_in_profile.agent, None);
+    Ok(())
+}
+
+#[test]
+fn protection_settings_preserves_unchanged_and_saves_explicit_mode()
+-> Result<(), Box<dyn std::error::Error>> {
+    let home = tempfile::tempdir()?;
+    {
+        let history = crate::history::History::open(home.path())?;
+        let _ = onboarding::Profile::load(&history)?;
+    }
+    let mut settings = fixture();
+    // Navigate to Pi protection (index 3), select Redact (index 3), press Enter to Done, then Save changes (index 5).
+    for code in [
+        KeyCode::Down,
+        KeyCode::Down,
+        KeyCode::Down,
+        KeyCode::Enter,
+        KeyCode::Down,
+        KeyCode::Down,
+        KeyCode::Down,
+        KeyCode::Enter,
+        KeyCode::Down,
+        KeyCode::Down,
+    ] {
+        assert!(matches!(key(&mut settings, code), Outcome::Stay));
+    }
+    let Outcome::Save(profile, write_protection) = key(&mut settings, KeyCode::Enter) else {
+        return Err("expected settings save".into());
+    };
+    assert!(write_protection);
+    assert_eq!(profile.protection, crate::protection::Mode::Redact);
+    profile.save_with_protection(home.path(), write_protection)?;
+    assert_eq!(
+        crate::protection::load(home.path())?,
+        crate::protection::Mode::Redact
+    );
     Ok(())
 }

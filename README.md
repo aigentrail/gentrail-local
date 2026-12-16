@@ -25,7 +25,7 @@ Update with `brew upgrade gentrail`. Without Homebrew, [install a verified binar
 
 ## Scan and review
 
-On first launch, choose your work and priorities, then select **Local analysis** and **Start scan**. **Scan later** saves your choices without reading sessions.
+On first launch, choose your work and priorities, then select **Local analysis**. On **Protect sensitive data?**, leave **No changes** selected or press ↓ then Enter to enable [blocking](#agent-protection-hooks) for every listed agent and start scanning. You can also choose one agent or a [pi mode](#pi-data-protection). Restart protected agents and review their hook trust prompts. **Scan later** saves your choices without reading sessions.
 
 | Choice | What happens |
 | --- | --- |
@@ -72,9 +72,9 @@ Verified changes appear in **Tracked changes**. Rescan to compare later observat
 
 ## Settings
 
-Open **Settings** on Home, or press `s` on a scan tab outside suggestion details. Edit **Work**, **Priorities**, **Analysis**, or **PII detection**, then choose **Save changes**. **Cancel**, or Esc from the Settings overview, discards unsaved changes. Work and priorities affect ranking without hiding suggestions. The saved analysis choice controls agent-assisted review on future scans.
+Open **Settings** on Home, or press `s` on a scan tab outside suggestion details. Edit **Work**, **Priorities**, **Analysis**, **Pi protection**, or **PII detection**, then choose **Save changes**. **Cancel**, or Esc from the Settings overview, discards unsaved changes. Work and priorities affect ranking without hiding suggestions. The saved analysis choice controls agent-assisted review on future scans.
 
-Settings stay in `~/.gentrail/history.db` alongside local scan summaries and tracking. Use `--home DIRECTORY` for a separate Gentrail home. Theme is an invocation option: `gentrail tui --theme auto|dark|light`.
+Protection lives in each agent’s configuration. Other settings stay in `~/.gentrail/history.db` alongside local scan summaries and tracking. Use `--home DIRECTORY` for a separate Gentrail home. Theme is an invocation option: `gentrail tui --theme auto|dark|light`.
 
 ### Optional Presidio detection
 
@@ -82,7 +82,7 @@ The built-in detector runs offline without setup. To add an English-language Pre
 
 - **Session scans** can send full assistant and tool outputs within the selected scope and 30-day window. This also applies to scans run by other commands, including `fix` and `connect`. Changing scan detection or the active endpoint invalidates saved scan results. Press `r` to rescan.
 - **Text checks and redaction** send the complete selected text from the TUI, `gentrail pii`, or `gentrail redact`. An explicit `--presidio-url` overrides the saved endpoint for that command only.
-- **Real-time hooks** can send complete tool inputs, even in observe mode. If Presidio fails or exceeds the 250 ms request timeout, Gentrail warns on stderr and still evaluates the hook rules with built-in detection.
+- **Hooks** can send complete tool inputs, even in observe mode. Block-mode protection hooks can also send prompt text and tool results. If Presidio fails or exceeds the 250 ms request timeout, rule hooks warn and continue with built-in detection. Protection hooks withhold the event instead. Pi’s Warn, Redact and Tokenize modes use only built-in detection.
 
 Scans and hooks skip the request when built-in detection already flagged that output or input. If a required Presidio check fails, scans and text commands report an error instead of returning incomplete results. Uncheck a use and save to stop future requests for it.
 
@@ -97,15 +97,66 @@ CLI scans default to user-wide logs, unlike the terminal interface.
 | Save aggregate counts as JSON                         | `gentrail scan --json > scan.json`  |
 | Preview an agent handoff without launching it         | `gentrail fix --dry-run`            |
 | Mask supported personal data without editing the file | `gentrail redact notes.txt`         |
-| Check installed hooks                                 | `gentrail hooks status`             |
+| Check installed rule hooks                            | `gentrail hooks status`             |
+| Test configured protection hooks                      | `gentrail verify`                   |
 
-Optional hooks observe Claude Code, Codex, and pi tool calls locally:
+Rule hooks observe Claude Code, Codex, pi, omp and Antigravity (agy) tool calls locally. Choose one agent or use `--agent all` for all five:
 
 ```sh
 gentrail hooks install --agent claude --scope user --mode observe
 ```
 
 Restart the agent and review its native trust prompt. Remove with `gentrail hooks remove --agent claude --scope user`, then restart again. Observe mode does not block calls. Enforcement requires rules, fails open on operational errors, and is not a sandbox.
+
+## Agent protection hooks
+
+Open **Agent hooks** on Home, select the agent’s **protection** option, and confirm. Protection is off by default. It applies to all projects for that agent, independently of rule hooks, the selected project scope, and AI review. Select the same option again to remove it.
+
+```sh
+gentrail hooks install --protection --agent claude
+gentrail hooks install --protection --agent codex
+gentrail hooks install --protection --agent pi
+gentrail hooks install --protection --agent omp
+gentrail hooks install --protection --agent agy
+gentrail hooks status --protection --agent codex
+gentrail hooks remove --protection --agent codex
+```
+
+Run `gentrail verify` to check all configured protection hooks or `gentrail verify --agent pi` to require one. It checks the installed configuration against this executable and sends clean and synthetic sensitive samples through the local CLI. Block mode exercises prompt, tool input and result checks, including your hook Presidio setting. Other pi modes test the detector or redactor, not the in-session token map. Exit 1 means a check failed or nothing was installed. It doesn’t launch agents or run extension code.
+
+Restart the agent after changes. Review the commands in its hooks menu (`/hooks` in Codex) and trust only the ones you intend to run. **Configured** means the entries are present, not that the agent trusts or runs them. Test with a synthetic prompt like `Email test@example.com` before relying on the hooks.
+
+Block mode denies tool calls with sensitive arguments. How it handles matching prompts and results depends on the agent:
+
+| Agent | Prompt | Tool result |
+| --- | --- | --- |
+| Claude Code | Reject submission | Replace Bash and Read results with a notice |
+| Codex | Reject submission | Withhold results for calls that fire PostToolUse |
+| pi | Reject submission | Replace text results with a notice |
+| omp | Reject interactive input. Print mode can send a notice instead of the prompt | Replace text results with a notice |
+| Antigravity (agy) | Stop before model invocation | Replace the result text using PostToolUse (CLI 1.5.22 or newer) |
+
+Antigravity uses named hooks in `~/.gemini/config/hooks.json`, which other Antigravity clients may also load. Project rule hooks use `.agents/hooks.json`. In enforce mode an agy warning requests approval. The pi and omp extensions normally live under `~/.pi/agent/extensions` and `~/.omp/agent/extensions`. Both read `PI_CODING_AGENT_DIR`, so a shared override also shares the installed hooks. These paths target the default profile. Use [pi settings](#pi-data-protection) to change an existing pi mode.
+
+These hooks **block rather than tokenize**. To send a masked prompt instead, use `gentrail redact` or [tokenize it locally](#reversible-local-tokenization) before pasting. The hooks never approve a tool call. Denying a call stops execution, but the model may already have generated its arguments and the agent can repeat them in later requests. Withholding output doesn’t undo tool side effects or remove originals from local logs, history or the terminal.
+
+Gentrail checks for personal data and secrets and treats malformed events or events over 1 MiB as blocked. Detection can miss values. Older agents, disabled hooks, execution failures, timeouts and context outside these events can bypass protection. Tested with Claude Code 2.1.348 and Codex 0.175.0 against a local provider.
+
+## Pi data protection
+
+Choose a mode during setup or in **Settings → Pi protection**, save, then restart pi. This installs a user-wide extension, normally in `~/.pi/agent/extensions/gentrail-protection.js`. It doesn’t enable AI review or change tool-call rules. Select **Off** and restart pi to remove protection.
+
+| Mode | What pi sends to the model |
+| --- | --- |
+| Off (default) | No changes. Gentrail installs nothing. |
+| Warn | The original text, even when Gentrail warns you. |
+| Block | Reject matching prompts and tool calls. A notice replaces a matching tool result. |
+| Redact | Labels such as `[EMAIL]` instead of matched values. |
+| Tokenize | A random token for each distinct value, reused within the session. |
+
+In interactive pi, run `/gentrail-reveal [GT_…]` with an exact token and confirm to see its value on your terminal. The map lives in memory. Restarting pi or changing sessions loses it. Gentrail doesn’t restore values in tool calls or model messages.
+
+All modes use built-in personal data and secret detection on prompts and tool text. Block also honors the optional Presidio hook setting. If a check fails or the text exceeds 1 MiB, it withholds that prompt or result. Detection can miss sensitive data. This isn’t a filter on every provider request. It doesn’t cover images, prior history, project instructions, command or template expansion, other extensions, or other agents. Local input history may still contain originals.
 
 ## Reversible local tokenization
 
@@ -123,15 +174,50 @@ gentrail detokenize --map "$private/map.json" reply.txt > "$private/restored.txt
 
 Repeated values get the same random token within one invocation. Each new invocation creates different tokens. Only intact tokens from the matching map are restored. A malformed or unknown `[GT_` token stops restoration before any output is written. Treat restored text as sensitive and review where the reply placed each value.
 
+## Back up and restore Local
+
+Close the TUI first. Back up to a **new file** in a private directory:
+
+```sh
+gentrail backup local.gt
+# On the destination machine, using a trusted copy of the file:
+chmod 600 local.gt
+gentrail restore local.gt
+```
+
+The file includes local history summaries, saved findings, work and priority preferences, recommendation tracking and user rules (`~/.config/gentrail/rules.json`). It is **not encrypted**. Rules can contain private text. The checksum detects corruption, not malicious changes. Only restore your own trusted files (up to 512 MiB). This format is separate from Go deployment snapshots.
+
+Restore refuses to overwrite local data by default. Back up the destination before using `gentrail restore local.gt --replace`. This replaces the covered data rather than merging it, including removing user rules if the backup has none. Existing user hooks can apply restored rules immediately. Upload cursors reset. Project histories use path-based keys, so a moved repository may need a fresh scan.
+
+Transcripts, project files and rules, token maps, hook installations, AI review consent and Presidio settings don’t transfer. Check **Settings** and **Agent hooks** on the destination. Run `gentrail verify` after installing protection.
+
+## Local MCP tools
+
+Run `gentrail scan --recommendations` once, then add this stdio server to an MCP client that uses `mcpServers`:
+
+```json
+{
+  "mcpServers": {
+    "gentrail": { "command": "gentrail", "args": ["mcp", "--scope", "user"] }
+  }
+}
+```
+
+- `latest_findings` reads the last saved aggregate report and recommendations. It omits session evidence and never starts a scan. Use `--scope repo` or `--scope dir` on **both** commands to limit results to the working tree or directory where the client starts Gentrail.
+- `check_pii` returns match types and byte ranges. `redact_pii` returns masked text. Both use built-in detection only.
+- `evaluate_cel` tests a supplied expression against a supplied JSON event. It doesn't run tools or change rules.
+
+The server uses stdin and stdout, not a network port. It doesn't contact providers or Presidio. **Your MCP client may share tool arguments and results with its model.** Don't give a model a secret to have it call the redactor. Use `gentrail redact` before pasting instead.
+
 ## Moving from the Go CLI
 
-Both programs use the name `gentrail`. Check `gentrail --help` before reusing scripts. Local handles standalone scans and common PII masking. It does not run a server or manage deployments.
+Both programs use the name `gentrail`. Check `gentrail --help` before reusing scripts. Local handles standalone scans and common PII masking. It does not host a network service or manage deployments.
 
 - Use `gentrail scan --json` for machine-readable output. The old `connect --send --approve-sha256` flags don’t carry over. Use `gentrail connect --dry-run` to review the payload before choosing an endpoint.
 - Local `pii` reports matches and `redact` masks them. The built-in detector checks common personal data and uses 217 Gitleaks rules for secrets including AWS access keys, GitHub tokens, private keys and API key assignments. Example values and low-entropy strings can be excluded. Review the result before sharing it.
 - The Go CLI’s connected token references and enterprise PII documents are not interchangeable with local token maps.
 - Local hooks evaluate rules on this machine. They don’t replace a connected agent’s server policy checks.
-- Keep the Go CLI for `serve`, snapshots, MCP, account setup and deployment management. Local `update` updates the executable, not a deployment.
+- Keep the Go CLI for `serve`, snapshots, account setup and deployment management. Local `update` updates the executable, not a deployment.
 
 ## What can leave your machine?
 

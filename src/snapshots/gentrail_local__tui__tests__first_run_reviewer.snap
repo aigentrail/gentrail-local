@@ -8,7 +8,7 @@ Buffer {
         "                                                                                                    ",
         " gentrail                                                                                           ",
         "                                                                                                    ",
-        " How should Gentrail analyze your sessions?                    3 of 3                               ",
+        " How should Gentrail analyze your sessions?                    3 of 4                               ",
         "                                                                                                    ",
         " AI review sends summaries to its provider on subsequent scans.                                     ",
         "                                                                                                    ",
@@ -26,8 +26,8 @@ Buffer {
         "                                                                                                    ",
         "                                                                                                    ",
         "                                                                                                    ",
-        "   Start scan     Scan later                                                                        ",
-        " ↑↓ Move  Space Select  Enter Start scan  Esc Back                                                  ",
+        "   Continue     Back                                                                                ",
+        " ↑↓ Move  Space Select  Enter Continue  Esc Back                                                    ",
         "                                                                                                    ",
     ],
     styles: [
@@ -38,7 +38,7 @@ Buffer {
         x: 43, y: 3, fg: Rgb(200, 202, 210), bg: Reset, modifier: NONE,
         x: 69, y: 3, fg: Rgb(242, 243, 246), bg: Reset, modifier: NONE,
         x: 1, y: 5, fg: Rgb(200, 202, 210), bg: Reset, modifier: NONE,
-        x: 63, y: 5, fg: Rgb(242, 243, 246), bg: Reset, modifier: NONE,
+        x: 69, y: 5, fg: Rgb(242, 243, 246), bg: Reset, modifier: NONE,
         x: 1, y: 7, fg: Rgb(0, 161, 180), bg: Reset, modifier: BOLD,
         x: 3, y: 7, fg: Rgb(0, 174, 107), bg: Reset, modifier: NONE,
         x: 7, y: 7, fg: Rgb(242, 243, 246), bg: Reset, modifier: BOLD,
@@ -52,6 +52,6 @@ Buffer {
         x: 3, y: 15, fg: Rgb(200, 202, 210), bg: Reset, modifier: NONE,
         x: 7, y: 15, fg: Rgb(242, 243, 246), bg: Reset, modifier: NONE,
         x: 1, y: 22, fg: Rgb(200, 202, 210), bg: Reset, modifier: NONE,
-        x: 50, y: 22, fg: Rgb(242, 243, 246), bg: Reset, modifier: NONE,
+        x: 48, y: 22, fg: Rgb(242, 243, 246), bg: Reset, modifier: NONE,
     ]
 }
