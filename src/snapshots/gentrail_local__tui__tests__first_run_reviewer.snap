@@ -1,0 +1,51 @@
+---
+source: src/tui_tests.rs
+expression: terminal.backend().buffer()
+---
+Buffer {
+    area: Rect { x: 0, y: 0, width: 100, height: 24 },
+    content: [
+        "                                                                                                    ",
+        " gentrail                                                                                           ",
+        "                                                                                                    ",
+        " How should Gentrail analyze your sessions?                    3 of 3                               ",
+        "                                                                                                    ",
+        " Saving pi sends summaries to its provider on subsequent scans.                                     ",
+        "                                                                                                    ",
+        " › (●) Local analysis                                                                               ",
+        "                                                                                                    ",
+        "   ( ) Local analysis + pi                                                                          ",
+        "                                                                                                    ",
+        "                                                                                                    ",
+        "                                                                                                    ",
+        "                                                                                                    ",
+        "                                                                                                    ",
+        "                                                                                                    ",
+        "                                                                                                    ",
+        "                                                                                                    ",
+        "                                                                                                    ",
+        "                                                                                                    ",
+        "                                                                                                    ",
+        "   Start scan     Scan later                                                                        ",
+        " ↑↓ Move  Space Select  Enter Start scan  Esc Back                                                  ",
+        "                                                                                                    ",
+    ],
+    styles: [
+        x: 0, y: 0, fg: Rgb(242, 243, 246), bg: Reset, modifier: NONE,
+        x: 1, y: 1, fg: Rgb(242, 243, 246), bg: Reset, modifier: BOLD,
+        x: 83, y: 1, fg: Rgb(242, 243, 246), bg: Reset, modifier: NONE,
+        x: 1, y: 3, fg: Rgb(242, 243, 246), bg: Reset, modifier: BOLD,
+        x: 43, y: 3, fg: Rgb(200, 202, 210), bg: Reset, modifier: NONE,
+        x: 69, y: 3, fg: Rgb(242, 243, 246), bg: Reset, modifier: NONE,
+        x: 1, y: 5, fg: Rgb(200, 202, 210), bg: Reset, modifier: NONE,
+        x: 63, y: 5, fg: Rgb(242, 243, 246), bg: Reset, modifier: NONE,
+        x: 1, y: 7, fg: Rgb(0, 161, 180), bg: Reset, modifier: BOLD,
+        x: 3, y: 7, fg: Rgb(0, 174, 107), bg: Reset, modifier: NONE,
+        x: 7, y: 7, fg: Rgb(242, 243, 246), bg: Reset, modifier: BOLD,
+        x: 21, y: 7, fg: Rgb(242, 243, 246), bg: Reset, modifier: NONE,
+        x: 3, y: 9, fg: Rgb(200, 202, 210), bg: Reset, modifier: NONE,
+        x: 7, y: 9, fg: Rgb(242, 243, 246), bg: Reset, modifier: NONE,
+        x: 1, y: 22, fg: Rgb(200, 202, 210), bg: Reset, modifier: NONE,
+        x: 50, y: 22, fg: Rgb(242, 243, 246), bg: Reset, modifier: NONE,
+    ]
+}

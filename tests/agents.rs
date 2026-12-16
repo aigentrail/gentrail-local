@@ -76,12 +76,14 @@ fn pi_and_omp_both_layouts_and_credential_exclusion() -> Result<(), Box<dyn std:
     assert_eq!(
         report["pi"],
         json!({"tasks":2,"tool_calls":6,"failed_tool_calls":6,
-        "retry_loops":2,"potentially_risky_actions":6,"potential_pii_outputs":4})
+        "retry_loops":2,"potentially_risky_actions":6,"potential_pii_outputs":4,
+        "frustration":{"correction_turns":0,"repeated_prompts":0,"rapid_aborts":0,"tool_failure_streaks":2}})
     );
     assert_eq!(
         report["omp"],
         json!({"tasks":2,"tool_calls":2,"failed_tool_calls":0,
-        "retry_loops":0,"potentially_risky_actions":0,"potential_pii_outputs":2})
+        "retry_loops":0,"potentially_risky_actions":0,"potential_pii_outputs":2,
+        "frustration":{"correction_turns":0,"repeated_prompts":0,"rapid_aborts":0,"tool_failure_streaks":0}})
     );
     assert_eq!(report["coverage"]["files"], 4);
     assert_eq!(report["coverage"]["missing_roots"], 4);
@@ -149,7 +151,8 @@ fn agy_jsonl_and_native_sqlite_wal_agree() -> Result<(), Box<dyn std::error::Err
     let (_, second) = scan(home.path(), "2026-05-31T00:00:00Z")?;
     assert_eq!(first, second);
     let expected = json!({"tasks":1,"tool_calls":3,"failed_tool_calls":1,"retry_loops":0,
-        "potentially_risky_actions":0,"potential_pii_outputs":1});
+        "potentially_risky_actions":0,"potential_pii_outputs":1,
+        "frustration":{"correction_turns":0,"repeated_prompts":0,"rapid_aborts":0,"tool_failure_streaks":0}});
     assert_eq!(reference["agy"], expected);
     fs::remove_file(home.path().join(root).join("session.jsonl"))?;
     let path = home.path().join(root).join("session.db");

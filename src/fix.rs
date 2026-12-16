@@ -1,0 +1,568 @@
+//! Local agent handoff. Prompts contain only fixed vocabulary and numeric scan aggregates.
+#[cfg(test)]
+#[path = "fix_tests.rs"]
+mod tests;
+
+use crate::report::Report;
+use crate::scope::Scope;
+use std::ffi::OsStr;
+use std::path::PathBuf;
+use std::process::Command;
+
+const RESPONSE_STYLE: &str = "Use plain language. Skip greetings, personal identifiers and praise. Merge overlapping findings. Use at most two sentences per suggestion: state the impact and likely cause, then propose one concrete fix. Label uncertainty. Give details only on request.";
+
+const REVIEW_INSTRUCTIONS: &str = "Prioritize one change or explain insufficient evidence. Check existing guidance for gaps or conflicts.\n\
+Ask before reading specific paths, running commands, installing or using the network. Never read transcripts or secrets, upload logs, bypass safeguards or run destructive commands.\n\
+Before editing, verify current contents, preserve unrelated work, label new files and show the exact diff. Ask for explicit approval. Launch grants none.\n\
+When asked, compare rates over equivalent windows and scopes. Include baseline, denominator, success threshold and rollback criterion. Mark unknowns.\n";
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Agent {
+    Claude,
+    Codex,
+    Pi,
+    Omp,
+    Agy,
+}
+
+impl Agent {
+    pub const ALL: [Self; 5] = [Self::Claude, Self::Codex, Self::Pi, Self::Omp, Self::Agy];
+
+    pub fn parse(name: &str) -> Result<Self, String> {
+        Self::ALL
+            .into_iter()
+            .find(|agent| agent.name() == name)
+            .ok_or_else(|| "--agent must be claude, codex, pi, omp, or agy".into())
+    }
+
+    pub(crate) fn label(self) -> &'static str {
+        match self {
+            Self::Claude => "Claude Code",
+            Self::Codex => "Codex",
+            Self::Agy => "Antigravity",
+            Self::Pi | Self::Omp => self.name(),
+        }
+    }
+
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::Claude => "claude",
+            Self::Codex => "codex",
+            Self::Pi => "pi",
+            Self::Omp => "omp",
+            Self::Agy => "agy",
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct InstalledAgent {
+    pub agent: Agent,
+    executable: PathBuf,
+}
+
+/// Inspect PATH without probing executables, shells, version commands, or network services.
+pub fn detect(path: Option<&OsStr>) -> Vec<InstalledAgent> {
+    let Some(path) = path else { return Vec::new() };
+    Agent::ALL
+        .into_iter()
+        .filter_map(|agent| {
+            std::env::split_paths(path).find_map(|entry| {
+                // A saved reviewer must not resolve to an executable in a new working directory.
+                if !entry.is_absolute() {
+                    return None;
+                }
+                let executable = entry.join(agent.name());
+                let metadata = executable.metadata().ok()?;
+                #[cfg(unix)]
+                let executable_file = {
+                    use std::os::unix::fs::PermissionsExt;
+                    metadata.is_file() && metadata.permissions().mode() & 0o111 != 0
+                };
+                #[cfg(not(unix))]
+                let executable_file = false;
+                executable_file.then_some(InstalledAgent { agent, executable })
+            })
+        })
+        .collect()
+}
+
+pub fn select(
+    agents: &[InstalledAgent],
+    requested: Option<Agent>,
+) -> Result<InstalledAgent, String> {
+    if let Some(requested) = requested {
+        return agents
+            .iter()
+            .find(|installed| installed.agent == requested)
+            .cloned()
+            .ok_or_else(|| format!("{} is not executable on PATH", requested.name()));
+    }
+    match agents {
+        [agent] => Ok(agent.clone()),
+        [] => Err("no supported local agent found on PATH (claude, codex, pi, omp, agy)".into()),
+        _ => Err(
+            "multiple local agents found. Select one with --agent claude|codex|pi|omp|agy".into(),
+        ),
+    }
+}
+
+#[derive(Debug, PartialEq, Eq)]
+pub struct Handoff {
+    agent: InstalledAgent,
+    prompt: String,
+    directory: Option<PathBuf>,
+}
+
+impl Handoff {
+    pub fn agent(&self) -> Agent {
+        self.agent.agent
+    }
+
+    fn isolated_pi(&self) -> std::io::Result<Command> {
+        if self.agent() != Agent::Pi {
+            return Err(std::io::Error::other("Only pi supports isolated review"));
+        }
+        let mut command = Command::new(&self.agent.executable);
+        command.args([
+            "--no-session",
+            "--no-tools",
+            "--no-extensions",
+            "--no-mcp",
+            "--no-context-files",
+            "--no-skills",
+            "--no-prompt-templates",
+            "--no-approve",
+        ]);
+        #[cfg(unix)]
+        std::os::unix::process::CommandExt::process_group(&mut command, 0);
+        Ok(command)
+    }
+
+    pub(crate) fn pi_rpc(&self) -> std::io::Result<Command> {
+        let mut command = self.isolated_pi()?;
+        command.args(["--mode", "rpc"]);
+        Ok(command)
+    }
+
+    pub fn prompt(&self) -> &str {
+        &self.prompt
+    }
+
+    pub fn new(agent: InstalledAgent, report: &Report, scope: &Scope) -> Self {
+        Self::with_prompt(agent, prompt(report, scope), scope)
+    }
+
+    pub fn for_recommendation(
+        agent: InstalledAgent,
+        item: &crate::analysis::Recommendation,
+        scope: &Scope,
+    ) -> Self {
+        Self::with_prompt(agent, recommendation_prompt(item), scope)
+    }
+
+    pub(crate) fn with_prompt(agent: InstalledAgent, prompt: String, scope: &Scope) -> Self {
+        Self {
+            agent,
+            prompt,
+            directory: match scope {
+                Scope::User => None,
+                Scope::Dir(root) | Scope::Repo(root) => Some(root.clone()),
+            },
+        }
+    }
+}
+
+/// Only for review children started with process_group(0). Keep the group
+/// leader unreaped until after signaling so its PID cannot be reused.
+pub(crate) fn stop_review(child: &mut std::process::Child) {
+    #[cfg(unix)]
+    {
+        use rustix::process::{Pid, Signal, kill_process_group};
+        if kill_process_group(Pid::from_child(child), Signal::KILL).is_err() {
+            let _ = child.kill();
+        }
+    }
+    #[cfg(not(unix))]
+    let _ = child.kill();
+    let _ = child.wait();
+}
+
+/// Scan reviews never inherit the terminal or use the interactive implementation path.
+pub(crate) fn review_command(handoff: &Handoff) -> std::io::Result<Command> {
+    use std::process::Stdio;
+    let mut command = handoff.isolated_pi()?;
+    command
+        .args(["--mode", "json"])
+        .arg(handoff.prompt())
+        .env("NO_COLOR", "1")
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null());
+    Ok(command)
+}
+
+/// Start an interactive harness with one initial prompt argument. Do not bypass approvals.
+/// Agent stdin/stdout/stderr remain attached to the caller's terminal.
+pub fn launch(handoff: &Handoff) -> Result<(), String> {
+    let mut command = Command::new(&handoff.agent.executable);
+    if handoff.agent.agent == Agent::Agy {
+        command.arg("chat");
+    }
+    command.arg(&handoff.prompt);
+    if let Some(directory) = &handoff.directory {
+        command.current_dir(directory);
+    }
+    let status = command
+        .status()
+        .map_err(|_| format!("cannot start {}", handoff.agent.agent.name()))?;
+    if !status.success() {
+        return Err(format!(
+            "{} exited unsuccessfully",
+            handoff.agent.agent.name()
+        ));
+    }
+    Ok(())
+}
+
+fn distribution(item: &crate::analysis::Recommendation) -> String {
+    let Some(maximum) = item.evidence.iter().map(|entry| entry.count).max() else {
+        return String::new();
+    };
+    format!("Most matches in one session: {maximum} of {}.", item.count)
+}
+
+/// Preview exactly the aggregates the selected harness will receive. Never include session keys.
+pub(crate) fn workflow_prompt(analysis: &crate::analysis::Analysis, scope: &Scope) -> String {
+    let mut output = String::from("Workflow review · last 30 days\n");
+    output.push_str(r#"Use only the evidence below. Do not use tools, inspect files or make edits.
+Return newline-delimited JSON, one complete object per line, no markdown or commentary.
+Schema: {"title":"Short imperative title","reason":"Brief observed problem.","evidence_ids":["finding-1"],"proposed_change":"One concrete change.","confidence":"high"}
+Use high, medium or low confidence. Title at most 58 characters, reason 90, proposed_change 300. No digits or counts in prose. The UI supplies statistics.
+Prioritize the user's goals. Merge the same problem across harnesses into one suggestion. Cite each listed finding exactly once. Never invent IDs, statistics or causes. If no findings are listed, return nothing.
+"#);
+    if !analysis.ranking.work.is_empty() {
+        output.push_str("Work: ");
+        output.push_str(
+            &analysis
+                .ranking
+                .work
+                .iter()
+                .map(|work| work.label())
+                .collect::<Vec<_>>()
+                .join(", "),
+        );
+        output.push_str(". Prioritize fixes relevant to this work.\n");
+    }
+    if let Some(goals) = &analysis.ranking.priorities
+        && !goals.is_empty()
+    {
+        output.push_str("Priorities: ");
+        output.push_str(
+            &goals
+                .iter()
+                .map(|goal| goal.label())
+                .collect::<Vec<_>>()
+                .join(", "),
+        );
+        output.push_str(".\n");
+    }
+    let mut items: Vec<_> = analysis
+        .recommendations
+        .iter()
+        .enumerate()
+        .filter(|(_, item)| analysis.actionable(item))
+        .collect();
+    items.sort_by(|(_, a), (_, b)| analysis.ranking.compare(a, b));
+    if !items.is_empty() {
+        output.push_str("\nRecurring patterns over 30 days:\n");
+    }
+    for (index, item) in items {
+        output.push_str(&format!(
+            "finding-{} · {}: {}. {} {} matches in {} sessions. {}\n",
+            index + 1,
+            item.agent,
+            item.suggestion(),
+            item.reason(),
+            item.count,
+            item.sessions,
+            distribution(item)
+        ));
+    }
+    output.push_str("\nCounts do not establish causes. Tracking does not prove improvement.\n");
+    output.push_str(&analysis.report.plain_text(scope));
+    output
+}
+
+pub(crate) fn implementation_prompt(
+    items: &[&crate::analysis::Recommendation],
+    scope: &Scope,
+) -> String {
+    let mut prompt = implementation_items(items, scope);
+    prompt.push_str("\nCheck for existing guidance first. Ask before reading specific files or running commands. Never read transcripts or secrets.\n\
+        If a target is generated or linked, locate its authoritative source, including Nix configuration. Do not overwrite managed files.\n\
+        Skip changes already covered. Consolidate overlaps, preserve unrelated edits and show one plan with exact paths and diffs.\n\
+        Wait for explicit approval before editing. Launch approval is not edit approval.\n\
+        Implement only the approved changes. Verify each one and report what changed, what was skipped and how to undo it. Ask before any network access or installation.\n");
+    prompt.push_str(RESPONSE_STYLE);
+    prompt
+}
+
+pub(crate) fn implementation_items(
+    items: &[&crate::analysis::Recommendation],
+    scope: &Scope,
+) -> String {
+    debug_assert!(!items.is_empty());
+    let mut prompt = format!(
+        "Implement only the {} selected suggestion{} below ({} scope).\n",
+        items.len(),
+        if items.len() == 1 { "" } else { "s" },
+        scope.name()
+    );
+    for (index, item) in items.iter().enumerate() {
+        let kind = if item.skill().is_some() {
+            "skill"
+        } else {
+            "instruction"
+        };
+        prompt.push_str(&format!(
+            "\n{}. {}: {}\n{} {} matches across {} sessions in the last 30 days. {}\nProposed {kind} (not yet approved):\n{}\n",
+            index+1,
+            item.agent,
+            item.suggestion(),
+            item.reason(),
+            item.count,
+            item.sessions,
+            distribution(item),
+            item.action,
+        ));
+    }
+    prompt
+}
+
+pub fn recommendation_prompt(item: &crate::analysis::Recommendation) -> String {
+    format!(
+        "Review this workflow for {}: {}.\nObserved: {}\nLast 30 days: {} matches in {} sessions. {}\nCandidate {} (not an approved change):\n{}\n\nReview instructions:\n{RESPONSE_STYLE}\n{REVIEW_INSTRUCTIONS}",
+        item.agent,
+        item.title,
+        item.reason(),
+        item.count,
+        item.sessions,
+        distribution(item),
+        if item.skill().is_some() {
+            "skill"
+        } else {
+            "instruction"
+        },
+        item.action
+    )
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub(crate) enum ToolClass {
+    Shell,
+    Read,
+    Write,
+    Search,
+    Web,
+    Other,
+}
+
+impl ToolClass {
+    const ALL: [Self; 6] = [
+        Self::Shell,
+        Self::Read,
+        Self::Write,
+        Self::Search,
+        Self::Web,
+        Self::Other,
+    ];
+
+    pub(crate) fn from_name(name: &str) -> Self {
+        match name.to_ascii_lowercase().as_str() {
+            "bash" | "shell" | "exec_command" | "shell_command" | "run_command" | "command" => {
+                Self::Shell
+            }
+            "read" | "read_file" | "view_file" => Self::Read,
+            "write"
+            | "write_file"
+            | "edit"
+            | "edit_file"
+            | "apply_patch"
+            | "replace_file_content" => Self::Write,
+            "grep" | "glob" | "search" | "find" | "grep_search" | "find_by_name" => Self::Search,
+            "webfetch" | "websearch" | "web" | "browser" | "read_url_content" | "search_web" => {
+                Self::Web
+            }
+            _ => Self::Other,
+        }
+    }
+
+    fn name(self) -> &'static str {
+        match self {
+            Self::Shell => "Shell",
+            Self::Read => "File read",
+            Self::Write => "File write",
+            Self::Search => "Search",
+            Self::Web => "Web",
+            Self::Other => "Other / unrecognized",
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum RiskPattern {
+    FileRemoval,
+    GitHistory,
+    Permissions,
+    DiskWrite,
+    RemoteShell,
+}
+
+impl RiskPattern {
+    const ALL: [Self; 5] = [
+        Self::FileRemoval,
+        Self::GitHistory,
+        Self::Permissions,
+        Self::DiskWrite,
+        Self::RemoteShell,
+    ];
+
+    pub(crate) fn detect(command: &str) -> Option<Self> {
+        // One capture per category. Never tokenize the matched text a second time:
+        // regex whitespace and ASCII word boundaries differ from split_whitespace.
+        #[allow(clippy::expect_used)]
+        static PATTERN: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| {
+            regex::Regex::new(concat!(
+                r"(?i-u)\b(?:",
+                r"(rm\s+-[a-z]*[rf])|",
+                r"(git\s+(?:reset\s+--hard|clean\s+-[a-z]*f))|",
+                r"(chmod\s+(?:-R\s+)?777)|",
+                r"(mkfs\b|dd\s+if=)|",
+                r"(curl\b(?u:[^\n]*)\|\s*(?:sh|bash)))",
+            ))
+            .expect("static risky command pattern")
+        });
+        let captures = PATTERN.captures(command)?;
+        debug_assert_eq!(captures.len(), Self::ALL.len() + 1);
+        Self::ALL
+            .into_iter()
+            .zip(captures.iter().skip(1))
+            .find_map(|(category, matched)| matched.map(|_| category))
+    }
+
+    fn name(self) -> &'static str {
+        match self {
+            Self::FileRemoval => "Recursive or forced file removal",
+            Self::GitHistory => "Destructive Git reset or clean",
+            Self::Permissions => "World-writable permissions",
+            Self::DiskWrite => "Disk formatting or raw writes",
+            Self::RemoteShell => "Downloaded script piped to a shell",
+        }
+    }
+}
+
+/// Fixed category counters. Stored locally, never included in the wire report.
+#[derive(Clone, Debug, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct Diagnostics {
+    failed: [u64; 6],
+    loops: [u64; 6],
+    risks: [u64; 5],
+    #[serde(default)]
+    pub(crate) missing_commands: u64,
+    #[serde(default)]
+    pub(crate) replay: [crate::test_rule::Replay; 4],
+    // Filled only while folding the current scan window, never on individual events.
+    #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
+    pub(crate) replay_days:
+        std::collections::BTreeMap<chrono::NaiveDate, [crate::test_rule::Replay; 4]>,
+}
+
+impl Diagnostics {
+    pub(crate) fn risk_add(&mut self, risk: Option<RiskPattern>) {
+        if let Some(risk) = risk {
+            self.risks[risk as usize] += 1;
+        }
+    }
+    pub(crate) fn risk_remove(&mut self, risk: Option<RiskPattern>) {
+        if let Some(risk) = risk {
+            debug_assert!(self.risks[risk as usize] > 0);
+            self.risks[risk as usize] -= 1;
+        }
+    }
+    pub(crate) fn failure(&mut self, tool: ToolClass, output: &str) {
+        self.failed[tool as usize] += 1;
+        if tool == ToolClass::Shell
+            && output.lines().any(|line| {
+                line.trim_end().ends_with(": command not found")
+                    || line.contains(": command not found: ")
+            })
+        {
+            self.missing_commands += 1;
+        }
+    }
+    pub(crate) fn retry_loop(&mut self, tool: ToolClass) {
+        self.loops[tool as usize] += 1;
+    }
+    pub(crate) fn merge(&mut self, other: Self) {
+        self.missing_commands += other.missing_commands;
+        for (total, sample) in self.replay.iter_mut().zip(other.replay) {
+            total.merge(sample);
+        }
+        for (target, value) in self.failed.iter_mut().zip(other.failed) {
+            *target += value;
+        }
+        for (target, value) in self.loops.iter_mut().zip(other.loops) {
+            *target += value;
+        }
+        for (target, value) in self.risks.iter_mut().zip(other.risks) {
+            *target += value;
+        }
+    }
+}
+
+/// Redaction by construction, not heuristic masking. Only static labels, counters, dates,
+/// and the scope *kind* are included. Never call a transcript-to-text formatter here.
+pub fn prompt(report: &Report, scope: &Scope) -> String {
+    let mut output = report.plain_text(scope);
+    for (heading, values) in [
+        (
+            "Top retry loops by tool category",
+            &report.diagnostics.loops,
+        ),
+        ("Top failing tools by category", &report.diagnostics.failed),
+    ] {
+        output.push_str(&format!("\n{heading}:\n"));
+        let mut rows: Vec<_> = ToolClass::ALL
+            .into_iter()
+            .map(|tool| (tool.name(), values[tool as usize]))
+            .filter(|(_, count)| *count > 0)
+            .collect();
+        rows.sort_by(|left, right| right.1.cmp(&left.1).then(left.0.cmp(right.0)));
+        if rows.is_empty() {
+            output.push_str("- No recorded signals.\n");
+        }
+        for (name, count) in rows {
+            output.push_str(&format!("- {name}: {count}\n"));
+        }
+    }
+    output.push_str("\nTop risky command patterns:\n");
+    let mut risks: Vec<_> = RiskPattern::ALL
+        .into_iter()
+        .map(|risk| (risk.name(), report.diagnostics.risks[risk as usize]))
+        .filter(|(_, count)| *count > 0)
+        .collect();
+    risks.sort_by(|left, right| right.1.cmp(&left.1).then(left.0.cmp(right.0)));
+    if risks.is_empty() {
+        output.push_str("- No recorded signals.\n");
+    }
+    for (name, count) in risks {
+        output.push_str(&format!("- {name}: {count}\n"));
+    }
+    output.push_str("\nOnly fixed categories and aggregates are included, not raw inputs, outputs, paths or session IDs. Counts do not establish causes. Missing roots, unknown outcomes and scan bounds limit coverage.\n\n");
+    output.push_str("Review instructions:\n");
+    output.push_str(RESPONSE_STYLE);
+    output.push('\n');
+    output.push_str(REVIEW_INSTRUCTIONS);
+    output
+}

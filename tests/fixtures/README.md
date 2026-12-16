@@ -6,13 +6,26 @@ behavior, and the Claude and Codex logs have matching scan expectations.
 The PII corpus omits the unsupported AWS access key, GitHub token, and private
 key block cases to avoid distributing credential-shaped samples.
 
-The CEL corpus includes all 48 per-event cases. The PII tests explicitly select
-only the documented native detector subset. The regex corpus checks boolean
+The CEL corpus includes all 48 per-event cases. PII tests select all 38 non-secret
+cases (40 fields) from the 46-case corpus. The regex corpus checks boolean
 matching semantics, not capture extraction or full RE2 syntax support.
+
+`pii_non_secret_reference.json` records raw byte spans from Go `pii.Detect` and
+masked output from Go `pii.Redact` at base `2e3adecce`. It excludes the eight
+credential/secret-related cases, including the opaque AWS placeholder case.
+Tests check exact classes from the shared corpus, raw spans and redaction from
+this independent reference, and redaction idempotence. Existing placeholder
+recognition remains separately covered. No secret rules were ported.
+
+`iban_registry.json` is an exact copy of
+`product/common/ruledsl/pii/iban_registry.json` at that base. It retains release
+`202402r96` and upstream source provenance. The Rust binary embeds it, so neither
+test nor runtime performs a registry lookup. Refresh these two fixtures against
+the Go implementation, never by accepting the Rust detector's own output.
 
 When refreshing the shared corpora, preserve the exclusions above and review
 both inputs and expected results. For scan fixtures, compare raw log bytes and
-JSON. Run the crate tests after reviewing the differences. For regex cases,
+expected JSON. Run the crate tests after reviewing the differences. For regex cases,
 verify each expected boolean with Go's `regexp.MatchString` before adding it.
 Go is a maintainer reference for refreshes, not a Cargo build/test dependency.
 

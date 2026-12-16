@@ -1,0 +1,30 @@
+---
+source: src/tui_settings_tests.rs
+expression: terminal.backend().buffer()
+---
+Buffer {
+    area: Rect { x: 0, y: 0, width: 70, height: 10 },
+    content: [
+        " gentrail / Settings                                                  ",
+        " › Work        Software development                                   ",
+        "   Priorities  6 selected                                             ",
+        "   Analysis    Local analysis + pi                                    ",
+        "                                                                      ",
+        " Saved pi sends summaries to its provider on subsequent scans.        ",
+        "                                                                      ",
+        "   Save changes                                                       ",
+        "   Cancel                                                             ",
+        " ↑↓ Move  Enter Edit or select  Esc Cancel                            ",
+    ],
+    styles: [
+        x: 0, y: 0, fg: Rgb(242, 243, 246), bg: Reset, modifier: NONE,
+        x: 1, y: 0, fg: Rgb(242, 243, 246), bg: Reset, modifier: BOLD,
+        x: 69, y: 0, fg: Rgb(242, 243, 246), bg: Reset, modifier: NONE,
+        x: 1, y: 1, fg: Rgb(0, 161, 180), bg: Reset, modifier: BOLD,
+        x: 69, y: 1, fg: Rgb(242, 243, 246), bg: Reset, modifier: NONE,
+        x: 1, y: 5, fg: Rgb(200, 202, 210), bg: Reset, modifier: NONE,
+        x: 69, y: 5, fg: Rgb(242, 243, 246), bg: Reset, modifier: NONE,
+        x: 1, y: 9, fg: Rgb(200, 202, 210), bg: Reset, modifier: NONE,
+        x: 42, y: 9, fg: Rgb(242, 243, 246), bg: Reset, modifier: NONE,
+    ]
+}

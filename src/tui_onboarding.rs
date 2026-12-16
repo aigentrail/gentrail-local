@@ -1,0 +1,153 @@
+use super::priorities::{Choice, Field, Picker, Purpose};
+use super::*;
+use crate::{analysis::Goal, history::History, preferences};
+use rusqlite::OptionalExtension;
+
+const ERROR: &str = "Could not load or save local settings.";
+
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub(super) struct Profile {
+    pub work: Vec<preferences::Work>,
+    pub goals: Vec<Goal>,
+    pub agent: Option<fix::Agent>,
+}
+
+impl Profile {
+    pub fn load(history: &History) -> Result<Option<Self>, String> {
+        let work = preferences::load_work(history)?;
+        let goals = preferences::load(history)?;
+        let db = &history.connection;
+        db.execute_batch(
+            "CREATE TABLE IF NOT EXISTS local_setup (
+                id INTEGER PRIMARY KEY CHECK(id=1), context INTEGER, agent TEXT
+            );
+            CREATE TABLE IF NOT EXISTS local_review_consent (
+                id INTEGER PRIMARY KEY CHECK(id=1)
+            )",
+        )
+        .map_err(|_| ERROR)?;
+        // Older setup choices could be auto-selected from recent sessions.
+        // Only choices saved after the provider disclosure authorize review.
+        let row: Option<Option<String>> = db
+            .query_row("SELECT CASE WHEN EXISTS(SELECT 1 FROM local_review_consent WHERE id=1) THEN agent END FROM local_setup WHERE id=1", [], |row| {
+                row.get(0)
+            })
+            .optional()
+            .map_err(|_| ERROR)?;
+        let Some(agent) = row else {
+            return Ok(goals.map(|goals| Self {
+                goals,
+                work,
+                ..Self::default()
+            }));
+        };
+        Ok(Some(Self {
+            work,
+            goals: goals.unwrap_or_default(),
+            agent: agent
+                .as_deref()
+                .and_then(|name| fix::Agent::parse(name).ok())
+                .filter(|agent| *agent == fix::Agent::Pi),
+        }))
+    }
+
+    pub fn save(&self, home: &std::path::Path) -> Result<(), String> {
+        let mut history = History::open(home)?;
+        let tx = history.connection.transaction().map_err(|_| ERROR)?;
+        preferences::save_work(&tx, &self.work)?;
+        preferences::save_goals(&tx, &self.goals)?;
+        tx.execute(
+            "INSERT INTO local_setup(id,agent) VALUES(1,?) ON CONFLICT(id) DO UPDATE SET agent=excluded.agent",
+            [self.agent.filter(|agent| *agent == fix::Agent::Pi).map(fix::Agent::name)],
+        )
+        .map_err(|_| ERROR)?;
+        if self.agent == Some(fix::Agent::Pi) {
+            tx.execute(
+                "INSERT OR IGNORE INTO local_review_consent(id) VALUES(1)",
+                [],
+            )
+            .map_err(|_| ERROR)?;
+        } else {
+            tx.execute("DELETE FROM local_review_consent", [])
+                .map_err(|_| ERROR)?;
+        }
+        tx.commit().map_err(|_| ERROR.into())
+    }
+}
+
+pub(super) struct Setup {
+    step: Field,
+    profile: Profile,
+    picker: Picker,
+    installed: Vec<fix::Agent>,
+    custom_goals: bool,
+}
+pub(super) enum Outcome {
+    Stay,
+    Finish(Profile, Action),
+}
+impl Setup {
+    pub fn new(installed: Vec<fix::Agent>) -> Self {
+        let profile = Profile::default();
+        Self {
+            step: Field::Work,
+            picker: Picker::new(Field::Work, &profile, Purpose::Setup, &installed),
+            profile,
+            installed,
+            custom_goals: false,
+        }
+    }
+    fn suggested_goals(&self) -> Vec<Goal> {
+        let goals: Vec<_> = preferences::GOALS
+            .into_iter()
+            .filter(|goal| {
+                self.profile
+                    .work
+                    .iter()
+                    .any(|work| work.goals().contains(goal))
+            })
+            .collect();
+        if goals.is_empty() {
+            vec![Goal::Automation, Goal::Reliability]
+        } else {
+            goals
+        }
+    }
+    pub fn event(&mut self, event: &Event) -> Outcome {
+        let Some(choice) = self.picker.event(event) else {
+            return Outcome::Stay;
+        };
+        self.picker.apply(&mut self.profile);
+        self.step = match (self.step, choice) {
+            (Field::Work, Choice::Cancel) => {
+                return Outcome::Finish(Profile::default(), Action::Continue);
+            }
+            (Field::Work, _) => {
+                if !self.custom_goals {
+                    self.profile.goals = self.suggested_goals();
+                }
+                Field::Priorities
+            }
+            (Field::Priorities, choice) => {
+                self.custom_goals = self.profile.goals != self.suggested_goals();
+                if matches!(choice, Choice::Cancel) {
+                    Field::Work
+                } else {
+                    Field::Analysis
+                }
+            }
+            (Field::Analysis, Choice::Cancel) => Field::Priorities,
+            (Field::Analysis, Choice::Save) => {
+                return Outcome::Finish(self.profile.clone(), Action::Rescan);
+            }
+            (Field::Analysis, Choice::Later) => {
+                return Outcome::Finish(self.profile.clone(), Action::Continue);
+            }
+        };
+        self.picker = Picker::new(self.step, &self.profile, Purpose::Setup, &self.installed);
+        Outcome::Stay
+    }
+    pub fn draw(&mut self, palette: &Palette, frame: &mut Frame, body: Rect, footer: Rect) {
+        self.picker.draw_page(palette, frame, body, footer);
+    }
+}

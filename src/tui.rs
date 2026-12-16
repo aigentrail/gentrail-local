@@ -1,30 +1,47 @@
 #[path = "tui_actions.rs"]
 mod actions;
+#[path = "tui_implementation.rs"]
+mod implementation;
+#[path = "tui_markdown.rs"]
+mod markdown;
+#[path = "tui_onboarding.rs"]
+mod onboarding;
+#[path = "tui_progress.rs"]
+mod progress;
+#[path = "tui_review.rs"]
+mod review;
+#[path = "tui_settings.rs"]
+mod settings;
+
+#[path = "tui_priorities.rs"]
+mod priorities;
+
+#[path = "tui_recommendations.rs"]
+mod recommendations;
 
 #[cfg(test)]
 #[path = "tui_tests.rs"]
 mod tests;
 
-use crate::report::{AGENT_COUNT, Report, format_count};
-use crate::scan;
+use crate::analysis::Analysis;
+use crate::report::{AGENT_COUNT, Counts, format_count};
 use crate::scope::{Mode, Scope};
+use crate::{fix, scan};
 use chrono::{DateTime, Utc};
 use crossterm::event::{
     self, DisableBracketedPaste, DisableMouseCapture, EnableBracketedPaste, EnableMouseCapture,
     Event, KeyCode, KeyEvent, KeyEventKind, KeyModifiers, MouseButton, MouseEvent, MouseEventKind,
 };
-use ratatui::Frame;
+use ratatui::backend::CrosstermBackend;
 use ratatui::layout::{Alignment, Constraint, Layout, Margin, Position, Rect};
 use ratatui::style::{Color, Modifier, Style};
 use ratatui::text::{Line, Span};
-use ratatui::widgets::{
-    Block, BorderType, Clear, List, ListItem, ListState, Padding, Paragraph, Scrollbar,
-    ScrollbarOrientation, ScrollbarState, Tabs, Wrap,
-};
+use ratatui::widgets::{Block, BorderType, ListState, Padding, Paragraph, Tabs, Wrap};
+use ratatui::{DefaultTerminal, Frame, TerminalOptions, Viewport};
 use std::io::IsTerminal;
 use std::path::PathBuf;
 use std::sync::mpsc::{self, Receiver, TryRecvError};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Theme {
@@ -85,7 +102,64 @@ struct Palette {
     success: Color,
 }
 
+enum ListMark {
+    Checkbox(bool),
+    Partial,
+    Radio(bool),
+}
+
 impl Palette {
+    fn list_line<'a>(
+        &self,
+        focused: bool,
+        mark: Option<ListMark>,
+        title: impl Into<std::borrow::Cow<'a, str>>,
+    ) -> Line<'a> {
+        let bold = Style::default().add_modifier(Modifier::BOLD);
+        let mut spans = vec![if focused {
+            Span::styled("› ", bold.fg(self.accent))
+        } else {
+            Span::raw("  ")
+        }];
+        if let Some(mark) = mark {
+            let (symbol, color) = match mark {
+                ListMark::Checkbox(true) => ("[✓] ", self.success),
+                ListMark::Checkbox(false) => ("[ ] ", self.muted),
+                ListMark::Partial => ("[−] ", self.success),
+                ListMark::Radio(true) => ("(●) ", self.success),
+                ListMark::Radio(false) => ("( ) ", self.muted),
+            };
+            spans.push(Span::styled(symbol, Style::default().fg(color)));
+        }
+        let style = if focused { bold } else { Style::default() };
+        spans.push(Span::styled(title, style.fg(self.text)));
+        Line::from(spans)
+    }
+
+    fn action_line(&self, selected: bool, label: &str) -> Line<'static> {
+        if selected {
+            Line::styled(
+                format!("› {label}"),
+                Style::default()
+                    .fg(self.accent)
+                    .add_modifier(Modifier::BOLD),
+            )
+        } else {
+            Line::styled(format!("  {label}"), Style::default().fg(self.text))
+        }
+    }
+
+    fn primary_action(&self, focused: bool) -> Style {
+        let style = Style::default()
+            .fg(self.warning)
+            .add_modifier(Modifier::BOLD);
+        if focused {
+            style.add_modifier(Modifier::UNDERLINED)
+        } else {
+            style
+        }
+    }
+
     // Wattkit's green / teal / amber roles, darkened for AA on light terminals.
     // Neutral text and the AA-adjusted red retain the existing theme roles.
     const LIGHT: Self = Self {
@@ -113,12 +187,18 @@ impl Palette {
 #[derive(Clone)]
 pub struct Configuration {
     pub home: PathBuf,
+    pub use_agent_dirs: bool,
     pub scope: Scope,
     pub mode: Mode,
     pub theme: Theme,
     pub end: Option<DateTime<Utc>>,
 }
 
+impl Configuration {
+    fn hook_home(&self) -> Option<&std::path::Path> {
+        (!self.use_agent_dirs).then_some(self.home.as_path())
+    }
+}
 pub fn interactive() -> bool {
     std::io::stdin().is_terminal() && std::io::stdout().is_terminal()
 }
@@ -136,23 +216,79 @@ pub fn run(configuration: Configuration) -> Result<(), String> {
         restore_terminal();
         previous_hook(info);
     }));
-    let mut terminal = ratatui::try_init().map_err(|_| "cannot initialize terminal")?;
-    crossterm::execute!(std::io::stdout(), EnableMouseCapture, EnableBracketedPaste)
-        .map_err(|_| "cannot enable terminal mouse input")?;
     let mut app = App::new(configuration);
+    app.onboarding();
+    let mut height = app.inline_height()?;
+    let mut terminal = start_inline(height)?;
     loop {
-        app.poll()?;
-        terminal
+        let mut action = app.poll()?;
+        if let Action::Review(handoff) = action {
+            app.start_review(&handoff);
+            action = Action::Continue;
+        }
+        let next = app.inline_height()?;
+        if next != height {
+            clear_inline()?;
+            height = next;
+            terminal = inline_viewport(height)?;
+        }
+        // Keep the hidden cursor at the first row. It follows the shell output
+        // through reflow, unlike a saved absolute row number.
+        let origin = terminal
             .draw(|frame| app.draw(frame))
-            .map_err(|_| "cannot draw terminal")?;
-        if event::poll(Duration::from_millis(100)).map_err(|_| "cannot poll terminal")? {
-            match app.event(event::read().map_err(|_| "cannot read terminal event")?) {
-                Action::Quit => return Ok(()),
-                Action::Rescan => app.refresh(),
-                Action::Continue => {}
+            .map_err(|_| "cannot draw terminal")?
+            .buffer
+            .area
+            .as_position();
+        terminal
+            .set_cursor_position(origin)
+            .map_err(|_| "cannot position terminal cursor")?;
+        if matches!(action, Action::Continue)
+            && event::poll(Duration::from_millis(100)).map_err(|_| "cannot poll terminal")?
+        {
+            action = app.event(event::read().map_err(|_| "cannot read terminal event")?);
+        }
+        match action {
+            Action::Quit => return clear_inline(),
+            Action::Rescan => app.refresh(),
+            Action::Continue => {}
+            Action::Review(handoff) => app.start_review(&handoff),
+            Action::LaunchAgent(handoff) => {
+                clear_inline()?;
+                drop(terminal);
+                restore_terminal();
+                let result = fix::launch(&handoff);
+                height = app.inline_height()?;
+                terminal = start_inline(height)?;
+                app.handoff_finished(result);
             }
         }
     }
+}
+
+fn clear_inline() -> Result<(), String> {
+    use crossterm::terminal::{Clear, ClearType};
+    crossterm::execute!(std::io::stdout(), Clear(ClearType::FromCursorDown))
+        .map_err(|_| "cannot clear inline view".into())
+}
+
+fn start_inline(height: u16) -> Result<DefaultTerminal, String> {
+    crossterm::terminal::enable_raw_mode().map_err(|_| "cannot enable terminal input")?;
+    crossterm::execute!(std::io::stdout(), EnableMouseCapture, EnableBracketedPaste)
+        .map_err(|_| "cannot enable terminal mouse input")?;
+    inline_viewport(height)
+}
+
+fn inline_viewport(height: u16) -> Result<DefaultTerminal, String> {
+    DefaultTerminal::with_options(
+        CrosstermBackend::new(std::io::stdout()),
+        TerminalOptions {
+            viewport: Viewport::Inline(height),
+        },
+    )
+    .map_err(|_| {
+        "cannot open inline view. Check that the terminal supports cursor position reports.".into()
+    })
 }
 
 struct RestoreTerminal;
@@ -168,65 +304,109 @@ fn restore_terminal() {
     let _ = crossterm::execute!(
         std::io::stdout(),
         DisableMouseCapture,
-        DisableBracketedPaste
+        DisableBracketedPaste,
+        crossterm::cursor::Show
     );
-    ratatui::restore();
+    let _ = crossterm::terminal::disable_raw_mode();
 }
 
-const TAB_LABELS: [&str; 4] = ["Home", "Overview", "Findings", "Coverage"];
+const SCAN_TABS: [(View, &str); 3] = [
+    (View::Recommendations, "Suggestions"),
+    (View::ScanDetails, "Scan details"),
+    (View::Progress, "Tracked changes"),
+];
 const HOME_CONTROLS: [Control; 4] = [
+    Control::OpenScan,
     Control::Rescan,
     Control::Hooks,
-    Control::Pii,
-    Control::Connect,
+    Control::Settings,
 ];
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Control {
+    OpenScan,
     Hooks,
     Pii,
     Connect,
+    Settings,
     Rescan,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Focus {
+    Home,
+    Tabs,
+    Content,
+    Ask,
+    Recommendation(recommendations::Command),
+}
+
+fn next_focus(index: usize, count: usize, key: KeyCode) -> usize {
+    debug_assert!(count > 0);
+    let step = if key == KeyCode::BackTab {
+        count - 1
+    } else {
+        1
+    };
+    (index + step) % count
+}
+
+const LIST_KEYS: &str = "↑↓ Move  Enter Open";
+
 #[derive(Default)]
 struct HitTargets {
-    tabs: [Rect; 4],
-    findings: [Rect; AGENT_COUNT],
-    controls: [Option<(Rect, Control)>; 4],
+    home: Rect,
+    help: Rect,
+    tabs: [Rect; SCAN_TABS.len()],
+    controls: [Option<(Rect, Control)>; HOME_CONTROLS.len()],
     body: Rect,
+    focus: Vec<(Focus, Rect)>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum View {
     Home,
-    Overview,
-    Findings,
-    Coverage,
+    Recommendations,
+    ScanDetails,
+    Progress,
 }
 impl View {
-    fn index(self) -> usize {
+    fn tab_index(self) -> usize {
         match self {
-            Self::Home => 0,
-            Self::Overview => 1,
-            Self::Findings => 2,
-            Self::Coverage => 3,
+            Self::Home | Self::Recommendations => 0,
+            Self::ScanDetails => 1,
+            Self::Progress => 2,
         }
     }
-    fn next(self) -> Self {
-        match self {
-            Self::Home => Self::Overview,
-            Self::Overview => Self::Findings,
-            Self::Findings => Self::Coverage,
-            Self::Coverage => Self::Home,
-        }
+}
+
+struct ScanProgress {
+    started: Instant,
+    updates: Receiver<crate::report::Source>,
+    agent: &'static str,
+    reviewer: Option<Result<fix::InstalledAgent, String>>,
+}
+
+impl ScanProgress {
+    fn new(started: Instant) -> (mpsc::Sender<crate::report::Source>, Self) {
+        // The scanner emits at most one update per configured history root.
+        let (sender, updates) = mpsc::channel();
+        (
+            sender,
+            Self {
+                started,
+                updates,
+                agent: "local sessions",
+                reviewer: None,
+            },
+        )
     }
 }
 
 enum ScanState {
     Idle,
-    Loading(Receiver<Result<Report, String>>, Scope),
-    Ready(Box<Report>),
+    Loading(Receiver<Result<Analysis, String>>, Scope, ScanProgress),
+    Ready(Box<Analysis>),
     Failed(String),
 }
 
@@ -235,18 +415,41 @@ enum Action {
     Continue,
     Rescan,
     Quit,
+    Review(fix::Handoff),
+    LaunchAgent(fix::Handoff),
+}
+
+enum Notice {
+    Implementation(String),
+    Error(String),
+    Info(&'static str),
 }
 
 struct App {
     configuration: Configuration,
     palette: Palette,
     view: View,
-    scroll: [u16; 4],
+    details: Pager,
+    recommendations: recommendations::Panel,
+    progress: progress::Panel,
+    commands: Option<Commands>,
     home_selected: usize,
-    findings: ListState,
     scan: ScanState,
     targets: HitTargets,
+    focus: Option<Focus>,
     screen: Option<actions::Screen>,
+    implementation: Option<implementation::Session>,
+    setup: Option<onboarding::Setup>,
+    settings: Option<settings::Settings>,
+    preferred: Option<fix::Agent>,
+    notice: Option<Notice>,
+}
+
+fn analysis_label(agent: Option<fix::Agent>) -> String {
+    agent.map_or_else(
+        || "Local analysis".to_owned(),
+        |a| format!("Local analysis + {}", a.label()),
+    )
 }
 
 impl App {
@@ -258,12 +461,20 @@ impl App {
             configuration,
             palette,
             view: View::Home,
-            scroll: [0; 4],
+            details: Pager::default(),
+            recommendations: recommendations::Panel::default(),
+            progress: progress::Panel::default(),
+            commands: None,
             home_selected: 0,
-            findings: ListState::default().with_selected(Some(0)),
             scan: ScanState::Idle,
             targets: HitTargets::default(),
+            focus: None,
             screen: None,
+            implementation: None,
+            setup: None,
+            settings: None,
+            preferred: None,
+            notice: None,
         }
     }
 
@@ -271,53 +482,288 @@ impl App {
         if matches!(self.scan, ScanState::Loading(..)) {
             return;
         }
+        self.start_scan();
+    }
+
+    fn onboarding(&mut self) {
+        let profile = crate::history::History::open(&self.configuration.home).and_then(|history| {
+            let profile = onboarding::Profile::load(&history)?;
+            match crate::recommendation_state::previous_scan(
+                &history,
+                &self.configuration.scope,
+                self.configuration.end,
+            ) {
+                Ok(Some(saved)) => self.scan = ScanState::Ready(Box::new(saved)),
+                Ok(None) => {}
+                Err(error) => self.notice = Some(Notice::Error(error)),
+            }
+            Ok::<_, String>(profile)
+        });
+        match profile {
+            Ok(profile) => {
+                self.preferred = profile.as_ref().and_then(|p| p.agent);
+                self.recommendations.reviewer = self.preferred;
+                if profile.is_none() {
+                    let agents = fix::detect(std::env::var_os("PATH").as_deref())
+                        .into_iter()
+                        .map(|a| a.agent)
+                        .collect();
+                    self.setup = Some(onboarding::Setup::new(agents));
+                }
+            }
+            Err(error) => self.notice = Some(Notice::Error(error)),
+        }
+    }
+
+    fn apply_profile(&mut self, profile: onboarding::Profile) {
+        self.preferred = profile.agent;
+        if let ScanState::Ready(analysis) = &mut self.scan {
+            analysis.ranking.work = profile.work;
+            analysis.ranking.priorities = Some(profile.goals);
+            self.recommendations = recommendations::Panel::default();
+            self.recommendations.reviewer = self.preferred;
+        }
+    }
+
+    fn open_settings(&mut self) {
+        match crate::history::History::open(&self.configuration.home)
+            .and_then(|history| onboarding::Profile::load(&history))
+        {
+            Ok(profile) => {
+                self.notice = None;
+                self.settings = Some(settings::Settings::new(profile.unwrap_or_default()));
+            }
+            Err(error) => self.notice = Some(Notice::Error(error)),
+        }
+    }
+
+    fn review(&mut self, prompt: String) {
+        self.screen = Some(actions::Screen::for_review(
+            prompt,
+            &self.configuration,
+            self.recommendations.reviewer,
+        ));
+    }
+
+    fn handoff_finished(&mut self, result: Result<(), String>) {
+        if result.is_ok()
+            && let ScanState::Ready(analysis) = &mut self.scan
+            && let Some(task) = self
+                .screen
+                .as_mut()
+                .and_then(|screen| screen.implementation.take())
+        {
+            self.screen = None;
+            match task {
+                actions::Implementation::Single(_) => {
+                    self.recommendations.verify(analysis, &self.configuration)
+                }
+                actions::Implementation::Batch { missing, .. } => self
+                    .recommendations
+                    .verify_batch(missing, analysis, &self.configuration),
+            }
+            self.progress.invalidate_status();
+        } else if let Some(screen) = &mut self.screen {
+            screen.handoff_finished(result);
+        } else if let Err(error) = result {
+            self.notice = Some(Notice::Error(error));
+        }
+    }
+
+    fn start_review(&mut self, handoff: &fix::Handoff) {
+        let in_place = self.screen.is_some();
+        self.screen = None;
+        self.view = View::Recommendations;
+        self.focus = None;
+        self.recommendations.agent_review = Some(review::Review::start(handoff, in_place));
+    }
+    fn review_scan(&mut self) {
+        if self
+            .recommendations
+            .agent_review
+            .as_ref()
+            .is_some_and(review::Review::running)
+        {
+            return;
+        }
+        if let ScanState::Ready(analysis) = &self.scan {
+            self.review(fix::workflow_prompt(analysis, &self.configuration.scope));
+        }
+    }
+
+    fn start_scan(&mut self) {
         let configuration = self.configuration.clone();
         let (sender, receiver) = mpsc::sync_channel(1);
+        let (reading, mut progress) = ScanProgress::new(Instant::now());
+        // Bind the executable to this scan, not a later settings change.
+        progress.reviewer = self
+            .preferred
+            .filter(|agent| *agent == fix::Agent::Pi)
+            .map(|agent| {
+                fix::select(
+                    &fix::detect(std::env::var_os("PATH").as_deref()),
+                    Some(agent),
+                )
+            });
         let worker = std::thread::Builder::new()
             .name("gentrail-scan".into())
             .spawn(move || {
                 let result = scan::window_end(configuration.end).and_then(|end| {
-                    scan::scan_scoped(&configuration.home, end, &configuration.scope)
+                    scan::analyze_with_progress(
+                        &configuration.home,
+                        end,
+                        &configuration.scope,
+                        &|source| {
+                            let _ = reading.send(source);
+                        },
+                    )
                 });
-                // Quitting may discard this read-only result. No output is persisted.
+                // Quitting may discard the UI result. Redacted history remains local.
                 let _ = sender.send(result);
             });
         self.scan = match worker {
-            Ok(_) => ScanState::Loading(receiver, self.configuration.scope.clone()),
+            Ok(_) => ScanState::Loading(receiver, self.configuration.scope.clone(), progress),
             Err(_) => ScanState::Failed("cannot start local scan worker".into()),
         };
-        self.scroll = [0; 4];
-        self.findings = ListState::default().with_selected(Some(0));
+        self.details = Pager::default();
+        self.recommendations = recommendations::Panel::default();
+        self.progress = progress::Panel::default();
     }
 
-    fn poll(&mut self) -> Result<(), String> {
+    fn poll(&mut self) -> Result<Action, String> {
+        if let ScanState::Ready(analysis) = &self.scan {
+            if let Some(indices) = self
+                .screen
+                .as_mut()
+                .and_then(actions::Screen::take_local_implementation)
+            {
+                self.screen = None;
+                self.implementation = Some(implementation::Session::direct(
+                    indices,
+                    implementation::Operation::Apply,
+                    analysis,
+                    &self.configuration,
+                ));
+                self.focus = None;
+            }
+            if let Some(session) = &mut self.implementation {
+                session.poll(analysis, &self.configuration);
+                if let Some((tracked, notice)) = session.completion() {
+                    self.implementation = None;
+                    self.notice = notice;
+                    self.focus = None;
+                    if self.recommendations.in_detail() {
+                        self.recommendations.close_detail(analysis);
+                    }
+                    self.view = if let Some(index) = tracked {
+                        self.progress.select_tracked(analysis, index);
+                        View::Progress
+                    } else {
+                        View::Recommendations
+                    };
+                }
+            }
+            self.recommendations.poll_review(analysis);
+        }
         if let Some(screen) = &mut self.screen {
             screen.poll();
         }
-        let ScanState::Loading(receiver, scope) = &self.scan else {
-            return Ok(());
+        let ScanState::Loading(receiver, scope, progress) = &mut self.scan else {
+            return Ok(Action::Continue);
         };
-        let result = receiver.try_recv();
-        if matches!(result, Err(TryRecvError::Empty)) {
-            return Ok(());
+        if let Some(source) = progress.updates.try_iter().last() {
+            progress.agent = source.identity().1;
         }
-        if scope != &self.configuration.scope {
-            self.scan = ScanState::Idle;
-            self.refresh();
-            return Ok(());
-        }
-        match result {
-            Ok(Ok(report)) => self.scan = ScanState::Ready(Box::new(report)),
-            Ok(Err(error)) => self.scan = ScanState::Failed(error),
-            Err(TryRecvError::Empty) => {}
-            Err(TryRecvError::Disconnected) => {
+        // Fast scans can finish within one input tick. Don't paint a spinner
+        // for a single frame or delay results that are already available.
+        let grace = Duration::from_millis(100).saturating_sub(progress.started.elapsed());
+        let result = match receiver.recv_timeout(grace) {
+            Ok(result) => result,
+            Err(mpsc::RecvTimeoutError::Timeout) => return Ok(Action::Continue),
+            Err(mpsc::RecvTimeoutError::Disconnected) => {
                 return Err("local scan worker stopped unexpectedly".into());
             }
+        };
+        if *scope != self.configuration.scope {
+            self.start_scan();
+            return Ok(Action::Continue);
         }
-        Ok(())
+        match result {
+            Ok(report) => {
+                self.notice = None;
+                let mut action = Action::Continue;
+                if self.view == View::Recommendations
+                    && self.screen.is_none()
+                    && self.settings.is_none()
+                    && self.commands.is_none()
+                {
+                    match progress.reviewer.take() {
+                        Some(Ok(installed))
+                            if installed.agent == fix::Agent::Pi
+                                && Some(installed.agent) == self.preferred
+                                && report
+                                    .recommendations
+                                    .iter()
+                                    .any(|item| report.actionable(item)) =>
+                        {
+                            let scope = &self.configuration.scope;
+                            action = Action::Review(fix::Handoff::with_prompt(
+                                installed,
+                                fix::workflow_prompt(&report, scope),
+                                scope,
+                            ));
+                        }
+                        Some(Err(_)) => self.notice = Some(Notice::Error(
+                            "Agent unavailable. Showing local results. Choose another in Settings."
+                                .into(),
+                        )),
+                        _ => {}
+                    }
+                }
+                self.scan = ScanState::Ready(Box::new(report));
+                self.recommendations.reviewer = self.preferred;
+                self.focus = None;
+                return Ok(action);
+            }
+            Err(error) => self.scan = ScanState::Failed(error),
+        }
+        Ok(Action::Continue)
     }
 
-    fn event(&mut self, event: Event) -> Action {
+    fn event(&mut self, mut event: Event) -> Action {
+        if matches!(self.notice, Some(Notice::Implementation(_)))
+            && matches!(&event,Event::Key(key) if key.kind==KeyEventKind::Press)
+        {
+            self.notice = None;
+        }
+        if let Some(session) = &mut self.implementation
+            && let ScanState::Ready(analysis) = &mut self.scan
+        {
+            if !session.minimized {
+                if session.event(
+                    &event,
+                    analysis,
+                    &mut self.recommendations,
+                    &self.configuration,
+                ) {
+                    self.implementation = None;
+                }
+                self.progress.invalidate_status();
+                return Action::Continue;
+            }
+            if matches!(&event,Event::Key(k) if k.code==KeyCode::Char('g') && k.modifiers.contains(KeyModifiers::CONTROL))
+            {
+                session.minimized = false;
+                return Action::Continue;
+            }
+        }
+        // Terminals encode Shift+Tab as either CSI Z or a modified Tab.
+        if let Event::Key(key) = &mut event
+            && key.code == KeyCode::Tab
+            && key.modifiers.contains(KeyModifiers::SHIFT)
+        {
+            key.code = KeyCode::BackTab;
+        }
         if let Event::Key(key) = &event
             && key.code == KeyCode::Char('c')
             && key.modifiers.contains(KeyModifiers::CONTROL)
@@ -325,16 +771,201 @@ impl App {
         {
             return Action::Quit;
         }
+        if let Some(settings) = &mut self.settings {
+            if matches!(&event, Event::Key(key) if key.kind == KeyEventKind::Press && key.code == KeyCode::Char('q'))
+            {
+                return Action::Quit;
+            }
+            match settings.event(&event) {
+                settings::Outcome::Stay => {}
+                settings::Outcome::Cancel => {
+                    self.settings = None;
+                    self.notice = Some(Notice::Info("Settings unchanged. Changes cancelled."));
+                }
+                settings::Outcome::Save(profile) => {
+                    if let Err(error) = profile.save(&self.configuration.home) {
+                        settings.error = Some(error);
+                        return Action::Continue;
+                    }
+                    self.apply_profile(profile);
+                    self.settings = None;
+                    self.notice = Some(Notice::Info("Settings saved."));
+                }
+            }
+            return Action::Continue;
+        }
+        if let Some(setup) = &mut self.setup {
+            if matches!(&event,Event::Key(key) if key.code==KeyCode::Char('q') && key.kind==KeyEventKind::Press)
+            {
+                return Action::Quit;
+            }
+            match setup.event(&event) {
+                onboarding::Outcome::Stay => {}
+                onboarding::Outcome::Finish(profile, action) => {
+                    self.setup = None;
+                    if let Err(error) = profile.save(&self.configuration.home) {
+                        self.notice = Some(Notice::Error(error));
+                        return Action::Continue;
+                    }
+                    self.notice = None;
+                    self.apply_profile(profile);
+                    if action == Action::Rescan {
+                        return self.control(Control::Rescan);
+                    }
+                }
+            }
+            return Action::Continue;
+        }
         if let Some(screen) = &mut self.screen {
             if matches!(event, Event::Resize(..)) {
                 screen.invalidate();
             }
-            if screen.event(event, &self.configuration, &self.scan) {
-                self.screen = None;
+            return match screen.event(event, &self.configuration, &self.scan) {
+                actions::ScreenAction::Quit => Action::Quit,
+                actions::ScreenAction::Continue => Action::Continue,
+                actions::ScreenAction::ChooseAgent => {
+                    if self.recommendations.reviewer.is_some()
+                        && matches!(self.scan, ScanState::Ready(_))
+                    {
+                        self.review_scan();
+                    } else {
+                        self.screen = Some(actions::Screen::new(
+                            actions::Page::Agent,
+                            &self.configuration,
+                        ));
+                    }
+                    Action::Continue
+                }
+                actions::ScreenAction::Back => {
+                    self.screen = None;
+                    Action::Continue
+                }
+                actions::ScreenAction::Launch(handoff) => {
+                    // A confirmed choice belongs to this scan, not future automatic reviews.
+                    self.recommendations.reviewer = Some(handoff.agent());
+                    if handoff.agent() == fix::Agent::Pi
+                        && let ScanState::Ready(analysis) = &self.scan
+                        && let Some(indices) = screen.take_indices()
+                    {
+                        self.screen = None;
+                        self.focus = None;
+                        self.implementation = Some(implementation::Session::start(
+                            &handoff,
+                            indices,
+                            analysis,
+                            &self.configuration,
+                        ));
+                        Action::Continue
+                    } else if screen.implementation.is_some() || handoff.agent() != fix::Agent::Pi {
+                        Action::LaunchAgent(handoff)
+                    } else {
+                        Action::Review(handoff)
+                    }
+                }
+            };
+        }
+        let toggle = match event {
+            Event::Key(key) if key.kind == KeyEventKind::Press => {
+                key.code == KeyCode::Char('?')
+                    || (key.code == KeyCode::Char('k')
+                        && key.modifiers.contains(KeyModifiers::CONTROL))
             }
+            Event::Mouse(mouse) if mouse.kind == MouseEventKind::Down(MouseButton::Left) => self
+                .targets
+                .help
+                .contains(Position::new(mouse.column, mouse.row)),
+            _ => false,
+        };
+        if toggle && !self.recommendations.picking() {
+            self.commands = if self.commands.is_some() {
+                None
+            } else {
+                Some(Commands {
+                    choices: self.command_rows(),
+                    ..Commands::default()
+                })
+            };
+            self.focus = None;
+            self.targets = HitTargets::default();
+            self.recommendations.invalidate();
+            self.progress.invalidate();
             return Action::Continue;
         }
+        if let Some(menu) = &mut self.commands {
+            let choices = &menu.choices;
+            let choice = match event {
+                Event::Key(key) if key.kind != KeyEventKind::Release => match key.code {
+                    KeyCode::Esc => {
+                        self.commands = None;
+                        return Action::Continue;
+                    }
+                    KeyCode::Up | KeyCode::BackTab | KeyCode::Char('k') => {
+                        menu.selected = next_focus(menu.selected, choices.len(), KeyCode::BackTab);
+                        None
+                    }
+                    KeyCode::Down | KeyCode::Tab | KeyCode::Char('j') => {
+                        menu.selected = next_focus(menu.selected, choices.len(), KeyCode::Tab);
+                        None
+                    }
+                    KeyCode::Enter if key.kind == KeyEventKind::Press => {
+                        choices.get(menu.selected).map(|row| row.1)
+                    }
+                    code if key.kind == KeyEventKind::Press => {
+                        choices.iter().find(|row| row.1 == code).map(|row| row.1)
+                    }
+                    _ => None,
+                },
+                Event::Mouse(m) if m.kind == MouseEventKind::Down(MouseButton::Left) => menu
+                    .rows
+                    .iter()
+                    .find(|(area, _)| area.contains(Position::new(m.column, m.row)))
+                    .map(|row| row.1),
+                Event::Resize(..) => {
+                    menu.rows.clear();
+                    None
+                }
+                _ => None,
+            };
+            let Some(code) = choice else {
+                return Action::Continue;
+            };
+            self.commands = None;
+            event = Event::Key(KeyEvent::new(code, KeyModifiers::NONE));
+        }
         match event {
+            Event::Key(key) if key.kind == KeyEventKind::Press => {
+                if let Some(action) = self.focus_key(key.code) {
+                    return action;
+                }
+            }
+            Event::Mouse(mouse)
+                if matches!(
+                    mouse.kind,
+                    MouseEventKind::Down(_) | MouseEventKind::ScrollUp | MouseEventKind::ScrollDown
+                ) =>
+            {
+                self.focus = None;
+                self.targets.focus.clear();
+            }
+            _ => {}
+        }
+        if matches!(event, Event::Resize(..)) {
+            self.focus = None;
+            self.recommendations.invalidate();
+            self.progress.invalidate();
+        }
+        if self.active_view() == View::Recommendations
+            && let ScanState::Ready(analysis) = &mut self.scan
+            && let Some(outcome) = self
+                .recommendations
+                .event(&event, analysis, &self.configuration)
+        {
+            self.suggestion_outcome(outcome);
+            self.progress.invalidate_status();
+            return Action::Continue;
+        }
+        let before = self.view;
+        let action = match event {
             Event::Key(key) => self.key(key),
             Event::Mouse(mouse) => self.mouse(mouse),
             // Hit targets are rebuilt only after the resized screen is drawn.
@@ -343,11 +974,114 @@ impl App {
                 Action::Continue
             }
             _ => Action::Continue,
+        };
+        if self.view != before {
+            self.progress.invalidate_status();
+        }
+        action
+    }
+
+    fn focus_key(&mut self, code: KeyCode) -> Option<Action> {
+        let stops = &mut self.targets.focus;
+        if matches!(code, KeyCode::Tab | KeyCode::BackTab) && !stops.is_empty() {
+            let index = stops
+                .iter()
+                .position(|(target, _)| Some(*target) == self.focus);
+            let next = match index {
+                Some(index) => next_focus(index, stops.len(), code),
+                None if code == KeyCode::BackTab => stops.len() - 1,
+                None => 0,
+            };
+            self.focus = Some(stops[next].0);
+            return Some(Action::Continue);
+        }
+        // Only controls from the current render may be activated.
+        stops.clear();
+        let target = self.focus?;
+        if matches!(
+            (target, code),
+            (Focus::Tabs, KeyCode::Left | KeyCode::Right)
+                | (
+                    Focus::Content,
+                    KeyCode::Up | KeyCode::Down | KeyCode::Char('j' | 'k')
+                )
+        ) {
+            return None;
+        }
+        self.focus = None;
+        if code != KeyCode::Enter {
+            return None;
+        }
+        match target {
+            Focus::Home => self.view = View::Home,
+            Focus::Tabs => {}
+            Focus::Content => return None,
+            Focus::Ask => {
+                return Some(self.key(KeyEvent::new(KeyCode::Char('g'), KeyModifiers::NONE)));
+            }
+            Focus::Recommendation(command) => {
+                if let ScanState::Ready(analysis) = &mut self.scan {
+                    let outcome =
+                        self.recommendations
+                            .activate(command, analysis, &self.configuration);
+                    self.suggestion_outcome(outcome);
+                }
+            }
+        }
+        Some(Action::Continue)
+    }
+
+    fn suggestion_outcome(&mut self, outcome: recommendations::Outcome) {
+        if self.view == View::Progress
+            && !self.recommendations.in_detail()
+            && !self.has_tracked_changes()
+        {
+            self.view = View::Recommendations;
+            self.focus = None;
+        }
+        match outcome {
+            recommendations::Outcome::Continue => {}
+            recommendations::Outcome::Analyze => self.review_scan(),
+            recommendations::Outcome::Direct(indices, operation) => {
+                if let Some(session) = &mut self.implementation {
+                    session.minimized = false;
+                } else if let ScanState::Ready(analysis) = &self.scan {
+                    self.focus = None;
+                    let session = implementation::Session::direct(
+                        indices,
+                        operation,
+                        analysis,
+                        &self.configuration,
+                    );
+                    self.implementation = Some(session);
+                }
+            }
+            recommendations::Outcome::Implement { prompt, task } => {
+                if let Some(session) = &mut self.implementation {
+                    session.minimized = false;
+                    return;
+                }
+                let mut screen = actions::Screen::for_review(
+                    prompt,
+                    &self.configuration,
+                    self.recommendations.reviewer,
+                );
+                screen.implementation = Some(task);
+                self.screen = Some(screen);
+            }
+            recommendations::Outcome::View(view) => {
+                self.view = view;
+                self.focus = None;
+            }
         }
     }
 
     fn control(&mut self, control: Control) -> Action {
         match control {
+            Control::Settings => {
+                self.open_settings();
+                Action::Continue
+            }
             Control::Hooks | Control::Pii | Control::Connect => {
                 let page = match control {
                     Control::Hooks => actions::Page::Hooks,
@@ -358,8 +1092,17 @@ impl App {
                 self.screen = Some(actions::Screen::new(page, &self.configuration));
                 Action::Continue
             }
+            Control::OpenScan => {
+                self.view = View::Recommendations;
+                Action::Continue
+            }
             Control::Rescan => {
-                self.view = View::Overview;
+                if let Some(session) = &mut self.implementation {
+                    session.minimized = false;
+                    return Action::Continue;
+                }
+                self.home_selected = 0;
+                self.view = View::Recommendations;
                 Action::Rescan
             }
         }
@@ -369,12 +1112,24 @@ impl App {
         let position = Position::new(mouse.column, mouse.row);
         match mouse.kind {
             MouseEventKind::Down(MouseButton::Left) => {
-                for (index, area) in self.targets.tabs.iter().enumerate() {
+                if self.targets.home.contains(position) {
+                    self.view = View::Home;
+                    return Action::Continue;
+                }
+                for (&(view, _), area) in self.scan_tabs().iter().zip(&self.targets.tabs) {
                     if area.contains(position) {
-                        self.view =
-                            [View::Home, View::Overview, View::Findings, View::Coverage][index];
+                        self.view = view;
                         return Action::Continue;
                     }
+                }
+                if self.view == View::Progress
+                    && !self.recommendations.in_detail()
+                    && let ScanState::Ready(analysis) = &self.scan
+                    && let Some(index) = self.progress.click(position, analysis)
+                {
+                    self.recommendations
+                        .open_tracked(index, analysis, &self.configuration);
+                    return Action::Continue;
                 }
                 if self.view == View::Home {
                     for (index, target) in self.targets.controls.into_iter().enumerate() {
@@ -386,27 +1141,10 @@ impl App {
                         }
                     }
                 }
-                if self.view == View::Findings {
-                    for (index, area) in self.targets.findings.iter().enumerate() {
-                        if area.contains(position) {
-                            self.findings.select(Some(index));
-                            break;
-                        }
-                    }
-                }
             }
             MouseEventKind::ScrollDown | MouseEventKind::ScrollUp
                 if self.targets.body.contains(position) =>
             {
-                if self.view == View::Home {
-                    let scroll = &mut self.scroll[0];
-                    *scroll = if mouse.kind == MouseEventKind::ScrollDown {
-                        scroll.saturating_add(1)
-                    } else {
-                        scroll.saturating_sub(1)
-                    };
-                    return Action::Continue;
-                }
                 return self.key(KeyEvent::new(
                     if mouse.kind == MouseEventKind::ScrollDown {
                         KeyCode::Down
@@ -421,29 +1159,109 @@ impl App {
         Action::Continue
     }
 
+    // Keep the parent tab selected while a recommendation is open from Progress.
+    fn active_view(&self) -> View {
+        if self.recommendations.in_detail() {
+            View::Recommendations
+        } else {
+            self.view
+        }
+    }
+
+    fn has_tracked_changes(&self) -> bool {
+        matches!(&self.scan,ScanState::Ready(report) if !report.ranking.applied.is_empty())
+    }
+
+    fn scan_tabs(&self) -> &'static [(View, &'static str)] {
+        if self.has_tracked_changes() {
+            &SCAN_TABS
+        } else {
+            &SCAN_TABS[..2]
+        }
+    }
+
+    fn scan_tabs_visible(&self) -> bool {
+        self.view != View::Home
+            && matches!(self.scan, ScanState::Ready(_))
+            && !self.recommendations.in_detail()
+            && self.screen.is_none()
+    }
+
     fn key(&mut self, key: KeyEvent) -> Action {
-        if key.kind == KeyEventKind::Release {
+        if key.kind == KeyEventKind::Release
+            || (self.recommendations.in_detail() && key.kind == KeyEventKind::Repeat)
+        {
             return Action::Continue;
         }
         if key.code == KeyCode::Char('c') && key.modifiers.contains(KeyModifiers::CONTROL) {
             return Action::Quit;
         }
         if self.view == View::Home
-            && let KeyCode::Char(number @ '1'..='4') = key.code
+            && let KeyCode::Char(number @ '1'..='5') = key.code
         {
-            self.home_selected = number as usize - '1' as usize;
-            return self.control(HOME_CONTROLS[self.home_selected]);
+            let control = [
+                Control::OpenScan,
+                Control::Hooks,
+                Control::Pii,
+                Control::Connect,
+                Control::Settings,
+            ][number as usize - '1' as usize];
+            if let Some(index) = HOME_CONTROLS.iter().position(|c| *c == control) {
+                self.home_selected = index;
+            }
+            return self.control(control);
         }
         match key.code {
             KeyCode::Char('q') => return Action::Quit,
+            KeyCode::Char('s') if !self.recommendations.in_detail() => self.open_settings(),
             KeyCode::Char('r') => return self.control(Control::Rescan),
-            KeyCode::Tab => self.view = self.view.next(),
-            KeyCode::Char('1') => self.view = View::Home,
-            KeyCode::Char('2') => self.view = View::Overview,
-            KeyCode::Char('3') => self.view = View::Findings,
-            KeyCode::Char('4') => self.view = View::Coverage,
+            KeyCode::Tab | KeyCode::BackTab if self.view == View::Home => {
+                self.home_selected = next_focus(self.home_selected, HOME_CONTROLS.len(), key.code);
+            }
+            KeyCode::Left | KeyCode::Right if self.scan_tabs_visible() => {
+                let tabs = self.scan_tabs();
+                let count = tabs.len();
+                let step = if key.code == KeyCode::Left {
+                    count - 1
+                } else {
+                    1
+                };
+                self.view = tabs[(self.view.tab_index() + step) % count].0;
+            }
+            KeyCode::Enter
+                if self.view == View::Recommendations && matches!(self.scan, ScanState::Idle) =>
+            {
+                return self.control(Control::Rescan);
+            }
+            KeyCode::Esc => self.view = View::Home,
+            KeyCode::Char(number @ '1'..='3') if self.scan_tabs_visible() => {
+                if let Some(&(view, _)) = self.scan_tabs().get(number as usize - '1' as usize) {
+                    self.view = view;
+                }
+            }
+            KeyCode::Enter if self.view == View::Progress => {
+                if let ScanState::Ready(analysis) = &self.scan
+                    && let Some(index) = self.progress.selected(analysis)
+                {
+                    self.recommendations
+                        .open_tracked(index, analysis, &self.configuration);
+                }
+            }
+            KeyCode::Up | KeyCode::Down | KeyCode::Char('j' | 'k')
+                if self.view == View::Progress =>
+            {
+                if let ScanState::Ready(analysis) = &self.scan {
+                    self.progress.move_selection(
+                        analysis,
+                        matches!(key.code, KeyCode::Down | KeyCode::Char('j')),
+                    );
+                }
+            }
+            KeyCode::Char('g') if self.scan_tabs_visible() => self.review_scan(),
             KeyCode::Enter if self.view == View::Home => {
-                return self.control(HOME_CONTROLS[self.home_selected]);
+                if let Some(&control) = HOME_CONTROLS.get(self.home_selected) {
+                    return self.control(control);
+                }
             }
             KeyCode::Down | KeyCode::Char('j') if self.view == View::Home => {
                 self.home_selected = (self.home_selected + 1).min(HOME_CONTROLS.len() - 1);
@@ -451,47 +1269,74 @@ impl App {
             KeyCode::Up | KeyCode::Char('k') if self.view == View::Home => {
                 self.home_selected = self.home_selected.saturating_sub(1);
             }
-            KeyCode::Down | KeyCode::Char('j') if self.view == View::Findings => {
-                self.findings.select(Some(
-                    self.findings
-                        .selected()
-                        .unwrap_or(0)
-                        .saturating_add(1)
-                        .min(AGENT_COUNT - 1),
-                ));
-            }
-            KeyCode::Up | KeyCode::Char('k') if self.view == View::Findings => {
-                self.findings.select(Some(
-                    self.findings.selected().unwrap_or(0).saturating_sub(1),
-                ));
-            }
-            KeyCode::Down | KeyCode::Char('j') => {
-                let scroll = &mut self.scroll[self.view.index()];
-                *scroll = scroll.saturating_add(1);
-            }
-            KeyCode::Up | KeyCode::Char('k') => {
-                let scroll = &mut self.scroll[self.view.index()];
-                *scroll = scroll.saturating_sub(1);
-            }
+            code if self.view == View::ScanDetails => self.details.key(code),
             _ => {}
-        }
-        if self.view == View::Home
-            && matches!(
-                key.code,
-                KeyCode::Up | KeyCode::Down | KeyCode::Char('j' | 'k')
-            )
-        {
-            let row = [0_u16, 3, 6, 9][self.home_selected];
-            let height = self.targets.body.height.max(1);
-            self.scroll[0] = self.scroll[0].min(row);
-            if row >= self.scroll[0].saturating_add(height) {
-                self.scroll[0] = row + 1 - height;
-            }
         }
         Action::Continue
     }
 
+    fn home_visible(&self) -> bool {
+        self.view == View::Home
+            && self.screen.is_none()
+            && self.settings.is_none()
+            && self.setup.is_none()
+    }
+
+    fn inline_height(&self) -> Result<u16, String> {
+        let (_, rows) = crossterm::terminal::size().map_err(|_| "cannot measure terminal")?;
+        let wanted = if self.implementation.as_ref().is_some_and(|s| !s.minimized) {
+            2 * AGENT_COUNT as u16 + 42
+        } else if let Some(commands) = &self.commands {
+            (commands.choices.len() as u16 + 5).max(10)
+        } else if self.settings.is_some() {
+            28
+        } else if let Some(screen) = &self.screen {
+            screen.inline_height()
+        } else if self.view != View::Progress && self.recommendations.in_detail() {
+            self.recommendations.detail_height(rows)
+        } else if self.home_visible() {
+            14
+        } else {
+            // Keep all scan tabs at the height needed for Scan details.
+            2 * AGENT_COUNT as u16 + 42
+        };
+        // Leave the invoking command visible whenever the minimum layout fits.
+        Ok(wanted.min(rows.saturating_sub(2).max(10)).min(rows).max(1))
+    }
+
     fn draw(&mut self, frame: &mut Frame) {
+        self.draw_at(frame, Instant::now());
+    }
+
+    fn draw_at(&mut self, frame: &mut Frame, now: Instant) {
+        if let Some(session) = &mut self.implementation
+            && !session.minimized
+            && let ScanState::Ready(analysis) = &self.scan
+            && frame.area().width >= 70
+            && frame.area().height >= 10
+        {
+            session.draw(frame, &self.palette, analysis, &self.configuration);
+            return;
+        }
+        if let Some(menu) = &mut self.commands
+            && frame.area().width >= 70
+            && frame.area().height >= 10
+        {
+            menu.draw(frame, &self.palette);
+            return;
+        }
+        self.draw_page(frame, now);
+        let stops = &self.targets.focus;
+        if let Some((_, area)) = stops.iter().find(|(target, _)| Some(*target) == self.focus) {
+            frame
+                .buffer_mut()
+                .set_style(*area, Style::default().add_modifier(Modifier::REVERSED));
+        } else {
+            self.focus = None;
+        }
+    }
+
+    fn draw_page(&mut self, frame: &mut Frame, now: Instant) {
         self.targets = HitTargets::default();
         let palette = &self.palette;
         let area = frame.area();
@@ -507,59 +1352,135 @@ impl App {
             );
             return;
         }
-        let compact = area.height < 20;
-        let content = area.inner(Margin {
-            horizontal: 1,
-            vertical: u16::from(!compact),
-        });
-        let [header, _, tabs, _, body, _, footer] = Layout::vertical([
-            Constraint::Length(1),
-            Constraint::Length(u16::from(!compact)),
+        let PageLayout {
+            header,
+            main,
+            footer,
+        } = PageLayout::new(area, if self.home_visible() { 50 } else { 82 });
+        let scan_tabs = self.scan_tabs_visible();
+        let [tabs, status, body, actions] = Layout::vertical([
             Constraint::Length(1),
             Constraint::Length(1),
             Constraint::Min(0),
-            Constraint::Length(u16::from(!compact)),
-            Constraint::Length(1),
+            Constraint::Length(u16::from(area.height >= 14 || scan_tabs)),
         ])
-        .areas(content);
-        draw_header(palette, frame, header);
-        if let Some(screen) = &self.screen {
-            frame.render_widget(
-                Paragraph::new(screen.title()).style(
-                    Style::default()
-                        .fg(palette.accent)
-                        .add_modifier(Modifier::BOLD),
-                ),
-                tabs,
-            );
+        .areas(main);
+        let detail = self.recommendations.in_detail();
+        let scanning = match &self.scan {
+            ScanState::Loading(_, _, progress)
+                if self.view == View::Recommendations && self.screen.is_none() =>
+            {
+                Some(progress)
+            }
+            _ => None,
+        };
+        let show_tabs = scanning.is_some() || scan_tabs;
+        let detail_heading;
+        let heading = if let Some(screen) = &self.screen {
+            screen.title()
+        } else if let Some(settings) = &self.settings {
+            settings.heading()
+        } else if show_tabs {
+            "gentrail / Scan results"
+        } else if detail {
+            detail_heading = self.recommendations.heading();
+            &detail_heading
         } else {
+            "gentrail"
+        };
+        draw_header(palette, frame, header, heading);
+        if let Some(session) = &self.implementation {
             frame.render_widget(
-                Tabs::new(TAB_LABELS)
-                    .select(self.view.index())
-                    .padding(" ", " ")
+                Paragraph::new(format!("^G pi · {}", session.status()))
+                    .style(palette.primary_action(false))
+                    .alignment(Alignment::Right),
+                header,
+            );
+        }
+        if self.view != View::Home && !detail && self.screen.is_none() {
+            self.targets.home = Rect::new(header.x, header.y, 8, 1);
+        }
+        if let Some(settings) = &mut self.settings {
+            settings.draw(palette, frame, main, footer);
+            return;
+        }
+        if let Some(setup) = &mut self.setup {
+            setup.draw(palette, frame, main, footer);
+            return;
+        }
+        if let ScanState::Loading(_, _, progress) = &self.scan
+            && (self.view != View::Recommendations || self.screen.is_some())
+        {
+            frame.render_widget(
+                Paragraph::new(scan_indicator(progress, now))
+                    .alignment(Alignment::Right)
+                    .style(Style::default().fg(palette.accent)),
+                header,
+            );
+        }
+        if self.screen.is_none()
+            && self.active_view() == View::Recommendations
+            && self
+                .recommendations
+                .draw_setup(palette, frame, tabs, body.union(actions), footer)
+        {
+            return;
+        }
+        if self.screen.is_none() && show_tabs {
+            frame.render_widget(
+                Tabs::new(self.scan_tabs().iter().map(|&(_, label)| label))
+                    .select(self.view.tab_index())
+                    .padding("", "")
                     .divider("   ")
-                    .style(Style::default().fg(palette.muted))
+                    .style(
+                        Style::default()
+                            .fg(palette.muted)
+                            .add_modifier(Modifier::BOLD),
+                    )
                     .highlight_style(
                         Style::default()
                             .fg(palette.accent)
                             .bg(Color::Reset)
-                            .add_modifier(Modifier::BOLD),
+                            .add_modifier(Modifier::BOLD | Modifier::UNDERLINED),
                     ),
                 tabs,
             );
+            if let Some(progress) = scanning {
+                // Tab targets need a completed report.
+                frame.render_widget(
+                    Span::styled(
+                        scan_indicator(progress, now),
+                        Style::default().fg(palette.accent),
+                    ),
+                    body,
+                );
+                frame.render_widget(
+                    Span::styled("Esc Home   q Quit", Style::default().fg(palette.muted)),
+                    footer,
+                );
+                return;
+            }
             let mut column = tabs.x;
-            for (index, label) in TAB_LABELS.iter().enumerate() {
-                let width = label.len() as u16 + 2;
+            for (index, (_, label)) in self.scan_tabs().iter().enumerate() {
+                let width = label.len() as u16;
                 self.targets.tabs[index] = Rect::new(column, tabs.y, width, 1).intersection(tabs);
                 column = column.saturating_add(width + 3);
             }
         }
-        let body = if matches!(&self.scan, ScanState::Ready(report) if report.coverage.bounded.is_some())
+        let body = if self.screen.is_none() && !scan_tabs {
+            tabs.union(body)
+        } else {
+            body
+        };
+        let body = if self.view != View::Home
+            && self.screen.is_none()
+            && self.view != View::ScanDetails
+            && matches!(&self.scan, ScanState::Ready(report) if report.coverage.bounded.is_some())
         {
             let [note, remaining] =
                 Layout::vertical([Constraint::Length(1), Constraint::Min(0)]).areas(body);
             frame.render_widget(
-                Paragraph::new("Partial scan · some history was not read · see Coverage")
+                Paragraph::new("Partial scan: some history was not read. See Scan details")
                     .style(Style::default().fg(palette.warning)),
                 note,
             );
@@ -567,99 +1488,159 @@ impl App {
         } else {
             body
         };
-        self.targets.body = body;
-        let navigation = if matches!(self.view, View::Home | View::Findings) {
-            "select"
+        let body = if self.screen.is_none() {
+            if let Some(notice) = &self.notice {
+                let [note, remaining] =
+                    Layout::vertical([Constraint::Length(1), Constraint::Min(0)]).areas(body);
+                let (text, color) = match notice {
+                    Notice::Error(error) => (error.as_str(), palette.danger),
+                    Notice::Implementation(message) => (message.as_str(), palette.text),
+                    Notice::Info(message) => (*message, palette.muted),
+                };
+                frame.render_widget(Paragraph::new(text).style(Style::default().fg(color)), note);
+                remaining
+            } else {
+                body
+            }
         } else {
-            "scroll"
+            body
+        };
+        self.targets.body = body;
+        if scan_tabs {
+            self.targets.focus.push((Focus::Home, self.targets.home));
+            self.targets
+                .focus
+                .push((Focus::Tabs, self.targets.tabs[self.view.tab_index()]));
+        }
+        let help = if scan_tabs && self.view == View::Progress {
+            if matches!(&self.scan,ScanState::Ready(report) if self.progress.selected(report).is_some())
+            {
+                "↑↓ Move  Enter Results  ←→ Tabs  r Rescan  ^K Commands"
+            } else {
+                "↑↓ Move  ←→ Tabs  r Rescan  ^K Commands"
+            }
+        } else if scan_tabs {
+            "←→ Tabs  g Review scan  r Rescan  s Settings  Esc Home"
+        } else if self.screen.is_some() {
+            "↑↓ Move  Enter Select  PgUp/Dn Scroll  Esc Back  ^C Quit"
+        } else if self.view == View::Home {
+            "Enter Select    ^K Commands"
+        } else if detail {
+            ""
+        } else {
+            "Esc Home   r Scan   q Quit"
         };
         let [keys, quiet] =
             Layout::horizontal([Constraint::Min(0), Constraint::Length(10)]).areas(footer);
+        self.targets.help = quiet;
+        if scan_tabs {
+            let review = "g Review scan";
+            if let Some((prefix, _)) = help.split_once(review) {
+                let target = Rect::new(
+                    keys.x + prefix.chars().count() as u16,
+                    keys.y,
+                    review.len() as u16,
+                    1,
+                );
+                self.targets.focus.push((Focus::Ask, target));
+            }
+        }
         frame.render_widget(
-            Paragraph::new(Line::from(vec![
-                Span::styled("q", Style::default().fg(palette.text)),
-                Span::raw(" quit   "),
-                Span::styled("Tab", Style::default().fg(palette.text)),
-                Span::raw(" views   "),
-                Span::styled("j/k ↑↓", Style::default().fg(palette.text)),
-                Span::raw(format!(" {navigation}   ")),
-                Span::styled("r", Style::default().fg(palette.text)),
-                Span::raw(" scan · Enter activate"),
-            ]))
-            .style(Style::default().fg(palette.muted)),
+            Paragraph::new(help).style(Style::default().fg(palette.muted)),
             keys,
         );
+        if let Some(screen) = &mut self.screen {
+            screen.draw(palette, frame, main, &self.configuration);
+            return;
+        }
         frame.render_widget(
-            Paragraph::new("local")
+            Paragraph::new("? Help")
                 .alignment(Alignment::Right)
                 .style(Style::default().fg(palette.muted)),
             quiet,
         );
-        if self.screen.is_some() {
-            frame.render_widget(Clear, keys);
-            frame.render_widget(
-                Paragraph::new(
-                    "Esc back · Ctrl-C quit · ↑↓ select · Enter activate · Wheel scroll",
-                )
-                .style(Style::default().fg(palette.muted)),
-                keys,
-            );
-        }
-        if let Some(screen) = &mut self.screen {
-            screen.draw(palette, frame, body, &self.configuration);
-            return;
-        }
         if self.view == View::Home {
-            draw_home(
-                palette,
-                frame,
-                body,
-                self.home_selected,
-                &mut self.scroll[0],
-                &mut self.targets.controls,
-            );
-            return;
-        }
-        if self.view == View::Coverage {
-            let lines = coverage_lines(palette, &self.scan, &self.configuration.scope);
-            draw_scrolled(palette, frame, body, lines, &mut self.scroll[3]);
+            self.draw_home(frame, body);
             return;
         }
         match &self.scan {
-            ScanState::Ready(report) => match self.view {
-                View::Overview => draw_overview(palette, frame, body, report, &mut self.scroll[1]),
-                View::Findings => draw_findings(
-                    palette,
-                    frame,
-                    body,
-                    report,
-                    &mut self.findings,
-                    &mut self.targets.findings,
-                ),
-                View::Home | View::Coverage => unreachable!("launcher and coverage drawn above"),
+            ScanState::Ready(report) => match self.active_view() {
+                View::Progress => {
+                    let (status, body) = if body.height >= 12 {
+                        let [_, status, _, body] = Layout::vertical([
+                            Constraint::Length(1),
+                            Constraint::Length(1),
+                            Constraint::Length(1),
+                            Constraint::Min(0),
+                        ])
+                        .areas(status.union(body));
+                        (status, body)
+                    } else {
+                        (status, body)
+                    };
+                    let has_results =
+                        self.progress
+                            .draw(palette, frame, body, report, &self.configuration);
+                    if !has_results {
+                        frame.render_widget(
+                            Span::styled(
+                                "Results appear after new sessions and a rescan.",
+                                Style::default().fg(palette.muted),
+                            ),
+                            status,
+                        );
+                    }
+                    if !body.is_empty() {
+                        self.targets.focus.push((Focus::Content, body));
+                    }
+                }
+                View::Recommendations => {
+                    self.recommendations.draw(
+                        palette,
+                        frame,
+                        status,
+                        if detail { body.union(actions) } else { body },
+                        report,
+                    );
+                    self.recommendations.draw_help(
+                        palette,
+                        frame,
+                        if detail { keys } else { actions },
+                    );
+                    self.recommendations
+                        .focus_targets(&mut self.targets.focus, report);
+                }
+                View::ScanDetails => {
+                    let lines =
+                        scan_details(palette, report, &self.configuration.scope, body.width);
+                    self.details.draw(frame, body, lines);
+                    self.details
+                        .draw_hint(frame, actions, palette, &mut self.targets.focus);
+                }
+                View::Home => unreachable!("launcher drawn above"),
             },
             ScanState::Idle => draw_notice(
                 palette,
                 frame,
                 body,
-                "Ready when you are",
-                "Choose Scan local sessions on Home, or press r.",
+                "Scan your sessions from the last 30 days",
+                "Press Enter to scan or Esc to return Home.",
                 palette.muted,
             ),
-            ScanState::Loading(..) => draw_notice(
+            ScanState::Loading(_, _, progress) => draw_notice(
                 palette,
                 frame,
                 body,
-                "Reading local sessions",
-                "Your data stays here. You can switch views or quit.",
-                palette.muted,
+                &scan_indicator(progress, now),
+                "Esc returns Home while the scan runs.",
+                palette.accent,
             ),
             ScanState::Failed(error) => draw_notice(
                 palette,
                 frame,
                 body,
                 "Scan unavailable",
-                &format!("{error}\n\nNo partial or stale counts are shown. Press r to retry."),
+                &format!("{error}\n\nPress r to retry or Esc to return Home."),
                 palette.danger,
             ),
         }
@@ -682,9 +1663,51 @@ fn panel(palette: &Palette, title: &str) -> Block<'static> {
     }
 }
 
-fn draw_header(palette: &Palette, frame: &mut Frame, area: Rect) {
+fn spinner(elapsed: Duration) -> char {
+    const FRAMES: [char; 10] = ['⠋', '⠙', '⠹', '⠸', '⠼', '⠴', '⠦', '⠧', '⠇', '⠏'];
+    FRAMES[(elapsed.as_millis() / 100 % FRAMES.len() as u128) as usize]
+}
+fn scan_indicator(progress: &ScanProgress, now: Instant) -> String {
+    let elapsed = now.duration_since(progress.started);
+    let frame = spinner(elapsed);
+    format!(
+        "{frame} Scanning {}  {}s",
+        progress.agent,
+        elapsed.as_secs()
+    )
+}
+
+struct PageLayout {
+    header: Rect,
+    main: Rect,
+    footer: Rect,
+}
+
+impl PageLayout {
+    fn new(area: Rect, width: u16) -> Self {
+        let mut content = area.inner(Margin {
+            horizontal: 1,
+            vertical: u16::from(area.height >= 22),
+        });
+        content.width = content.width.min(width);
+        let [header, _, main, footer] = Layout::vertical([
+            Constraint::Length(1),
+            Constraint::Length(u16::from(area.height >= 14)),
+            Constraint::Min(1),
+            Constraint::Length(1),
+        ])
+        .areas(content);
+        Self {
+            header,
+            main,
+            footer,
+        }
+    }
+}
+
+fn draw_header(palette: &Palette, frame: &mut Frame, area: Rect, heading: &str) {
     frame.render_widget(
-        Paragraph::new("gentrail").style(
+        Paragraph::new(heading).style(
             Style::default()
                 .fg(palette.text)
                 .add_modifier(Modifier::BOLD),
@@ -701,188 +1724,261 @@ fn draw_notice(
     message: &str,
     color: Color,
 ) {
+    let mut lines = vec![
+        Line::styled(
+            title,
+            Style::default().fg(color).add_modifier(Modifier::BOLD),
+        ),
+        Line::raw(""),
+    ];
+    lines.extend(message.lines().map(Line::raw));
     frame.render_widget(
-        Paragraph::new(vec![
-            Line::styled(
-                title.to_owned(),
-                Style::default().fg(color).add_modifier(Modifier::BOLD),
-            ),
-            Line::raw(""),
-            Line::raw(message.to_owned()),
-        ])
-        .wrap(Wrap { trim: false })
-        .style(Style::default().fg(palette.text)),
+        Paragraph::new(lines)
+            .wrap(Wrap { trim: false })
+            .style(Style::default().fg(palette.text)),
         area,
     );
 }
 
-fn signal_color(palette: &Palette, value: u64, color: Color) -> Color {
-    if value == 0 { palette.muted } else { color }
-}
-
-fn overview_lines(palette: &Palette, report: &Report, width: u16) -> Vec<Line<'static>> {
-    let total = report.totals();
-    let mut lines = vec![
-        Line::from(vec![
-            Span::styled(
-                format!("{} tasks", format_count(total.tasks)),
-                Style::default().fg(palette.success),
-            ),
-            Span::raw(" · "),
-            Span::styled(
-                format!(
-                    "{} tool calls · Last 30 days",
-                    format_count(total.tool_calls)
-                ),
-                Style::default().fg(palette.accent),
-            ),
-        ]),
-        Line::raw(""),
-    ];
-    let headings = ["AGENT", "TASKS", "CALLS", "FAILED", "LOOPS", "RISK", "PII"];
-    let colors = [
-        palette.text,
-        palette.success,
-        palette.accent,
-        palette.danger,
-        palette.warning,
-        palette.warning,
-        palette.danger,
-    ];
-    let mut rows: Vec<Vec<String>> = report
-        .agents()
-        .into_iter()
-        .map(|(name, counts)| {
-            vec![
-                name.to_owned(),
-                format_count(counts.tasks),
-                format_count(counts.tool_calls),
-                format_count(counts.failed_tool_calls),
-                format_count(counts.retry_loops),
-                format_count(counts.potentially_risky_actions),
-                format_count(counts.potential_pii_outputs),
-            ]
-        })
-        .collect();
-    rows.push(vec![
-        "TOTAL".into(),
-        format_count(total.tasks),
-        format_count(total.tool_calls),
-        format_count(total.failed_tool_calls),
-        format_count(total.retry_loops),
-        format_count(total.potentially_risky_actions),
-        format_count(total.potential_pii_outputs),
-    ]);
-    let widths: Vec<usize> = headings
-        .iter()
-        .enumerate()
-        .map(|(index, heading)| {
-            rows.iter()
-                .map(|row| row[index].len())
-                .max()
-                .unwrap_or(0)
-                .max(heading.len())
-        })
-        .collect();
-    if widths.iter().sum::<usize>() + 3 * headings.len() + 1 > usize::from(width) {
-        // Wide counters remain exact and reachable rather than clipped in a grid.
-        for row in &rows {
-            lines.push(Line::styled(
-                row[0].clone(),
-                Style::default().fg(palette.accent),
-            ));
-            for index in 1..headings.len() {
-                lines.push(Line::styled(
-                    format!("{}  {}", headings[index], row[index]),
-                    Style::default().fg(if row[index] == "0" {
-                        palette.muted
-                    } else {
-                        colors[index]
-                    }),
-                ));
-            }
-            lines.push(Line::raw(""));
-        }
-    } else {
-        let border = |left: &str, middle: &str, right: &str| {
-            Line::styled(
-                format!(
-                    "{left}{}{right}",
-                    widths
-                        .iter()
-                        .map(|width| "─".repeat(width + 2))
-                        .collect::<Vec<_>>()
-                        .join(middle)
-                ),
-                Style::default().fg(palette.border),
-            )
-        };
-        let row_line = |cells: &[String], header: bool| {
-            let mut spans = vec![Span::styled("│", Style::default().fg(palette.border))];
-            for (index, cell) in cells.iter().enumerate() {
-                let value = if index == 0 {
-                    format!(" {cell:<width$} ", width = widths[index])
-                } else {
-                    format!(" {cell:>width$} ", width = widths[index])
-                };
-                let color = if header {
-                    palette.text
-                } else if cell == "0" {
-                    palette.muted
-                } else {
-                    colors[index]
-                };
-                spans.push(Span::styled(
-                    value,
-                    Style::default().fg(color).add_modifier(if header {
-                        Modifier::BOLD
-                    } else {
-                        Modifier::empty()
-                    }),
-                ));
-                spans.push(Span::styled("│", Style::default().fg(palette.border)));
-            }
-            Line::from(spans)
-        };
-        lines.push(border("╭", "┬", "╮"));
-        lines.push(row_line(&headings.map(str::to_owned), true));
-        lines.push(border("├", "┼", "┤"));
-        for (index, row) in rows.iter().enumerate() {
-            if index == AGENT_COUNT {
-                lines.push(border("├", "┼", "┤"));
-            }
-            lines.push(row_line(row, false));
-            if index + 1 < AGENT_COUNT {
-                lines.push(row_line(&vec![String::new(); headings.len()], false));
-            }
-        }
-        lines.push(border("╰", "┴", "╯"));
+fn scan_details(
+    palette: &Palette,
+    analysis: &Analysis,
+    scope: &Scope,
+    width: u16,
+) -> Vec<Line<'static>> {
+    let bold = Style::default()
+        .fg(palette.text)
+        .add_modifier(Modifier::BOLD);
+    let muted = Style::default().fg(palette.muted);
+    let warning = Style::default().fg(palette.warning);
+    let coverage = &analysis.coverage;
+    let sessions: u64 = analysis
+        .sessions_by_agent
+        .values()
+        .copied()
+        .map(u64::from)
+        .sum();
+    let mut lines = vec![Line::styled(
+        format!(
+            "Last 30 days · {} session{}",
+            format_count(sessions),
+            if sessions == 1 { "" } else { "s" }
+        ),
+        bold,
+    )];
+    if coverage.bounded.is_some() {
+        lines.push(Line::styled(
+            "Partial scan: some history exceeded scan limits.",
+            warning,
+        ));
+    } else if coverage.has_read_gaps() {
+        lines.push(Line::styled(
+            "Some history could not be read. See Scan coverage below.",
+            warning,
+        ));
     }
     lines.push(Line::raw(""));
+    let total = analysis.totals();
+    let agents: Vec<_> = analysis
+        .sources()
+        .into_iter()
+        .filter_map(|(source, counts)| {
+            let n = u64::from(
+                analysis
+                    .sessions_by_agent
+                    .get(&source)
+                    .copied()
+                    .unwrap_or_default(),
+            );
+            (n > 0 || counts != &Counts::default()).then_some((source.identity().1, counts, n))
+        })
+        .collect();
+    if agents.is_empty() {
+        lines.push(Line::styled("No session activity found.", muted));
+    } else {
+        let rows = agents.iter().copied().chain([("Total", &total, sessions)]);
+        lines.extend(detail_table(
+            palette,
+            width,
+            [
+                "Sessions", "Tasks", "Calls", "Failed", "Retries", "Risk", "PII",
+            ],
+            [
+                palette.text,
+                palette.text,
+                palette.text,
+                palette.danger,
+                palette.warning,
+                palette.warning,
+                palette.danger,
+            ],
+            rows.clone().map(|(name, c, n)| {
+                (
+                    name,
+                    [
+                        n,
+                        c.tasks,
+                        c.tool_calls,
+                        c.failed_tool_calls,
+                        c.retry_loops,
+                        c.potentially_risky_actions,
+                        c.potential_pii_outputs,
+                    ],
+                )
+            }),
+        ));
+        if total.frustration.total() > 0 {
+            lines.push(Line::raw(""));
+            lines.push(Line::styled("Session friction", bold));
+            lines.push(Line::raw(""));
+            lines.extend(detail_table(
+                palette,
+                width,
+                ["Corrections", "Repeats", "Aborts", "Fail streaks"],
+                [
+                    palette.warning,
+                    palette.warning,
+                    palette.warning,
+                    palette.danger,
+                ],
+                rows.filter(|(_, c, _)| c.frustration.total() > 0)
+                    .map(|(name, c, _)| {
+                        let f = c.frustration;
+                        (
+                            name,
+                            [
+                                f.correction_turns,
+                                f.repeated_prompts,
+                                f.rapid_aborts,
+                                f.tool_failure_streaks,
+                            ],
+                        )
+                    }),
+            ));
+        }
+    }
+    lines.push(Line::raw(""));
+    lines.push(Line::styled("Scan coverage", bold));
+    lines.extend(scan_coverage(palette, analysis, scope));
+    lines
+}
+
+fn scan_coverage(palette: &Palette, analysis: &Analysis, scope: &Scope) -> Vec<Line<'static>> {
+    let coverage = &analysis.coverage;
+    let muted = Style::default().fg(palette.muted);
+    let warning = Style::default().fg(palette.warning);
+    let mut lines = Vec::new();
+    lines.push(Line::raw(""));
+    let mut files = format!(
+        "{} file{} read",
+        format_count(u64::from(coverage.files)),
+        if coverage.files == 1 { "" } else { "s" }
+    );
+    if coverage.files > 0 && !coverage.has_read_gaps() {
+        files.push_str(" · No unreadable files");
+    }
+    lines.push(Line::raw(files));
+    let bounds = coverage.bounded.as_ref();
+    if bounds.is_some_and(|b| b.traversal_limited) {
+        lines.push(Line::styled("Directory traversal limit reached", warning));
+    }
+    for (label, value) in [
+        (
+            "Oversized records",
+            bounds.map_or(0, |b| b.oversized_records),
+        ),
+        (
+            "Excluded files",
+            bounds.map_or(0, |b| u64::from(b.skipped_files)),
+        ),
+        ("Unreadable entries", u64::from(coverage.unreadable_entries)),
+        ("Unsupported files", u64::from(coverage.unsupported_files)),
+        ("Unsupported records", coverage.unsupported_records),
+        ("Invalid records", coverage.invalid_records),
+        ("Undated records", coverage.undated_records),
+        ("Unmatched results", coverage.unmatched_tool_results),
+        ("Unknown outcomes", coverage.unknown_tool_outcomes),
+        ("Unresolved calls", coverage.unresolved_tool_calls),
+    ] {
+        if value > 0 {
+            lines.push(Line::styled(
+                format!("{label}: {}", format_count(value)),
+                warning,
+            ));
+        }
+    }
+    if coverage.missing_roots > 0 {
+        lines.push(Line::styled(
+            format!("Session folders not found: {}", coverage.missing_roots),
+            muted,
+        ));
+    }
+    if !matches!(scope, Scope::User) {
+        lines.push(Line::styled(
+            "Antigravity cannot be attributed to this scope.",
+            warning,
+        ));
+    }
     lines.push(Line::styled(
-        "Risk / PII are potential matches, not verdicts.",
-        Style::default().fg(palette.muted),
+        format!(
+            "{} → {} UTC (end exclusive)",
+            analysis.window_start.format("%d %b %Y"),
+            analysis.window_end_exclusive.format("%d %b %Y")
+        ),
+        muted,
     ));
     lines
 }
 
-fn draw_overview(
+fn detail_table<const N: usize>(
     palette: &Palette,
-    frame: &mut Frame,
-    mut area: Rect,
-    report: &Report,
-    scroll: &mut u16,
-) {
-    area.width = area.width.min(100);
-    let lines = overview_lines(palette, report, area.width);
-    draw_scrolled(palette, frame, area, lines, scroll);
+    width: u16,
+    labels: [&str; N],
+    colors: [Color; N],
+    rows: impl Iterator<Item = (&'static str, [u64; N])>,
+) -> Vec<Line<'static>> {
+    let mut rows: Vec<_> = rows.collect();
+    // Use the total to hide metrics with no observations.
+    let Some((_, totals)) = rows.last() else {
+        return Vec::new();
+    };
+    let columns: Vec<_> = (0..N).filter(|&i| totals[i] > 0).collect();
+    if rows.len() == 2 {
+        rows.pop();
+    }
+    let mut headings = vec!["Agent"];
+    headings.extend(columns.iter().map(|&i| labels[i]));
+    let cells: Vec<Vec<_>> = rows
+        .iter()
+        .map(|(name, values)| {
+            let mut row = vec![(name.to_string(), palette.text)];
+            row.extend(columns.iter().map(|&i| {
+                (
+                    format_count(values[i]),
+                    if values[i] == 0 {
+                        palette.muted
+                    } else {
+                        colors[i]
+                    },
+                )
+            }));
+            row
+        })
+        .collect();
+    table_lines(palette, &headings, &cells, TableLayout::Details { width })
+}
+
+enum TableLayout {
+    Labels,
+    Counts,
+    Details { width: u16 },
 }
 
 fn table_lines(
     palette: &Palette,
     headings: &[&str],
     rows: &[Vec<(String, Color)>],
-    alignment: Alignment,
+    layout: TableLayout,
 ) -> Vec<Line<'static>> {
     debug_assert!(rows.iter().all(|row| row.len() == headings.len()));
     let widths: Vec<usize> = headings
@@ -896,30 +1992,51 @@ fn table_lines(
                 .max(heading.len())
         })
         .collect();
+    let mut padding = " ";
+    if let TableLayout::Details { width } = layout {
+        let compact_width = widths.iter().sum::<usize>() + widths.len() + 1;
+        if compact_width > usize::from(width) {
+            // Stack large counters rather than truncating them.
+            let mut lines = Vec::new();
+            for row in rows {
+                lines.push(Line::styled(
+                    row[0].0.clone(),
+                    Style::default().add_modifier(Modifier::BOLD),
+                ));
+                for (label, (value, _)) in headings.iter().zip(row).skip(1) {
+                    lines.push(Line::raw(format!("  {label}  {value}")));
+                }
+            }
+            return lines;
+        }
+        if compact_width + 2 * widths.len() > usize::from(width) {
+            padding = "";
+        }
+    }
     let border = |left: &str, middle: &str, right: &str| {
         Line::styled(
             format!(
                 "{left}{}{right}",
                 widths
                     .iter()
-                    .map(|width| "─".repeat(width + 2))
+                    .map(|width| "─".repeat(width + 2 * padding.len()))
                     .collect::<Vec<_>>()
                     .join(middle)
             ),
             Style::default().fg(palette.border),
         )
     };
-    let row_line = |cells: &[(String, Color)], header: bool| {
+    let row_line = |cells: &[(String, Color)], bold: bool| {
         let mut spans = vec![Span::styled("│", Style::default().fg(palette.border))];
         for (index, (text, color)) in cells.iter().enumerate() {
-            let value = if index > 0 && alignment == Alignment::Right {
-                format!(" {text:>width$} ", width = widths[index])
+            let value = if index > 0 && !matches!(layout, TableLayout::Labels) {
+                format!("{padding}{text:>width$}{padding}", width = widths[index])
             } else {
-                format!(" {text:<width$} ", width = widths[index])
+                format!("{padding}{text:<width$}{padding}", width = widths[index])
             };
             spans.push(Span::styled(
                 value,
-                Style::default().fg(*color).add_modifier(if header {
+                Style::default().fg(*color).add_modifier(if bold {
                     Modifier::BOLD
                 } else {
                     Modifier::empty()
@@ -940,290 +2057,35 @@ fn table_lines(
         ),
         border("├", "┼", "┤"),
     ];
-    lines.extend(rows.iter().map(|row| row_line(row, false)));
+    for (index, row) in rows.iter().enumerate() {
+        let total =
+            matches!(layout, TableLayout::Details { .. }) && index > 0 && index + 1 == rows.len();
+        if total {
+            lines.push(border("├", "┼", "┤"));
+        }
+        lines.push(row_line(row, total));
+    }
     lines.push(border("╰", "┴", "╯"));
     lines
 }
 
-fn coverage_lines(palette: &Palette, scan: &ScanState, scope: &Scope) -> Vec<Line<'static>> {
-    let mut lines = Vec::new();
-    let ScanState::Ready(report) = scan else {
-        lines.push(Line::raw(
-            "No completed report. Choose Scan local agents on Home.",
-        ));
-        return lines;
-    };
-    let coverage = &report.coverage;
-    lines.push(Line::raw(format!(
-        "{} → {} (end exclusive)",
-        report.window_start.format("%d %b %Y"),
-        report.window_end_exclusive.format("%d %b %Y")
-    )));
-    lines.push(Line::raw(""));
-    let mut rows = Vec::new();
-    if let Some(bounds) = &coverage.bounded {
-        lines.push(Line::styled(
-            "PARTIAL TOTALS · unread history was not evaluated",
-            Style::default().fg(palette.warning),
-        ));
-        rows.extend([
-            vec![
-                ("Oversized records".into(), palette.text),
-                (format_count(bounds.oversized_records), palette.warning),
-            ],
-            vec![
-                ("Excluded files".into(), palette.text),
-                (
-                    format_count(u64::from(bounds.skipped_files)),
-                    palette.warning,
-                ),
-            ],
-            vec![
-                ("Traversal capped".into(), palette.text),
-                (bounds.traversal_limited.to_string(), palette.warning),
-            ],
-        ]);
-    }
-    for (label, value) in [
-        ("Files", coverage.files as u64),
-        ("Missing roots", coverage.missing_roots as u64),
-        ("Unreadable", u64::from(coverage.unreadable_entries)),
-        ("Unsupported files", u64::from(coverage.unsupported_files)),
-        ("Unsupported records", coverage.unsupported_records),
-        ("Invalid records", coverage.invalid_records),
-        ("Undated", coverage.undated_records),
-        ("Unmatched results", coverage.unmatched_tool_results),
-        ("Unknown outcomes", coverage.unknown_tool_outcomes),
-        ("Unresolved calls", coverage.unresolved_tool_calls),
-    ] {
-        rows.push(vec![
-            (label.into(), palette.text),
-            (
-                format_count(value),
-                if value == 0 {
-                    palette.muted
-                } else {
-                    palette.accent
-                },
-            ),
-        ]);
-    }
-    lines.extend(table_lines(
-        palette,
-        &["COVERAGE", "COUNT"],
-        &rows,
-        Alignment::Right,
-    ));
-    lines.push(Line::raw(""));
-    lines.push(Line::styled(
-        "PII: limited detection · zero matches ≠ safe",
-        Style::default().fg(palette.muted),
-    ));
-    if !matches!(scope, Scope::User) {
-        lines.push(Line::styled(
-            "Antigravity cannot be attributed to repo / dir scope.",
-            Style::default().fg(palette.warning),
-        ));
-    }
-    lines
+fn wrapped_height(lines: &[Line<'_>], width: u16) -> u16 {
+    u16::try_from(
+        Paragraph::new(lines.to_vec())
+            .wrap(Wrap { trim: false })
+            .line_count(width),
+    )
+    .unwrap_or(u16::MAX)
 }
 
-fn draw_findings(
-    palette: &Palette,
-    frame: &mut Frame,
-    area: Rect,
-    report: &Report,
-    state: &mut ListState,
-    targets: &mut [Rect; AGENT_COUNT],
-) {
-    let mut area = area;
-    area.width = area.width.min(88);
-    let compact = area.height < 12;
-    let (list_area, inspector) = if compact {
-        (area, None)
-    } else {
-        let [list, _, detail] = Layout::horizontal([
-            Constraint::Length(29),
-            Constraint::Length(3),
-            Constraint::Min(0),
-        ])
-        .areas(area);
-        (list, Some(detail))
-    };
-    let rows: Vec<ListItem> = report
-        .agents()
-        .into_iter()
-        .enumerate()
-        .map(|(index, (name, counts))| {
-            let mut lines = vec![
-                Line::styled(
-                    name,
-                    Style::default()
-                        .fg(palette.text)
-                        .add_modifier(Modifier::BOLD),
-                ),
-                Line::from(vec![
-                    Span::styled(
-                        format!("Failed {}", counts.failed_tool_calls),
-                        Style::default().fg(signal_color(
-                            palette,
-                            counts.failed_tool_calls,
-                            palette.danger,
-                        )),
-                    ),
-                    Span::styled(" · ", Style::default().fg(palette.muted)),
-                    Span::styled(
-                        format!("Loops {}", counts.retry_loops),
-                        Style::default().fg(signal_color(
-                            palette,
-                            counts.retry_loops,
-                            palette.warning,
-                        )),
-                    ),
-                ]),
-            ];
-            if compact {
-                lines.push(Line::from(vec![
-                    Span::raw(format!(
-                        "Tasks {} · Calls {} · ",
-                        counts.tasks, counts.tool_calls
-                    )),
-                    Span::styled(
-                        format!(
-                            "{} risky · {} PII",
-                            counts.potentially_risky_actions, counts.potential_pii_outputs
-                        ),
-                        Style::default().fg(signal_color(
-                            palette,
-                            counts.potentially_risky_actions + counts.potential_pii_outputs,
-                            palette.danger,
-                        )),
-                    ),
-                ]));
-            } else {
-                lines.insert(1, Line::raw(""));
-                if index + 1 < AGENT_COUNT {
-                    lines.push(Line::raw(""));
-                }
-            }
-            ListItem::new(lines)
-        })
-        .collect();
-    let block =
-        panel(palette, "Signals by agent").border_style(Style::default().fg(palette.accent));
-    let block = if compact {
-        block.padding(Padding::horizontal(2))
-    } else {
-        block
-    };
-    let inner = block.inner(list_area);
-    frame.render_stateful_widget(
-        List::new(rows)
-            .block(block)
-            .highlight_style(Style::default().bg(Color::Reset))
-            .highlight_symbol("› ")
-            .repeat_highlight_symbol(false),
-        list_area,
-        state,
-    );
-    let mut row = inner.y;
-    for (index, target) in targets.iter_mut().enumerate().skip(state.offset()) {
-        let height = if compact {
-            3
-        } else if index + 1 < AGENT_COUNT {
-            4
-        } else {
-            3
-        };
-        *target = Rect::new(inner.x, row, inner.width, height).intersection(inner);
-        row = row.saturating_add(height);
-    }
-    if let Some(area) = inspector {
-        let (name, counts) = report.agents()[state.selected().unwrap_or(0).min(AGENT_COUNT - 1)];
-        let block = panel(palette, "Inspector");
-        let inner = block.inner(area);
-        frame.render_widget(block, area);
-        let mut lines = vec![
-            Line::styled(
-                name,
-                Style::default()
-                    .fg(palette.text)
-                    .add_modifier(Modifier::BOLD),
-            ),
-            Line::raw(""),
-        ];
-        let metrics = [
-            ("Tasks", counts.tasks, palette.text),
-            ("Tool calls", counts.tool_calls, palette.text),
-            ("Failed calls", counts.failed_tool_calls, palette.danger),
-            ("Retry loops", counts.retry_loops, palette.warning),
-            (
-                "Risky actions",
-                counts.potentially_risky_actions,
-                palette.danger,
-            ),
-            ("PII outputs", counts.potential_pii_outputs, palette.danger),
-        ];
-        let rows: Vec<_> = metrics
-            .iter()
-            .map(|(label, value, color)| {
-                vec![
-                    (label.to_string(), palette.text),
-                    (format_count(*value), signal_color(palette, *value, *color)),
-                ]
-            })
-            .collect();
-        let table = table_lines(palette, &["SIGNAL", "COUNT"], &rows, Alignment::Right);
-        if table[0].width() <= usize::from(inner.width) {
-            lines.extend(table);
-        } else {
-            for (label, value, color) in metrics {
-                lines.push(metric_line(palette, label, value, color, inner.width));
-            }
-        }
-        lines.extend([
-            Line::raw(""),
-            Line::styled(
-                "Loops: third identical failure.",
-                Style::default().fg(palette.muted),
-            ),
-            Line::styled(
-                "Counted once per failure streak.",
-                Style::default().fg(palette.muted),
-            ),
-            Line::styled(
-                "PII counts outputs, not values.",
-                Style::default().fg(palette.muted),
-            ),
-            Line::styled(
-                "Coverage and limits: Coverage tab.",
-                Style::default().fg(palette.muted),
-            ),
-        ]);
-        frame.render_widget(Paragraph::new(lines).wrap(Wrap { trim: false }), inner);
-    }
-}
-
-fn metric_line(
-    palette: &Palette,
-    label: &str,
-    value: u64,
-    color: Color,
-    width: u16,
-) -> Line<'static> {
-    let color = signal_color(palette, value, color);
-    let value = format_count(value);
-    let label_width = usize::from(width).saturating_sub(value.len()).min(18);
-    Line::from(vec![
-        Span::styled(
-            format!("{label:<label_width$}"),
-            Style::default().fg(palette.muted),
-        ),
-        Span::styled(
-            value,
-            Style::default().fg(color).add_modifier(Modifier::BOLD),
-        ),
+fn action_layout(area: Rect, count: u16) -> (Rect, Rect) {
+    let [content, _, controls] = Layout::vertical([
+        Constraint::Min(1),
+        Constraint::Length(u16::from(area.height >= count + 5)),
+        Constraint::Length(count),
     ])
+    .areas(area);
+    (content, controls)
 }
 
 fn draw_scrolled(
@@ -1233,9 +2095,15 @@ fn draw_scrolled(
     lines: Vec<Line<'static>>,
     scroll: &mut u16,
 ) {
-    let inner = area;
+    use ratatui::widgets::{Scrollbar, ScrollbarOrientation, ScrollbarState};
+    let mut inner = area;
     let paragraph = Paragraph::new(lines).wrap(Wrap { trim: false });
-    let line_count = paragraph.line_count(inner.width);
+    let mut line_count = paragraph.line_count(inner.width);
+    if line_count > usize::from(inner.height) {
+        // Reserve the scrollbar column before wrapping, so it never covers text.
+        inner.width = inner.width.saturating_sub(1);
+        line_count = paragraph.line_count(inner.width);
+    }
     let scroll_max = u16::try_from(line_count)
         .unwrap_or(u16::MAX)
         .saturating_sub(inner.height);
@@ -1264,6 +2132,62 @@ fn draw_scrolled(
     }
 }
 
+#[derive(Default)]
+struct Pager {
+    offset: u16,
+    height: u16,
+    max_offset: u16,
+}
+
+impl Pager {
+    fn draw(&mut self, frame: &mut Frame, area: Rect, lines: Vec<Line<'_>>) {
+        let text = Paragraph::new(lines).wrap(Wrap { trim: false });
+        self.height = area.height;
+        self.max_offset = u16::try_from(text.line_count(area.width))
+            .unwrap_or(u16::MAX)
+            .saturating_sub(self.height);
+        self.offset = self.offset.min(self.max_offset);
+        frame.render_widget(text.scroll((self.offset, 0)), area);
+    }
+
+    fn key(&mut self, code: KeyCode) {
+        self.offset = match code {
+            KeyCode::Down | KeyCode::Char('j') => self.offset.saturating_add(1),
+            KeyCode::Up | KeyCode::Char('k') => self.offset.saturating_sub(1),
+            KeyCode::PageDown | KeyCode::Char(' ') => self.offset.saturating_add(self.height),
+            KeyCode::PageUp | KeyCode::Char('b') => self.offset.saturating_sub(self.height),
+            KeyCode::Home => 0,
+            KeyCode::End | KeyCode::Char('G') => self.max_offset,
+            _ => return,
+        }
+        .min(self.max_offset);
+    }
+
+    fn draw_hint(
+        &self,
+        frame: &mut Frame,
+        keys: Rect,
+        palette: &Palette,
+        focus: &mut Vec<(Focus, Rect)>,
+    ) {
+        if self.max_offset == 0 {
+            return;
+        }
+        let hint = if self.offset == self.max_offset {
+            "↑↓ Scroll  PgUp/PgDn Page  (END)"
+        } else {
+            "↑↓ Scroll  PgUp/PgDn Page"
+        };
+        let width = (hint.chars().count() as u16).min(keys.width);
+        let target = Rect::new(keys.x, keys.y, width, keys.height);
+        frame.render_widget(
+            Span::styled(hint, Style::default().fg(palette.muted)),
+            target,
+        );
+        focus.push((Focus::Content, target));
+    }
+}
+
 fn mode_label(mode: Mode) -> &'static str {
     match mode {
         Mode::Observe => "Record only",
@@ -1271,74 +2195,180 @@ fn mode_label(mode: Mode) -> &'static str {
     }
 }
 
-fn home_lines(palette: &Palette, selected: usize) -> Vec<Line<'static>> {
-    let button = |index: usize, label: &str| {
-        Span::styled(
-            format!("[{label}]"),
-            Style::default()
-                .fg(if index == selected {
-                    palette.success
+impl App {
+    fn draw_home(&mut self, frame: &mut Frame, area: Rect) {
+        let palette = &self.palette;
+        let muted = Style::default().fg(palette.muted);
+        let (summary, date) = match &self.scan {
+            ScanState::Ready(report) => {
+                let count = report.open_suggestions();
+                let partial = report.coverage.bounded.is_some();
+                (
+                    format!(
+                        "{count} open suggestion{}",
+                        if count == 1 { "" } else { "s" }
+                    ),
+                    Some((
+                        format!(
+                            "{}  {} UTC",
+                            if partial { "Partial scan" } else { "Last scan" },
+                            report.window_end_exclusive.format("%d %b %Y")
+                        ),
+                        partial,
+                    )),
+                )
+            }
+            ScanState::Idle => ("Review your last 30 days of local sessions".into(), None),
+            ScanState::Loading(..) => ("Scanning local sessions…".into(), None),
+            ScanState::Failed(_) => ("Scan unavailable".into(), None),
+        };
+        let gap = u16::from(area.height >= 9);
+        let row = |y| Rect::new(area.x, area.y + y, area.width, 1).intersection(area);
+        frame.render_widget(Paragraph::new(summary), row(0));
+        for (i, control) in HOME_CONTROLS.into_iter().enumerate() {
+            let label = match control {
+                Control::OpenScan if matches!(self.scan, ScanState::Ready(_)) => "View suggestions",
+                Control::OpenScan => "Open scan",
+                Control::Rescan if matches!(self.scan, ScanState::Ready(_)) => "Scan again",
+                Control::Rescan => "Run scan",
+                Control::Hooks => "Agent hooks",
+                Control::Settings => "Settings",
+                _ => unreachable!("utility in Home list"),
+            };
+            let scan_label;
+            let label = if matches!(control, Control::Rescan)
+                && let Some(agent) = self.preferred
+            {
+                scan_label = format!("Scan with {}", agent.label());
+                scan_label.as_str()
+            } else {
+                label
+            };
+            let selected = i == self.home_selected;
+            let target = row(1 + gap + i as u16);
+            frame.render_widget(palette.list_line(selected, None, label), target);
+            self.targets.controls[i] = Some((target, control));
+        }
+        let y = 5 + 2 * gap;
+        if let Some((date, partial)) = date {
+            frame.render_widget(
+                Paragraph::new(date).style(if partial {
+                    muted.fg(palette.warning)
                 } else {
-                    palette.accent
-                })
-                .add_modifier(if index == selected {
-                    Modifier::BOLD | Modifier::UNDERLINED
-                } else {
-                    Modifier::empty()
+                    muted
                 }),
-        )
-    };
-    vec![
-        Line::from(button(0, "1 Scan local sessions")),
-        Line::raw("Claude, Codex, pi, omp, Antigravity · Last 30 days"),
-        Line::raw(""),
-        Line::from(button(1, "2 Agent hooks")),
-        Line::raw("Install, remove, or select record-only / enforce."),
-        Line::raw(""),
-        Line::from(button(2, "3 Check / redact PII")),
-        Line::raw("Check text or preview masking locally. Limited detection."),
-        Line::raw(""),
-        Line::from(button(3, "4 Connect / Update")),
-        Line::raw("Local sync preview or opt-in update check."),
-        Line::raw(""),
-    ]
+                row(y),
+            );
+        }
+        frame.render_widget(
+            Paragraph::new(analysis_label(self.preferred)).style(muted),
+            row(y + 1),
+        );
+    }
+}
+#[derive(Default)]
+struct Commands {
+    choices: Vec<(&'static str, KeyCode)>,
+    selected: usize,
+    rows: Vec<(Rect, KeyCode)>,
 }
 
-fn draw_home(
-    palette: &Palette,
-    frame: &mut Frame,
-    mut area: Rect,
-    selected: usize,
-    scroll: &mut u16,
-    targets: &mut [Option<(Rect, Control)>; 4],
-) {
-    area.width = area.width.min(80);
-    let lines = home_lines(palette, selected);
-    draw_scrolled(palette, frame, area, lines.clone(), scroll);
-    for (index, (row, label)) in [
-        (0, "[1 Scan local sessions]"),
-        (3, "[2 Agent hooks]"),
-        (6, "[3 Check / redact PII]"),
-        (9, "[4 Connect / Update]"),
-    ]
-    .into_iter()
-    .enumerate()
-    {
-        let y = i32::from(area.y) + row - i32::from(*scroll);
-        if y >= i32::from(area.y) && y < i32::from(area.bottom()) {
-            let text = lines[row as usize].to_string();
-            if let Some(column) = text.find(label) {
-                targets[index] = Some((
-                    Rect::new(
-                        area.x + text[..column].chars().count() as u16,
-                        y as u16,
-                        label.len() as u16,
-                        1,
-                    )
-                    .intersection(area),
-                    HOME_CONTROLS[index],
-                ));
-            }
+impl App {
+    fn command_rows(&self) -> Vec<(&'static str, KeyCode)> {
+        use KeyCode::{Char, Esc};
+        if self.recommendations.in_detail() {
+            return self.recommendations.commands();
         }
+        let mut rows = Vec::new();
+        if self.view == View::Home {
+            rows.push((
+                if matches!(self.scan, ScanState::Ready(_)) {
+                    "View suggestions"
+                } else {
+                    "Open scan"
+                },
+                Char('1'),
+            ));
+        } else {
+            if self.scan_tabs_visible() {
+                if self.view == View::Recommendations {
+                    rows.extend(self.recommendations.commands());
+                } else {
+                    rows.push(("Review scan with agent", Char('g')));
+                }
+            }
+            rows.push(("Home", Esc));
+        }
+        rows.extend([
+            (
+                if matches!(self.scan, ScanState::Ready(_)) {
+                    "Scan again"
+                } else {
+                    "Run scan"
+                },
+                Char('r'),
+            ),
+            ("Settings", Char('s')),
+        ]);
+        if self.view == View::Home {
+            rows.extend([
+                ("Agent hooks", Char('2')),
+                ("Check / redact PII", Char('3')),
+                ("Connect / Update", Char('4')),
+            ]);
+        }
+        rows.push(("Quit", Char('q')));
+        rows
+    }
+}
+impl Commands {
+    fn draw(&mut self, frame: &mut Frame, palette: &Palette) {
+        let choices = &self.choices;
+        self.rows.clear();
+        let mut area = frame.area();
+        let width = 42;
+        let height = area.height.min(choices.len() as u16 + 5);
+        area.x += 1;
+        area.y += (area.height - height) / 2;
+        area.width = width;
+        area.height = height;
+        let visible = usize::from(height - 5);
+        self.selected = self.selected.min(choices.len().saturating_sub(1));
+        let first = (self.selected + 1).saturating_sub(visible);
+
+        draw_header(
+            palette,
+            frame,
+            area,
+            &format!("Commands    {} of {}", self.selected + 1, choices.len()),
+        );
+        for (i, (label, code)) in choices
+            .iter()
+            .copied()
+            .enumerate()
+            .skip(first)
+            .take(visible)
+        {
+            let row = Rect::new(area.x, area.y + 2 + (i - first) as u16, width, 1);
+            let selected = i == self.selected;
+            frame.render_widget(
+                Paragraph::new(format!(
+                    "{} {label:<33}{code:>4}",
+                    if selected { "›" } else { " " }
+                ))
+                .style(Style::default().fg(if selected {
+                    palette.accent
+                } else {
+                    palette.text
+                })),
+                row,
+            );
+            self.rows.push((row, code));
+        }
+        frame.render_widget(
+            Paragraph::new("↑↓ Move    Enter Select    Esc Back")
+                .style(Style::default().fg(palette.muted)),
+            Rect::new(area.x, area.bottom() - 1, width, 1),
+        );
     }
 }

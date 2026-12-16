@@ -20,6 +20,7 @@ fn empty_report() -> Report {
         omp: Counts::default(),
         agy: Counts::default(),
         coverage: Coverage::default(),
+        diagnostics: crate::fix::Diagnostics::default(),
     }
 }
 
@@ -81,8 +82,14 @@ fn authoritative_go_fixture_matches_go_snapshot() -> Result<(), Box<dyn std::err
         ".codex/sessions/2026/session.jsonl",
         include_bytes!("../tests/fixtures/codex.jsonl"),
     )?;
-    let expected: serde_json::Value =
+    let mut expected: serde_json::Value =
         serde_json::from_str(include_str!("../tests/fixtures/scan_extended.json"))?;
+    for agent in ["claude", "codex", "pi", "omp", "agy"] {
+        expected[agent]["frustration"] = serde_json::json!({
+            "correction_turns":0, "repeated_prompts":0, "rapid_aborts":0,
+            "tool_failure_streaks":u64::from(agent == "claude")
+        });
+    }
     assert_eq!(serde_json::to_value(scan(home.path(), end())?)?, expected);
     Ok(())
 }
@@ -404,6 +411,7 @@ fn missing_roots_and_graceful_filesystem_bounds() -> Result<(), Box<dyn std::err
         &mut report,
         &mut Budget::default(),
         &Scope::User,
+        &mut ScanCache::default(),
     )?;
     assert!(
         report
@@ -423,6 +431,7 @@ fn missing_roots_and_graceful_filesystem_bounds() -> Result<(), Box<dyn std::err
             bytes: 0,
         },
         &Scope::User,
+        &mut ScanCache::default(),
     )?;
     assert!(
         report
@@ -440,6 +449,7 @@ fn missing_roots_and_graceful_filesystem_bounds() -> Result<(), Box<dyn std::err
         &mut report,
         &mut Budget::default(),
         &Scope::User,
+        &mut ScanCache::default(),
     )?;
     assert!(
         report

@@ -4,9 +4,9 @@ Work from this standalone `gentrail-local` repository. Its Cargo build and tests
 
 For a bug report, include the commit or version, operating system, exact command, expected behavior, and a minimal synthetic reproduction. For a substantial behavior change, discuss the scope in an issue first. Report vulnerabilities privately as described in [SECURITY.md](SECURITY.md).
 
-## Source sync and releases
+## Development and releases
 
-External pull requests are welcome. Maintainers must carry changes to `src/`, `tests/`, `Cargo.toml`, `Cargo.lock` and `README.md` upstream before the next sync. The mirror updates those paths on `main` directly. This repository owns its workflows, packaging and demo.
+Open pull requests here against `main`. Maintainers integrate changes to `src/`, `tests/`, `Cargo.toml`, `Cargo.lock` and `README.md` in the upstream monorepo and review the resulting public changes here. Contributors do not need access to the monorepo. This repository owns its standalone workflows, packaging, demo and releases.
 
 After Linux and macOS CI pass on public `main`, a maintainer can tag that commit manually. From a clean checkout of this repository:
 

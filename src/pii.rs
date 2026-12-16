@@ -1,19 +1,19 @@
 //! Bounded local detection and typed-placeholder redaction. Not a full Go detector port.
-//! Covers ASCII emails, dashed SSNs, Luhn card groups and known placeholders.
-//! Does not cover Unicode normalization, contextual undashed SSNs, IBAN,
-//! telephone numbers, or Go's vendored secret rules.
+//! Covers normalized emails, SSNs, Luhn cards, IBANs, phones and placeholders.
+//! Does not implement Go's vendored secret rules or local name/address NER.
 
 use std::sync::LazyLock;
 
+use crate::pii_normalize::NormalizedText;
 use regex::Regex;
 
 pub const TEXT_BYTES_MAX: usize = 1 << 20;
-const FINDINGS_MAX: u32 = 4096;
+pub(crate) const FINDINGS_MAX: u32 = 4096;
 
 // Static patterns are program invariants, never caller-provided expressions.
 #[allow(clippy::expect_used)]
-static PLACEHOLDER: LazyLock<Regex> = LazyLock::new(|| {
-    Regex::new(r"\[(?:AADHAAR|AWS_KEY|CREDIT_CARD|DRIVERS_LICENSE|EMAIL|GSTIN|IBAN|IFSC|LOCATION|PAN|PASSPORT|PERSON|PHONE|SECRET|SSN|UPI)\]")
+pub(crate) static PLACEHOLDER: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r"\[(?:AADHAAR|AWS_KEY|CREDIT_CARD|DATE_TIME|DRIVERS_LICENSE|EMAIL|GSTIN|IBAN|IFSC|LOCATION|ORGANIZATION|PAN|PASSPORT|PERSON|PHONE|SECRET|SSN|UPI)\]")
         .expect("static placeholder pattern")
 });
 #[allow(clippy::expect_used)]
@@ -21,20 +21,24 @@ static EMAIL: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(r"[A-Za-z0-9._%+\-]+@[A-Za-z0-9.\-]+\.[A-Za-z]{2,}").expect("static email pattern")
 });
 #[allow(clippy::expect_used)]
-static SSN: LazyLock<Regex> =
-    LazyLock::new(|| Regex::new(r"[0-9]{3}-[0-9]{2}-[0-9]{4}").expect("static SSN pattern"));
-#[allow(clippy::expect_used)]
 static DIGIT_RUN: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r"[0-9](?:[ -]?[0-9])*").expect("static digit pattern"));
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, serde::Serialize)]
 #[serde(rename_all = "snake_case")]
 pub enum Kind {
     Email,
     Ssn,
     CreditCard,
+    Phone,
+    Iban,
     Placeholder,
     Mixed,
+    Person,
+    Location,
+    DateTime,
+    Organization,
+    Entity,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, serde::Serialize)]
@@ -59,10 +63,12 @@ pub fn detect(text: &str) -> Result<Vec<Finding>, String> {
     detect_text(text)
 }
 
-fn detect_text(text: &str) -> Result<Vec<Finding>, String> {
+fn detect_text(original: &str) -> Result<Vec<Finding>, String> {
+    let normalized = NormalizedText::new(original)?;
+    let text = normalized.text.as_ref();
     let mut findings = Vec::new();
     for placeholder in PLACEHOLDER.find_iter(text) {
-        push_finding(&mut findings, Kind::Placeholder, placeholder.range())?;
+        normalized.push_finding(&mut findings, Kind::Placeholder, placeholder.range())?;
     }
     for email in EMAIL.find_iter(text) {
         let domain = email
@@ -101,30 +107,13 @@ fn detect_text(text: &str) -> Result<Vec<Finding>, String> {
                 | "yaml"
                 | "yml"
         ) {
-            push_finding(&mut findings, Kind::Email, email.range())?;
+            normalized.push_finding(&mut findings, Kind::Email, email.range())?;
         }
     }
-    for ssn in SSN.find_iter(text) {
-        let token = ssn.as_str();
-        let before = text[..ssn.start()].chars().next_back();
-        let after = text[ssn.end()..].chars().next();
-        let isolated = [before, after].into_iter().all(|character| {
-            !character
-                .is_some_and(|character| character.is_ascii_alphanumeric() || character == '-')
-        });
-        if isolated
-            && !matches!(&token[..3], "000" | "666")
-            && !token.starts_with('9')
-            && &token[4..6] != "00"
-            && &token[7..] != "0000"
-        {
-            push_finding(&mut findings, Kind::Ssn, ssn.range())?;
-        }
-    }
-    for run in DIGIT_RUN.find_iter(text) {
+    crate::pii_numbers::detect(&normalized, &mut findings)?;
+    for run in normalized.numeric_matches(&DIGIT_RUN) {
         // Groups are borrowed slices. At most 19 digits are inspected per start.
-        let groups: Vec<(usize, &str)> = run
-            .as_str()
+        let groups: Vec<(usize, &str)> = text[run.clone()]
             .split([' ', '-'])
             .scan(0, |offset, group| {
                 let start = *offset;
@@ -146,17 +135,27 @@ fn detect_text(text: &str) -> Result<Vec<Finding>, String> {
                 }
             }
             if let Some(last) = last_match {
-                let start = run.start() + groups[first].0;
-                let end = run.start() + groups[last].0 + groups[last].1.len();
-                push_finding(&mut findings, Kind::CreditCard, start..end)?;
+                let start = run.start + groups[first].0;
+                let end = run.start + groups[last].0 + groups[last].1.len();
+                normalized.push_finding(&mut findings, Kind::CreditCard, start..end)?;
                 first = last + 1;
             } else {
                 first += 1;
             }
         }
     }
-    findings
-        .sort_unstable_by_key(|finding| (finding.start_byte, std::cmp::Reverse(finding.end_byte)));
+    Ok(merge_findings(findings))
+}
+
+pub(crate) fn merge_findings(mut findings: Vec<Finding>) -> Vec<Finding> {
+    // Rust kinds win exact-span ties, independent of the server's result order.
+    findings.sort_unstable_by_key(|finding| {
+        (
+            finding.start_byte,
+            std::cmp::Reverse(finding.end_byte),
+            finding.kind,
+        )
+    });
     let mut merged: Vec<Finding> = Vec::new();
     for finding in findings {
         if let Some(previous) = merged.last_mut()
@@ -170,11 +169,27 @@ fn detect_text(text: &str) -> Result<Vec<Finding>, String> {
             merged.push(finding);
         }
     }
-    Ok(merged)
+    merged
 }
 
 pub fn redact(text: &str) -> Result<String, String> {
-    let findings = detect(text)?;
+    let mut output = text.to_owned();
+    // Shortening a value may bring a context word into another token's window.
+    // Match Go's four-pass budget, but fail rather than return a non-fixpoint.
+    for _ in 0..4 {
+        let next = redact_findings(&output, &detect(&output)?);
+        if next == output {
+            return Ok(output);
+        }
+        output = next;
+    }
+    if redact_findings(&output, &detect(&output)?) != output {
+        return Err("local PII redaction did not stabilize within its limit".into());
+    }
+    Ok(output)
+}
+
+pub(crate) fn redact_findings(text: &str, findings: &[Finding]) -> String {
     let mut output = String::with_capacity(text.len());
     let mut cursor = 0;
     for finding in findings {
@@ -186,30 +201,19 @@ pub fn redact(text: &str) -> Result<String, String> {
             Kind::Email => "[EMAIL]",
             Kind::Ssn => "[SSN]",
             Kind::CreditCard => "[CREDIT_CARD]",
+            Kind::Iban => "[IBAN]",
             Kind::Placeholder => &text[start..end],
-            Kind::Mixed => "[SECRET]",
+            Kind::Mixed | Kind::Entity => "[SECRET]",
+            Kind::Person => "[PERSON]",
+            Kind::Location => "[LOCATION]",
+            Kind::Phone => "[PHONE]",
+            Kind::DateTime => "[DATE_TIME]",
+            Kind::Organization => "[ORGANIZATION]",
         });
         cursor = end;
     }
     output.push_str(&text[cursor..]);
-    Ok(output)
-}
-
-fn push_finding(
-    findings: &mut Vec<Finding>,
-    kind: Kind,
-    range: std::ops::Range<usize>,
-) -> Result<(), String> {
-    if findings.len() >= FINDINGS_MAX as usize {
-        return Err("local PII analysis limit exceeded".into());
-    }
-    debug_assert!(range.start < range.end && range.end <= crate::scan::RECORD_BYTES_MAX);
-    findings.push(Finding {
-        kind,
-        start_byte: range.start as u32,
-        end_byte: range.end as u32,
-    });
-    Ok(())
+    output
 }
 
 fn valid_card(digits: &[u8]) -> bool {
@@ -241,56 +245,13 @@ mod tests {
     use super::*;
 
     #[test]
-    fn shared_go_corpus_supported_scope() {
+    fn known_placeholders_remain_opaque() {
         let corpus: serde_json::Value =
             serde_json::from_str(include_str!("../tests/fixtures/pii_conformance.json")).unwrap();
         for placeholder in corpus["placeholders"].as_object().unwrap().values() {
-            assert_eq!(contains_pii(placeholder.as_str().unwrap()), Ok(true));
-        }
-        // Explicit supported cases. Unselected cases are not a parity claim.
-        let names = [
-            "no pii",
-            "no fields",
-            "across fields, sorted and deduped",
-            "placeholders survive redaction",
-            "card placeholder",
-            "aws key placeholder",
-            "lowercase placeholder is not a placeholder",
-            "raw email",
-            "retina asset name is not an email",
-            "dashed ssn",
-            "nine digits without ssn context",
-            "impossible ssn area 000",
-            "impossible ssn area 9xx",
-            "part number shaped like ssn",
-            "raw visa",
-            "spaced visa",
-            "dashed visa",
-            "card glued to a word",
-            "card followed by short digit group",
-            "two cards separated by a space",
-            "non-luhn 16 digits is not a card",
-            "all zero run is not a card",
-            "luhn-valid number starting with 1 is not a card",
-            "long numeric id is not a card",
-        ];
-        for name in names {
-            let case = corpus["cases"]
-                .as_array()
-                .unwrap()
-                .iter()
-                .find(|case| case["name"] == name)
-                .expect("shared case must exist");
-            let detected = case["fields"]
-                .as_array()
-                .unwrap()
-                .iter()
-                .any(|field| contains_pii(field.as_str().unwrap()).unwrap());
-            assert_eq!(
-                detected,
-                !case["want"].as_array().unwrap().is_empty(),
-                "{name}"
-            );
+            let text = placeholder.as_str().unwrap();
+            assert_eq!(contains_pii(text), Ok(true));
+            assert_eq!(redact(text).unwrap(), text);
         }
     }
 

@@ -1,0 +1,46 @@
+---
+source: src/tui_settings_tests.rs
+expression: terminal.backend().buffer()
+---
+Buffer {
+    area: Rect { x: 0, y: 0, width: 100, height: 24 },
+    content: [
+        "                                                                                                    ",
+        " gentrail / Settings                                                                                ",
+        "                                                                                                    ",
+        "   Work        Software development                                                                 ",
+        "                                                                                                    ",
+        " › Priorities  Automate routine work, Fix recurring failures, Reduce token use,                     ",
+        "               Control sensitive actions, Improve team handoffs                                     ",
+        "                                                                                                    ",
+        "   Analysis    Local analysis + pi                                                                  ",
+        "                                                                                                    ",
+        "                                                                                                    ",
+        "                                                                                                    ",
+        "                                                                                                    ",
+        "                                                                                                    ",
+        "                                                                                                    ",
+        "                                                                                                    ",
+        "                                                                                                    ",
+        "                                                                                                    ",
+        " Unsaved changes                                                                                    ",
+        "                                                                                                    ",
+        "   Save changes                                                                                     ",
+        "   Cancel                                                                                           ",
+        " ↑↓ Move  Enter Edit or select  Esc Cancel                                                          ",
+        "                                                                                                    ",
+    ],
+    styles: [
+        x: 0, y: 0, fg: Rgb(25, 26, 32), bg: Reset, modifier: NONE,
+        x: 1, y: 1, fg: Rgb(25, 26, 32), bg: Reset, modifier: BOLD,
+        x: 83, y: 1, fg: Rgb(25, 26, 32), bg: Reset, modifier: NONE,
+        x: 1, y: 5, fg: Rgb(0, 110, 125), bg: Reset, modifier: BOLD,
+        x: 83, y: 5, fg: Rgb(25, 26, 32), bg: Reset, modifier: NONE,
+        x: 1, y: 6, fg: Rgb(0, 110, 125), bg: Reset, modifier: BOLD,
+        x: 83, y: 6, fg: Rgb(25, 26, 32), bg: Reset, modifier: NONE,
+        x: 1, y: 18, fg: Rgb(104, 107, 118), bg: Reset, modifier: NONE,
+        x: 83, y: 18, fg: Rgb(25, 26, 32), bg: Reset, modifier: NONE,
+        x: 1, y: 22, fg: Rgb(104, 107, 118), bg: Reset, modifier: NONE,
+        x: 42, y: 22, fg: Rgb(25, 26, 32), bg: Reset, modifier: NONE,
+    ]
+}

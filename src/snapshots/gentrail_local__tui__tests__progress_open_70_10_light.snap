@@ -1,0 +1,34 @@
+---
+source: src/tui_tests.rs
+expression: terminal.backend().buffer()
+---
+Buffer {
+    area: Rect { x: 0, y: 0, width: 70, height: 10 },
+    content: [
+        " gentrail / Scan results                                              ",
+        " Suggestions   Scan details   Tracked changes                         ",
+        "                                                                      ",
+        " › Check the test setup before retrying                               ",
+        "   Check for missing tools before running commands                    ",
+        "   Limit tool output                                                  ",
+        "   Claude Code · Tracking since 02 Feb 2026                           ",
+        "                                                                      ",
+        "                                                                      ",
+        " ↑↓ Move  Enter Results  ←→ Tabs  r Rescan  ^K Commands        ? Help ",
+    ],
+    styles: [
+        x: 0, y: 0, fg: Rgb(25, 26, 32), bg: Reset, modifier: NONE,
+        x: 1, y: 0, fg: Rgb(25, 26, 32), bg: Reset, modifier: BOLD,
+        x: 69, y: 0, fg: Rgb(25, 26, 32), bg: Reset, modifier: NONE,
+        x: 1, y: 1, fg: Rgb(104, 107, 118), bg: Reset, modifier: BOLD,
+        x: 30, y: 1, fg: Rgb(0, 110, 125), bg: Reset, modifier: BOLD | UNDERLINED,
+        x: 45, y: 1, fg: Rgb(104, 107, 118), bg: Reset, modifier: BOLD,
+        x: 69, y: 1, fg: Rgb(25, 26, 32), bg: Reset, modifier: NONE,
+        x: 3, y: 3, fg: Rgb(0, 110, 125), bg: Reset, modifier: BOLD,
+        x: 69, y: 3, fg: Rgb(25, 26, 32), bg: Reset, modifier: NONE,
+        x: 3, y: 6, fg: Rgb(104, 107, 118), bg: Reset, modifier: NONE,
+        x: 43, y: 6, fg: Rgb(25, 26, 32), bg: Reset, modifier: NONE,
+        x: 1, y: 9, fg: Rgb(104, 107, 118), bg: Reset, modifier: NONE,
+        x: 69, y: 9, fg: Rgb(25, 26, 32), bg: Reset, modifier: NONE,
+    ]
+}

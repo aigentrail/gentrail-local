@@ -2,9 +2,12 @@
 source: tests/cli.rs
 expression: plain
 ---
+Recommendations · last 30 days
+No open recommendations.
+
 gentrail / local scan
 2026-01-02 — 2026-02-01 · UTC, end exclusive
-Scope: user · last 30 days · read-only
+Scope: user · last 30 days · source logs read-only
 
 Agent        Tasks  Calls  Failed  Loops  Risky  PII
 ───────────  ─────  ─────  ──────  ─────  ─────  ───
@@ -16,7 +19,15 @@ Antigravity      0      0       0      0      0    0
 
 Total            2      5       4      1      3    4
 
+Session friction
+Agent        Correction turns  Repeated prompts  Rapid aborts  Tool failure streaks
+Claude Code                 0                 0             0                     1
+Codex                       0                 0             0                     0
+pi                          0                 0             0                     0
+omp                         0                 0             0                     0
+Antigravity                 0                 0             0                     0
+Total                       0                 0             0                     1
+
 Coverage: 2 files · 6 missing roots · 0 unreadable · 0 unsupported files
 Records: 1 invalid · 0 unsupported · 1 undated
 Outcomes: 1 unmatched · 1 unknown · 1 unresolved
-Aggregate signals only. Risky actions and PII outputs are potential matches.

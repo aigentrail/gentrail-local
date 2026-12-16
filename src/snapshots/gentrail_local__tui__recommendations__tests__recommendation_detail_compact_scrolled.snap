@@ -1,0 +1,34 @@
+---
+source: src/tui_recommendations_tests.rs
+expression: terminal.backend().buffer()
+---
+Buffer {
+    area: Rect { x: 0, y: 0, width: 70, height: 10 },
+    content: [
+        " gentrail / Suggestion 1 of 4                                         ",
+        "                                                                      ",
+        " What to change                                                     │ ",
+        " Check the test target and environment against the first error      ┃ ",
+        " before retrying.                                                     ",
+        "                                                                      ",
+        " › Review direct change                                               ",
+        "   Implement with an agent                                            ",
+        "   Skip this suggestion                                               ",
+        " ↑↓ Move  ←→ Browse  PgDn  e Evidence  t Track  Esc            ? Help ",
+    ],
+    styles: [
+        x: 0, y: 0, fg: Rgb(242, 243, 246), bg: Reset, modifier: NONE,
+        x: 1, y: 0, fg: Rgb(242, 243, 246), bg: Reset, modifier: BOLD,
+        x: 69, y: 0, fg: Rgb(242, 243, 246), bg: Reset, modifier: NONE,
+        x: 1, y: 2, fg: Rgb(242, 243, 246), bg: Reset, modifier: BOLD,
+        x: 15, y: 2, fg: Rgb(242, 243, 246), bg: Reset, modifier: NONE,
+        x: 68, y: 2, fg: Rgb(132, 136, 145), bg: Reset, modifier: NONE,
+        x: 69, y: 2, fg: Rgb(242, 243, 246), bg: Reset, modifier: NONE,
+        x: 68, y: 3, fg: Rgb(200, 202, 210), bg: Reset, modifier: NONE,
+        x: 69, y: 3, fg: Rgb(242, 243, 246), bg: Reset, modifier: NONE,
+        x: 1, y: 6, fg: Rgb(0, 161, 180), bg: Reset, modifier: BOLD,
+        x: 23, y: 6, fg: Rgb(242, 243, 246), bg: Reset, modifier: NONE,
+        x: 1, y: 9, fg: Rgb(200, 202, 210), bg: Reset, modifier: NONE,
+        x: 69, y: 9, fg: Rgb(242, 243, 246), bg: Reset, modifier: NONE,
+    ]
+}

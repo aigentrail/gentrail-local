@@ -1,0 +1,50 @@
+---
+source: tests/fix.rs
+expression: "prompts[0]"
+---
+gentrail / local scan
+2026-01-02 — 2026-02-01 · UTC, end exclusive
+Scope: user · last 30 days · source logs read-only
+
+Agent        Tasks  Calls  Failed  Loops  Risky  PII
+───────────  ─────  ─────  ──────  ─────  ─────  ───
+Claude Code      0      8       7      1      8    8
+Codex            0      0       0      0      0    0
+pi               0      0       0      0      0    0
+omp              0      0       0      0      0    0
+Antigravity      0      0       0      0      0    0
+
+Total            0      8       7      1      8    8
+
+Session friction
+Agent        Correction turns  Repeated prompts  Rapid aborts  Tool failure streaks
+Claude Code                 0                 0             0                     1
+Codex                       0                 0             0                     0
+pi                          0                 0             0                     0
+omp                         0                 0             0                     0
+Antigravity                 0                 0             0                     0
+Total                       0                 0             0                     1
+
+Coverage: 1 files · 7 missing roots · 0 unreadable · 0 unsupported files
+Records: 0 invalid · 0 unsupported · 0 undated
+Outcomes: 0 unmatched · 0 unknown · 0 unresolved
+
+Top retry loops by tool category:
+- Shell: 1
+
+Top failing tools by category:
+- Shell: 4
+- Search: 2
+- Other / unrecognized: 1
+
+Top risky command patterns:
+- Recursive or forced file removal: 8
+
+Only fixed categories and aggregates are included, not raw inputs, outputs, paths or session IDs. Counts do not establish causes. Missing roots, unknown outcomes and scan bounds limit coverage.
+
+Review instructions:
+Use plain language. Skip greetings, personal identifiers and praise. Merge overlapping findings. Use at most two sentences per suggestion: state the impact and likely cause, then propose one concrete fix. Label uncertainty. Give details only on request.
+Prioritize one change or explain insufficient evidence. Check existing guidance for gaps or conflicts.
+Ask before reading specific paths, running commands, installing or using the network. Never read transcripts or secrets, upload logs, bypass safeguards or run destructive commands.
+Before editing, verify current contents, preserve unrelated work, label new files and show the exact diff. Ask for explicit approval. Launch grants none.
+When asked, compare rates over equivalent windows and scopes. Include baseline, denominator, success threshold and rollback criterion. Mark unknowns.

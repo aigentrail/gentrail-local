@@ -1,0 +1,33 @@
+---
+source: src/tui_tests.rs
+expression: terminal.backend().buffer()
+---
+Buffer {
+    area: Rect { x: 0, y: 0, width: 70, height: 10 },
+    content: [
+        " gentrail                                                             ",
+        " 0 open suggestions                                                   ",
+        "   View suggestions                                                   ",
+        "   Scan with pi                                                       ",
+        "   Agent hooks                                                        ",
+        " › Settings                                                           ",
+        " Last scan  01 Feb 2026 UTC                                           ",
+        " Local analysis + pi                                                  ",
+        "                                                                      ",
+        " Enter Select    ^K Commands                 ? Help                   ",
+    ],
+    styles: [
+        x: 0, y: 0, fg: Rgb(242, 243, 246), bg: Reset, modifier: NONE,
+        x: 1, y: 0, fg: Rgb(242, 243, 246), bg: Reset, modifier: BOLD,
+        x: 51, y: 0, fg: Rgb(242, 243, 246), bg: Reset, modifier: NONE,
+        x: 1, y: 5, fg: Rgb(0, 161, 180), bg: Reset, modifier: BOLD,
+        x: 3, y: 5, fg: Rgb(242, 243, 246), bg: Reset, modifier: BOLD,
+        x: 11, y: 5, fg: Rgb(242, 243, 246), bg: Reset, modifier: NONE,
+        x: 1, y: 6, fg: Rgb(200, 202, 210), bg: Reset, modifier: NONE,
+        x: 51, y: 6, fg: Rgb(242, 243, 246), bg: Reset, modifier: NONE,
+        x: 1, y: 7, fg: Rgb(200, 202, 210), bg: Reset, modifier: NONE,
+        x: 51, y: 7, fg: Rgb(242, 243, 246), bg: Reset, modifier: NONE,
+        x: 1, y: 9, fg: Rgb(200, 202, 210), bg: Reset, modifier: NONE,
+        x: 51, y: 9, fg: Rgb(242, 243, 246), bg: Reset, modifier: NONE,
+    ]
+}

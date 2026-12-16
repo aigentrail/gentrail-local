@@ -1,0 +1,47 @@
+---
+source: src/tui_recommendations_tests.rs
+expression: terminal.backend().buffer()
+---
+Buffer {
+    area: Rect { x: 0, y: 0, width: 100, height: 24 },
+    content: [
+        "                                                                                                    ",
+        " gentrail / Scan results                                                                            ",
+        "                                                                                                    ",
+        " Suggestions   Scan details                                                                         ",
+        "                                                                                                    ",
+        " No open suggestions. Patterns must appear in at least two sessions.                                ",
+        "                                                                                                    ",
+        "                                                                                                    ",
+        "                                                                                                    ",
+        "                                                                                                    ",
+        "                                                                                                    ",
+        "                                                                                                    ",
+        "                                                                                                    ",
+        "                                                                                                    ",
+        "                                                                                                    ",
+        "                                                                                                    ",
+        "                                                                                                    ",
+        "                                                                                                    ",
+        "                                                                                                    ",
+        "                                                                                                    ",
+        "                                                                                                    ",
+        "                                                                                                    ",
+        " ←→ Tabs  g Review scan  r Rescan  s Settings  Esc Home                      ? Help                 ",
+        "                                                                                                    ",
+    ],
+    styles: [
+        x: 0, y: 0, fg: Rgb(242, 243, 246), bg: Reset, modifier: NONE,
+        x: 1, y: 1, fg: Rgb(242, 243, 246), bg: Reset, modifier: BOLD,
+        x: 83, y: 1, fg: Rgb(242, 243, 246), bg: Reset, modifier: NONE,
+        x: 1, y: 3, fg: Rgb(0, 161, 180), bg: Reset, modifier: BOLD | UNDERLINED,
+        x: 12, y: 3, fg: Rgb(200, 202, 210), bg: Reset, modifier: BOLD,
+        x: 83, y: 3, fg: Rgb(242, 243, 246), bg: Reset, modifier: NONE,
+        x: 1, y: 5, fg: Rgb(200, 202, 210), bg: Reset, modifier: NONE,
+        x: 68, y: 5, fg: Rgb(242, 243, 246), bg: Reset, modifier: NONE,
+        x: 1, y: 21, fg: Rgb(200, 202, 210), bg: Reset, modifier: NONE,
+        x: 83, y: 21, fg: Rgb(242, 243, 246), bg: Reset, modifier: NONE,
+        x: 1, y: 22, fg: Rgb(200, 202, 210), bg: Reset, modifier: NONE,
+        x: 83, y: 22, fg: Rgb(242, 243, 246), bg: Reset, modifier: NONE,
+    ]
+}

@@ -2,6 +2,7 @@
 #[path = "scan_tests.rs"]
 mod tests;
 
+use crate::analysis::{Analysis, Observations};
 use crate::report::{Counts, Coverage, Report, Source};
 use crate::scope::Scope;
 use cap_fs_ext::{DirExt, FollowSymlinks, OpenOptionsFollowExt};
@@ -14,7 +15,7 @@ use std::time::SystemTime;
 
 // Large screenshots and long-lived sessions are common, but scans stay bounded.
 pub(crate) const RECORD_BYTES_MAX: usize = 16 << 20;
-const FILE_BYTES_MAX: u64 = 512 << 20;
+pub(crate) const FILE_BYTES_MAX: u64 = 512 << 20;
 const TOTAL_BYTES_MAX: u64 = 4 << 30;
 const ENTRIES_MAX: u32 = 100_000;
 const FILES_MAX: u32 = 10_000;
@@ -41,6 +42,63 @@ pub fn scan(home: &Path, end: DateTime<Utc>) -> Result<Report, String> {
 
 /// Restricts session attribution without opening paths named inside transcripts.
 pub fn scan_scoped(home: &Path, end: DateTime<Utc>, scope: &Scope) -> Result<Report, String> {
+    Ok(scan_impl(home, end, scope, ScanMode::ReadOnly)?.report)
+}
+
+/// Uses the private local store without retaining transcript text or arguments.
+pub fn scan_cached(home: &Path, end: DateTime<Utc>, scope: &Scope) -> Result<Report, String> {
+    Ok(scan_impl(home, end, scope, ScanMode::Cached)?.report)
+}
+
+pub fn analyze(home: &Path, end: DateTime<Utc>, scope: &Scope) -> Result<Analysis, String> {
+    analyze_with_progress(home, end, scope, &|_| {})
+}
+
+pub(crate) fn analyze_with_progress(
+    home: &Path,
+    end: DateTime<Utc>,
+    scope: &Scope,
+    reading: &dyn Fn(Source),
+) -> Result<Analysis, String> {
+    scan_impl(home, end, scope, ScanMode::Analyze(reading))
+}
+
+const ROOTS: &[(&[&str], Source)] = &[
+    (&[".claude", "projects"], Source::Claude),
+    (&[".codex", "sessions"], Source::Codex),
+    (&[".codex", "archived_sessions"], Source::Codex),
+    (&[".config", "codex", "sessions"], Source::Codex),
+    (&[".config", "codex", "archived_sessions"], Source::Codex),
+    (&[".pi", "agent", "sessions"], Source::Pi),
+    (&[".config", "pi", "sessions"], Source::Pi),
+    (&[".omp", "agent", "sessions"], Source::Omp),
+    (&[".config", "omp", "sessions"], Source::Omp),
+    (
+        &[".gemini", "antigravity-cli", "conversations"],
+        Source::Agy,
+    ),
+];
+
+fn open_root(home: &Dir, components: &[&str]) -> io::Result<Dir> {
+    components
+        .iter()
+        .try_fold(home.try_clone()?, |parent, component| {
+            parent.open_dir_nofollow(component)
+        })
+}
+
+enum ScanMode<'a> {
+    ReadOnly,
+    Cached,
+    Analyze(&'a dyn Fn(Source)),
+}
+
+fn scan_impl(
+    home: &Path,
+    end: DateTime<Utc>,
+    scope: &Scope,
+    mode: ScanMode<'_>,
+) -> Result<Analysis, String> {
     if !home.is_absolute() || home.as_os_str().len() > 4096 {
         return Err("scan home must be an absolute path within 4096 bytes".into());
     }
@@ -59,6 +117,7 @@ pub fn scan_scoped(home: &Path, end: DateTime<Utc>, scope: &Scope) -> Result<Rep
         omp: Counts::default(),
         agy: Counts::default(),
         coverage: Coverage::default(),
+        diagnostics: crate::fix::Diagnostics::default(),
     };
     // The explicitly selected home is the authority root, as with Go OpenRoot.
     // Resolve user-selected home aliases once, then deny symlinks while opening
@@ -66,40 +125,89 @@ pub fn scan_scoped(home: &Path, end: DateTime<Utc>, scope: &Scope) -> Result<Rep
     let canonical_home = home
         .canonicalize()
         .map_err(|_| "cannot open scan home directory")?;
+    let mut cache = ScanCache {
+        history: match mode {
+            ScanMode::ReadOnly => None,
+            ScanMode::Cached | ScanMode::Analyze(_) => {
+                Some(crate::history::History::open(&canonical_home)?)
+            }
+        },
+        observations: matches!(mode, ScanMode::Analyze(_)).then(Observations::default),
+        relative: std::path::PathBuf::new(),
+    };
     let home = open_home(&canonical_home).map_err(|_| "cannot open scan home directory")?;
+    // Avoid a durable SQLite commit for every changed transcript.
+    if let Some(history) = &cache.history {
+        if let Some(observations) = &mut cache.observations {
+            observations.begin_tracking(&report, &crate::impact::tracking(history, scope)?);
+        }
+        history.begin_scan()?;
+    }
     let mut budget = Budget::default();
-    for (components, source) in [
-        (&[".claude", "projects"][..], Source::Claude),
-        (&[".codex", "sessions"][..], Source::Codex),
-        (&[".codex", "archived_sessions"][..], Source::Codex),
-        (&[".pi", "agent", "sessions"][..], Source::Pi),
-        (&[".config", "pi", "sessions"][..], Source::Pi),
-        (&[".omp", "agent", "sessions"][..], Source::Omp),
-        (&[".config", "omp", "sessions"][..], Source::Omp),
-        (
-            &[".gemini", "antigravity-cli", "conversations"][..],
-            Source::Agy,
-        ),
-    ] {
-        let root = components
-            .iter()
-            .fold(home.try_clone(), |parent, component| {
-                parent.and_then(|parent| parent.open_dir_nofollow(component))
-            });
-        match root {
-            Ok(root) => scan_directory(&root, 1, source, &mut report, &mut budget, scope)?,
+    for &(components, source) in ROOTS {
+        match open_root(&home, components) {
+            Ok(root) => {
+                if let ScanMode::Analyze(reading) = mode {
+                    reading(source);
+                }
+                cache.relative = components.iter().collect();
+                scan_directory(
+                    &root,
+                    1,
+                    source,
+                    &mut report,
+                    &mut budget,
+                    scope,
+                    &mut cache,
+                )?;
+            }
             Err(error) if error.kind() == io::ErrorKind::NotFound => {
-                report.coverage.missing_roots += 1;
+                // XDG Codex roots are aliases, not additional required sources.
+                if !components.starts_with(&[".config", "codex"]) {
+                    report.coverage.missing_roots += 1;
+                }
             }
             Err(_) => report.coverage.unreadable_entries += 1,
         }
     }
-    Ok(report)
+    if let Some(history) = &cache.history {
+        history.commit_scan()?;
+    }
+    let mut analysis = Analysis::from(report);
+    if let (Some(mut history), Some(observations)) = (cache.history, cache.observations) {
+        let coverage = &analysis.report.coverage;
+        let complete = coverage.bounded.is_none()
+            && coverage.unreadable_entries == 0
+            && coverage.unsupported_files == 0
+            && coverage.files > 0;
+        let samples = observations.impact_samples();
+        analysis.sessions_by_agent = samples
+            .iter()
+            .map(|sample| (sample.source, sample.sessions))
+            .collect();
+        crate::impact::record(
+            &mut history,
+            scope,
+            &analysis.report,
+            &samples,
+            observations.follow_up(),
+            complete,
+        )?;
+        analysis.recommendations = observations.recommendations();
+        analysis.ranking = crate::recommendation_state::reconcile(
+            &mut history,
+            scope,
+            &mut analysis.recommendations,
+            &analysis.report,
+            complete,
+        )?;
+    }
+    Ok(analysis)
 }
 
 // Resolve one component at a time so no intermediate symlink is ever followed.
 #[cfg(unix)]
-fn open_home(home: &Path) -> io::Result<Dir> {
+pub(crate) fn open_home(home: &Path) -> io::Result<Dir> {
     let mut directory = Dir::open_ambient_dir("/", cap_std::ambient_authority())?;
     for component in home.components() {
         match component {
@@ -112,7 +220,7 @@ fn open_home(home: &Path) -> io::Result<Dir> {
 }
 
 #[cfg(not(unix))]
-fn open_home(_home: &Path) -> io::Result<Dir> {
+pub(crate) fn open_home(_home: &Path) -> io::Result<Dir> {
     // Do not claim special-file race protection on unverified platforms.
     Err(io::Error::from(io::ErrorKind::Unsupported))
 }
@@ -123,6 +231,29 @@ struct Budget {
     bytes: u64,
 }
 
+#[derive(Default)]
+struct ScanCache {
+    history: Option<crate::history::History>,
+    relative: std::path::PathBuf,
+    observations: Option<Observations>,
+}
+
+impl ScanCache {
+    fn apply(
+        &mut self,
+        report: &mut Report,
+        source: Source,
+        key: &str,
+        coverage: &Coverage,
+        events: &[crate::history::Event],
+    ) {
+        if let Some(observations) = &mut self.observations {
+            observations.session(source, key, report, events);
+        }
+        crate::history::apply(report, source, coverage, events);
+    }
+}
+
 fn scan_directory(
     directory: &Dir,
     depth: u32,
@@ -130,6 +261,7 @@ fn scan_directory(
     report: &mut Report,
     budget: &mut Budget,
     scope: &Scope,
+    cache: &mut ScanCache,
 ) -> Result<(), String> {
     let entries = match directory.entries() {
         Ok(entries) => entries,
@@ -180,7 +312,13 @@ fn scan_directory(
                 continue;
             }
             match directory.open_dir_nofollow(&name) {
-                Ok(child) => scan_directory(&child, depth + 1, source, report, budget, scope)?,
+                Ok(child) => {
+                    cache.relative.push(&name);
+                    let result =
+                        scan_directory(&child, depth + 1, source, report, budget, scope, cache);
+                    cache.relative.pop();
+                    result?;
+                }
                 Err(_) => report.coverage.unreadable_entries += 1,
             }
         } else if let Some(format) = transcript_format(&name, source) {
@@ -215,9 +353,47 @@ fn scan_directory(
                 report.coverage.unsupported_files += 1;
                 continue;
             }
+            let key = crate::history::History::session_key(&cache.relative.join(&name), scope);
+            let fingerprint = fingerprint(
+                directory,
+                &name,
+                &opened,
+                matches!(format, TranscriptFormat::Sqlite),
+            )?;
+            if let Some(history) = cache.history.as_ref()
+                && let Some((coverage, events)) = history.load(&key, &fingerprint, report)?
+            {
+                cache.apply(report, source, &key, &coverage, &events);
+                continue;
+            }
+            let mut file_report = report.clone();
+            if cache.history.is_some() {
+                file_report.claude = Counts::default();
+                file_report.codex = Counts::default();
+                file_report.pi = Counts::default();
+                file_report.omp = Counts::default();
+                file_report.agy = Counts::default();
+                file_report.coverage = Coverage::default();
+                file_report.diagnostics = Default::default();
+                file_report.window_start = DateTime::<Utc>::MIN_UTC;
+                file_report.window_end_exclusive = DateTime::<Utc>::MAX_UTC;
+            }
+            let mut events = cache.history.as_ref().map(|_| Vec::new());
+            let target = &mut file_report;
             match format {
                 TranscriptFormat::JsonLines => {
-                    scan_file(&mut transcript, source, report, &mut budget.bytes, scope)?
+                    if cache.history.is_some() {
+                        scan_file_records(
+                            &mut (&mut transcript).take(opened.len()),
+                            source,
+                            target,
+                            &mut budget.bytes,
+                            scope,
+                            &mut events,
+                        )?;
+                    } else {
+                        scan_file(&mut transcript, source, target, &mut budget.bytes, scope)?;
+                    }
                 }
                 TranscriptFormat::Sqlite => {
                     let mut journal_name = name.clone();
@@ -258,7 +434,7 @@ fn scan_directory(
                                 report.coverage.bound().skipped_files += 1;
                                 continue;
                             }
-                            report.coverage.files += 1;
+                            target.coverage.files += 1;
                             let Some(wal) = read_blob(&mut file, &mut budget.bytes)? else {
                                 report.coverage.bound().skipped_files += 1;
                                 continue;
@@ -268,14 +444,114 @@ fn scan_directory(
                         Err(error) if error.kind() == io::ErrorKind::NotFound => None,
                         Err(_) => return Err("cannot inspect conversation journal".into()),
                     };
-                    crate::agy_database::scan(data, wal.as_deref(), report)?;
+                    crate::agy_database::scan(data, wal.as_deref(), target, &mut events)?;
                 }
+            }
+            if let Some(history) = cache.history.as_mut() {
+                let after = transcript
+                    .metadata()
+                    .map_err(|_| "cannot inspect scanned transcript")?;
+                if fingerprint
+                    != self::fingerprint(
+                        directory,
+                        &name,
+                        &after,
+                        matches!(format, TranscriptFormat::Sqlite),
+                    )?
+                {
+                    // Live agents append while we scan. Use only the initial JSONL
+                    // prefix for this report and never cache a moving target.
+                    if matches!(format, TranscriptFormat::JsonLines)
+                        && after.len() > opened.len()
+                        && file_report.coverage.bounded.is_none()
+                        && matches!(scope, Scope::User)
+                    {
+                        cache.apply(
+                            report,
+                            source,
+                            &key,
+                            &file_report.coverage,
+                            events.as_deref().unwrap_or_default(),
+                        );
+                    } else {
+                        report.coverage.bound().skipped_files += 1;
+                    }
+                    continue;
+                }
+                if file_report.coverage.bounded.is_some() {
+                    // Never cache a result truncated by this scan's shared byte budget.
+                    let mut events = events.unwrap_or_default();
+                    if !matches!(scope, Scope::User) {
+                        events.clear();
+                        file_report.coverage.bound().skipped_files += 1;
+                    }
+                    cache.apply(report, source, &key, &file_report.coverage, &events);
+                    continue;
+                }
+                history.replace(
+                    &key,
+                    &fingerprint,
+                    source,
+                    &file_report.coverage,
+                    matches!(scope, Scope::User),
+                    events.as_deref().unwrap_or_default(),
+                )?;
+                cache.apply(
+                    report,
+                    source,
+                    &key,
+                    &file_report.coverage,
+                    events.as_deref().unwrap_or_default(),
+                );
+            } else {
+                *report = file_report;
             }
         }
     }
     Ok(())
 }
 
+fn fingerprint(
+    directory: &Dir,
+    name: &OsString,
+    metadata: &cap_std::fs::Metadata,
+    sqlite: bool,
+) -> Result<String, String> {
+    fn stamp(metadata: &cap_std::fs::Metadata) -> Result<String, String> {
+        let modified = metadata
+            .modified()
+            .map_err(|_| "cannot inspect transcript modification time")?
+            .into_std();
+        let elapsed = modified
+            .duration_since(SystemTime::UNIX_EPOCH)
+            .map_err(|_| "invalid transcript modification time")?;
+        Ok(format!(
+            "{}:{}:{}",
+            metadata.len(),
+            elapsed.as_secs(),
+            elapsed.subsec_nanos()
+        ))
+    }
+    // Reclassify cached calls for the local test-rule replay.
+    let mut result = format!("analysis-v10:{}", stamp(metadata)?);
+    if sqlite {
+        for suffix in ["-wal", "-journal"] {
+            let mut sidecar = name.clone();
+            sidecar.push(suffix);
+            match directory.symlink_metadata(&sidecar) {
+                Ok(metadata) if metadata.is_file() && !metadata.file_type().is_symlink() => {
+                    result.push_str(&format!(":{suffix}:{}", stamp(&metadata)?));
+                }
+                Ok(_) => return Err("conversation journal must be a regular file".into()),
+                Err(error) if error.kind() == io::ErrorKind::NotFound => result.push_str(":absent"),
+                Err(_) => return Err("cannot inspect conversation journal".into()),
+            }
+        }
+    }
+    Ok(result)
+}
+
+#[derive(Clone, Copy)]
 enum TranscriptFormat {
     JsonLines,
     Sqlite,
@@ -355,7 +631,14 @@ fn scan_file(
     // A bounded file cannot prove that all attribution metadata stayed in scope.
     // Commit its counts only for user-wide scans, or after complete admission.
     let mut file_report = report.clone();
-    scan_file_records(reader, source, &mut file_report, total_bytes, scope)?;
+    scan_file_records(
+        reader,
+        source,
+        &mut file_report,
+        total_bytes,
+        scope,
+        &mut None,
+    )?;
     if !matches!(scope, Scope::User) && file_report.coverage.bounded != report.coverage.bounded {
         let skipped_before = report
             .coverage
@@ -376,6 +659,7 @@ fn scan_file_records(
     report: &mut Report,
     total_bytes: &mut u64,
     scope: &Scope,
+    history: &mut Option<Vec<crate::history::Event>>,
 ) -> Result<(), String> {
     if *total_bytes > TOTAL_BYTES_MAX {
         report.coverage.bound().skipped_files += 1;
@@ -383,6 +667,7 @@ fn scan_file_records(
     }
     let mut selected = matches!(scope, Scope::User);
     let mut state = crate::records::RecordState::default();
+    state.history = history.take();
     let mut file_bytes = 0_u64;
     let mut buffer = [0_u8; 8192];
     let mut record = Vec::new();
@@ -402,7 +687,8 @@ fn scan_file_records(
         *total_bytes += consumed as u64;
         if file_bytes > FILE_BYTES_MAX || *total_bytes > TOTAL_BYTES_MAX {
             report.coverage.bound().skipped_files += 1;
-            report.coverage.unresolved_tool_calls += state.unresolved_calls();
+            *history = state.history.take();
+            state.finish(report);
             return Ok(());
         }
         if consumed == 0 {
@@ -412,24 +698,26 @@ fn scan_file_records(
                 }
                 record_line(&mut record, source, &mut state, report)?;
             }
-            report.coverage.unresolved_tool_calls += state.unresolved_calls();
+            *history = state.history.take();
+            state.finish(report);
             return Ok(());
         }
-        for part in buffer[..consumed].split_inclusive(|byte| *byte == b'\n') {
-            let newline = part.last() == Some(&b'\n');
-            let content = if newline {
-                &part[..part.len() - 1]
-            } else {
-                part
-            };
+        let mut remaining = &buffer[..consumed];
+        while !remaining.is_empty() {
+            let end = memchr::memchr(b'\n', remaining);
+            let newline = end.is_some();
+            let content = &remaining[..end.unwrap_or(remaining.len())];
+            remaining = &remaining[content.len() + usize::from(newline)..];
             if !skipping_record && record.len() + content.len() >= RECORD_BYTES_MAX {
                 report.coverage.bound().oversized_records += 1;
                 if !matches!(scope, Scope::User) {
                     return Ok(());
                 }
                 record.clear();
-                report.coverage.unresolved_tool_calls += state.unresolved_calls();
+                let events = state.history.take();
+                state.finish(report);
                 state = crate::records::RecordState::default();
+                state.history = events;
                 skipping_record = true;
             }
             if skipping_record {
