@@ -6,7 +6,7 @@ For a bug report, include the commit or version, operating system, exact command
 
 ## Development and releases
 
-This repository is the source of truth for Gentrail Local. Branch from `main` and open a pull request here for code, tests, documentation, packaging or workflow changes. No separate upstream change or sync is needed.
+Open pull requests here against `main`. Maintainers integrate changes to `src/`, `tests/`, `Cargo.toml`, `Cargo.lock` and `README.md` in the upstream monorepo and review the resulting public changes here. Contributors do not need access to the monorepo. This repository owns its standalone workflows, packaging, demo and releases.
 
 After Linux and macOS CI pass on public `main`, a maintainer can tag that commit manually. From a clean checkout of this repository:
 
