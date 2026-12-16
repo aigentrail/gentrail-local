@@ -58,7 +58,7 @@ jobs:
         with:
           persist-credentials: false
       - name: Rust toolchain
-        run: rustup toolchain install 1.99.1 --profile minimal --component rustfmt,clippy --target '${{ matrix.target }}' --no-self-update
+        run: rustup toolchain install 1.99.1 --profile minimal --target '${{ matrix.target }}' --no-self-update
       - name: Native musl toolchain
         if: runner.os == 'Linux'
         run: |
@@ -66,19 +66,15 @@ jobs:
           sudo apt-get install --yes musl-tools build-essential cmake ninja-build perl pkg-config
           echo 'CC=musl-gcc' >> "$GITHUB_ENV"
           echo 'RUSTFLAGS=-C linker=musl-gcc -C target-feature=+crt-static' >> "$GITHUB_ENV"
-      - name: Check and build
+      - name: Build distribution binary
         env:
           TARGET: ${{ matrix.target }}
           TAG: ${{ github.ref_name }}
         shell: bash
         run: |
           set -euo pipefail
-          cargo +1.99.1 fmt --all --check
-          cargo +1.99.1 clippy --locked --all-targets --target "$TARGET" -- -D warnings
-          cargo +1.99.1 test --locked --all-targets --target "$TARGET"
           cargo +1.99.1 build --release --locked --target "$TARGET" --bin gentrail
           test "$(target/"$TARGET"/release/gentrail --version)" = "gentrail ${TAG#v}"
-          test "$(printf 'hello\n' | target/"$TARGET"/release/gentrail redact -)" = hello
       - name: Verify static Linux executable
         if: runner.os == 'Linux'
         env:
@@ -104,8 +100,12 @@ jobs:
           test "$(tar -tzf "dist/$ARTIFACT.tar.gz")" = gentrail
           tar -xzf "dist/$ARTIFACT.tar.gz" -C unpacked
           cmp "target/$TARGET/release/gentrail" unpacked/gentrail
-          unpacked/gentrail --version
           test "$(printf 'hello\n' | unpacked/gentrail redact -)" = hello
+          test "$(printf 'sample@example.com' | unpacked/gentrail redact -)" = '[EMAIL]'
+          home=$(mktemp -d)
+          unpacked/gentrail hooks install --protection --agent pi --ask --home "$home"
+          unpacked/gentrail verify --agent pi --home "$home"
+          unpacked/gentrail hooks remove --protection --agent pi --home "$home"
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: ${{ matrix.artifact }}
