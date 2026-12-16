@@ -24,7 +24,7 @@ Update with `brew upgrade gentrail`. Without Homebrew, [install a verified binar
 gentrail
 ```
 
-On first launch, choose your work, priorities, and analysis method. **Local analysis** is the default and stays offline. Optional background review is available only with pi. Selecting it saves your choice and sends summaries to pi’s configured provider on subsequent scans too. **Scan later** saves your choices without scanning.
+On first launch, choose your work, priorities, and analysis method. **Local analysis** is the default and stays offline. If you have **Claude Code** or **pi** installed, you can opt into background review. Saving a reviewer sends summaries to that agent’s configured provider on subsequent scans. Gentrail never switches to another reviewer automatically. **Scan later** saves your choices without scanning.
 
 The terminal interface defaults to the nearest Git worktree, or the current directory outside Git. Use `gentrail tui --scope user` to review all projects together.
 
@@ -78,11 +78,11 @@ Restart the agent and review its native trust prompt. Remove with `gentrail hook
 
 Local scans, built-in PII detection, redaction, and rule evaluation run offline. These actions have separate opt-in boundaries:
 
-- **Saved background review:** Opting into pi review sends scan summaries to its configured provider on subsequent scans. Choose **Local analysis** in Settings to turn it off.
+- **Saved background review:** Gentrail sends aggregate findings, not raw transcripts. Claude Code requires `--safe-mode` support and runs with tools disabled. Organization-managed policies may still apply. Pi runs without tools, extensions, MCP, skills, or project context. Choose **Local analysis** in Settings to turn off future reviews.
 - **Interactive agent handoff:** Explicitly requesting a native agent review or launching `gentrail fix` is separate from the saved background choice. Handoffs use aggregate evidence rather than raw transcripts. The interactive harness still has its own permissions and may read files or contact its provider. Inline pi discussion has the restrictions described above.
 - **Summary upload:** `gentrail connect` saves and previews aggregate JSON locally. Upload requires an explicit HTTPS endpoint and confirmation, or `--yes`. `gentrail connect --dry-run --output summary.json` writes a preview without sending it. There is no default receiver or background sync.
 - **Updates:** `gentrail update --check` contacts GitHub without installing. `gentrail update` downloads and verifies a release before replacing the executable. Use Homebrew for Homebrew installations. The TUI’s confirmed update check does not install anything.
-- **Presidio:** Only an explicit `--presidio-url` on `pii` or `redact` sends the complete selected input to a loopback analyzer you operate. Scans, hooks, and the TUI do not use it. Trust that service with the text.
+- **Presidio:** Scans check session outputs, hooks check tool inputs, and the TUI checks text with the built-in detector. No setup is needed. To add Presidio for one file, run `gentrail pii notes.txt --presidio-url http://127.0.0.1:5002` (also works with `redact`). This sends the entire file to a local service you operate, so use an endpoint you trust. The URL is not saved.
 
 Review redacted output before sharing it. The built-in detector does not cover every kind of personal data or secret, and zero matches do not prove safety.
 

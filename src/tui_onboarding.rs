@@ -47,7 +47,7 @@ impl Profile {
             agent: agent
                 .as_deref()
                 .and_then(|name| fix::Agent::parse(name).ok())
-                .filter(|agent| *agent == fix::Agent::Pi),
+                .filter(fix::Agent::supports_review),
         }))
     }
 
@@ -58,10 +58,10 @@ impl Profile {
         preferences::save_goals(&tx, &self.goals)?;
         tx.execute(
             "INSERT INTO local_setup(id,agent) VALUES(1,?) ON CONFLICT(id) DO UPDATE SET agent=excluded.agent",
-            [self.agent.filter(|agent| *agent == fix::Agent::Pi).map(fix::Agent::name)],
+            [self.agent.filter(fix::Agent::supports_review).map(fix::Agent::name)],
         )
         .map_err(|_| ERROR)?;
-        if self.agent == Some(fix::Agent::Pi) {
+        if self.agent.as_ref().is_some_and(fix::Agent::supports_review) {
             tx.execute(
                 "INSERT OR IGNORE INTO local_review_consent(id) VALUES(1)",
                 [],

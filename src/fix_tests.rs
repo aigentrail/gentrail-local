@@ -3,13 +3,36 @@ use crate::records::{CallPhase, RecordState};
 use crate::report::Counts;
 
 #[test]
-fn both_review_modes_require_pi_and_disable_project_access() -> std::io::Result<()> {
+fn review_adapters_disable_project_access_and_only_pi_supports_rpc() -> std::io::Result<()> {
     for agent in Agent::ALL {
         let installed = InstalledAgent {
             agent,
             executable: PathBuf::from("/test/bin").join(agent.name()),
         };
         let handoff = Handoff::with_prompt(installed, "review".into(), &Scope::User);
+        if agent == Agent::Claude {
+            assert!(handoff.pi_rpc().is_err());
+            let command = review_command(&handoff)?;
+            assert_eq!(command.get_current_dir(), Some(std::path::Path::new("/")));
+            assert_eq!(
+                command.get_args().collect::<Vec<_>>(),
+                [
+                    "--safe-mode",
+                    "--settings",
+                    r#"{"disableAllHooks":true}"#,
+                    "--tools",
+                    "",
+                    "--strict-mcp-config",
+                    "--disable-slash-commands",
+                    "--no-session-persistence",
+                    "--print",
+                    "--output-format",
+                    "text",
+                    "review"
+                ]
+            );
+            continue;
+        }
         for result in [review_command(&handoff), handoff.pi_rpc()] {
             if agent != Agent::Pi {
                 assert!(result.is_err());

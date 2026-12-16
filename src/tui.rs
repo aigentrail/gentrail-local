@@ -542,6 +542,7 @@ impl App {
             prompt,
             &self.configuration,
             self.recommendations.reviewer,
+            None,
         ));
     }
 
@@ -598,7 +599,7 @@ impl App {
         // Bind the executable to this scan, not a later settings change.
         progress.reviewer = self
             .preferred
-            .filter(|agent| *agent == fix::Agent::Pi)
+            .filter(fix::Agent::supports_review)
             .map(|agent| {
                 fix::select(
                     &fix::detect(std::env::var_os("PATH").as_deref()),
@@ -699,7 +700,7 @@ impl App {
                 {
                     match progress.reviewer.take() {
                         Some(Ok(installed))
-                            if installed.agent == fix::Agent::Pi
+                            if installed.agent.supports_review()
                                 && Some(installed.agent) == self.preferred
                                 && report
                                     .recommendations
@@ -840,6 +841,10 @@ impl App {
                     self.screen = None;
                     Action::Continue
                 }
+                actions::ScreenAction::Review(handoff) => {
+                    self.recommendations.reviewer = Some(handoff.agent());
+                    Action::Review(handoff)
+                }
                 actions::ScreenAction::Launch(handoff) => {
                     // A confirmed choice belongs to this scan, not future automatic reviews.
                     self.recommendations.reviewer = Some(handoff.agent());
@@ -856,10 +861,8 @@ impl App {
                             &self.configuration,
                         ));
                         Action::Continue
-                    } else if screen.implementation.is_some() || handoff.agent() != fix::Agent::Pi {
-                        Action::LaunchAgent(handoff)
                     } else {
-                        Action::Review(handoff)
+                        Action::LaunchAgent(handoff)
                     }
                 }
             };
@@ -1061,12 +1064,12 @@ impl App {
                     session.minimized = false;
                     return;
                 }
-                let mut screen = actions::Screen::for_review(
+                let screen = actions::Screen::for_review(
                     prompt,
                     &self.configuration,
-                    self.recommendations.reviewer,
+                    self.recommendations.discussion_agent(),
+                    Some(task),
                 );
-                screen.implementation = Some(task);
                 self.screen = Some(screen);
             }
             recommendations::Outcome::View(view) => {

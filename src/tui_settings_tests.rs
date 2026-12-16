@@ -32,14 +32,16 @@ fn old_saved_reviewers_load_as_local() -> Result<(), String> {
         assert_eq!(profile.agent, None);
     }
     drop(history);
-    let profile = onboarding::Profile {
-        agent: Some(fix::Agent::Pi),
-        ..Default::default()
-    };
-    profile.save(home.path())?;
-    let history = crate::history::History::open(home.path())?;
-    assert_eq!(onboarding::Profile::load(&history)?, Some(profile));
-    drop(history);
+    for agent in [fix::Agent::Pi, fix::Agent::Claude] {
+        let profile = onboarding::Profile {
+            agent: Some(agent),
+            ..Default::default()
+        };
+        profile.save(home.path())?;
+        let history = crate::history::History::open(home.path())?;
+        assert_eq!(onboarding::Profile::load(&history)?, Some(profile));
+        drop(history);
+    }
     onboarding::Profile::default().save(home.path())?;
     let history = crate::history::History::open(home.path())?;
     assert_eq!(

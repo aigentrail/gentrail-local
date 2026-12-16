@@ -26,6 +26,10 @@ pub enum Agent {
 }
 
 impl Agent {
+    pub(crate) fn supports_review(&self) -> bool {
+        matches!(self, Self::Claude | Self::Pi)
+    }
+
     pub const ALL: [Self; 5] = [Self::Claude, Self::Codex, Self::Pi, Self::Omp, Self::Agy];
 
     pub fn parse(name: &str) -> Result<Self, String> {
@@ -121,7 +125,7 @@ impl Handoff {
 
     fn isolated_pi(&self) -> std::io::Result<Command> {
         if self.agent() != Agent::Pi {
-            return Err(std::io::Error::other("Only pi supports isolated review"));
+            return Err(std::io::Error::other("Only pi supports inline discussion"));
         }
         let mut command = Command::new(&self.agent.executable);
         command.args([
@@ -191,9 +195,37 @@ pub(crate) fn stop_review(child: &mut std::process::Child) {
 /// Scan reviews never inherit the terminal or use the interactive implementation path.
 pub(crate) fn review_command(handoff: &Handoff) -> std::io::Result<Command> {
     use std::process::Stdio;
-    let mut command = handoff.isolated_pi()?;
+    let mut command = match handoff.agent() {
+        Agent::Pi => {
+            let mut command = handoff.isolated_pi()?;
+            command.args(["--mode", "json"]);
+            command
+        }
+        Agent::Claude => {
+            let mut command = Command::new(&handoff.agent.executable);
+            // Safe mode preserves login but skips user and project customizations.
+            command.current_dir("/").args([
+                "--safe-mode",
+                "--settings",
+                r#"{"disableAllHooks":true}"#,
+                "--tools",
+                "",
+                "--strict-mcp-config",
+                "--disable-slash-commands",
+                "--no-session-persistence",
+                "--print",
+                "--output-format",
+                "text",
+            ]);
+            #[cfg(unix)]
+            std::os::unix::process::CommandExt::process_group(&mut command, 0);
+            command
+        }
+        Agent::Codex | Agent::Omp | Agent::Agy => {
+            return Err(std::io::Error::other("No isolated review adapter"));
+        }
+    };
     command
-        .args(["--mode", "json"])
         .arg(handoff.prompt())
         .env("NO_COLOR", "1")
         .stdin(Stdio::null())

@@ -34,6 +34,7 @@ enum Command {
 enum Confirmation {
     Install(Mode),
     Send(fix::Handoff),
+    Review(fix::Handoff),
     Remove,
     Update,
 }
@@ -44,6 +45,7 @@ pub(super) enum ScreenAction {
     ChooseAgent,
     Back,
     Launch(fix::Handoff),
+    Review(fix::Handoff),
 }
 
 pub(super) enum Implementation {
@@ -118,11 +120,14 @@ impl Screen {
         prompt: String,
         configuration: &Configuration,
         preferred: Option<fix::Agent>,
+        implementation: Option<Implementation>,
     ) -> Self {
         let mut screen = Self::new(Page::Agent, configuration);
-        screen
-            .agents
-            .retain(|installed| installed.agent == fix::Agent::Pi);
+        screen.agents.retain(|installed| match implementation {
+            Some(_) => installed.agent == fix::Agent::Pi,
+            None => installed.agent.supports_review(),
+        });
+        screen.implementation = implementation;
         screen.review = Some(prompt);
         if let Some(agent) = preferred {
             screen.agents.retain(|installed| installed.agent == agent);
@@ -143,7 +148,7 @@ impl Screen {
             let label = match confirmation {
                 Confirmation::Install(_) => "Apply hooks",
                 Confirmation::Remove => "Confirm removal",
-                Confirmation::Send(_) => "Start agent",
+                Confirmation::Send(_) | Confirmation::Review(_) => "Start agent",
                 Confirmation::Update => "Check for updates",
             };
             return vec![(label, Command::Confirm), ("Cancel", Command::Cancel)];
@@ -356,7 +361,15 @@ impl Screen {
                 match handoff {
                     Ok(handoff) => {
                         self.output.clear();
-                        self.confirmation = Some(Confirmation::Send(handoff));
+                        self.confirmation = Some(
+                            if self.implementation.is_none()
+                                && (self.review.is_some() || agent == fix::Agent::Pi)
+                            {
+                                Confirmation::Review(handoff)
+                            } else {
+                                Confirmation::Send(handoff)
+                            },
+                        );
                         self.selected = 0;
                         self.scroll = 0;
                     }
@@ -436,6 +449,7 @@ impl Screen {
                 let confirmation = self.confirmation.take();
                 self.selected = 0;
                 match confirmation {
+                    Some(Confirmation::Review(handoff)) => return ScreenAction::Review(handoff),
                     Some(Confirmation::Send(handoff)) => return ScreenAction::Launch(handoff),
                     Some(Confirmation::Install(mode)) => {
                         self.hooks(hooks::Action::Install, mode, configuration)
@@ -547,7 +561,9 @@ impl Screen {
         let muted = Style::default().fg(palette.muted);
         if self.confirmation.is_some() {
             let question = match &self.confirmation {
-                Some(Confirmation::Send(handoff)) => format!("Start {}?", handoff.agent().label()),
+                Some(Confirmation::Send(handoff) | Confirmation::Review(handoff)) => {
+                    format!("Start {}?", handoff.agent().label())
+                }
                 Some(Confirmation::Install(mode)) => format!("Apply {} hooks?", mode_label(*mode)),
                 Some(Confirmation::Remove) => "Remove Gentrail hooks?".into(),
                 Some(Confirmation::Update) => "Check release metadata on api.github.com?".into(),
@@ -628,7 +644,7 @@ impl Screen {
                     },
                 ),
                 Line::raw(if self.review.is_some() {
-                    "pi sends the review to its provider. Tools are disabled."
+                    "The agent sends the review to its provider. Tools are disabled."
                 } else {
                     "The agent can use its own permissions, tools and provider."
                 }),

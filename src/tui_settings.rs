@@ -25,11 +25,11 @@ pub(super) struct Settings {
 
 impl Settings {
     pub(super) fn new(mut profile: onboarding::Profile) -> Self {
-        profile.agent = profile.agent.filter(|agent| *agent == fix::Agent::Pi);
+        profile.agent = profile.agent.filter(fix::Agent::supports_review);
         let reviewers: Vec<_> = fix::detect(std::env::var_os("PATH").as_deref())
             .into_iter()
             .map(|installed| installed.agent)
-            .filter(|agent| *agent == fix::Agent::Pi)
+            .filter(fix::Agent::supports_review)
             .collect();
         Self {
             original: profile.clone(),
@@ -204,8 +204,8 @@ impl Settings {
             .error
             .as_deref()
             .unwrap_or(if self.profile == self.original {
-                if self.profile.agent == Some(fix::Agent::Pi) {
-                    "Saved pi sends summaries to its provider on subsequent scans."
+                if self.profile.agent.is_some() {
+                    "AI review sends summaries to its provider on subsequent scans."
                 } else {
                     "Saved values"
                 }

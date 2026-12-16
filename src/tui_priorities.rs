@@ -41,7 +41,7 @@ impl Picker {
         let agents: Vec<_> = agents
             .iter()
             .copied()
-            .filter(|agent| *agent == fix::Agent::Pi)
+            .filter(fix::Agent::supports_review)
             .collect();
         let (labels, selected): (Vec<_>, Vec<_>) = match field {
             Field::Work => WORK
@@ -59,9 +59,7 @@ impl Picker {
                         analysis_label(agent),
                         agent
                             == if purpose == Purpose::Settings {
-                                profile.agent.filter(|agent| {
-                                    *agent == fix::Agent::Pi && agents.contains(agent)
-                                })
+                                profile.agent.filter(|agent| agents.contains(agent))
                             } else {
                                 None
                             },
@@ -183,9 +181,9 @@ impl Picker {
                 3,
                 "How should Gentrail analyze your sessions?",
                 if self.agents.is_empty() {
-                    "pi not found. Local checks need no AI."
+                    "No supported reviewer found. Local checks need no AI."
                 } else {
-                    "Saving pi sends summaries to its provider on subsequent scans."
+                    "AI review sends summaries to its provider on subsequent scans."
                 },
             ),
         };

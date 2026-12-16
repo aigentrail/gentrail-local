@@ -19,7 +19,7 @@ fn background_review_never_launches_legacy_native_reviewers()
     let installed = fix::detect(Some(home.path().as_os_str()));
     for agent in fix::Agent::ALL
         .into_iter()
-        .filter(|agent| *agent != fix::Agent::Pi)
+        .filter(|agent| !agent.supports_review())
     {
         let mut app = App::new(Configuration {
             home: home.path().to_owned(),
@@ -58,7 +58,12 @@ fn background_review_never_launches_legacy_native_reviewers()
 fn review_uses_aggregates_and_only_launches_the_confirmed_prompt(tc: hegel::TestCase) {
     use hegel::generators as gs;
     let home = tempfile::tempdir().unwrap();
-    let executable = home.path().join("pi");
+    let reviewer = if tc.draw(gs::booleans()) {
+        fix::Agent::Claude
+    } else {
+        fix::Agent::Pi
+    };
+    let executable = home.path().join(reviewer.name());
     std::fs::write(&executable, "not executed by UI dispatch").unwrap();
     std::fs::set_permissions(executable, std::fs::Permissions::from_mode(0o700)).unwrap();
     let configuration = Configuration {
@@ -125,7 +130,7 @@ fn review_uses_aggregates_and_only_launches_the_confirmed_prompt(tc: hegel::Test
     assert!(pending.take_local_implementation().is_none());
     assert!(pending.confirmation.is_some());
     assert!(pending.implementation.is_some());
-    app.preferred = Some(fix::Agent::Pi);
+    app.preferred = Some(reviewer);
     let (sender, receiver) = mpsc::sync_channel(1);
     let mut progress = ScanProgress::new(Instant::now()).1;
     let installed = fix::detect(Some(home.path().as_os_str()));
@@ -140,6 +145,7 @@ fn review_uses_aggregates_and_only_launches_the_confirmed_prompt(tc: hegel::Test
     let Action::Review(handoff) = action else {
         panic!("missing direct scan handoff")
     };
+    assert_eq!(handoff.agent(), reviewer);
     assert_eq!(handoff.prompt(), expected);
     assert_eq!(app.poll().unwrap(), Action::Continue);
     assert!(app.screen.is_none());
@@ -163,6 +169,7 @@ fn review_uses_aggregates_and_only_launches_the_confirmed_prompt(tc: hegel::Test
     let Action::Review(handoff) = press(&mut app, KeyCode::Enter) else {
         panic!("missing confirmed handoff")
     };
+    assert_eq!(handoff.agent(), reviewer);
     assert_eq!(handoff.prompt(), expected);
     assert_eq!(app.recommendations.reviewer, Some(handoff.agent()));
     assert_eq!(app.preferred, None);
@@ -262,6 +269,7 @@ fn agent_picker_requires_a_report_and_confirmation_and_freezes_the_request()
             return Err("confirm did not request handoff".into());
         };
         assert_eq!(handoff.agent(), fix::Agent::Agy);
+
         assert_eq!(handoff.prompt(), expected);
         app.screen
             .as_mut()

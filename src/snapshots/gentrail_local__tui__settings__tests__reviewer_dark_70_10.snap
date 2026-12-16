@@ -7,7 +7,7 @@ Buffer {
     content: [
         " gentrail / Settings / Analysis                                       ",
         " How should Gentrail analyze your sessions?                           ",
-        " Saving pi sends summaries to its provider on subsequent scans.       ",
+        " AI review sends summaries to its provider on subsequent scans.       ",
         "   ( ) Local analysis                                                 ",
         "                                                                      ",
         " › (●) Local analysis + pi                                            ",
