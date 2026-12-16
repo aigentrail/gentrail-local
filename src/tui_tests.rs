@@ -211,7 +211,7 @@ fn scan_later_remembers_choices_without_starting_a_scan() -> Result<(), Box<dyn 
     std::fs::write(older.join("auth.jsonl"), b"{}")?;
     app.setup = Some(onboarding::Setup::new(
         vec![fix::Agent::Claude, fix::Agent::Pi],
-        crate::protection::Mode::Off,
+        Vec::new(),
     ));
     let mut terminal = Terminal::new(TestBackend::new(70, 10))?;
     for code in [
@@ -258,7 +258,7 @@ fn launcher_stays_idle_until_an_explicit_scan() -> Result<(), Box<dyn std::error
             fix::Agent::Codex,
             fix::Agent::Omp,
         ],
-        crate::protection::Mode::Off,
+        Vec::new(),
     ));
     let mut terminal = Terminal::new(TestBackend::new(100, 24))?;
     terminal.draw(|frame| app.draw(frame))?;
@@ -656,6 +656,51 @@ fn mouse_targets_follow_tabs_list_offsets_and_home_selection()
         small.draw(|frame| app.draw(frame))?;
         assert!(app.targets.tabs.iter().all(|area| area.is_empty()));
     }
+    Ok(())
+}
+
+#[test]
+fn setup_blocks_all_listed_agents_without_review_and_rolls_back_failed_saves()
+-> Result<(), Box<dyn std::error::Error>> {
+    use crate::hooks::{Action as HookAction, Agent, State};
+    let temp = tempfile::tempdir_in(std::env::temp_dir().canonicalize()?)?;
+    let home = temp.path();
+    let mut app = App::new(Configuration {
+        home: home.to_owned(),
+        ..app(Theme::Dark).configuration
+    });
+    app.onboarding();
+    app.setup = Some(onboarding::Setup::new(Vec::new(), Agent::ALL.to_vec()));
+    for key in [
+        KeyCode::Tab,
+        KeyCode::Enter,
+        KeyCode::Tab,
+        KeyCode::Enter,
+        KeyCode::Enter,
+        KeyCode::Down,
+    ] {
+        assert_eq!(press(&mut app, key), Action::Continue);
+    }
+    let status = |agent| crate::guard::configure(agent, HookAction::Status, Some(home));
+    assert!(
+        crate::guard::enable_missing(&Agent::ALL, Some(home), || Err("settings failed".into()))
+            .is_err()
+    );
+    for agent in Agent::ALL {
+        assert!(status(agent)? == State::Absent);
+    }
+    assert_eq!(press(&mut app, KeyCode::Enter), Action::Rescan);
+    for agent in Agent::ALL {
+        assert!(status(agent)? == State::Configured);
+    }
+    assert!(app.preferred.is_none());
+    let history = crate::history::History::open(home)?;
+    assert!(
+        onboarding::Profile::load(&history)?
+            .ok_or("missing setup")?
+            .agent
+            .is_none()
+    );
     Ok(())
 }
 

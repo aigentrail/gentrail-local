@@ -15,6 +15,42 @@ pub(crate) struct Target {
     _lock: Option<std::fs::File>,
 }
 
+pub(crate) type Plan = (Target, Option<Vec<u8>>, Option<Vec<u8>>);
+
+pub(crate) fn commit(
+    plans: &[Plan],
+    finish: impl FnOnce() -> Result<(), String>,
+) -> Result<(), String> {
+    // Admit every document before changing any. Roll back only bytes still
+    // equal to our update, never a concurrent writer's settings.
+    let mut changed = 0;
+    let result = plans
+        .iter()
+        .try_for_each(|(target, before, after)| {
+            changed += 1;
+            target.replace(before, after)
+        })
+        .and_then(|()| finish());
+    if let Err(error) = result {
+        let mut restored = true;
+        for (target, before, after) in plans[..changed].iter().rev() {
+            match target.read() {
+                Ok(current) if &current == after => {
+                    restored &= target.replace(after, before).is_ok();
+                }
+                Ok(current) if &current == before => {}
+                _ => restored = false,
+            }
+        }
+        return Err(if restored {
+            error
+        } else {
+            "hook update incomplete. Run hooks status before retrying".into()
+        });
+    }
+    Ok(())
+}
+
 impl Target {
     pub(crate) fn open(path: &Path, create: bool, lock: bool) -> Result<Option<Self>, String> {
         if !path.is_absolute() || path.as_os_str().len() > 4096 {

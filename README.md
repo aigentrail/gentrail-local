@@ -25,7 +25,7 @@ Update with `brew upgrade gentrail`. Without Homebrew, [install a verified binar
 
 ## Scan and review
 
-On first launch, choose your work and priorities, then select **Local analysis**. Leave [pi protection](#pi-data-protection) off or choose a mode, then select **Start scan**. **Scan later** saves your choices without reading sessions.
+On first launch, choose your work and priorities, then select **Local analysis**. On **Protect sensitive data?**, leave **No changes** selected or press ↓ then Enter to enable [blocking](#agent-protection-hooks) for every listed agent and start scanning. You can also choose one agent or a [pi mode](#pi-data-protection). Restart protected agents and review their hook trust prompts. **Scan later** saves your choices without reading sessions.
 
 | Choice | What happens |
 | --- | --- |

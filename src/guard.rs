@@ -23,13 +23,49 @@ pub fn configure(
     action: Action,
     home_override: Option<&Path>,
 ) -> Result<State, String> {
-    use Check::*;
-    let checks: &[Check] = match agent {
-        Agent::Claude => &[Prompt, Input, Bash, ReadFile],
-        Agent::Codex => &[Prompt, Input, Output],
-        Agent::Agy => &[Invocation, AgyInput, AgyOutput],
-        Agent::Pi | Agent::Omp => &[],
-    };
+    let mut plans = Vec::new();
+    let state = prepare(agent, action, home_override, &mut plans)?;
+    crate::hook_files::commit(&plans, || Ok(()))?;
+    Ok(state)
+}
+
+pub(crate) fn enable_missing(
+    agents: &[Agent],
+    home_override: Option<&Path>,
+    finish: impl FnOnce() -> Result<(), String>,
+) -> Result<(), String> {
+    let mut plans = Vec::new();
+    for &agent in agents {
+        if agent == Agent::Omp
+            && agents.contains(&Agent::Pi)
+            && home_override.is_none()
+            && std::env::var_os("PI_CODING_AGENT_DIR").is_some()
+        {
+            continue;
+        }
+        let status = configure(agent, Action::Status, home_override)?;
+        match status {
+            State::Configured => continue,
+            State::Modified => {
+                return Err(format!(
+                    "Review {} in Agent hooks before enabling protection.",
+                    agent.label()
+                ));
+            }
+            State::Absent => {}
+        }
+        prepare(agent, Action::Install, home_override, &mut plans)
+            .map_err(|error| format!("{}: {error}", agent.label()))?;
+    }
+    crate::hook_files::commit(&plans, finish)
+}
+
+fn prepare(
+    agent: Agent,
+    action: Action,
+    home_override: Option<&Path>,
+    plans: &mut Vec<crate::hook_files::Plan>,
+) -> Result<State, String> {
     let home = home_override
         .map(Path::to_owned)
         .or_else(|| std::env::var_os("HOME").map(PathBuf::from))
@@ -39,27 +75,46 @@ pub fn configure(
         .canonicalize()
         .map_err(|_| "cannot resolve protection home")?;
     hooks::validate_path(&home)?;
-    let path = hooks::target(agent, &Scope::User, &home, home_override.is_none())?;
+    let mut path = hooks::target(agent, &Scope::User, &home, home_override.is_none())?;
     if matches!(agent, Agent::Pi | Agent::Omp) {
-        return crate::protection::configure(
-            &path.with_file_name("gentrail-protection.js"),
-            agent,
-            action,
-            &home,
-        );
+        path.set_file_name("gentrail-protection.js");
     }
     let Some(target) = Target::open(&path, action == Action::Install, action != Action::Status)?
     else {
         return Ok(State::Absent);
     };
     let before = target.read()?;
+    let (state, after) = if matches!(agent, Agent::Pi | Agent::Omp) {
+        crate::protection::update(before.as_deref(), agent, action, &home)?
+    } else {
+        json_update(agent, action, &home, before.as_deref())?
+    };
+    if action != Action::Status {
+        plans.push((target, before, after));
+    }
+    Ok(state)
+}
+
+fn json_update(
+    agent: Agent,
+    action: Action,
+    home: &Path,
+    before: Option<&[u8]>,
+) -> Result<(State, Option<Vec<u8>>), String> {
+    use Check::*;
+    let checks: &[Check] = match agent {
+        Agent::Claude => &[Prompt, Input, Bash, ReadFile],
+        Agent::Codex => &[Prompt, Input, Output],
+        Agent::Agy => &[Invocation, AgyInput, AgyOutput],
+        Agent::Pi | Agent::Omp => &[],
+    };
     let executable = std::env::current_exe().map_err(|_| "cannot locate Gentrail")?;
     hooks::validate_path(&executable)?;
     let command = |argument: &str| -> Result<String, String> {
         Ok(format!(
             "exec {} guard {argument} {}{MARKER}",
             hooks::quote(&executable)?,
-            hooks::quote(&home)?
+            hooks::quote(home)?
         ))
     };
     if agent == Agent::Agy {
@@ -73,24 +128,21 @@ pub fn configure(
                 json!([{"matcher":"*","hooks":[handler]}])
             };
         }
-        let update = hooks::agy_settings(
-            before.as_deref(),
-            action,
-            "gentrail-protection-v1",
-            &definition,
-            &[],
-        )?;
+        let update =
+            hooks::agy_settings(before, action, "gentrail-protection-v1", &definition, &[])?;
         if action == Action::Status {
-            return Ok(update.state);
+            return Ok((update.state, None));
         }
-        target.replace(&before, &update.bytes)?;
-        return Ok(if action == Action::Install {
-            State::Configured
-        } else {
-            State::Absent
-        });
+        return Ok((
+            if action == Action::Install {
+                State::Configured
+            } else {
+                State::Absent
+            },
+            update.bytes,
+        ));
     }
-    let mut root: Value = match &before {
+    let mut root: Value = match before {
         Some(bytes) => serde_json::from_slice(bytes).map_err(|_| "invalid agent JSON")?,
         None => json!({}),
     };
@@ -145,7 +197,7 @@ pub fn configure(
     }
     if found != marked {
         return if action == Action::Status {
-            Ok(State::Modified)
+            Ok((State::Modified, None))
         } else {
             Err("Review changed protection hooks in agent settings before continuing".into())
         };
@@ -159,17 +211,19 @@ pub fn configure(
         || (action == Action::Remove && found == 0)
         || (action == Action::Install && state == State::Configured)
     {
-        return Ok(state);
+        return Ok((state, before.map(<[u8]>::to_vec)));
     }
     let mut bytes =
         serde_json::to_vec_pretty(&root).map_err(|_| "cannot encode protection hooks")?;
     bytes.push(b'\n');
-    target.replace(&before, &Some(bytes))?;
-    Ok(if action == Action::Install {
-        State::Configured
-    } else {
-        State::Absent
-    })
+    Ok((
+        if action == Action::Install {
+            State::Configured
+        } else {
+            State::Absent
+        },
+        Some(bytes),
+    ))
 }
 
 // Pin the response contract in the installed command, not in untrusted stdin.

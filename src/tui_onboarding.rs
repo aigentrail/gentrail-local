@@ -54,7 +54,6 @@ impl Profile {
         }))
     }
 
-    #[cfg(test)]
     pub fn save(&self, home: &std::path::Path) -> Result<(), String> {
         self.save_with_protection(home, false)
     }
@@ -95,30 +94,91 @@ impl Profile {
     }
 }
 
+#[derive(Clone)]
+pub(super) enum Protection {
+    Keep,
+    Block(Vec<crate::hooks::Agent>),
+    Pi(crate::protection::Mode),
+}
+
+impl Protection {
+    fn choices(agents: Vec<crate::hooks::Agent>) -> Vec<Self> {
+        let mut choices = vec![Self::Keep];
+        if agents.len() > 1 {
+            choices.push(Self::Block(agents.clone()));
+        }
+        for &agent in &agents {
+            choices.push(Self::Block(vec![agent]));
+        }
+        if agents.contains(&crate::hooks::Agent::Pi) {
+            use crate::protection::Mode;
+            choices.extend([Mode::Warn, Mode::Redact, Mode::Tokenize].map(Self::Pi));
+        }
+        choices
+    }
+    fn label(&self) -> String {
+        match self {
+            Self::Keep => "No changes".into(),
+            Self::Block(agents) if agents.len() == 1 => format!("Block in {}", agents[0].label()),
+            Self::Block(agents) => format!("Block in all {} listed agents", agents.len()),
+            Self::Pi(mode) => format!("pi only: {}", mode.label()),
+        }
+    }
+    pub fn save(&self, profile: &Profile, configuration: &Configuration) -> Result<(), String> {
+        let save = || profile.save(&configuration.home);
+        match self {
+            Self::Keep => save(),
+            Self::Block(agents) => {
+                crate::guard::enable_missing(agents, configuration.hook_home(), save)
+            }
+            Self::Pi(mode) => crate::protection::save(&configuration.home, *mode, save),
+        }
+    }
+}
+
 pub(super) struct Setup {
     step: Field,
     profile: Profile,
     picker: Picker,
     installed: Vec<fix::Agent>,
-    original_protection: crate::protection::Mode,
+    choices: Vec<Protection>,
     custom_goals: bool,
 }
 pub(super) enum Outcome {
     Stay,
-    Finish(Profile, Action, bool),
+    Finish(Profile, Action, Protection),
 }
 impl Setup {
-    pub fn new(installed: Vec<fix::Agent>, installed_protection: crate::protection::Mode) -> Self {
-        let profile = Profile {
-            protection: installed_protection,
-            ..Profile::default()
-        };
+    pub fn detect(configuration: &Configuration) -> Self {
+        use crate::hooks::{Action, Agent, State};
+        let reviewers = fix::reviewers().into_iter().map(|a| a.agent).collect();
+        // Hook eligibility depends on installed CLIs, not AI review credentials.
+        let available = fix::native_agents()
+            .into_iter()
+            .map(|installed| match installed.agent {
+                fix::Agent::Claude => Agent::Claude,
+                fix::Agent::Codex => Agent::Codex,
+                fix::Agent::Pi => Agent::Pi,
+                fix::Agent::Omp => Agent::Omp,
+                fix::Agent::Agy => Agent::Agy,
+            })
+            .filter(|&agent| {
+                matches!(
+                    crate::guard::configure(agent, Action::Status, configuration.hook_home()),
+                    Ok(State::Absent)
+                )
+            })
+            .collect();
+        Self::new(reviewers, available)
+    }
+    pub fn new(installed: Vec<fix::Agent>, agents: Vec<crate::hooks::Agent>) -> Self {
+        let profile = Profile::default();
         Self {
             step: Field::Work,
             picker: Picker::new(Field::Work, &profile, Purpose::Setup, &installed),
             profile,
             installed,
-            original_protection: installed_protection,
+            choices: Protection::choices(agents),
             custom_goals: false,
         }
     }
@@ -145,14 +205,7 @@ impl Setup {
         self.picker.apply(&mut self.profile);
         self.step = match (self.step, choice) {
             (Field::Work, Choice::Cancel) => {
-                return Outcome::Finish(
-                    Profile {
-                        protection: self.original_protection,
-                        ..Profile::default()
-                    },
-                    Action::Continue,
-                    false,
-                );
+                return Outcome::Finish(Profile::default(), Action::Continue, Protection::Keep);
             }
             (Field::Work, _) => {
                 if !self.custom_goals {
@@ -171,16 +224,24 @@ impl Setup {
             (Field::Analysis, Choice::Cancel) => Field::Priorities,
             (Field::Analysis, _) => Field::Protection,
             (Field::Protection, Choice::Cancel) => Field::Analysis,
-            (Field::Protection, Choice::Save) => {
-                let changed = self.profile.protection != self.original_protection;
-                return Outcome::Finish(self.profile.clone(), Action::Rescan, changed);
-            }
-            (Field::Protection, Choice::Later) => {
-                let changed = self.profile.protection != self.original_protection;
-                return Outcome::Finish(self.profile.clone(), Action::Continue, changed);
+            (Field::Protection, choice @ (Choice::Save | Choice::Later)) => {
+                let action = if matches!(choice, Choice::Save) {
+                    Action::Rescan
+                } else {
+                    Action::Continue
+                };
+                return Outcome::Finish(
+                    self.profile.clone(),
+                    action,
+                    self.choices[self.picker.selected_index()].clone(),
+                );
             }
         };
         self.picker = Picker::new(self.step, &self.profile, Purpose::Setup, &self.installed);
+        if self.step == Field::Protection {
+            self.picker
+                .set_protection_choices(self.choices.iter().map(Protection::label).collect());
+        }
         Outcome::Stay
     }
     pub fn draw(&mut self, palette: &Palette, frame: &mut Frame, body: Rect, footer: Rect) {

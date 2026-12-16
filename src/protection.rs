@@ -89,19 +89,14 @@ fn installed(bytes: Option<&[u8]>) -> Result<Mode, String> {
     Ok(config.mode)
 }
 
-pub(crate) fn configure(
-    path: &Path,
+pub(crate) fn update(
+    before: Option<&[u8]>,
     agent: hooks::Agent,
     action: hooks::Action,
     home: &Path,
-) -> Result<hooks::State, String> {
+) -> Result<(hooks::State, Option<Vec<u8>>), String> {
     use hooks::{Action, State};
-    let Some(target) = Target::open(path, action == Action::Install, action != Action::Status)?
-    else {
-        return Ok(State::Absent);
-    };
-    let before = target.read()?;
-    let mode = installed(before.as_deref())?;
+    let mode = installed(before)?;
     if agent == hooks::Agent::Omp && !matches!(mode, Mode::Off | Mode::Block) {
         return Err(
             "This extension directory has pi-specific protection. Use separate agent directories."
@@ -109,11 +104,14 @@ pub(crate) fn configure(
         );
     }
     if action == Action::Status {
-        return Ok(if mode == Mode::Off {
-            State::Absent
-        } else {
-            State::Configured
-        });
+        return Ok((
+            if mode == Mode::Off {
+                State::Absent
+            } else {
+                State::Configured
+            },
+            None,
+        ));
     }
     if action == Action::Install && !matches!(mode, Mode::Off | Mode::Block) {
         return Err("Pi already has another protection mode. Use Settings to change it.".into());
@@ -127,12 +125,14 @@ pub(crate) fn configure(
     } else {
         None
     };
-    target.replace(&before, &after)?;
-    Ok(if after.is_some() {
-        State::Configured
-    } else {
-        State::Absent
-    })
+    Ok((
+        if after.is_some() {
+            State::Configured
+        } else {
+            State::Absent
+        },
+        after,
+    ))
 }
 
 pub(crate) fn load(home: &Path) -> Result<Mode, String> {

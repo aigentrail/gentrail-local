@@ -423,6 +423,7 @@ enum Notice {
     Implementation(String),
     Error(String),
     Info(&'static str),
+    Protection,
 }
 
 struct App {
@@ -444,6 +445,8 @@ struct App {
     preferred: Option<fix::Agent>,
     notice: Option<Notice>,
 }
+
+const PROTECTION_NOTICE: &str = "Restart protected agents and review hook trust.";
 
 fn analysis_label(agent: Option<fix::Agent>) -> String {
     agent.map_or_else(
@@ -504,11 +507,7 @@ impl App {
                 self.preferred = profile.as_ref().and_then(|p| p.agent);
                 self.recommendations.reviewer = self.preferred;
                 if profile.is_none() {
-                    let agents = fix::reviewers().into_iter().map(|a| a.agent).collect();
-                    match crate::protection::load(&self.configuration.home) {
-                        Ok(mode) => self.setup = Some(onboarding::Setup::new(agents, mode)),
-                        Err(error) => self.notice = Some(Notice::Error(error)),
-                    }
+                    self.setup = Some(onboarding::Setup::detect(&self.configuration));
                 }
             }
             Err(error) => self.notice = Some(Notice::Error(error)),
@@ -687,7 +686,9 @@ impl App {
         }
         match result {
             Ok(report) => {
-                self.notice = None;
+                if !matches!(self.notice, Some(Notice::Protection)) {
+                    self.notice = None;
+                }
                 let mut action = Action::Continue;
                 if self.view == View::Recommendations
                     && self.screen.is_none()
@@ -727,8 +728,10 @@ impl App {
     }
 
     fn event(&mut self, mut event: Event) -> Action {
-        if matches!(self.notice, Some(Notice::Implementation(_)))
-            && matches!(&event,Event::Key(key) if key.kind==KeyEventKind::Press)
+        if matches!(
+            self.notice,
+            Some(Notice::Implementation(_) | Notice::Protection)
+        ) && matches!(&event,Event::Key(key) if key.kind==KeyEventKind::Press)
         {
             self.notice = None;
         }
@@ -810,15 +813,14 @@ impl App {
             }
             match setup.event(&event) {
                 onboarding::Outcome::Stay => {}
-                onboarding::Outcome::Finish(profile, action, write_protection) => {
-                    self.setup = None;
-                    if let Err(error) =
-                        profile.save_with_protection(&self.configuration.home, write_protection)
-                    {
+                onboarding::Outcome::Finish(profile, action, protection) => {
+                    if let Err(error) = protection.save(&profile, &self.configuration) {
                         self.notice = Some(Notice::Error(error));
                         return Action::Continue;
                     }
-                    self.notice = None;
+                    self.setup = None;
+                    self.notice = (!matches!(protection, onboarding::Protection::Keep))
+                        .then_some(Notice::Protection);
                     self.apply_profile(profile);
                     if action == Action::Rescan {
                         return self.control(Control::Rescan);
@@ -1421,7 +1423,20 @@ impl App {
             return;
         }
         if let Some(setup) = &mut self.setup {
-            setup.draw(palette, frame, main, footer);
+            let area = if let Some(Notice::Error(error)) = &self.notice {
+                let [message, body] =
+                    Layout::vertical([Constraint::Length(2), Constraint::Min(1)]).areas(main);
+                frame.render_widget(
+                    Paragraph::new(error.as_str())
+                        .wrap(Wrap { trim: true })
+                        .style(Style::default().fg(palette.danger)),
+                    message,
+                );
+                body
+            } else {
+                main
+            };
+            setup.draw(palette, frame, area, footer);
             return;
         }
         if let ScanState::Loading(_, _, progress) = &self.scan
@@ -1511,6 +1526,7 @@ impl App {
                 let (text, color) = match notice {
                     Notice::Error(error) => (error.as_str(), palette.danger),
                     Notice::Implementation(message) => (message.as_str(), palette.text),
+                    Notice::Protection => (PROTECTION_NOTICE, palette.muted),
                     Notice::Info(message) => (*message, palette.muted),
                 };
                 frame.render_widget(Paragraph::new(text).style(Style::default().fg(color)), note);

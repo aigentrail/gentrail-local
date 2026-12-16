@@ -303,33 +303,7 @@ fn run_unix(
         }
     }
     if action != Action::Status {
-        // Admit every document before changing any. Roll back only bytes still
-        // equal to our update, never a concurrent writer's settings.
-        let mut changed = 0;
-        let result = plans
-            .iter()
-            .try_for_each(|(target, before, after)| {
-                changed += 1;
-                target.replace(before, after)
-            })
-            .and_then(|()| finish());
-        if let Err(error) = result {
-            let mut restored = true;
-            for (target, before, after) in plans[..changed].iter().rev() {
-                match target.read() {
-                    Ok(current) if &current == after => {
-                        restored &= target.replace(after, before).is_ok();
-                    }
-                    Ok(current) if &current == before => {}
-                    _ => restored = false,
-                }
-            }
-            return Err(if restored {
-                error
-            } else {
-                "hook update incomplete. Run hooks status before retrying".into()
-            });
-        }
+        crate::hook_files::commit(&plans, finish)?;
     }
     Ok(statuses)
 }

@@ -94,6 +94,15 @@ impl Picker {
             targets: Vec::new(),
         }
     }
+    pub(super) fn set_protection_choices(&mut self, labels: Vec<String>) {
+        self.labels = labels;
+        self.selected = vec![false; self.labels.len()];
+        self.selected[0] = true;
+        self.focus = 0;
+    }
+    pub(super) fn selected_index(&self) -> usize {
+        self.selected.iter().position(|&on| on).unwrap_or_default()
+    }
     pub(super) fn apply(&self, profile: &mut Profile) {
         match self.field {
             Field::Work => {
@@ -111,6 +120,7 @@ impl Picker {
                     .collect()
             }
             Field::Analysis => profile.agent = self.agent(),
+            Field::Protection if self.purpose == Purpose::Setup => {}
             Field::Protection => profile.protection = self.protection_mode(),
         }
     }
@@ -200,6 +210,15 @@ impl Picker {
                     "AI review sends summaries to its provider on subsequent scans."
                 },
             ),
+            Field::Protection if setup => (
+                4,
+                "Protect sensitive data?",
+                if count == 1 {
+                    "No new agents found on PATH. Manage protection later in Agent hooks."
+                } else {
+                    "Block sensitive prompts, tool calls and results across projects. Restart selected agents and review hook trust. Existing hooks stay unchanged."
+                },
+            ),
             Field::Protection => (
                 4,
                 "Pi data protection?",
@@ -221,10 +240,15 @@ impl Picker {
         }
         frame.render_widget(Span::styled(title, bold), row(0));
         let roomy = area.height >= 16 && usize::from(area.height) >= 5 + count * 2;
-        let gap = u16::from(area.height >= 10);
+        let gap =
+            u16::from(area.height >= 10 && (self.field != Field::Protection || area.height >= 15));
         let hint_y = 1 + u16::from(roomy);
         let hint = if self.field == Field::Protection && area.height < 10 {
-            "All pi projects. Restart pi. Prompts and tool text only."
+            if setup {
+                "All projects. Restart agents and review hook trust."
+            } else {
+                "All pi projects. Restart pi."
+            }
         } else if area.width < 60 && self.field == Field::Priorities {
             "Show these suggestions first."
         } else {
