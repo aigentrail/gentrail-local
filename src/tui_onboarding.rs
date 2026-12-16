@@ -94,73 +94,19 @@ impl Profile {
     }
 }
 
-#[derive(Clone)]
 pub(super) enum Protection {
     Keep,
-    Block(Vec<crate::hooks::Agent>),
-    Ask(crate::hooks::Agent),
-    Session(crate::hooks::Agent, crate::protection::Mode),
+    Configure(Vec<(crate::hooks::Agent, crate::protection::Mode)>),
 }
 
 impl Protection {
-    fn choices(agents: Vec<crate::hooks::Agent>) -> Vec<Self> {
-        let mut choices = vec![Self::Keep];
-        if agents.len() > 1 {
-            choices.push(Self::Block(agents.clone()));
-        }
-        for &agent in &agents {
-            choices.push(Self::Block(vec![agent]));
-        }
-        if agents.contains(&crate::hooks::Agent::Pi) {
-            use crate::protection::Mode;
-            choices.extend(
-                [Mode::Warn, Mode::Redact, Mode::Tokenize]
-                    .map(|mode| Self::Session(crate::hooks::Agent::Pi, mode)),
-            );
-        }
-        if agents.contains(&crate::hooks::Agent::Omp) {
-            choices.push(Self::Session(
-                crate::hooks::Agent::Omp,
-                crate::protection::Mode::Tokenize,
-            ));
-        }
-        choices.extend(
-            agents
-                .into_iter()
-                .filter(|agent| *agent != crate::hooks::Agent::Codex)
-                .map(Self::Ask),
-        );
-        choices
-    }
-    fn label(&self) -> String {
-        match self {
-            Self::Keep => "No changes".into(),
-            Self::Ask(agent) => match agent {
-                crate::hooks::Agent::Pi | crate::hooks::Agent::Omp => {
-                    format!("{}: ask before sharing", agent.label())
-                }
-                _ => format!("{}: ask on tool calls, block other matches", agent.label()),
-            },
-            Self::Block(agents) if agents.len() == 1 => format!("Block in {}", agents[0].label()),
-            Self::Block(agents) => format!("Block in all {} listed agents", agents.len()),
-            Self::Session(agent, mode) => format!("{} only: {}", agent.label(), mode.label()),
-        }
-    }
     pub fn save(&self, profile: &Profile, configuration: &Configuration) -> Result<(), String> {
         let save = || profile.save(&configuration.home);
         match self {
             Self::Keep => save(),
-            Self::Ask(agent) => crate::guard::ask(*agent, configuration.hook_home(), save),
-            Self::Block(agents) => {
-                crate::guard::enable_missing(agents, configuration.hook_home(), save)
+            Self::Configure(choices) => {
+                crate::guard::enable_missing(choices, configuration.hook_home(), save)
             }
-            Self::Session(agent, mode) => crate::protection::set_mode(
-                *agent,
-                &configuration.home,
-                configuration.use_agent_dirs,
-                *mode,
-                save,
-            ),
         }
     }
 }
@@ -170,7 +116,7 @@ pub(super) struct Setup {
     profile: Profile,
     picker: Picker,
     installed: Vec<fix::Agent>,
-    choices: Vec<Protection>,
+    agents: Vec<crate::hooks::Agent>,
     custom_goals: bool,
 }
 pub(super) enum Outcome {
@@ -182,7 +128,7 @@ impl Setup {
         use crate::hooks::{Action, Agent, State};
         let reviewers = fix::reviewers().into_iter().map(|a| a.agent).collect();
         // Hook eligibility depends on installed CLIs, not AI review credentials.
-        let available = fix::native_agents()
+        let mut available: Vec<_> = fix::native_agents()
             .into_iter()
             .map(|installed| match installed.agent {
                 fix::Agent::Claude => Agent::Claude,
@@ -198,6 +144,13 @@ impl Setup {
                 )
             })
             .collect();
+        // A shared extension directory must be locked and written only once.
+        if configuration.hook_home().is_none()
+            && std::env::var_os("PI_CODING_AGENT_DIR").is_some()
+            && available.contains(&Agent::Pi)
+        {
+            available.retain(|&agent| agent != Agent::Omp);
+        }
         Self::new(reviewers, available)
     }
     pub fn new(installed: Vec<fix::Agent>, agents: Vec<crate::hooks::Agent>) -> Self {
@@ -207,7 +160,7 @@ impl Setup {
             picker: Picker::new(Field::Work, &profile, Purpose::Setup, &installed),
             profile,
             installed,
-            choices: Protection::choices(agents),
+            agents,
             custom_goals: false,
         }
     }
@@ -252,6 +205,7 @@ impl Setup {
             }
             (Field::Analysis, Choice::Cancel) => Field::Priorities,
             (Field::Analysis, _) => Field::Protection,
+            (Field::Protection, Choice::Cancel) if self.picker.customizing() => Field::Protection,
             (Field::Protection, Choice::Cancel) => Field::Analysis,
             (Field::Protection, choice @ (Choice::Save | Choice::Later)) => {
                 let action = if matches!(choice, Choice::Save) {
@@ -259,17 +213,15 @@ impl Setup {
                 } else {
                     Action::Continue
                 };
-                return Outcome::Finish(
-                    self.profile.clone(),
-                    action,
-                    self.choices[self.picker.selected_index()].clone(),
-                );
+                let Some(protection) = self.picker.finish_protection(&self.agents) else {
+                    return Outcome::Stay;
+                };
+                return Outcome::Finish(self.profile.clone(), action, protection);
             }
         };
         self.picker = Picker::new(self.step, &self.profile, Purpose::Setup, &self.installed);
         if self.step == Field::Protection {
-            self.picker
-                .set_protection_choices(self.choices.iter().map(Protection::label).collect());
+            self.picker.protection_choices(&self.agents);
         }
         Outcome::Stay
     }

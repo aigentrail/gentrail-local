@@ -28,14 +28,33 @@ jobs:
       - uses: cachix/install-nix-action@3dc140bfc76c49fbd4dd958429132e3746bcb086 # v31
         with:
           github_access_token: ''
-      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+      - uses: nix-community/cache-nix-action@7df957e333c1e5da7721f60227dbba6d06080569 # v7.0.2
+        if: vars.CACHIX_CACHE_NAME == ''
         with:
-          cmd-format: 'nix develop -c {0}'
-          key: nix-${{ hashFiles('flake.lock') }}
-          cache-bin: false
-          save-if: ${{ github.event_name == 'push' }}
-      - name: Shared standalone checks
-        run: nix develop . -c check
+          primary-key: nix-linux-x64-${{ hashFiles('flake.lock', 'flake.nix', 'package.nix', 'Cargo.lock', 'Cargo.toml') }}
+          save: ${{ github.event_name == 'push' && github.ref == 'refs/heads/main' }}
+      - uses: cachix/cachix-action@982fc1dcbd6f7b2fc2fffb14df5755bd482f4a1d # v18.0.0
+        if: vars.CACHIX_CACHE_NAME != ''
+        with:
+          name: ${{ vars.CACHIX_CACHE_NAME }}
+          skipPush: true
+      - name: Check repository policy
+        run: nix develop . -c check-policy
+      - name: Build and test the Crane package
+        run: |
+          set -euo pipefail
+          nix build . --print-build-logs
+          result/bin/gentrail-local --version
+          test "$(printf 'demo@example.com' | result/bin/gentrail redact -)" = '[EMAIL]'
+      - name: Publish the checked package and reusable Rust dependencies
+        if: github.event_name == 'push' && github.ref == 'refs/heads/main' && vars.CACHIX_CACHE_NAME != ''
+        env:
+          CACHIX_AUTH_TOKEN: ${{ secrets.CACHIX_AUTH_TOKEN }}
+          CACHE_NAME: ${{ vars.CACHIX_CACHE_NAME }}
+        run: |
+          set -euo pipefail
+          : "${CACHIX_AUTH_TOKEN:?Configure a cache-scoped write token}"
+          nix build . .#default.dependencies --no-link --print-out-paths | cachix push "$CACHE_NAME"
 
   test:
     strategy:

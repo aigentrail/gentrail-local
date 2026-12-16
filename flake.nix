@@ -51,13 +51,20 @@
             ];
             commands = [
               {
-                name = "check";
+                name = "check-policy";
                 command = ''
                   set -eu
                   nixfmt --check flake.nix package.nix
-                  cargo fmt --all --check
                   ast-grep test --skip-snapshot-tests
                   ast-grep scan src
+                '';
+              }
+              {
+                name = "check";
+                command = ''
+                  set -eu
+                  check-policy
+                  cargo fmt --all --check
                   cargo clippy --locked --all-targets -- -D warnings
                   cargo test --locked --all-targets
                 '';

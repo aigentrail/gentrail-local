@@ -1,6 +1,7 @@
-use super::onboarding::Profile;
+use super::onboarding::{Profile, Protection};
 use super::*;
 use crate::preferences::{GOALS, WORK};
+use crate::{hooks::Agent as HookAgent, protection::Mode as ProtectionMode};
 
 pub(super) enum Choice {
     Save,
@@ -33,6 +34,7 @@ pub(super) struct Picker {
     labels: Vec<String>,
     selected: Vec<bool>,
     agents: Vec<fix::Agent>,
+    custom: Vec<(HookAgent, ProtectionMode)>,
     scan_agent: Option<fix::Agent>,
     focus: usize,
     columns: usize,
@@ -83,6 +85,7 @@ impl Picker {
             purpose,
             labels,
             selected,
+            custom: Vec::new(),
             scan_agent: profile.agent,
             agents: if field == Field::Analysis {
                 agents.to_vec()
@@ -94,11 +97,78 @@ impl Picker {
             targets: Vec::new(),
         }
     }
-    pub(super) fn set_protection_choices(&mut self, labels: Vec<String>) {
+    pub(super) fn protection_choices(&mut self, agents: &[HookAgent]) {
+        let mut labels = vec!["No changes".into()];
+        if !agents.is_empty() {
+            labels.push(match agents {
+                [agent] => format!("Block in {}", agent.label()),
+                [_, _] => "Block in both agents".into(),
+                _ => format!("Block in all {} agents", agents.len()),
+            });
+            if agents != [HookAgent::Codex] {
+                labels.push("Customize by agent…".into());
+            }
+        }
         self.labels = labels;
         self.selected = vec![false; self.labels.len()];
         self.selected[0] = true;
         self.focus = 0;
+    }
+    pub(super) fn customizing(&self) -> bool {
+        !self.custom.is_empty()
+    }
+    pub(super) fn finish_protection(&mut self, agents: &[HookAgent]) -> Option<Protection> {
+        if self.customizing() {
+            return Some(
+                if self
+                    .custom
+                    .iter()
+                    .all(|(_, mode)| *mode == ProtectionMode::Off)
+                {
+                    Protection::Keep
+                } else {
+                    Protection::Configure(self.custom.clone())
+                },
+            );
+        }
+        match self.selected_index() {
+            0 => Some(Protection::Keep),
+            1 => Some(Protection::Configure(
+                agents.iter().map(|&a| (a, ProtectionMode::Block)).collect(),
+            )),
+            _ => {
+                self.custom = agents.iter().map(|&a| (a, ProtectionMode::Off)).collect();
+                self.labels = agents
+                    .iter()
+                    .map(|a| format!("{}: Off", a.label()))
+                    .collect();
+                self.focus = 0;
+                self.targets.clear();
+                None
+            }
+        }
+    }
+    fn cycle_mode(&mut self, backwards: bool) {
+        use ProtectionMode::*;
+        let (agent, mode) = &mut self.custom[self.focus];
+        let mut modes = [Off, Block, Ask, Tokenize, Redact, Warn];
+        if backwards {
+            modes.reverse();
+        }
+        *mode = modes
+            .into_iter()
+            .cycle()
+            .take(modes.len() * 2)
+            .skip_while(|m| m != mode)
+            .skip(1)
+            .find(|m| m.supported_by(*agent))
+            .unwrap_or(Off);
+        let label = match mode {
+            Ask if matches!(agent, HookAgent::Claude | HookAgent::Agy) => "Ask on tool calls",
+            Ask => "Ask before sharing",
+            _ => mode.label(),
+        };
+        self.labels[self.focus] = format!("{}: {label}", agent.label());
     }
     pub(super) fn selected_index(&self) -> usize {
         self.selected.iter().position(|&on| on).unwrap_or_default()
@@ -137,6 +207,13 @@ impl Picker {
             .find_map(|(mode, &on)| on.then_some(mode))
             .unwrap_or(crate::protection::Mode::Off)
     }
+    fn focus_on_customize(&self) -> bool {
+        self.purpose == Purpose::Setup
+            && self.field == Field::Protection
+            && !self.customizing()
+            && self.labels.len() == 3
+            && self.focus == 2
+    }
     fn buttons(&self) -> (&'static str, &'static str) {
         match (self.purpose, self.field) {
             (Purpose::Setup, Field::Protection) => ("Start scan", "Scan later"),
@@ -165,6 +242,12 @@ impl Picker {
                 secondary
             };
             return format!("{arrows} Move  Enter {action}  Esc {esc}");
+        }
+        if self.customizing() {
+            return "↑↓ Agent  ←→ Mode  Tab Actions  Esc Back".into();
+        }
+        if self.focus_on_customize() {
+            return "↑↓ Move  Enter Customize  Esc Back".into();
         }
         if self.field.is_radio() {
             return format!("↑↓ Move  Space Select  Enter {primary}  Esc {esc}");
@@ -210,13 +293,18 @@ impl Picker {
                     "AI review sends summaries to its provider on subsequent scans."
                 },
             ),
+            Field::Protection if self.customizing() => (
+                4,
+                "Customize protection",
+                "Ask lets you send a match unchanged. Applies across projects. Restart agents after saving.",
+            ),
             Field::Protection if setup => (
                 4,
                 "Protect sensitive data?",
                 if count == 1 {
                     "No new agents found on PATH. Manage protection later in Agent hooks."
                 } else {
-                    "Applies across projects. Ask lets you share a match unchanged. Restart selected agents and review hook trust."
+                    "Applies across projects. Restart agents and review hook trust after saving."
                 },
             ),
             Field::Protection => (
@@ -284,13 +372,15 @@ impl Picker {
             let x = area.x + (i % self.columns) as u16 * width;
             let y = area.y + start + ((r - offset) * stride) as u16;
             let target = Rect::new(x, y, width, 1);
-            let marker = if radio {
-                ListMark::Radio(self.selected[i])
+            let marker = if self.customizing() {
+                None
+            } else if radio {
+                Some(ListMark::Radio(self.selected[i]))
             } else {
-                ListMark::Checkbox(self.selected[i])
+                Some(ListMark::Checkbox(self.selected[i]))
             };
             frame.render_widget(
-                palette.list_line(self.focus == i, Some(marker), label.as_str()),
+                palette.list_line(self.focus == i, marker, label.as_str()),
                 target,
             );
             self.targets.push((target, i));
@@ -335,6 +425,10 @@ impl Picker {
             }
             Event::Key(key) if key.kind == KeyEventKind::Press => match key.code {
                 KeyCode::Esc => return Some(Choice::Cancel),
+                KeyCode::Left | KeyCode::Right if self.customizing() && self.focus < count => {
+                    self.cycle_mode(key.code == KeyCode::Left);
+                    return None;
+                }
                 KeyCode::Enter => accept = true,
                 KeyCode::Char(' ') => {}
                 KeyCode::Char('a') if !self.field.is_radio() => {
@@ -383,10 +477,14 @@ impl Picker {
         if self.focus == count {
             return Some(Choice::Save);
         }
+        if self.customizing() {
+            self.cycle_mode(false);
+            return None;
+        }
         if self.field.is_radio() {
             self.selected.fill(false);
             self.selected[self.focus] = true;
-            if accept {
+            if accept || self.focus_on_customize() {
                 return Some(Choice::Save);
             }
         } else {
