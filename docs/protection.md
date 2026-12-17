@@ -18,7 +18,7 @@ Repair keeps the current mode and only updates recognized protection hooks for t
 
 ## Agent protection hooks
 
-Open **Agent hooks** on Home, select the agent’s **protection** option, and confirm. Protection is off by default. It applies to all projects for that agent, independently of rule hooks, the selected project scope, and AI review. Select the same option again to remove it.
+Open **Agent hooks → Protect sensitive data**. Choose a detected or protected agent with ↑/↓ and a supported mode with ←/→. Press Enter to review the configuration path and behavior. Select **Apply mode** to confirm, or press Esc to cancel. Choose **Off** to remove protection. Protection is off by default and applies across projects, independently of rule hooks and AI review. Restart the agent and review its hook trust prompt.
 
 ```sh
 gentrail hooks install --protection --agent claude

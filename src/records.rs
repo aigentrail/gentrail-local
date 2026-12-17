@@ -634,14 +634,17 @@ impl RecordState {
                 }
             }
         }
-        if failed.is_none() {
-            self.sequence.break_chain();
-            let key: [u8; 32] = Sha256::digest(id.as_bytes()).into();
-            if let Some(pending) = self.pending.get_mut(&key) {
-                pending.operation = crate::analysis::Operation::Other;
+        if let Some(failed) = failed {
+            self.result(id, failed, &text, counts, coverage);
+        } else {
+            if !self
+                .pending
+                .contains_key(&<[u8; 32]>::from(Sha256::digest(id.as_bytes())))
+            {
+                coverage.unmatched_tool_results += 1;
             }
+            self.unknown_outcome(id, counts);
         }
-        self.result(id, failed.unwrap_or(false), &text, counts, coverage);
         self.count_output(&text, counts)
     }
 
@@ -694,7 +697,7 @@ impl RecordState {
 
 #[allow(clippy::expect_used)]
 static EXIT_CODE: LazyLock<Regex> = LazyLock::new(|| {
-    Regex::new(r"(?m-u)^(?:Process exited with code|Exit code:)\s*(-?[0-9]+)\s*$")
+    Regex::new(r"(?m-u)^(?:Process exited with code|Process exited with status|Exit code:)[ \t]*(-?[0-9]+)[ \t\r]*$")
         .expect("static exit status pattern")
 });
 
@@ -774,7 +777,11 @@ fn failed_output(raw: Option<&Value>) -> (bool, bool) {
     {
         return (code != 0, true);
     }
-    if let Some(captures) = EXIT_CODE.captures(&text)
+    // Never infer status from a command printing an exit-code lookalike.
+    let header = text
+        .split_once("Output:")
+        .map_or(text.as_str(), |(header, _)| header);
+    if let Some(captures) = EXIT_CODE.captures(header)
         && let Ok(code) = captures[1].parse::<i64>()
     {
         return (code != 0, true);

@@ -4,7 +4,13 @@
 
 ## Scan and review
 
-On first launch, choose your work and priorities, then select **Local analysis**. On **Protect sensitive data?**, leave **No changes** selected or press ↓ then Enter to enable [blocking](protection.md#agent-protection-hooks) for every listed agent and start scanning. Choose **Customize by agent** to set each mode with ←/→, including [session tokens in pi or omp](protection.md#session-tokens-in-pi-and-omp). Restart protected agents and review their hook trust prompts. **Scan later** saves your choices without reading sessions.
+1. Choose one question with ↑/↓ and press Enter. Gentrail checks all patterns. Your answer changes the order of the suggestions.
+2. Check the project, dates and session folders. Space toggles a source, `s` switches between the project and all projects, and ←/→ moves the 30-day window one day at a time. UTC start is inclusive and end is exclusive. Press `?` for details, `t` for a sample or Esc to go back. Folder discovery checks for accessible directories, not session contents.
+3. Press Enter to scan locally. Gentrail opens logs in the selected folders to check dates and project metadata. Those logs can include conversations and tool activity from other projects. It saves summaries, not transcript text. Esc requests cancellation between files. No hooks are installed. If no source is selected, Enter shows a sample instead and saves no results.
+
+**Read the evidence.** Open a suggestion with Enter or press `e` to inspect the evidence. Suggestions need a pattern in at least two sessions. If there’s no open fix, Gentrail opens **Scan details** instead. Check for unsupported files, missing project metadata or unknown outcomes before interpreting a low count. Press `r` to change sources or dates. The preview shows any saved services. Press `l` for a local-only scan without changing those settings.
+
+**Calls and results are different counts.** Calls count requests. An unknown outcome is a result without a recognized status, not a success. It can also be unmatched if there’s no corresponding pending call. An unresolved call has no matching result. Coverage checks include whole files, while activity counts use the scan window. Don’t add these categories together or divide unknown outcomes by calls.
 
 | Choice | What happens |
 | --- | --- |
@@ -16,7 +22,7 @@ On first launch, choose your work and priorities, then select **Local analysis**
 
 The terminal interface defaults to the nearest Git worktree, or the current directory outside Git. Use `gentrail tui --scope user` to review all projects together.
 
-- **Home:** Select an action with ↑/↓ and Enter. **View suggestions** reopens saved results without rescanning. Press `r` for a fresh scan.
+- **Home:** Select an action with ↑/↓ and Enter. **View suggestions** or **Review coverage** reopens saved results without rescanning. Press `r` for a fresh scan.
 - **Scan tabs:** Use ←/→ or `1` for **Suggestions**, `2` for **Scan details**, and `3` for **Tracked changes** when changes are tracked. Tab and Shift+Tab move focus between controls. Scan details includes counts and coverage gaps.
 - **Suggestions:** Press Enter to review a proposed change, or `Ctrl+D` for evidence and secondary actions. Space checks a suggestion, `a` selects or clears all open suggestions, and `i` reviews the checked items.
 - **Navigation:** Esc goes back. `?` or `Ctrl+K` opens commands on Home or a scan tab. `q` quits outside text entry.

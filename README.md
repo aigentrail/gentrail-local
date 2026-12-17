@@ -2,7 +2,7 @@
   <img src="docs/banner.svg" width="360" alt="Gentrail Local">
 </p>
 
-<p align="center">Find repeated mistakes in your coding agent sessions and review fixes in your terminal.</p>
+<p align="center">Find repeated failures, wasted work and possible sensitive data in your coding sessions. Review a fix before changing anything.</p>
 
 <p align="center">
   <a href="https://github.com/aigentrail/gentrail-local/actions/workflows/ci.yml"><img alt="CI" src="https://github.com/aigentrail/gentrail-local/actions/workflows/ci.yml/badge.svg"></a>
@@ -23,6 +23,8 @@ macOS and Linux · [Installation guide](INSTALL.md) · [Switch from Homebrew](IN
 curl -fsSL https://raw.githubusercontent.com/aigentrail/gentrail-local/main/install.sh | sh
 ~/.local/bin/gentrail
 ```
+
+Choose a question, then review the sources, project and dates before scanning. The first scan runs offline. No account, telemetry or hook installation. Press `t` on the second screen to see a sample without reading your sessions.
 
 ## What it does
 

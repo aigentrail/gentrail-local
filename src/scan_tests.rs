@@ -31,6 +31,54 @@ fn transcript(home: &Path, relative: &str, data: &[u8]) -> io::Result<()> {
 }
 
 #[test]
+fn codex_counts_results_separately_from_calls() -> Result<(), Box<dyn std::error::Error>> {
+    use std::fmt::Write;
+    let home = TempDir::new()?;
+    let mut data = String::new();
+    for i in 0..1669 {
+        writeln!(
+            data,
+            r#"{{"timestamp":"2026-01-15T00:00:00Z","type":"response_item","payload":{{"type":"function_call","call_id":"{i}","name":"exec_command","arguments":"{{}}"}}}}"#
+        )?;
+    }
+    for i in 0..1676 {
+        let id = if i < 1668 { i } else { i + 1 };
+        writeln!(
+            data,
+            r#"{{"timestamp":"2026-01-15T00:00:01Z","type":"response_item","payload":{{"type":"function_call_output","call_id":"{id}","output":"Output:\nExit code: 1"}}}}"#
+        )?;
+    }
+    transcript(
+        home.path(),
+        ".config/codex/sessions/demo.jsonl",
+        data.as_bytes(),
+    )?;
+    transcript(
+        home.path(),
+        ".claude/projects/excluded.jsonl",
+        b"bad record\n",
+    )?;
+    let selection = Selection {
+        sources: vec![Source::Codex],
+        reviewer: None,
+        presidio_origin: None,
+        cancelled: Default::default(),
+    };
+    for _ in 0..2 {
+        let a = analyze_selected(home.path(), end(), &Scope::User, &selection, &|source| {
+            assert_eq!(source, Source::Codex)
+        })?;
+        assert_eq!(a.codex.tool_calls, 1669);
+        assert_eq!(a.codex.failed_tool_calls, 0);
+        assert_eq!(a.coverage.files, 1);
+        assert_eq!(a.coverage.invalid_records, 0);
+        let c = &a.coverage.by_source[&Source::Codex];
+        assert_eq!((c.unknown, c.unmatched, c.unresolved), (1676, 8, 1));
+    }
+    Ok(())
+}
+
+#[test]
 fn fixed_roots_window_and_aggregate_privacy() -> Result<(), Box<dyn std::error::Error>> {
     let home = TempDir::new()?;
     let claude = br#"{"timestamp":"2026-01-01T23:59:59Z","type":"user","message":{"content":"excluded"}}
@@ -436,7 +484,7 @@ fn missing_roots_and_graceful_filesystem_bounds() -> Result<(), Box<dyn std::err
         &mut report,
         &mut Budget {
             entries: ENTRIES_MAX,
-            bytes: 0,
+            ..Default::default()
         },
         &Scope::User,
         &mut ScanCache::default(),

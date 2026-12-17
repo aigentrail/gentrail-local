@@ -1,0 +1,44 @@
+---
+source: src/tui_tests.rs
+expression: terminal.backend().buffer()
+---
+Buffer {
+    area: Rect { x: 0, y: 0, width: 100, height: 24 },
+    content: [
+        "                                                                                                    ",
+        " gentrail                                                                                           ",
+        "                                                                                                    ",
+        " Sample only · No personal history read                                                             ",
+        " 3 identical requests failed in a row: 1 retry loop.                                                ",
+        "                                                                                                    ",
+        " What to try                                                                                        ",
+        " After three identical failures, stop and inspect the error.                                        ",
+        " A repeated failure alone doesn’t tell us the cause.                                                ",
+        "                                                                                                    ",
+        "                                                                                                    ",
+        "                                                                                                    ",
+        "                                                                                                    ",
+        "                                                                                                    ",
+        "                                                                                                    ",
+        "                                                                                                    ",
+        "                                                                                                    ",
+        "                                                                                                    ",
+        "                                                                                                    ",
+        "                                                                                                    ",
+        "                                                                                                    ",
+        "                                                                                                    ",
+        " Enter or Esc  Back to scan preview                                                                 ",
+        "                                                                                                    ",
+    ],
+    styles: [
+        x: 0, y: 0, fg: Rgb(242, 243, 246), bg: Reset, modifier: NONE,
+        x: 1, y: 1, fg: Rgb(242, 243, 246), bg: Reset, modifier: BOLD,
+        x: 83, y: 1, fg: Rgb(242, 243, 246), bg: Reset, modifier: NONE,
+        x: 1, y: 3, fg: Rgb(242, 243, 246), bg: Reset, modifier: BOLD,
+        x: 39, y: 3, fg: Rgb(242, 243, 246), bg: Reset, modifier: NONE,
+        x: 1, y: 6, fg: Rgb(0, 161, 180), bg: Reset, modifier: NONE,
+        x: 12, y: 6, fg: Rgb(242, 243, 246), bg: Reset, modifier: NONE,
+        x: 1, y: 22, fg: Rgb(200, 202, 210), bg: Reset, modifier: NONE,
+        x: 83, y: 22, fg: Rgb(242, 243, 246), bg: Reset, modifier: NONE,
+    ]
+}

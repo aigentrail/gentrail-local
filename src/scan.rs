@@ -51,16 +51,49 @@ pub fn scan_cached(home: &Path, end: DateTime<Utc>, scope: &Scope) -> Result<Rep
 }
 
 pub fn analyze(home: &Path, end: DateTime<Utc>, scope: &Scope) -> Result<Analysis, String> {
-    analyze_with_progress(home, end, scope, &|_| {})
+    scan_impl(home, end, scope, ScanMode::Analyze(None, &|_| {}))
 }
 
-pub(crate) fn analyze_with_progress(
+#[derive(Clone)]
+pub(crate) struct Selection {
+    pub sources: Vec<Source>,
+    pub reviewer: Option<crate::fix::Agent>,
+    pub presidio_origin: Option<String>,
+    pub cancelled: std::sync::Arc<std::sync::atomic::AtomicBool>,
+}
+
+pub(crate) fn analyze_selected(
     home: &Path,
     end: DateTime<Utc>,
     scope: &Scope,
+    selection: &Selection,
     reading: &dyn Fn(Source),
 ) -> Result<Analysis, String> {
-    scan_impl(home, end, scope, ScanMode::Analyze(reading))
+    if selection.sources.is_empty()
+        || (!matches!(scope, Scope::User) && selection.sources.contains(&Source::Agy))
+    {
+        return Err("Choose session sources available for this scope.".into());
+    }
+    scan_impl(
+        home,
+        end,
+        scope,
+        ScanMode::Analyze(Some(selection), reading),
+    )
+}
+
+pub(crate) fn discover(home: &Path) -> Vec<Source> {
+    let Ok(dir) = home.canonicalize().and_then(|path| open_home(&path)) else {
+        return Vec::new();
+    };
+    Source::ALL
+        .into_iter()
+        .filter(|source| {
+            ROOTS
+                .iter()
+                .any(|(parts, s)| s == source && open_root(&dir, parts).is_ok())
+        })
+        .collect()
 }
 
 const ROOTS: &[(&[&str], Source)] = &[
@@ -90,7 +123,7 @@ fn open_root(home: &Dir, components: &[&str]) -> io::Result<Dir> {
 enum ScanMode<'a> {
     ReadOnly,
     Cached,
-    Analyze(&'a dyn Fn(Source)),
+    Analyze(Option<&'a Selection>, &'a dyn Fn(Source)),
 }
 
 fn scan_impl(
@@ -129,21 +162,32 @@ fn scan_impl(
         presidio: None,
         history: match mode {
             ScanMode::ReadOnly => None,
-            ScanMode::Cached | ScanMode::Analyze(_) => {
+            ScanMode::Cached | ScanMode::Analyze(..) => {
                 Some(crate::history::History::open(&canonical_home)?)
             }
         },
-        observations: matches!(mode, ScanMode::Analyze(_)).then(Observations::default),
+        observations: matches!(mode, ScanMode::Analyze(..)).then(Observations::default),
         relative: std::path::PathBuf::new(),
     };
-    let settings = match &cache.history {
-        Some(history) => crate::presidio::Settings::load(&history.connection)?,
-        None => crate::presidio::Settings::read(&canonical_home)?,
+    let selection = match mode {
+        ScanMode::Analyze(plan, _) => plan,
+        _ => None,
     };
-    cache.presidio = settings
-        .scan_origin()
-        .map(crate::presidio::Client::new)
-        .transpose()?;
+    if selection.is_none_or(|plan| plan.presidio_origin.is_some()) {
+        let settings = match &cache.history {
+            Some(history) => crate::presidio::Settings::load(&history.connection)?,
+            None => crate::presidio::Settings::read(&canonical_home)?,
+        };
+        if let Some(plan) = selection
+            && settings.scan_origin() != plan.presidio_origin.as_deref()
+        {
+            return Err("Presidio settings changed. Review scan access again.".into());
+        }
+        cache.presidio = settings
+            .scan_origin()
+            .map(crate::presidio::Client::new)
+            .transpose()?;
+    }
     let home = open_home(&canonical_home).map_err(|_| "cannot open scan home directory")?;
     // Avoid a durable SQLite commit for every changed transcript.
     if let Some(history) = &cache.history {
@@ -152,44 +196,93 @@ fn scan_impl(
         }
         history.begin_scan()?;
     }
-    let mut budget = Budget::default();
-    for &(components, source) in ROOTS {
-        match open_root(&home, components) {
-            Ok(root) => {
-                if let ScanMode::Analyze(reading) = mode {
-                    reading(source);
-                }
-                cache.relative = components.iter().collect();
-                scan_directory(
-                    &root,
-                    1,
-                    source,
-                    &mut report,
-                    &mut budget,
-                    scope,
-                    &mut cache,
-                )?;
+    let mut budget = Budget {
+        cancelled: selection.map(|p| p.cancelled.clone()),
+        ..Default::default()
+    };
+    let mut total = Coverage::default();
+    let mut all_sources = true;
+    for source in Source::ALL {
+        if selection.is_some_and(|p| !p.sources.contains(&source)) {
+            // Missing optional agents don't invalidate every comparison.
+            // An omitted available or inaccessible source still prevents resolution.
+            if (source != Source::Agy || matches!(scope, Scope::User))
+                && ROOTS.iter().any(|(parts, agent)| {
+                    if *agent != source {
+                        return false;
+                    }
+                    match open_root(&home, parts) {
+                        Ok(_) => true,
+                        Err(e) => e.kind() != io::ErrorKind::NotFound,
+                    }
+                })
+            {
+                all_sources = false;
             }
-            Err(error) if error.kind() == io::ErrorKind::NotFound => {
-                // XDG Codex roots are aliases, not additional required sources.
-                if !components.starts_with(&[".config", "codex"]) {
-                    report.coverage.missing_roots += 1;
+            continue;
+        }
+        let mut roots = 0;
+        budget.prior_files = total.files;
+        for &(components, _) in ROOTS.iter().filter(|(_, s)| *s == source) {
+            budget.check()?;
+            match open_root(&home, components) {
+                Ok(root) => {
+                    roots += 1;
+                    if let ScanMode::Analyze(_, reading) = mode {
+                        reading(source);
+                    }
+                    cache.relative = components.iter().collect();
+                    scan_directory(
+                        &root,
+                        1,
+                        source,
+                        &mut report,
+                        &mut budget,
+                        scope,
+                        &mut cache,
+                    )?;
                 }
+                Err(error) if error.kind() == io::ErrorKind::NotFound => {
+                    // XDG Codex roots are aliases, not additional required sources.
+                    if !components.starts_with(&[".config", "codex"]) {
+                        report.coverage.missing_roots += 1;
+                    }
+                }
+                Err(_) => report.coverage.unreadable_entries += 1,
             }
-            Err(_) => report.coverage.unreadable_entries += 1,
+        }
+        let c = std::mem::take(&mut report.coverage);
+        crate::history::merge_coverage(&mut total, &c);
+        if selection.is_some() {
+            total.by_source.insert(
+                source,
+                crate::report::SourceCoverage {
+                    roots,
+                    files: c.files,
+                    unsupported: c.unsupported_files,
+                    outside_scope: c.outside_scope_files,
+                    unreadable: c.unreadable_entries,
+                    skipped_records: c.invalid_records + c.unsupported_records + c.undated_records,
+                    unknown: c.unknown_tool_outcomes,
+                    unmatched: c.unmatched_tool_results,
+                    unresolved: c.unresolved_tool_calls,
+                    limited: c.bounded.is_some(),
+                },
+            );
         }
     }
+    budget.check()?;
+    report.coverage = total;
     if let Some(history) = &cache.history {
         history.commit_scan()?;
     }
     let mut analysis = Analysis::from(report);
     if let (Some(mut history), Some(observations)) = (cache.history, cache.observations) {
         let coverage = &analysis.report.coverage;
-        let complete = coverage.bounded.is_none()
-            && coverage.unreadable_entries == 0
-            && coverage.unsupported_files == 0
-            && coverage.files > 0;
         let samples = observations.impact_samples();
+        let complete = all_sources
+            && !coverage.uncertain()
+            && samples.iter().any(|sample| sample.sessions > 0);
         analysis.sessions_by_agent = samples
             .iter()
             .map(|sample| (sample.source, sample.sessions))
@@ -236,8 +329,23 @@ pub(crate) fn open_home(_home: &Path) -> io::Result<Dir> {
 
 #[derive(Default)]
 struct Budget {
+    prior_files: u32,
+    cancelled: Option<std::sync::Arc<std::sync::atomic::AtomicBool>>,
     entries: u32,
     bytes: u64,
+}
+
+impl Budget {
+    fn check(&self) -> Result<(), String> {
+        if self
+            .cancelled
+            .as_ref()
+            .is_some_and(|flag| flag.load(std::sync::atomic::Ordering::Relaxed))
+        {
+            return Err("Scan cancelled. No new session summaries saved.".into());
+        }
+        Ok(())
+    }
 }
 
 #[derive(Default)]
@@ -295,7 +403,10 @@ fn scan_directory(
     }
     names.sort_unstable();
     for name in names {
-        if report.coverage.files == FILES_MAX || budget.bytes >= TOTAL_BYTES_MAX {
+        budget.check()?;
+        if budget.prior_files + report.coverage.files >= FILES_MAX
+            || budget.bytes >= TOTAL_BYTES_MAX
+        {
             report.coverage.bound().traversal_limited = true;
             break;
         }
@@ -453,7 +564,8 @@ fn scan_directory(
                             if !metadata.is_file() || metadata.file_type().is_symlink() {
                                 return Err("conversation journal must be a regular file".into());
                             }
-                            if metadata.len() > FILE_BYTES_MAX || report.coverage.files == FILES_MAX
+                            if metadata.len() > FILE_BYTES_MAX
+                                || budget.prior_files + report.coverage.files >= FILES_MAX
                             {
                                 report.coverage.bound().skipped_files += 1;
                                 continue;
@@ -573,8 +685,8 @@ fn fingerprint(
             elapsed.subsec_nanos()
         ))
     }
-    // Reclassify cached calls for the local test-rule replay.
-    let mut result = format!("analysis-v11:{}", stamp(metadata)?);
+    // Reclassify unknown results and Codex exit headers.
+    let mut result = format!("analysis-v12:{}", stamp(metadata)?);
     if sqlite {
         for suffix in ["-wal", "-journal"] {
             let mut sidecar = name.clone();
@@ -800,7 +912,10 @@ fn select_record(
             *selected = true;
             Ok(true)
         }
-        (Some(false), false) => Ok(false),
+        (Some(false), false) => {
+            report.coverage.outside_scope_files += 1;
+            Ok(false)
+        }
         (Some(false), true) => {
             Err("session working directory changed outside selected scope".into())
         }

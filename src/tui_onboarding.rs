@@ -1,5 +1,5 @@
-use super::priorities::{Choice, Field, Picker, Purpose};
 use super::*;
+use crate::report::Source;
 use crate::{analysis::Goal, history::History, preferences};
 use rusqlite::OptionalExtension;
 
@@ -94,138 +94,353 @@ impl Profile {
     }
 }
 
-pub(super) enum Protection {
-    Keep,
-    Configure(Vec<(crate::hooks::Agent, crate::protection::Mode)>),
-}
+const QUESTIONS: [(Goal, &str); 4] = [
+    (Goal::Reliability, "Where are my agents wasting time?"),
+    (Goal::Corrections, "Why do I keep correcting my agents?"),
+    (Goal::Automation, "What could I automate?"),
+    (Goal::Safety, "Are my agents handling sensitive data?"),
+];
 
-impl Protection {
-    pub fn save(&self, profile: &Profile, configuration: &Configuration) -> Result<(), String> {
-        let save = || profile.save(&configuration.home);
-        match self {
-            Self::Keep => save(),
-            Self::Configure(choices) => {
-                crate::guard::enable_missing(choices, configuration.hook_home(), save)
-            }
-        }
-    }
+#[derive(Clone, Copy, PartialEq)]
+enum Page {
+    Goal,
+    Access,
+    Sample,
+    Details,
 }
 
 pub(super) struct Setup {
-    step: Field,
+    page: Page,
+    first: bool,
     profile: Profile,
-    picker: Picker,
-    installed: Vec<fix::Agent>,
-    agents: Vec<crate::hooks::Agent>,
-    custom_goals: bool,
+    goal: usize,
+    project: Scope,
+    scope: Scope,
+    end: DateTime<Utc>,
+    latest: DateTime<Utc>,
+    available: Vec<Source>,
+    sources: Vec<Source>,
+    focus: usize,
+    local_only: bool,
+    scroll: u16,
 }
+
 pub(super) enum Outcome {
     Stay,
-    Finish(Profile, Action, Protection),
+    Exit,
+    Back,
+    Scan(Scope, DateTime<Utc>, scan::Selection),
 }
+
 impl Setup {
-    pub fn detect(configuration: &Configuration) -> Self {
-        use crate::hooks::{Action, Agent, State};
-        let reviewers = fix::reviewers().into_iter().map(|a| a.agent).collect();
-        // Hook eligibility depends on installed CLIs, not AI review credentials.
-        let mut available: Vec<_> = fix::native_agents()
-            .into_iter()
-            .map(|installed| match installed.agent {
-                fix::Agent::Claude => Agent::Claude,
-                fix::Agent::Codex => Agent::Codex,
-                fix::Agent::Pi => Agent::Pi,
-                fix::Agent::Omp => Agent::Omp,
-                fix::Agent::Agy => Agent::Agy,
-            })
-            .filter(|&agent| {
-                matches!(
-                    crate::guard::configure(agent, Action::Status, configuration.hook_home()),
-                    Ok(State::Absent)
-                )
-            })
-            .collect();
-        // A shared extension directory must be locked and written only once.
-        if configuration.hook_home().is_none()
-            && std::env::var_os("PI_CODING_AGENT_DIR").is_some()
-            && available.contains(&Agent::Pi)
-        {
-            available.retain(|&agent| agent != Agent::Omp);
-        }
-        Self::new(reviewers, available)
-    }
-    pub fn new(installed: Vec<fix::Agent>, agents: Vec<crate::hooks::Agent>) -> Self {
-        let profile = Profile::default();
-        Self {
-            step: Field::Work,
-            picker: Picker::new(Field::Work, &profile, Purpose::Setup, &installed),
-            profile,
-            installed,
-            agents,
-            custom_goals: false,
-        }
-    }
-    fn suggested_goals(&self) -> Vec<Goal> {
-        let goals: Vec<_> = preferences::GOALS
-            .into_iter()
-            .filter(|goal| {
-                self.profile
-                    .work
-                    .iter()
-                    .any(|work| work.goals().contains(goal))
-            })
-            .collect();
-        if goals.is_empty() {
-            vec![Goal::Automation, Goal::Reliability]
+    pub fn new(
+        config: &Configuration,
+        saved: Option<Profile>,
+        previous: Option<&Analysis>,
+    ) -> Result<Self, String> {
+        let first = saved.is_none();
+        let profile = saved.unwrap_or_default();
+        let end = scan::window_end(config.end)?;
+        let project = if config.scope == Scope::User {
+            Scope::tui_default()?
         } else {
-            goals
-        }
+            config.scope.clone()
+        };
+        let available = scan::discover(&config.home);
+        let sources = available
+            .iter()
+            .copied()
+            .filter(|s| {
+                (*s != Source::Agy || config.scope == Scope::User)
+                    && previous.is_none_or(|a| {
+                        a.coverage.by_source.is_empty() || a.coverage.by_source.contains_key(s)
+                    })
+            })
+            .collect();
+        let goal = QUESTIONS
+            .iter()
+            .position(|(g, _)| profile.goals.contains(g))
+            .unwrap_or_default();
+        Ok(Self {
+            page: if first { Page::Goal } else { Page::Access },
+            first,
+            profile,
+            goal,
+            project,
+            scope: config.scope.clone(),
+            end,
+            latest: end,
+            available,
+            sources,
+            focus: 0,
+            local_only: first,
+            scroll: 0,
+        })
     }
-    pub fn event(&mut self, event: &Event) -> Outcome {
-        let Some(choice) = self.picker.event(event) else {
-            return Outcome::Stay;
+    fn services(&self) -> bool {
+        self.profile.agent.is_some() || self.profile.presidio.scans
+    }
+    fn local(&self) -> bool {
+        self.local_only || !self.services()
+    }
+    pub fn event(&mut self, event: &Event, home: &std::path::Path) -> Result<Outcome, String> {
+        let Event::Key(key) = event else {
+            return Ok(Outcome::Stay);
         };
-        self.picker.apply(&mut self.profile);
-        self.step = match (self.step, choice) {
-            (Field::Work, Choice::Cancel) => {
-                return Outcome::Finish(Profile::default(), Action::Continue, Protection::Keep);
-            }
-            (Field::Work, _) => {
-                if !self.custom_goals {
-                    self.profile.goals = self.suggested_goals();
-                }
-                Field::Priorities
-            }
-            (Field::Priorities, choice) => {
-                self.custom_goals = self.profile.goals != self.suggested_goals();
-                if matches!(choice, Choice::Cancel) {
-                    Field::Work
-                } else {
-                    Field::Analysis
-                }
-            }
-            (Field::Analysis, Choice::Cancel) => Field::Priorities,
-            (Field::Analysis, _) => Field::Protection,
-            (Field::Protection, Choice::Cancel) if self.picker.customizing() => Field::Protection,
-            (Field::Protection, Choice::Cancel) => Field::Analysis,
-            (Field::Protection, choice @ (Choice::Save | Choice::Later)) => {
-                let action = if matches!(choice, Choice::Save) {
-                    Action::Rescan
-                } else {
-                    Action::Continue
-                };
-                let Some(protection) = self.picker.finish_protection(&self.agents) else {
-                    return Outcome::Stay;
-                };
-                return Outcome::Finish(self.profile.clone(), action, protection);
-            }
-        };
-        self.picker = Picker::new(self.step, &self.profile, Purpose::Setup, &self.installed);
-        if self.step == Field::Protection {
-            self.picker.protection_choices(&self.agents);
+        if key.kind != KeyEventKind::Press {
+            return Ok(Outcome::Stay);
         }
-        Outcome::Stay
+        use KeyCode::*;
+        match (self.page, key.code) {
+            (_, Char('q')) | (Page::Goal, Esc) => return Ok(Outcome::Exit),
+            (Page::Sample | Page::Details, Esc | Enter) => self.page = Page::Access,
+            (Page::Details, Down | PageDown) => self.scroll = self.scroll.saturating_add(1),
+            (Page::Details, Up | PageUp) => self.scroll = self.scroll.saturating_sub(1),
+            (Page::Goal, Down | Tab) => self.goal = (self.goal + 1) % QUESTIONS.len(),
+            (Page::Goal, Up | BackTab) => {
+                self.goal = (self.goal + QUESTIONS.len() - 1) % QUESTIONS.len()
+            }
+            (Page::Goal, Enter) => self.page = Page::Access,
+            (Page::Access, Esc) if self.first => self.page = Page::Goal,
+            (Page::Access, Esc) => return Ok(Outcome::Back),
+            (Page::Access, Up | BackTab) => {
+                self.focus = (self.focus + Source::ALL.len() - 1) % Source::ALL.len()
+            }
+            (Page::Access, Down | Tab) => self.focus = (self.focus + 1) % Source::ALL.len(),
+            (Page::Access, Char('?')) => {
+                self.scroll = 0;
+                self.page = Page::Details;
+            }
+            (Page::Access, Char('t')) => self.page = Page::Sample,
+            (Page::Access, Char('l')) if !self.first => self.local_only = !self.local_only,
+            (Page::Access, Char('s')) => {
+                self.scope = if self.scope == Scope::User {
+                    self.project.clone()
+                } else {
+                    Scope::User
+                };
+                self.sources.retain(|s| *s != Source::Agy);
+            }
+            (Page::Access, Left | Right) => {
+                let days = if key.code == Left { -1 } else { 1 };
+                if let Some(end) = self.end.checked_add_signed(chrono::Duration::days(days))
+                    && scan::window_end(Some(end)).is_ok()
+                {
+                    self.end = end.min(self.latest);
+                }
+            }
+            (Page::Access, Char(' ')) => {
+                let source = Source::ALL[self.focus];
+                if self.sources.contains(&source) {
+                    self.sources.retain(|&s| s != source);
+                } else if self.available.contains(&source)
+                    && (source != Source::Agy || self.scope == Scope::User)
+                {
+                    self.sources.push(source);
+                }
+            }
+            (Page::Access, Enter) if self.sources.is_empty() => self.page = Page::Sample,
+            (Page::Access, Enter) => {
+                if self.first {
+                    self.profile.goals = vec![QUESTIONS[self.goal].0];
+                    self.profile.presidio = crate::presidio::Settings::read(home)?;
+                    self.profile.save(home)?;
+                }
+                return Ok(Outcome::Scan(
+                    self.scope.clone(),
+                    self.end,
+                    scan::Selection {
+                        sources: self.sources.clone(),
+                        reviewer: self.profile.agent.filter(|_| !self.local()),
+                        presidio_origin: self
+                            .profile
+                            .presidio
+                            .scan_origin()
+                            .filter(|_| !self.local())
+                            .map(str::to_owned),
+                        cancelled: Default::default(),
+                    },
+                ));
+            }
+            _ => {}
+        }
+        Ok(Outcome::Stay)
+    }
+    fn scope_label(&self) -> String {
+        match &self.scope {
+            Scope::User => "All projects".into(),
+            Scope::Repo(p) | Scope::Dir(p) => p
+                .display()
+                .to_string()
+                .chars()
+                .filter(|c| !c.is_control())
+                .collect(),
+        }
     }
     pub fn draw(&mut self, palette: &Palette, frame: &mut Frame, body: Rect, footer: Rect) {
-        self.picker.draw_page(palette, frame, body, footer);
+        let bold = Style::default()
+            .fg(palette.text)
+            .add_modifier(Modifier::BOLD);
+        let dim = Style::default().fg(palette.muted);
+        let accent = Style::default().fg(palette.accent);
+        let mut lines = Vec::new();
+        let mut focus = 0usize;
+        let mut body = body;
+        let keys = match self.page {
+            Page::Goal => {
+                lines.push(Line::styled(
+                    "1 of 2   What would you like to find out first?",
+                    bold,
+                ));
+                if body.height >= 10 {
+                    lines.push(Line::raw(
+                        "See what your AI agents are doing. No account or telemetry.",
+                    ));
+                    lines.push(Line::raw(""));
+                }
+                for (i, (_, question)) in QUESTIONS.iter().enumerate() {
+                    if i == self.goal {
+                        focus = lines.len();
+                    }
+                    lines.push(palette.list_line(
+                        i == self.goal,
+                        Some(ListMark::Radio(i == self.goal)),
+                        *question,
+                    ));
+                }
+                lines.push(Line::styled(
+                    "We check all four. Your choice sets the order.",
+                    dim,
+                ));
+                lines.push(palette.action_line(true, "Enter  Continue"));
+                "↑↓ Choose    Enter Continue    Esc Exit"
+            }
+            Page::Sample => {
+                lines.extend([
+                    Line::styled("Sample only · No personal history read", bold),
+                    Line::raw("3 identical requests failed in a row: 1 retry loop."),
+                    Line::raw(""),
+                    Line::styled("What to try", accent),
+                    Line::raw("After three identical failures, stop and inspect the error."),
+                    Line::raw("A repeated failure alone doesn’t tell us the cause."),
+                ]);
+                "Enter or Esc  Back to scan preview"
+            }
+            Page::Details => {
+                lines.push(Line::styled("What Gentrail reads and saves", bold));
+                lines.push(Line::raw(self.scope_label()));
+                for note in [
+                    "Only folder availability was checked. An accessible folder may have no usable sessions.",
+                    "We open selected logs to check project and dates. They can include conversations and tool activity from other projects. Antigravity lacks reliable project attribution.",
+                    "Summaries and settings stay in .gentrail/history.db under your selected home. No transcript text is stored there. See the guide for backups and removal.",
+                    "Local only skips AI review, Presidio and uploads. Scanning never edits your agents or project files.",
+                    "The UTC start is included and the end is excluded. ←/→ moves the 30-day window by one day.",
+                ] {
+                    lines.push(Line::raw(note));
+                }
+                "↑↓ Scroll    Esc Back"
+            }
+            Page::Access => {
+                if self.first {
+                    lines.push(Line::styled(
+                        format!("2 of 2   {}", QUESTIONS[self.goal].1),
+                        bold,
+                    ));
+                }
+                lines.push(Line::styled(format!("Scope: {}", self.scope_label()), bold));
+                lines.push(Line::raw(format!(
+                    "{} → {} UTC (end exclusive)",
+                    (self.end - chrono::Duration::days(30)).format("%F %R:%S"),
+                    self.end.format("%F %R:%S")
+                )));
+                lines.push(Line::raw(
+                    "Read conversations and tool activity to filter by scope and date.",
+                ));
+                for (i, s) in Source::ALL.into_iter().enumerate() {
+                    let note = if s == Source::Agy && self.scope != Scope::User {
+                        " · All projects only (no project attribution)"
+                    } else if !self.available.contains(&s) {
+                        " · No accessible history folder"
+                    } else {
+                        ""
+                    };
+                    if self.focus == i {
+                        focus = lines.len();
+                    }
+                    lines.push(palette.list_line(
+                        i == self.focus,
+                        Some(ListMark::Checkbox(self.sources.contains(&s))),
+                        format!("{}{note}", s.identity().1),
+                    ));
+                }
+                let mut consent = Vec::new();
+                if self.sources.is_empty() {
+                    consent.push(Line::styled(
+                        "No sources selected. Space selects an accessible folder.",
+                        dim,
+                    ));
+                    consent.push(palette.action_line(true, "Enter  View sample only"));
+                } else {
+                    if self.local() {
+                        consent.push(Line::styled(
+                            "Local only · Saves summaries. No uploads or agent changes.",
+                            dim,
+                        ));
+                    } else {
+                        if let Some(agent) = self.profile.agent {
+                            consent.push(Line::styled(
+                                format!("Aggregates → {} provider", agent.label()),
+                                accent,
+                            ));
+                        }
+                        if let Some(origin) = self.profile.presidio.scan_origin() {
+                            consent.push(Line::styled(
+                                format!("Full checked outputs → {origin}"),
+                                accent,
+                            ));
+                        }
+                    }
+                    if self.services() && !self.first {
+                        consent.push(Line::raw("l  Toggle local only / saved services"));
+                    }
+                    consent.push(palette.action_line(
+                        true,
+                        if self.local() {
+                            "Enter  Scan locally"
+                        } else {
+                            "Enter  Scan with saved services"
+                        },
+                    ));
+                }
+                let height = consent.len() as u16;
+                let used = Paragraph::new(lines.clone())
+                    .wrap(Wrap { trim: false })
+                    .line_count(body.width);
+                if used + consent.len() <= body.height as usize {
+                    lines.extend(consent);
+                } else {
+                    let [choices, actions] =
+                        Layout::vertical([Constraint::Min(1), Constraint::Length(height)])
+                            .areas(body);
+                    frame.render_widget(Paragraph::new(consent), actions);
+                    body = choices;
+                }
+                "↑↓ Move  Space Toggle  s Scope  ←→ Dates  t Sample  ? Info  Esc Back"
+            }
+        };
+        let focus_height = Paragraph::new(lines[..=focus].to_vec())
+            .wrap(Wrap { trim: false })
+            .line_count(body.width);
+        let lines = Paragraph::new(lines).wrap(Wrap { trim: false });
+        let max = lines
+            .line_count(body.width)
+            .saturating_sub(body.height as usize) as u16;
+        self.scroll = if self.page == Page::Details {
+            self.scroll.min(max)
+        } else {
+            (focus_height as u16).saturating_sub(body.height).min(max)
+        };
+        frame.render_widget(lines.scroll((self.scroll, 0)), body);
+        frame.render_widget(Paragraph::new(keys).style(dim), footer);
     }
 }

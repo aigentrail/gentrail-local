@@ -7,14 +7,14 @@ Buffer {
     content: [
         " gentrail                                                             ",
         " Settings unchanged. Changes cancelled.                               ",
-        " 0 open suggestions                                                   ",
-        "   View suggestions                                                   ",
+        " Partial coverage · Review gaps                                       ",
+        "   Review coverage                                                    ",
         "   Scan with pi                                                       ",
         "   Agent hooks                                                        ",
         "   Protection activity                                                ",
         " › Settings                                                           ",
         " Local analysis + pi                                                  ",
-        " Enter Select    ^K Commands                 ? Help                   ",
+        " Enter Select    Esc Exit    q Quit    ^K    ? Help                   ",
     ],
     styles: [
         x: 0, y: 0, fg: Rgb(242, 243, 246), bg: Reset, modifier: NONE,

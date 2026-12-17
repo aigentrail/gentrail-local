@@ -255,7 +255,7 @@ fn existing_history_reclassifies_legacy_fingerprints_once() {
     let connection = rusqlite::Connection::open(home.path().join(".gentrail/history.db")).unwrap();
     // Model an old detector's cached zero count without changing the source.
     connection
-        .execute("UPDATE sessions SET fingerprint=replace(fingerprint, 'analysis-v11:', 'analysis-v10:')", [])
+        .execute("UPDATE sessions SET fingerprint=replace(fingerprint, 'analysis-v12:', 'analysis-v11:')", [])
         .unwrap();
     assert!(
         connection

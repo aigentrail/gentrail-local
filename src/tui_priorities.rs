@@ -1,16 +1,13 @@
-use super::onboarding::{Profile, Protection};
+use super::onboarding::Profile;
 use super::*;
 use crate::preferences::{GOALS, WORK};
-use crate::{hooks::Agent as HookAgent, protection::Mode as ProtectionMode};
 
 pub(super) enum Choice {
     Save,
-    Later,
     Cancel,
 }
 #[derive(Clone, Copy, PartialEq)]
 pub(super) enum Purpose {
-    Setup,
     Scan,
     Settings,
 }
@@ -34,8 +31,6 @@ pub(super) struct Picker {
     labels: Vec<String>,
     selected: Vec<bool>,
     agents: Vec<fix::Agent>,
-    custom: Vec<(HookAgent, ProtectionMode)>,
-    scan_agent: Option<fix::Agent>,
     focus: usize,
     columns: usize,
     pub(super) targets: Vec<(Rect, usize)>,
@@ -85,8 +80,6 @@ impl Picker {
             purpose,
             labels,
             selected,
-            custom: Vec::new(),
-            scan_agent: profile.agent,
             agents: if field == Field::Analysis {
                 agents.to_vec()
             } else {
@@ -96,65 +89,6 @@ impl Picker {
             columns: 1,
             targets: Vec::new(),
         }
-    }
-    pub(super) fn protection_choices(&mut self, agents: &[HookAgent]) {
-        let mut labels = vec!["No changes".into()];
-        if !agents.is_empty() {
-            labels.push(match agents {
-                [agent] => format!("Block in {}", agent.label()),
-                [_, _] => "Block in both agents".into(),
-                _ => format!("Block in all {} agents", agents.len()),
-            });
-            if agents != [HookAgent::Codex] {
-                labels.push("Customize by agent…".into());
-            }
-        }
-        self.labels = labels;
-        self.selected = vec![false; self.labels.len()];
-        self.selected[0] = true;
-        self.focus = 0;
-    }
-    pub(super) fn customizing(&self) -> bool {
-        !self.custom.is_empty()
-    }
-    pub(super) fn finish_protection(&mut self, agents: &[HookAgent]) -> Option<Protection> {
-        if self.customizing() {
-            return Some(
-                if self
-                    .custom
-                    .iter()
-                    .all(|(_, mode)| *mode == ProtectionMode::Off)
-                {
-                    Protection::Keep
-                } else {
-                    Protection::Configure(self.custom.clone())
-                },
-            );
-        }
-        match self.selected_index() {
-            0 => Some(Protection::Keep),
-            1 => Some(Protection::Configure(
-                agents.iter().map(|&a| (a, ProtectionMode::Block)).collect(),
-            )),
-            _ => {
-                self.custom = agents.iter().map(|&a| (a, ProtectionMode::Off)).collect();
-                self.labels = agents
-                    .iter()
-                    .map(|a| format!("{}: Off", a.label()))
-                    .collect();
-                self.focus = 0;
-                self.targets.clear();
-                None
-            }
-        }
-    }
-    fn cycle_mode(&mut self, backwards: bool) {
-        let (agent, mode) = &mut self.custom[self.focus];
-        *mode = mode.cycle(*agent, backwards);
-        self.labels[self.focus] = mode.agent_label(*agent);
-    }
-    pub(super) fn selected_index(&self) -> usize {
-        self.selected.iter().position(|&on| on).unwrap_or_default()
     }
     pub(super) fn apply(&self, profile: &mut Profile) {
         match self.field {
@@ -173,7 +107,6 @@ impl Picker {
                     .collect()
             }
             Field::Analysis => profile.agent = self.agent(),
-            Field::Protection if self.purpose == Purpose::Setup => {}
             Field::Protection => profile.protection = self.protection_mode(),
         }
     }
@@ -190,29 +123,15 @@ impl Picker {
             .find_map(|(mode, &on)| on.then_some(mode))
             .unwrap_or(crate::protection::Mode::Off)
     }
-    fn focus_on_customize(&self) -> bool {
-        self.purpose == Purpose::Setup
-            && self.field == Field::Protection
-            && !self.customizing()
-            && self.labels.len() == 3
-            && self.focus == 2
-    }
     fn buttons(&self) -> (&'static str, &'static str) {
-        match (self.purpose, self.field) {
-            (Purpose::Setup, Field::Protection) => ("Start scan", "Scan later"),
-            (Purpose::Setup, Field::Work) => ("Continue", "Skip setup"),
-            (Purpose::Setup, _) => ("Continue", "Back"),
-            (Purpose::Settings, _) => ("Done", "Cancel"),
-            (Purpose::Scan, _) => ("Save", "Cancel"),
+        match self.purpose {
+            Purpose::Settings => ("Done", "Cancel"),
+            Purpose::Scan => ("Save", "Cancel"),
         }
     }
     fn help(&self) -> String {
         let (primary, secondary) = self.buttons();
-        let esc = if self.purpose == Purpose::Setup && self.field == Field::Work {
-            "Skip"
-        } else {
-            "Back"
-        };
+        let esc = "Back";
         let arrows = if self.columns == 2 {
             "↑↓←→"
         } else {
@@ -225,12 +144,6 @@ impl Picker {
                 secondary
             };
             return format!("{arrows} Move  Enter {action}  Esc {esc}");
-        }
-        if self.customizing() {
-            return "↑↓ Agent  ←→ Mode  Tab Actions  Esc Back".into();
-        }
-        if self.focus_on_customize() {
-            return "↑↓ Move  Enter Customize  Esc Back".into();
         }
         if self.field.is_radio() {
             return format!("↑↓ Move  Space Select  Enter {primary}  Esc {esc}");
@@ -254,46 +167,27 @@ impl Picker {
         self.targets.clear();
         area.width = area.width.min(68);
         let count = self.labels.len();
-        let setup = self.purpose == Purpose::Setup;
         let radio = self.field.is_radio();
-        let (step, title, hint) = match self.field {
+        let (title, hint) = match self.field {
             Field::Work => (
-                1,
                 "What do you do?",
-                "Choose all that apply. We’ll suggest priorities for your work.",
+                "Choose all that apply. This helps rank suggestions.",
             ),
             Field::Priorities => (
-                2,
                 "What would you like to improve?",
                 "Choose all that apply. These suggestions appear first.",
             ),
             Field::Analysis => (
-                3,
                 "How should Gentrail analyze your sessions?",
                 if self.agents.is_empty() {
-                    "No supported reviewer found. Local checks need no AI."
+                    "No eligible CLI on PATH. Codex needs CODEX_API_KEY. Antigravity supports discussion only."
                 } else {
                     "AI review sends summaries to its provider on subsequent scans."
                 },
             ),
-            Field::Protection if self.customizing() => (
-                4,
-                "Customize protection",
-                "Ask lets you send a match unchanged. Applies across projects. Restart agents after saving.",
-            ),
-            Field::Protection if setup => (
-                4,
-                "Protect sensitive data?",
-                if count == 1 {
-                    "No new agents found on PATH. Manage protection later in Agent hooks."
-                } else {
-                    "Applies across projects. Restart agents and review hook trust after saving."
-                },
-            ),
             Field::Protection => (
-                4,
                 "Pi data protection?",
-                "Applies across projects. Block and Ask also check tool arguments. Ask lets you share a match unchanged. Restart pi after saving.",
+                "Applies across projects. Block and Ask also check tool arguments. Ask lets you allow the original value once. Restart pi after saving.",
             ),
         };
         let muted = Style::default().fg(palette.muted);
@@ -301,25 +195,13 @@ impl Picker {
             .fg(palette.text)
             .add_modifier(Modifier::BOLD);
         let row = |y| Rect::new(area.x, area.y + y, area.width, 1).intersection(area);
-        if setup && usize::from(area.width) >= title.len() + 8 {
-            frame.render_widget(
-                Paragraph::new(format!("{step} of 4"))
-                    .alignment(Alignment::Right)
-                    .style(muted),
-                row(0),
-            );
-        }
         frame.render_widget(Span::styled(title, bold), row(0));
         let roomy = area.height >= 16 && usize::from(area.height) >= 5 + count * 2;
         let gap =
             u16::from(area.height >= 10 && (self.field != Field::Protection || area.height >= 15));
         let hint_y = 1 + u16::from(roomy);
         let hint = if self.field == Field::Protection && area.height < 10 {
-            if setup {
-                "All projects. Restart agents and review hook trust."
-            } else {
-                "All pi projects. Restart pi."
-            }
+            "All pi projects. Restart pi."
         } else if area.width < 60 && self.field == Field::Priorities {
             "Show these suggestions first."
         } else {
@@ -355,9 +237,7 @@ impl Picker {
             let x = area.x + (i % self.columns) as u16 * width;
             let y = area.y + start + ((r - offset) * stride) as u16;
             let target = Rect::new(x, y, width, 1);
-            let marker = if self.customizing() {
-                None
-            } else if radio {
+            let marker = if radio {
                 Some(ListMark::Radio(self.selected[i]))
             } else {
                 Some(ListMark::Checkbox(self.selected[i]))
@@ -378,16 +258,6 @@ impl Picker {
             );
         }
         let (primary, secondary) = self.buttons();
-        let scan_label;
-        let primary = if setup
-            && self.field == Field::Protection
-            && let Some(agent) = self.scan_agent
-        {
-            scan_label = format!("Scan with {}", agent.label());
-            scan_label.as_str()
-        } else {
-            primary
-        };
         let mut column = buttons.x;
         for (i, label) in [(count, primary), (count + 1, secondary)] {
             let rect =
@@ -408,10 +278,6 @@ impl Picker {
             }
             Event::Key(key) if key.kind == KeyEventKind::Press => match key.code {
                 KeyCode::Esc => return Some(Choice::Cancel),
-                KeyCode::Left | KeyCode::Right if self.customizing() && self.focus < count => {
-                    self.cycle_mode(key.code == KeyCode::Left);
-                    return None;
-                }
                 KeyCode::Enter => accept = true,
                 KeyCode::Char(' ') => {}
                 KeyCode::Char('a') if !self.field.is_radio() => {
@@ -449,25 +315,15 @@ impl Picker {
         self.targets.clear();
 
         if self.focus == last {
-            return Some(
-                if self.purpose == Purpose::Setup && self.field == Field::Protection {
-                    Choice::Later
-                } else {
-                    Choice::Cancel
-                },
-            );
+            return Some(Choice::Cancel);
         }
         if self.focus == count {
             return Some(Choice::Save);
         }
-        if self.customizing() {
-            self.cycle_mode(false);
-            return None;
-        }
         if self.field.is_radio() {
             self.selected.fill(false);
             self.selected[self.focus] = true;
-            if accept || self.focus_on_customize() {
+            if accept {
                 return Some(Choice::Save);
             }
         } else {

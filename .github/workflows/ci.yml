@@ -111,10 +111,13 @@ jobs:
           GENTRAIL_BIN_DIR="$work" sh install.sh
           test "$("$work/gentrail-local" --version)" = "gentrail $version"
           test "$("$work/gentrail" --version)" = "gentrail $version"
-          if GENTRAIL_BIN_DIR="$work" sh install.sh; then
-            echo 'Installer replaced an existing executable' >&2
-            exit 1
-          fi
+          ln "$work/gentrail" "$work/original"
+          GENTRAIL_BIN_DIR="$work" sh install.sh | grep -F 'already installed'
+          test "$work/gentrail" -ef "$work/original"
+          mkdir "$work/unknown"
+          printf 'do not replace' > "$work/unknown/gentrail"
+          if GENTRAIL_BIN_DIR="$work/unknown" sh install.sh; then exit 1; fi
+          test "$(cat "$work/unknown/gentrail")" = 'do not replace'
           export HOME="$work/home"
           mkdir -p "$HOME/.claude/projects/demo"
           cp tests/fixtures/claude.jsonl "$HOME/.claude/projects/demo/session.jsonl"

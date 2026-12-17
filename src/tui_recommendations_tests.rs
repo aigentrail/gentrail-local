@@ -415,30 +415,12 @@ fn priorities_reorder_without_hiding_and_only_confirmed_changes_are_tracked(tc: 
     assert_eq!(crate::preferences::load(&db).unwrap(), None);
     drop(db);
     app.scan = ScanState::Idle;
+    std::fs::create_dir_all(home.path().join(".pi/agent/sessions")).unwrap();
     app.onboarding();
-    assert!(app.setup.is_some());
-    app.setup = Some(onboarding::Setup::new(Vec::new(), Vec::new()));
-    let mut work = Vec::new();
-    for category in crate::preferences::WORK {
-        if tc.draw(gs::booleans()) {
-            press(&mut app, KeyCode::Char(' '));
-            work.push(category);
-        }
+    let choice = tc.draw(gs::integers::<u8>().max_value(3));
+    for _ in 0..choice {
         press(&mut app, KeyCode::Down);
     }
-    press(&mut app, KeyCode::Enter);
-    let selection = tc.draw(gs::integers::<u8>().max_value(63));
-    for index in 0..6 {
-        if selection & (1 << index) != 0 {
-            press(&mut app, KeyCode::Char(' '));
-        }
-        if index != 5 {
-            press(&mut app, KeyCode::Right);
-        } else {
-            press(&mut app, KeyCode::Tab);
-        }
-    }
-    press(&mut app, KeyCode::Enter);
     press(&mut app, KeyCode::Enter);
     assert_eq!(press(&mut app, KeyCode::Enter), Action::Rescan);
     app.refresh();
@@ -449,36 +431,28 @@ fn priorities_reorder_without_hiding_and_only_confirmed_changes_are_tracked(tc: 
         .recv_timeout(Duration::from_secs(5))
         .unwrap()
         .unwrap();
-    assert_eq!(scanned.ranking.work, work);
+    assert!(scanned.ranking.work.is_empty());
     report.ranking.work = scanned.ranking.work;
     report.ranking.priorities = scanned.ranking.priorities;
     app.scan = ScanState::Ready(Box::new(report));
     let goals = crate::preferences::load(&History::open(home.path()).unwrap())
         .unwrap()
         .unwrap();
-    let relevant = |goal| work.iter().any(|category| category.goals().contains(&goal));
-    let has_defaults = work.iter().any(|category| !category.goals().is_empty());
-    let expected: Vec<_> = crate::preferences::GOALS
-        .into_iter()
-        .enumerate()
-        .filter_map(|(i, goal)| {
-            let default = if has_defaults {
-                relevant(goal)
-            } else {
-                matches!(
-                    goal,
-                    crate::analysis::Goal::Automation | crate::analysis::Goal::Reliability
-                )
-            };
-            (default ^ (selection & (1 << i) != 0)).then_some(goal)
-        })
-        .collect();
-    assert_eq!(goals, expected);
+    use crate::analysis::Goal;
+    assert_eq!(
+        goals,
+        [[
+            Goal::Reliability,
+            Goal::Corrections,
+            Goal::Automation,
+            Goal::Safety
+        ][choice as usize]]
+    );
     let mut returning = App::new(app.configuration.clone());
     returning.onboarding();
     assert!(returning.setup.is_none());
     assert_eq!(press(&mut returning, KeyCode::Char('1')), Action::Continue);
-    assert_eq!(returning.view, View::Recommendations);
+    assert_eq!(returning.view, View::ScanDetails);
     assert!(matches!(returning.scan, ScanState::Ready(_)));
     press(&mut app, KeyCode::Char('p'));
     press(&mut app, KeyCode::Char(' '));
@@ -489,14 +463,7 @@ fn priorities_reorder_without_hiding_and_only_confirmed_changes_are_tracked(tc: 
     assert_eq!(result.ranking.priorities.as_ref(), Some(&goals));
     let indices = app.recommendations.indices(result);
     let entries = &result.recommendations;
-    let rank = |item: &Recommendation| {
-        (
-            goals.contains(&item.goal()),
-            relevant(item.goal()),
-            item.sessions,
-            item.count,
-        )
-    };
+    let rank = |item: &Recommendation| (goals.contains(&item.goal()), item.sessions, item.count);
     assert_eq!(indices.len(), 2);
     assert_ne!(indices[0], indices[1]);
     assert!(rank(&entries[indices[0]]) >= rank(&entries[indices[1]]));

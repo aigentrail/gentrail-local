@@ -11,7 +11,7 @@ sh install.sh
 
 The installer selects the Apple Silicon, Intel Mac, Linux ARM64 or Linux x86-64 archive and checks its pinned SHA-256 digest before extraction. It needs `curl`, `tar` and either `sha256sum` or `shasum`. It doesn’t use sudo or change your shell configuration.
 
-If `~/.local/bin/gentrail` or its alias `~/.local/bin/gentrail-local` already exists, the installer stops. To keep a separate copy, run `GENTRAIL_BIN_DIR="$HOME/.local/gentrail/bin" sh install.sh`. Use the full path printed by the installer if [another CLI](docs/guide.md#which-gentrail-is-running) has the same name.
+On a repeat install, the installer compares the executable with a fresh verified download and checks the alias. An exact match prints the launch path. Any other existing file or link stops the install without being run or replaced. To keep a separate copy, run `GENTRAIL_BIN_DIR="$HOME/.local/gentrail/bin" sh install.sh`. Use the full path printed by the installer if [another CLI](docs/guide.md#which-gentrail-is-running) has the same name.
 
 To update the standalone copy, run `~/.local/bin/gentrail update`. To uninstall it, remove the executable and its `gentrail-local` symlink.
 

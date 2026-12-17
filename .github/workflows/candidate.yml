@@ -64,7 +64,7 @@ jobs:
       - name: Native musl toolchain
         run: |
           sudo apt-get update
-          sudo apt-get install --yes musl-tools build-essential cmake ninja-build perl pkg-config
+          sudo apt-get install --yes musl-tools build-essential cmake ninja-build perl pkg-config tmux
           echo 'CC=musl-gcc' >> "$GITHUB_ENV"
           echo 'RUSTFLAGS=-C linker=musl-gcc -C target-feature=+crt-static' >> "$GITHUB_ENV"
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
@@ -112,6 +112,34 @@ jobs:
           test "$(cli --version)" = "gentrail $VERSION"
           test "$(printf hello | cli redact -)" = hello
           test "$(printf demo@example.com | cli redact -)" = '[EMAIL]'
+          # Use a private server so only fixture history is visible to the packaged TUI.
+          pane() { tmux -u -L "gentrail-$$" -f /dev/null "$@"; }
+          trap 'pane kill-server 2>/dev/null || true; rm -rf "$home"' EXIT
+          pane new-session -d -x 100 -y 30 -s onboarding env -i HOME="$home" PATH="$PATH" TERM=xterm-256color "$PWD/gentrail" tui --scope user --as-of 2026-02-01T00:00:00Z --theme dark
+          screen() {
+            for ((attempt=0; attempt<100; attempt++)); do
+              if pane capture-pane -p | grep -F "$1"; then return 0; fi
+              sleep 0.1
+            done
+            pane capture-pane -p
+            return 1
+          }
+          screen 'find out first'
+          pane send-keys Enter
+          screen 'Scan locally'
+          pane send-keys t
+          screen 'Sample only'
+          pane send-keys Enter
+          screen 'Scan locally'
+          pane send-keys Enter
+          screen 'Partial coverage'
+          screen 'Claude Code: 1 session · 1 file'
+          pane send-keys q
+          for ((attempt=0; attempt<100; attempt++)); do
+            if ! pane has-session -t onboarding 2>/dev/null; then break; fi
+            sleep 0.1
+          done
+          if pane has-session -t onboarding 2>/dev/null; then exit 1; fi
           cli scan --scope user --as-of 2026-02-01T00:00:00Z --json | jq -e '.claude.tasks == 1 and .claude.tool_calls == 4'
           cli hooks install --agent pi --protection --ask | jq -e '.mode == "ask"'
           extension="$home/.pi/agent/extensions/gentrail-protection.js"
@@ -207,5 +235,7 @@ jobs:
           if [[ "$ARCH" == arm64 ]] || codesign -d ./gentrail 2>/dev/null; then
             codesign --verify --strict --verbose ./gentrail
           fi
+      - name: Provide a terminal for the packaged onboarding test
+        run: command -v tmux || HOMEBREW_NO_AUTO_UPDATE=1 brew install tmux
       - *smoke
       - *upload

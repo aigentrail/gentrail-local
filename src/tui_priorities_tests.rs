@@ -9,7 +9,7 @@ fn key(picker: &mut Picker, code: KeyCode) -> Option<Choice> {
 #[test]
 fn analysis_defaults_local_and_settings_preserve_supported_reviewers() {
     for agent in std::iter::once(None).chain(fix::Agent::ALL.into_iter().map(Some)) {
-        for purpose in [Purpose::Setup, Purpose::Settings] {
+        for purpose in [Purpose::Scan, Purpose::Settings] {
             let mut profile = Profile {
                 agent,
                 ..Profile::default()
@@ -38,7 +38,7 @@ fn analysis_defaults_local_and_settings_preserve_supported_reviewers() {
 #[allow(clippy::unwrap_used)]
 fn toggles_match_selection_across_input_methods(tc: hegel::TestCase) {
     use hegel::generators as gs;
-    let mut picker = Picker::new(Field::Priorities, &Profile::default(), Purpose::Setup, &[]);
+    let mut picker = Picker::new(Field::Priorities, &Profile::default(), Purpose::Scan, &[]);
     let mut expected = [false; 6];
     let mut terminal = Terminal::new(TestBackend::new(
         tc.draw(gs::integers::<u16>().min_value(68).max_value(125)),
@@ -104,9 +104,9 @@ fn compact_picker_uses_terminal_background_and_keeps_actions_visible()
 -> Result<(), Box<dyn std::error::Error>> {
     for (palette, theme) in [(Palette::DARK, "dark"), (Palette::LIGHT, "light")] {
         for (width, height, purpose) in [
-            (68, 6, Purpose::Setup),
+            (68, 6, Purpose::Scan),
             (98, 10, Purpose::Scan),
-            (32, 6, Purpose::Setup),
+            (32, 6, Purpose::Scan),
         ] {
             let mut picker = Picker::new(
                 Field::Priorities,
