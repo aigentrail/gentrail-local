@@ -250,7 +250,6 @@ pub fn run(configuration: Configuration) -> Result<(), String> {
         }
         match action {
             Action::Quit => return clear_inline(),
-            Action::Rescan => app.refresh(),
             Action::Continue => {}
             Action::Review(handoff) => app.start_review(&handoff),
             Action::LaunchAgent(handoff) => {
@@ -386,6 +385,7 @@ struct ScanProgress {
     started: Instant,
     updates: Receiver<crate::report::Source>,
     agent: &'static str,
+    cancelled: std::sync::Arc<std::sync::atomic::AtomicBool>,
     reviewer: Option<Result<fix::InstalledAgent, String>>,
 }
 
@@ -398,6 +398,7 @@ impl ScanProgress {
             Self {
                 started,
                 updates,
+                cancelled: Default::default(),
                 agent: "local sessions",
                 reviewer: None,
             },
@@ -415,7 +416,6 @@ enum ScanState {
 #[derive(Debug, PartialEq, Eq)]
 enum Action {
     Continue,
-    Rescan,
     Quit,
     Review(fix::Handoff),
     LaunchAgent(fix::Handoff),
@@ -425,7 +425,6 @@ enum Notice {
     Implementation(String),
     Error(String),
     Info(&'static str),
-    Protection,
 }
 
 struct App {
@@ -447,8 +446,6 @@ struct App {
     preferred: Option<fix::Agent>,
     notice: Option<Notice>,
 }
-
-const PROTECTION_NOTICE: &str = "Restart protected agents and review hook trust.";
 
 fn analysis_label(agent: Option<fix::Agent>) -> String {
     agent.map_or_else(
@@ -483,13 +480,6 @@ impl App {
         }
     }
 
-    fn refresh(&mut self) {
-        if matches!(self.scan, ScanState::Loading(..)) {
-            return;
-        }
-        self.start_scan();
-    }
-
     fn onboarding(&mut self) {
         let profile = crate::history::History::open(&self.configuration.home).and_then(|history| {
             let profile = onboarding::Profile::load(&history)?;
@@ -509,10 +499,25 @@ impl App {
                 self.preferred = profile.as_ref().and_then(|p| p.agent);
                 self.recommendations.reviewer = self.preferred;
                 if profile.is_none() {
-                    self.setup = Some(onboarding::Setup::detect(&self.configuration));
+                    self.preview(None);
                 }
             }
             Err(error) => self.notice = Some(Notice::Error(error)),
+        }
+    }
+
+    fn preview(&mut self, profile: Option<onboarding::Profile>) {
+        let previous = match &self.scan {
+            ScanState::Ready(a) => Some(a.as_ref()),
+            _ => None,
+        };
+        match onboarding::Setup::new(&self.configuration, profile, previous) {
+            Ok(setup) => {
+                self.setup = Some(setup);
+                self.notice = None;
+                self.focus = None;
+            }
+            Err(e) => self.notice = Some(Notice::Error(e)),
         }
     }
 
@@ -595,26 +600,20 @@ impl App {
         }
     }
 
-    fn start_scan(&mut self) {
-        let configuration = self.configuration.clone();
+    fn start_scan(&mut self, selection: scan::Selection, reviewer: Option<fix::Agent>) {
+        debug_assert!(!matches!(self.scan, ScanState::Loading(..)));
+        self.configuration.scope = selection.scope().clone();
+        let home = self.configuration.home.clone();
         let (sender, receiver) = mpsc::sync_channel(1);
         let (reading, mut progress) = ScanProgress::new(Instant::now());
         // Bind the executable to this scan, not a later settings change.
-        progress.reviewer = self
-            .preferred
-            .map(|agent| fix::select(&fix::reviewers(), Some(agent)));
+        progress.cancelled = selection.cancelled.clone();
+        progress.reviewer = reviewer.map(|agent| fix::select(&fix::reviewers(), Some(agent)));
         let worker = std::thread::Builder::new()
             .name("gentrail-scan".into())
             .spawn(move || {
-                let result = scan::window_end(configuration.end).and_then(|end| {
-                    scan::analyze_with_progress(
-                        &configuration.home,
-                        end,
-                        &configuration.scope,
-                        &|source| {
-                            let _ = reading.send(source);
-                        },
-                    )
+                let result = selection.analyze(&home, &|source| {
+                    let _ = reading.send(source);
                 });
                 // Quitting may discard the UI result. Redacted history remains local.
                 let _ = sender.send(result);
@@ -683,13 +682,15 @@ impl App {
             }
         };
         if *scope != self.configuration.scope {
-            self.start_scan();
+            self.scan = ScanState::Idle;
+            self.notice = Some(Notice::Info("Scope changed. Press r to review access."));
             return Ok(Action::Continue);
         }
         match result {
             Ok(report) => {
-                if !matches!(self.notice, Some(Notice::Protection)) {
-                    self.notice = None;
+                self.notice = None;
+                if report.open_suggestions() == 0 && self.view == View::Recommendations {
+                    self.view = View::ScanDetails;
                 }
                 let mut action = Action::Continue;
                 if self.view == View::Recommendations
@@ -730,10 +731,8 @@ impl App {
     }
 
     fn event(&mut self, mut event: Event) -> Action {
-        if matches!(
-            self.notice,
-            Some(Notice::Implementation(_) | Notice::Protection)
-        ) && matches!(&event,Event::Key(key) if key.kind==KeyEventKind::Press)
+        if matches!(self.notice, Some(Notice::Implementation(_)))
+            && matches!(&event,Event::Key(key) if key.kind==KeyEventKind::Press)
         {
             self.notice = None;
         }
@@ -809,26 +808,32 @@ impl App {
             return Action::Continue;
         }
         if let Some(setup) = &mut self.setup {
-            if matches!(&event,Event::Key(key) if key.code==KeyCode::Char('q') && key.kind==KeyEventKind::Press)
-            {
-                return Action::Quit;
-            }
-            match setup.event(&event) {
-                onboarding::Outcome::Stay => {}
-                onboarding::Outcome::Finish(profile, action, protection) => {
-                    if let Err(error) = protection.save(&profile, &self.configuration) {
-                        self.notice = Some(Notice::Error(error));
-                        return Action::Continue;
-                    }
+            self.notice = None;
+            match setup.event(&event, &self.configuration.home) {
+                Err(e) => self.notice = Some(Notice::Error(e)),
+                Ok(onboarding::Outcome::Stay) => {}
+                Ok(onboarding::Outcome::Back) => self.setup = None,
+                Ok(onboarding::Outcome::Exit) => return Action::Quit,
+                Ok(onboarding::Outcome::Scan(selection, reviewer)) => {
                     self.setup = None;
-                    self.notice = (!matches!(protection, onboarding::Protection::Keep))
-                        .then_some(Notice::Protection);
-                    self.apply_profile(profile);
-                    if action == Action::Rescan {
-                        return self.control(Control::Rescan);
-                    }
+                    self.home_selected = 0;
+                    self.view = View::Recommendations;
+                    self.start_scan(selection, reviewer);
                 }
             }
+            return Action::Continue;
+        }
+        if let ScanState::Loading(_, _, progress) = &self.scan
+            && self.screen.is_none()
+            && self.commands.is_none()
+            && matches!(&event,Event::Key(k) if k.kind==KeyEventKind::Press && k.code==KeyCode::Esc)
+        {
+            progress
+                .cancelled
+                .store(true, std::sync::atomic::Ordering::Relaxed);
+            self.notice = Some(Notice::Info(
+                "Stopping after the current file. Completed saves stay local.",
+            ));
             return Action::Continue;
         }
         if let Some(screen) = &mut self.screen {
@@ -1110,7 +1115,11 @@ impl App {
                 Action::Continue
             }
             Control::OpenScan => {
-                self.view = View::Recommendations;
+                self.view = if matches!(&self.scan,ScanState::Ready(a) if a.open_suggestions()==0) {
+                    View::ScanDetails
+                } else {
+                    View::Recommendations
+                };
                 Action::Continue
             }
             Control::Rescan => {
@@ -1118,9 +1127,15 @@ impl App {
                     session.minimized = false;
                     return Action::Continue;
                 }
-                self.home_selected = 0;
-                self.view = View::Recommendations;
-                Action::Rescan
+                if !matches!(self.scan, ScanState::Loading(..)) {
+                    match crate::history::History::open(&self.configuration.home)
+                        .and_then(|h| onboarding::Profile::load(&h))
+                    {
+                        Ok(profile) => self.preview(profile),
+                        Err(e) => self.notice = Some(Notice::Error(e)),
+                    }
+                }
+                Action::Continue
             }
         }
     }
@@ -1231,6 +1246,9 @@ impl App {
         }
         match key.code {
             KeyCode::Char('q') => return Action::Quit,
+            KeyCode::Char('h') if self.view == View::ScanDetails => {
+                return self.control(Control::Hooks);
+            }
             KeyCode::Char('s') if !self.recommendations.in_detail() => self.open_settings(),
             KeyCode::Char('r') => return self.control(Control::Rescan),
             KeyCode::Tab | KeyCode::BackTab if self.view == View::Home => {
@@ -1251,6 +1269,7 @@ impl App {
             {
                 return self.control(Control::Rescan);
             }
+            KeyCode::Esc if self.view == View::Home => return Action::Quit,
             KeyCode::Esc => self.view = View::Home,
             KeyCode::Char(number @ '1'..='3') if self.scan_tabs_visible() => {
                 if let Some(&(view, _)) = self.scan_tabs().get(number as usize - '1' as usize) {
@@ -1306,6 +1325,8 @@ impl App {
             2 * AGENT_COUNT as u16 + 42
         } else if let Some(commands) = &self.commands {
             (commands.choices.len() as u16 + 5).max(10)
+        } else if self.setup.is_some() {
+            22
         } else if self.settings.is_some() {
             28
         } else if let Some(screen) = &self.screen {
@@ -1530,7 +1551,6 @@ impl App {
                 let (text, color) = match notice {
                     Notice::Error(error) => (error.as_str(), palette.danger),
                     Notice::Implementation(message) => (message.as_str(), palette.text),
-                    Notice::Protection => (PROTECTION_NOTICE, palette.muted),
                     Notice::Info(message) => (*message, palette.muted),
                 };
                 frame.render_widget(Paragraph::new(text).style(Style::default().fg(color)), note);
@@ -1560,7 +1580,7 @@ impl App {
         } else if self.screen.is_some() {
             "↑↓ Move  Enter Select  PgUp/Dn Scroll  Esc Back  ^C Quit"
         } else if self.view == View::Home {
-            "Enter Select    ^K Commands"
+            "Enter Select    Esc Exit    q Quit    ^K Commands"
         } else if detail {
             ""
         } else {
@@ -1668,7 +1688,7 @@ impl App {
                 frame,
                 body,
                 &scan_indicator(progress, now),
-                "Esc returns Home while the scan runs.",
+                "Esc cancels after the current file.",
                 palette.accent,
             ),
             ScanState::Failed(error) => draw_notice(
@@ -1776,6 +1796,18 @@ fn draw_notice(
     );
 }
 
+fn result_title(a: &Analysis) -> &'static str {
+    if a.sessions_by_agent.values().all(|n| *n == 0) && a.totals().tool_calls == 0 {
+        "No usable history · Review sources"
+    } else if a.coverage.uncertain() {
+        "Partial coverage · Review gaps"
+    } else if a.open_suggestions() == 0 {
+        "No open fixes · Review activity"
+    } else {
+        "Review a finding"
+    }
+}
+
 fn scan_details(
     palette: &Palette,
     analysis: &Analysis,
@@ -1802,6 +1834,76 @@ fn scan_details(
         ),
         bold,
     )];
+    if !coverage.by_source.is_empty() {
+        lines.push(Line::styled(result_title(analysis), bold));
+        if analysis.open_suggestions() == 0 && !coverage.uncertain() && sessions > 0 {
+            lines.push(Line::raw("Suggestions need a pattern in at least two sessions. Check tracked or dismissed items too."));
+        }
+        lines.push(Line::raw(
+            "r Review sources and dates · 1 Suggestions · h Agent hooks",
+        ));
+        for (source, c) in &coverage.by_source {
+            let sessions = analysis
+                .sessions_by_agent
+                .get(source)
+                .copied()
+                .unwrap_or_default();
+            let note = if c.unreadable > 0 {
+                "Check folder access"
+            } else if c.roots == 0 {
+                "History folder not found"
+            } else if c.limited {
+                "Scan limit reached"
+            } else if c.unsupported > 0 || c.skipped_records > 0 {
+                "Check format or project metadata"
+            } else if sessions == 0 {
+                "No eligible sessions. Check dates and scope"
+            } else if c.unknown > 0 {
+                "Some results lack a known status"
+            } else {
+                ""
+            };
+            lines.push(Line::raw(format!(
+                "{}: {sessions} session{} · {} file{}  {note}",
+                source.identity().1,
+                if sessions == 1 { "" } else { "s" },
+                c.files,
+                if c.files == 1 { "" } else { "s" }
+            )));
+            if c.outside_scope > 0 {
+                lines.push(Line::styled(
+                    format!("  {} files outside this project", c.outside_scope),
+                    muted,
+                ));
+            }
+            if c.unsupported + c.unreadable > 0 || c.skipped_records > 0 {
+                lines.push(Line::styled(
+                    format!(
+                        "  {} unsupported files · {} unreadable · {} skipped records",
+                        c.unsupported, c.unreadable, c.skipped_records
+                    ),
+                    warning,
+                ));
+            }
+            if c.unknown + c.unmatched + c.unresolved > 0 {
+                lines.push(Line::styled(
+                    format!(
+                        "  {} unknown outcomes · {} unmatched results · {} unresolved calls",
+                        c.unknown, c.unmatched, c.unresolved
+                    ),
+                    warning,
+                ));
+            }
+        }
+        lines.push(Line::raw(
+            "Coverage describes inspected files. Activity uses the date window.",
+        ));
+        if coverage.unknown_tool_outcomes > 0 {
+            lines.push(Line::raw(
+                "Unknown counts results, including unmatched ones. Failures may be missed.",
+            ));
+        }
+    }
     if coverage.bounded.is_some() {
         lines.push(Line::styled(
             "Partial scan: some history exceeded scan limits.",
@@ -1943,7 +2045,7 @@ fn scan_coverage(palette: &Palette, analysis: &Analysis, scope: &Scope) -> Vec<L
             ));
         }
     }
-    if coverage.missing_roots > 0 {
+    if coverage.missing_roots > 0 && coverage.by_source.is_empty() {
         lines.push(Line::styled(
             format!("Session folders not found: {}", coverage.missing_roots),
             muted,
@@ -1958,8 +2060,8 @@ fn scan_coverage(palette: &Palette, analysis: &Analysis, scope: &Scope) -> Vec<L
     lines.push(Line::styled(
         format!(
             "{} → {} UTC (end exclusive)",
-            analysis.window_start.format("%d %b %Y"),
-            analysis.window_end_exclusive.format("%d %b %Y")
+            analysis.window_start.format("%d %b %Y %T"),
+            analysis.window_end_exclusive.format("%d %b %Y %T")
         ),
         muted,
     ));
@@ -2238,12 +2340,16 @@ impl App {
         let (summary, date) = match &self.scan {
             ScanState::Ready(report) => {
                 let count = report.open_suggestions();
-                let partial = report.coverage.bounded.is_some();
+                let partial = report.coverage.uncertain();
                 (
-                    format!(
-                        "{count} open suggestion{}",
-                        if count == 1 { "" } else { "s" }
-                    ),
+                    if count == 0 {
+                        result_title(report).into()
+                    } else {
+                        format!(
+                            "{count} open suggestion{}",
+                            if count == 1 { "" } else { "s" }
+                        )
+                    },
                     Some((
                         format!(
                             "{}  {} UTC",
@@ -2263,6 +2369,9 @@ impl App {
         frame.render_widget(Paragraph::new(summary), row(0));
         for (i, control) in HOME_CONTROLS.into_iter().enumerate() {
             let label = match control {
+                Control::OpenScan if matches!(&self.scan,ScanState::Ready(a) if a.open_suggestions()==0) => {
+                    "Review coverage"
+                }
                 Control::OpenScan if matches!(self.scan, ScanState::Ready(_)) => "View suggestions",
                 Control::OpenScan => "Open scan",
                 Control::Rescan if matches!(self.scan, ScanState::Ready(_)) => "Scan again",

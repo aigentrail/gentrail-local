@@ -16,12 +16,16 @@
     /*) ;;
     *) echo 'GENTRAIL_BIN_DIR must be an absolute path.' >&2; exit 1 ;;
   esac
-  for name in gentrail gentrail-local; do
-    if [ -e "$dir/$name" ] || [ -L "$dir/$name" ]; then
-      echo "Refusing to replace $dir/$name. Set GENTRAIL_BIN_DIR to another directory." >&2
-      exit 1
-    fi
-  done
+  # Only compare regular files. Never invoke a binary found at the destination.
+  existing=false
+  if [ -f "$dir/gentrail" ] && [ ! -L "$dir/gentrail" ] && [ -x "$dir/gentrail" ] &&
+     [ -L "$dir/gentrail-local" ] && [ "$(readlink "$dir/gentrail-local")" = gentrail ]; then
+    existing=true
+  elif [ -e "$dir/gentrail" ] || [ -L "$dir/gentrail" ] ||
+       [ -e "$dir/gentrail-local" ] || [ -L "$dir/gentrail-local" ]; then
+    echo "Refusing to replace existing files in $dir. Set GENTRAIL_BIN_DIR to another directory." >&2
+    exit 1
+  fi
   mkdir -p "$dir"
   tmp=$(mktemp -d "$dir/.gentrail.XXXXXXXX")
   trap 'rm -rf "$tmp"' EXIT
@@ -35,6 +39,14 @@
   fi
   tar -xzf archive.tar.gz gentrail
   chmod 755 gentrail
+  if [ "$existing" = true ]; then
+    if cmp -s gentrail "$dir/gentrail"; then
+      printf 'Gentrail Local is already installed. Run: "%s/gentrail"\n' "$dir"
+      exit 0
+    fi
+    echo "Existing binary differs. Nothing replaced. If you trust this Local installation, use its update command. Otherwise set GENTRAIL_BIN_DIR to another directory." >&2
+    exit 1
+  fi
   ./gentrail --version
   ln gentrail "$dir/"
   ln -s gentrail "$dir/gentrail-local"

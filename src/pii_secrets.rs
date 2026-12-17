@@ -31,7 +31,10 @@ struct Pattern {
 }
 
 impl Pattern {
-    #[allow(clippy::expect_used)]
+    #[expect(
+        clippy::expect_used,
+        reason = "all embedded rules are validated before release"
+    )]
     fn regex(&self) -> &Regex {
         self.compiled.get_or_init(|| {
             // RE2 uses ASCII word classes. A byte regex also permits negated classes.
@@ -64,7 +67,10 @@ struct Detector {
     owners: Vec<usize>,
 }
 
-#[allow(clippy::expect_used)]
+#[expect(
+    clippy::expect_used,
+    reason = "all embedded rules are validated before release"
+)]
 static DETECTOR: LazyLock<Detector> = LazyLock::new(|| {
     let data: Rules =
         serde_json::from_str(include_str!("gitleaks_rules.json")).expect("embedded Gitleaks rules");
@@ -181,6 +187,7 @@ fn entropy(bytes: &[u8]) -> f64 {
         .sum()
 }
 
+// Exhaustive: Compile every embedded pattern and validate all capture groups.
 #[test]
 fn embedded_rules_compile_and_have_valid_groups() {
     let data = &DETECTOR.data;

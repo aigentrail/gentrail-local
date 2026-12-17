@@ -53,10 +53,12 @@ pub(super) fn report() -> Report {
             ..Counts::default()
         },
         coverage: Coverage {
+            by_source: Default::default(),
             files: 8,
             missing_roots: 1,
             unreadable_entries: 2,
             unsupported_files: 3,
+            outside_scope_files: 0,
             invalid_records: 4,
             undated_records: 5,
             unsupported_records: 6,
@@ -119,28 +121,35 @@ fn text_position(terminal: &Terminal<TestBackend>, needle: &str) -> (u16, u16) {
     panic!("missing visible control {needle}");
 }
 
-#[test]
-fn themes_detect_background_hints_and_explicit_overrides_win() {
-    for hint in [
-        None,
-        Some(""),
-        Some("garbage"),
-        Some("15;0"),
-        Some("0;8"),
-        Some("15;232"),
-        Some("15;256"),
-        Some("0;15\u{1b}"),
-    ] {
-        assert_eq!(Theme::Auto.resolve(hint).text, Palette::DARK.text);
-        assert_eq!(Theme::Light.resolve(hint).text, Palette::LIGHT.text);
+#[hegel::test]
+fn explicit_themes_ignore_background_hints(tc: hegel::TestCase) {
+    use hegel::generators as gs;
+    let hint = tc.draw(gs::text().max_size(128));
+    assert_eq!(Theme::Light.resolve(Some(&hint)).text, Palette::LIGHT.text);
+    assert_eq!(Theme::Dark.resolve(Some(&hint)).text, Palette::DARK.text);
+    let index = tc.draw(gs::integers::<u16>().max_value(300));
+    let value = format!("0;default;{index}");
+    let parsed = terminal_background(&value);
+    assert_eq!(parsed.is_some(), index <= 255);
+    assert_eq!(terminal_background(&format!("{value}\x1b")), None);
+    assert_eq!(
+        terminal_background(&format!("{};{index}", "0".repeat(64))),
+        None
+    );
+    if !(16..232).contains(&index) {
+        let light = matches!(index, 7 | 15 | 244..=255);
+        assert_eq!(
+            Theme::Auto.resolve(Some(&value)).text,
+            if light {
+                Palette::LIGHT.text
+            } else {
+                Palette::DARK.text
+            }
+        );
     }
-    for hint in ["0;7", "0;15", "0;default;15", "0;231", "0;255"] {
-        assert_eq!(Theme::Auto.resolve(Some(hint)).text, Palette::LIGHT.text);
-        assert_eq!(Theme::Dark.resolve(Some(hint)).text, Palette::DARK.text);
-    }
-    assert!(terminal_background(&"0;".repeat(40)).is_none());
 }
 
+// Exhaustive: Check every text role on both supported palettes and backgrounds.
 #[test]
 fn palette_text_meets_wcag_contrast_on_terminal_and_panel_backgrounds() {
     fn luminance(color: Color) -> f64 {
@@ -192,90 +201,78 @@ fn screen_text(terminal: &Terminal<TestBackend>) -> String {
         .join("\n")
 }
 
+// Integration: Monitor the local listener and installed hooks during a rescan.
 #[test]
-fn scan_later_remembers_choices_without_starting_a_scan() -> Result<(), Box<dyn std::error::Error>>
-{
-    let home = tempfile::tempdir()?;
-    let mut app = App::new(Configuration {
-        home: home.path().into(),
-        ..app(Theme::Dark).configuration
-    });
-    app.onboarding();
-    let sessions = home.path().join(".config/pi/sessions/project");
+fn local_rescan_keeps_saved_services_and_existing_hooks_untouched()
+-> Result<(), Box<dyn std::error::Error>> {
+    let home = crate::test_home()?;
+    let mut config = app(Theme::Dark).configuration;
+    config.home = home.path().to_owned();
+    let sessions = home.path().join(".claude/projects");
     std::fs::create_dir_all(&sessions)?;
-    std::fs::write(sessions.join("current.jsonl"), b"{}")?;
-    let older = home.path().join(".claude/projects");
-    std::fs::create_dir_all(&older)?;
-    std::fs::File::create(older.join("old.jsonl"))?
-        .set_modified(std::time::SystemTime::UNIX_EPOCH + Duration::from_secs(10))?;
-    std::fs::write(older.join("auth.jsonl"), b"{}")?;
-    app.setup = Some(onboarding::Setup::new(
-        vec![fix::Agent::Claude, fix::Agent::Pi],
-        Vec::new(),
-    ));
+    std::fs::write(
+        sessions.join("demo.jsonl"),
+        include_bytes!("../tests/fixtures/claude.jsonl"),
+    )?;
+    let hook = home.path().join(".claude/settings.json");
+    std::fs::write(&hook, b"untouched")?;
+    let listener = std::net::TcpListener::bind("127.0.0.1:0")?;
+    listener.set_nonblocking(true)?;
+    let profile = onboarding::Profile {
+        agent: Some(fix::Agent::Pi),
+        presidio: crate::presidio::Settings {
+            scans: true,
+            origin: format!("http://{}", listener.local_addr()?),
+            ..Default::default()
+        },
+        ..Default::default()
+    };
+    assert!(onboarding::Profile::load(&crate::history::History::open(home.path())?)?.is_none());
+    profile.save(home.path())?;
+    let mut app = App::new(config);
+    app.onboarding();
+    press(&mut app, KeyCode::Char('r'));
+    press(&mut app, KeyCode::Char('l'));
     let mut terminal = Terminal::new(TestBackend::new(70, 10))?;
-    for code in [
-        KeyCode::Enter,
-        KeyCode::Tab,
-        KeyCode::Enter,
-        KeyCode::Tab,
-        KeyCode::Enter,
-        KeyCode::Esc,
-        KeyCode::Tab,
-        KeyCode::Enter,
-        KeyCode::Enter,
-        KeyCode::End,
-        KeyCode::Enter,
-    ] {
-        terminal.draw(|frame| app.draw(frame))?;
-        assert_eq!(press(&mut app, code), Action::Continue);
-    }
-    assert!(app.setup.is_none() && matches!(app.scan, ScanState::Idle));
-    let history = crate::history::History::open(home.path())?;
-    let profile = onboarding::Profile::load(&history)?.ok_or("missing setup")?;
-    drop(history);
-    assert_eq!(profile.agent, None);
-    assert_eq!(profile.goals, &crate::preferences::GOALS[..3]);
-    assert_eq!(profile.work, [crate::preferences::Work::Development]);
-    let mut returning = App::new(app.configuration);
-    returning.onboarding();
-    assert!(returning.setup.is_none() && matches!(returning.scan, ScanState::Idle));
-    assert_eq!(returning.preferred, profile.agent);
+    terminal.draw(|frame| app.draw(frame))?;
+    text_position(&terminal, "Scan locally");
+    press(&mut app, KeyCode::Enter);
+    let ScanState::Loading(receiver, _, progress) = &app.scan else {
+        return Err("expected scan".into());
+    };
+    assert!(progress.reviewer.is_none());
+    let report = receiver.recv_timeout(Duration::from_secs(5))??;
+    assert_eq!(report.claude.tool_calls, 4);
+    assert!(matches!(listener.accept(),Err(e) if e.kind()==std::io::ErrorKind::WouldBlock));
+    assert_eq!(std::fs::read(hook)?, b"untouched");
+    assert_eq!(
+        onboarding::Profile::load(&crate::history::History::open(home.path())?)?,
+        Some(profile)
+    );
     Ok(())
 }
 
 #[test]
 fn launcher_stays_idle_until_an_explicit_scan() -> Result<(), Box<dyn std::error::Error>> {
-    let home = tempfile::tempdir()?;
+    let home = crate::test_home()?;
     let mut app = App::new(app(Theme::Dark).configuration);
-    app.configuration.home = home.path().to_owned();
+    app.configuration.home = home.path().into();
     app.onboarding();
-    assert!(app.setup.is_some());
-    app.setup = Some(onboarding::Setup::new(
-        vec![
-            fix::Agent::Claude,
-            fix::Agent::Pi,
-            fix::Agent::Codex,
-            fix::Agent::Omp,
-        ],
-        Vec::new(),
-    ));
     let mut terminal = Terminal::new(TestBackend::new(100, 24))?;
     terminal.draw(|frame| app.draw(frame))?;
-    insta::assert_debug_snapshot!("first_run_work", terminal.backend().buffer());
-    press(&mut app, KeyCode::Down);
-    press(&mut app, KeyCode::Tab);
+    insta::assert_debug_snapshot!("first_run_goal", terminal.backend().buffer());
     press(&mut app, KeyCode::Enter);
     terminal.draw(|frame| app.draw(frame))?;
-    insta::assert_debug_snapshot!("first_run_priorities", terminal.backend().buffer());
-    press(&mut app, KeyCode::Tab);
-    press(&mut app, KeyCode::Enter);
+    insta::assert_debug_snapshot!("first_run_access", terminal.backend().buffer());
+    press(&mut app, KeyCode::Char('t'));
     terminal.draw(|frame| app.draw(frame))?;
-    insta::assert_debug_snapshot!("first_run_reviewer", terminal.backend().buffer());
+    insta::assert_debug_snapshot!("first_run_sample", terminal.backend().buffer());
     press(&mut app, KeyCode::Esc);
     press(&mut app, KeyCode::Esc);
-    assert_eq!(press(&mut app, KeyCode::Esc), Action::Continue);
+    assert_eq!(press(&mut app, KeyCode::Esc), Action::Quit);
     assert!(matches!(app.scan, ScanState::Idle));
+    assert!(onboarding::Profile::load(&crate::history::History::open(home.path())?)?.is_none());
+    onboarding::Profile::default().save(home.path())?;
     let mut app = App::new(app.configuration);
     app.onboarding();
     assert!(app.setup.is_none() && matches!(app.scan, ScanState::Idle));
@@ -328,8 +325,8 @@ fn launcher_stays_idle_until_an_explicit_scan() -> Result<(), Box<dyn std::error
     assert_eq!(app.home_selected, 0);
     assert_eq!(press(&mut app, KeyCode::Enter), Action::Continue);
     assert!(matches!(app.scan, ScanState::Idle));
-    assert_eq!(press(&mut app, KeyCode::Enter), Action::Rescan);
-    assert_eq!(app.view, View::Recommendations);
+    assert_eq!(press(&mut app, KeyCode::Enter), Action::Continue);
+    assert!(app.setup.is_some() && matches!(app.scan, ScanState::Idle));
     Ok(())
 }
 
@@ -618,6 +615,7 @@ fn compact_and_wide_layouts_keep_actions_and_exact_counts_reachable()
     Ok(())
 }
 
+// Integration: Hit-test the rendered list after scrolling and switching tabs.
 #[test]
 fn mouse_targets_follow_tabs_list_offsets_and_home_selection()
 -> Result<(), Box<dyn std::error::Error>> {
@@ -633,7 +631,7 @@ fn mouse_targets_follow_tabs_list_offsets_and_home_selection()
         let (x, y) = text_position(&terminal, "gentrail");
         mouse(&mut app, MouseEventKind::Down(MouseButton::Left), x, y);
         terminal.draw(|frame| app.draw(frame))?;
-        let (x, y) = text_position(&terminal, "View suggestions");
+        let (x, y) = text_position(&terminal, "Review coverage");
         for _ in 0..20 {
             mouse(&mut app, MouseEventKind::ScrollDown, x, y);
             terminal.draw(|frame| app.draw(frame))?;
@@ -644,67 +642,18 @@ fn mouse_targets_follow_tabs_list_offsets_and_home_selection()
             mouse(&mut app, MouseEventKind::ScrollUp, x, y);
             terminal.draw(|frame| app.draw(frame))?;
         }
-        let (x, y) = text_position(&terminal, "View suggestions");
+        let (x, y) = text_position(&terminal, "Review coverage");
         assert_eq!(
             mouse(&mut app, MouseEventKind::Down(MouseButton::Left), x, y),
             Action::Continue
         );
         app.event(Event::Resize(20, 4));
         mouse(&mut app, MouseEventKind::Down(MouseButton::Left), x, y);
-        assert_eq!(app.view, View::Recommendations);
+        assert_eq!(app.view, View::ScanDetails);
         let mut small = Terminal::new(TestBackend::new(20, 4))?;
         small.draw(|frame| app.draw(frame))?;
         assert!(app.targets.tabs.iter().all(|area| area.is_empty()));
     }
-    Ok(())
-}
-
-#[test]
-fn setup_blocks_all_listed_agents_without_review_and_rolls_back_failed_saves()
--> Result<(), Box<dyn std::error::Error>> {
-    use crate::hooks::{Action as HookAction, Agent, State};
-    let temp = tempfile::tempdir_in(std::env::temp_dir().canonicalize()?)?;
-    let home = temp.path();
-    let mut app = App::new(Configuration {
-        home: home.to_owned(),
-        ..app(Theme::Dark).configuration
-    });
-    app.onboarding();
-    app.setup = Some(onboarding::Setup::new(Vec::new(), Agent::ALL.to_vec()));
-    for key in [
-        KeyCode::Tab,
-        KeyCode::Enter,
-        KeyCode::Tab,
-        KeyCode::Enter,
-        KeyCode::Enter,
-        KeyCode::Down,
-    ] {
-        assert_eq!(press(&mut app, key), Action::Continue);
-    }
-    let status = |agent| crate::guard::configure(agent, HookAction::Status, Some(home));
-    assert!(
-        crate::guard::enable_missing(
-            &Agent::ALL.map(|a| (a, crate::protection::Mode::Block)),
-            Some(home),
-            || Err("settings failed".into())
-        )
-        .is_err()
-    );
-    for agent in Agent::ALL {
-        assert!(status(agent)? == State::Absent);
-    }
-    assert_eq!(press(&mut app, KeyCode::Enter), Action::Rescan);
-    for agent in Agent::ALL {
-        assert!(status(agent)? == State::Configured);
-    }
-    assert!(app.preferred.is_none());
-    let history = crate::history::History::open(home)?;
-    assert!(
-        onboarding::Profile::load(&history)?
-            .ok_or("missing setup")?
-            .agent
-            .is_none()
-    );
     Ok(())
 }
 
@@ -729,8 +678,7 @@ fn hook_controls_stay_local_and_do_not_scan() -> Result<(), Box<dyn std::error::
         "Not installed",
         "3. Apply rule hooks…",
         "4. Remove rule hooks…",
-        "5. Claude Code protection (user): Off…",
-        "6. Codex protection (user): Off…",
+        "5. Protect sensitive data…",
     ] {
         assert!(text.contains(label), "{label}");
     }
@@ -766,6 +714,7 @@ fn hook_controls_stay_local_and_do_not_scan() -> Result<(), Box<dyn std::error::
     Ok(())
 }
 
+// Integration: Check worker lifetimes across navigation and cancellation.
 #[test]
 fn navigation_and_scan_workers_remain_bounded() -> Result<(), Box<dyn std::error::Error>> {
     let mut app = app(Theme::Dark);
@@ -814,15 +763,11 @@ fn navigation_and_scan_workers_remain_bounded() -> Result<(), Box<dyn std::error
     assert_eq!(app.key(release), Action::Continue);
     let (sender, receiver) = mpsc::sync_channel(1);
     app.scan = ScanState::Loading(receiver, Scope::User, ScanProgress::new(Instant::now()).1);
-    app.refresh();
     app.configuration.scope = Scope::Dir("/synthetic/changed".into());
-    assert_eq!(press(&mut app, KeyCode::Char('r')), Action::Rescan);
-    app.refresh();
+    assert_eq!(press(&mut app, KeyCode::Char('r')), Action::Continue);
     sender.send(Ok(report().into()))?;
     app.poll()?;
-    assert!(
-        matches!(&app.scan, ScanState::Loading(_, scope, _) if scope == &app.configuration.scope)
-    );
+    assert!(matches!(app.scan, ScanState::Idle));
     let (sender, receiver) = mpsc::sync_channel(1);
     app.scan = ScanState::Loading(
         receiver,
@@ -950,6 +895,7 @@ fn home_actions_confirm_mutations_and_keep_previews_local() -> Result<(), Box<dy
     Ok(())
 }
 
+// Integration: Compare rendered action targets with keyboard and scroll behavior.
 #[test]
 fn action_screens_keep_mouse_keyboard_and_compact_scroll_in_agreement()
 -> Result<(), Box<dyn std::error::Error>> {
@@ -1005,69 +951,59 @@ fn action_screens_keep_mouse_keyboard_and_compact_scroll_in_agreement()
     Ok(())
 }
 
-#[test]
-fn scan_details_review_shortcut_returns_to_the_report() -> Result<(), Box<dyn std::error::Error>> {
+#[hegel::test]
+#[allow(clippy::unwrap_used)]
+fn home_and_scan_align_with_the_prompt(tc: hegel::TestCase) {
+    use hegel::generators as gs;
+    let width = tc.draw(gs::integers::<u16>().min_value(70).max_value(250));
+    let height = tc.draw(gs::integers::<u16>().min_value(10).max_value(70));
     let mut app = app(Theme::Dark);
+    app.view = View::Home;
+    let mut terminal = Terminal::new(TestBackend::new(width, height)).unwrap();
+    terminal.draw(|frame| app.draw(frame)).unwrap();
+    let (x, y) = text_position(&terminal, "Review coverage");
+    assert_eq!(x, app.targets.body.x + 2);
+    assert_eq!(app.targets.body.x, 1);
+    assert!(app.targets.tabs.iter().all(|area| area.is_empty()));
+    let cell = &terminal.backend().buffer()[(x + 4, y)];
+    assert!(cell.modifier.contains(Modifier::BOLD));
+    assert!(!screen_text(&terminal).contains("Suggestions   Scan details"));
+    assert!(!screen_text(&terminal).contains("Find or mask"));
     press(&mut app, KeyCode::Enter);
-    assert!(app.screen.is_none());
-    press(&mut app, KeyCode::Char('g'));
-    assert!(app.screen.is_some());
-    press(&mut app, KeyCode::Esc);
     assert_eq!(app.view, View::ScanDetails);
-    assert!(app.screen.is_none());
-    Ok(())
-}
-
-#[test]
-fn home_and_scan_align_with_the_prompt() -> Result<(), Box<dyn std::error::Error>> {
-    for (width, height) in [(70, 10), (100, 24), (250, 70)] {
-        let mut app = app(Theme::Dark);
-        app.view = View::Home;
-        let mut terminal = Terminal::new(TestBackend::new(width, height))?;
-        terminal.draw(|frame| app.draw(frame))?;
-        let (x, y) = text_position(&terminal, "View suggestions");
-        assert_eq!(x, app.targets.body.x + 2);
-        assert_eq!(app.targets.body.x, 1);
-        assert!(app.targets.tabs.iter().all(|area| area.is_empty()));
-        let cell = &terminal.backend().buffer()[(x + 4, y)];
-        assert!(cell.modifier.contains(Modifier::BOLD));
-        assert!(!screen_text(&terminal).contains("Suggestions   Scan details"));
-        assert!(!screen_text(&terminal).contains("Find or mask"));
-        press(&mut app, KeyCode::Char('1'));
-        terminal.draw(|frame| app.draw(frame))?;
-        let x = app.targets.body.x;
-        assert_eq!(x, 1);
-        assert_eq!(app.targets.body.width, (width - 2).min(82));
-        assert_eq!(text_position(&terminal, "gentrail").0, x);
-        assert_eq!(app.scan_tabs().len(), 2);
-        assert!(app.targets.tabs[2].is_empty());
-        let overview = app.targets.tabs[0];
-        assert_eq!(x, overview.x);
-        for tab in &app.targets.tabs[..app.scan_tabs().len()] {
-            assert!(
-                terminal.backend().buffer()[(tab.x, tab.y)]
-                    .modifier
-                    .contains(Modifier::BOLD)
-            );
-        }
+    press(&mut app, KeyCode::Char('1'));
+    terminal.draw(|frame| app.draw(frame)).unwrap();
+    let x = app.targets.body.x;
+    assert_eq!(x, 1);
+    assert_eq!(app.targets.body.width, (width - 2).min(82));
+    assert_eq!(text_position(&terminal, "gentrail").0, x);
+    assert_eq!(app.scan_tabs().len(), 2);
+    assert!(app.targets.tabs[2].is_empty());
+    let overview = app.targets.tabs[0];
+    assert_eq!(x, overview.x);
+    for tab in &app.targets.tabs[..app.scan_tabs().len()] {
         assert!(
-            terminal.backend().buffer()[(overview.x, overview.y)]
+            terminal.backend().buffer()[(tab.x, tab.y)]
                 .modifier
-                .contains(Modifier::UNDERLINED)
+                .contains(Modifier::BOLD)
         );
-        let details = app.targets.tabs[1];
-        mouse(
-            &mut app,
-            MouseEventKind::Down(MouseButton::Left),
-            details.x,
-            details.y,
-        );
-        terminal.draw(|frame| app.draw(frame))?;
-        assert_eq!(app.view, View::ScanDetails);
-        terminal.draw(|frame| app.draw(frame))?;
-        assert_eq!(app.targets.body.x, x);
     }
-    Ok(())
+    assert!(
+        terminal.backend().buffer()[(overview.x, overview.y)]
+            .modifier
+            .contains(Modifier::UNDERLINED)
+    );
+    let details = app.targets.tabs[1];
+    mouse(
+        &mut app,
+        MouseEventKind::Down(MouseButton::Left),
+        details.x,
+        details.y,
+    );
+    terminal.draw(|frame| app.draw(frame)).unwrap();
+    assert_eq!(app.view, View::ScanDetails);
+    terminal.draw(|frame| app.draw(frame)).unwrap();
+    assert_eq!(app.targets.body.x, x);
 }
 
 #[hegel::test]
@@ -1094,6 +1030,15 @@ fn details_paging_covers_the_report_without_moving_tabs(tc: hegel::TestCase) {
         )
     };
     let shared = footer(&terminal);
+    press(&mut app, KeyCode::Enter);
+    assert!(app.screen.is_none());
+    press(&mut app, KeyCode::Char('g'));
+    assert!(app.screen.is_some());
+    press(&mut app, KeyCode::Esc);
+    assert_eq!(app.view, View::ScanDetails);
+    assert!(app.screen.is_none());
+    terminal.draw(|frame| app.draw(frame)).unwrap();
+    assert_eq!(footer(&terminal), shared);
     let page = app.details.height;
     let last = app.details.max_offset;
     assert!(page > 0);
@@ -1130,48 +1075,49 @@ fn details_paging_covers_the_report_without_moving_tabs(tc: hegel::TestCase) {
     assert_eq!(app.details.offset, 0);
 }
 
-#[test]
-fn scan_navigation_uses_only_visible_tabs() -> Result<(), Box<dyn std::error::Error>> {
-    for (width, height) in [(70, 10), (100, 24)] {
-        let mut app = app(Theme::Dark);
-        let mut terminal = Terminal::new(TestBackend::new(width, height))?;
-        let views = [View::Recommendations, View::ScanDetails];
-        for (index, view) in views.into_iter().enumerate() {
-            press(&mut app, KeyCode::Char(char::from(b'1' + index as u8)));
-            assert_eq!(app.view, view);
-            terminal.draw(|frame| app.draw(frame))?;
-            let target = app.targets.tabs[(index + 1) % views.len()];
-            mouse(
-                &mut app,
-                MouseEventKind::Down(MouseButton::Left),
-                target.x,
-                target.y,
-            );
-            assert_eq!(app.view, views[(index + 1) % views.len()]);
-            press(&mut app, KeyCode::Left);
-            assert_eq!(app.view, view);
-            press(&mut app, KeyCode::Right);
-            assert_eq!(app.view, views[(index + 1) % views.len()]);
-        }
-        press(&mut app, KeyCode::Char('2'));
-        terminal.draw(|frame| app.draw(frame))?;
-        let target = app.targets.tabs[0];
-        app.event(Event::Resize(width, height));
+#[hegel::test]
+#[allow(clippy::unwrap_used)]
+fn scan_navigation_uses_only_visible_tabs(tc: hegel::TestCase) {
+    use hegel::generators as gs;
+    let width = tc.draw(gs::integers::<u16>().min_value(70).max_value(250));
+    let height = tc.draw(gs::integers::<u16>().min_value(10).max_value(70));
+    let mut app = app(Theme::Dark);
+    let mut terminal = Terminal::new(TestBackend::new(width, height)).unwrap();
+    let views = [View::Recommendations, View::ScanDetails];
+    for (index, view) in views.into_iter().enumerate() {
+        press(&mut app, KeyCode::Char(char::from(b'1' + index as u8)));
+        assert_eq!(app.view, view);
+        terminal.draw(|frame| app.draw(frame)).unwrap();
+        let target = app.targets.tabs[(index + 1) % views.len()];
         mouse(
             &mut app,
             MouseEventKind::Down(MouseButton::Left),
             target.x,
             target.y,
         );
-        assert_eq!(
-            app.view,
-            View::ScanDetails,
-            "resize must discard stale tab targets"
-        );
-        press(&mut app, KeyCode::Esc);
-        assert_eq!(app.view, View::Home);
+        assert_eq!(app.view, views[(index + 1) % views.len()]);
+        press(&mut app, KeyCode::Left);
+        assert_eq!(app.view, view);
+        press(&mut app, KeyCode::Right);
+        assert_eq!(app.view, views[(index + 1) % views.len()]);
     }
-    Ok(())
+    press(&mut app, KeyCode::Char('2'));
+    terminal.draw(|frame| app.draw(frame)).unwrap();
+    let target = app.targets.tabs[0];
+    app.event(Event::Resize(width, height));
+    mouse(
+        &mut app,
+        MouseEventKind::Down(MouseButton::Left),
+        target.x,
+        target.y,
+    );
+    assert_eq!(
+        app.view,
+        View::ScanDetails,
+        "resize must discard stale tab targets"
+    );
+    press(&mut app, KeyCode::Esc);
+    assert_eq!(app.view, View::Home);
 }
 
 fn progress_app(home: &std::path::Path, theme: Theme) -> Result<App, String> {

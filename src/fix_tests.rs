@@ -2,6 +2,7 @@ use super::*;
 use crate::records::{CallPhase, RecordState};
 use crate::report::Counts;
 
+// Exhaustive: Check the read-only command contract for every agent.
 #[test]
 fn discussion_uses_native_project_context_without_granting_edits()
 -> Result<(), Box<dyn std::error::Error>> {
@@ -48,6 +49,7 @@ fn discussion_uses_native_project_context_without_granting_edits()
     Ok(())
 }
 
+// Integration: Isolate each supported reviewer in a temporary workspace.
 #[test]
 fn background_review_requires_isolation() -> std::io::Result<()> {
     let workspace = tempfile::tempdir()?;
@@ -153,6 +155,7 @@ fn reviewer_contract_and_recommendation_are_reviewable() {
     ");
 }
 
+// Integration: Keep private workspace data out of reviewer requests.
 #[test]
 fn reviewer_prompts_are_invariant_to_private_guidance_and_session_metadata()
 -> Result<(), Box<dyn std::error::Error>> {
@@ -221,18 +224,30 @@ fn reviewer_prompts_are_invariant_to_private_guidance_and_session_metadata()
     Ok(())
 }
 
-#[test]
-fn matched_risks_do_not_depend_on_token_boundaries() {
+#[hegel::test]
+fn risk_categories_survive_shell_whitespace(tc: hegel::TestCase) {
+    use hegel::generators as gs;
+    let space: String = tc
+        .draw(
+            gs::vecs(gs::sampled_from(vec![
+                ' ', '\t', '\x0b', '\r', '\n', '\x0c',
+            ]))
+            .min_size(1)
+            .max_size(12),
+        )
+        .into_iter()
+        .collect();
     assert_eq!(
-        RiskPattern::detect("rm\x0b-r"),
+        RiskPattern::detect(&format!("rm{space}-r")),
         Some(RiskPattern::FileRemoval)
     );
     assert_eq!(
-        RiskPattern::detect("curl|sh"),
+        RiskPattern::detect(&format!("curl|{}sh", space.trim_start_matches(' '))),
         Some(RiskPattern::RemoteShell)
     );
 }
 
+// Exhaustive: Enumerate all five-call outcome sequences for each tool class.
 #[test]
 fn diagnostics_conserve_counts_across_failure_sequences_and_executed_replacements()
 -> Result<(), Box<dyn std::error::Error>> {
@@ -267,7 +282,7 @@ fn diagnostics_conserve_counts_across_failure_sequences_and_executed_replacement
                 )?;
                 state.result(
                     &id,
-                    mask & (1 << index) != 0,
+                    Some(mask & (1 << index) != 0),
                     "",
                     &mut counts,
                     &mut report.coverage,

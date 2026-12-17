@@ -528,11 +528,12 @@ fn target_key(target: &str) -> Result<String, String> {
     Ok(format!("{:x}", Sha256::digest(target.as_bytes())))
 }
 
-fn merge_coverage(target: &mut Coverage, value: &Coverage) {
+pub(crate) fn merge_coverage(target: &mut Coverage, value: &Coverage) {
     target.files += value.files;
     target.missing_roots += value.missing_roots;
     target.unreadable_entries += value.unreadable_entries;
     target.unsupported_files += value.unsupported_files;
+    target.outside_scope_files += value.outside_scope_files;
     target.invalid_records += value.invalid_records;
     target.unsupported_records += value.unsupported_records;
     target.undated_records += value.undated_records;

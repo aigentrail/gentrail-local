@@ -1,0 +1,29 @@
+id: require-test-contract
+valid:
+  - '#[hegel::test] fn round_trip(tc: hegel::TestCase) {}'
+  - '#[cfg(test)] mod tests {}'
+  - '#[test] fn view() { if visible { insta::assert_debug_snapshot!(buffer); } }'
+  - |
+    // Integration: SQLite must roll back the entire batch.
+    #[test]
+    fn rollback() {}
+  - |
+    // Exhaustive: Cover every transition in the finite state table.
+    #[test]
+    fn transitions() {}
+  - |
+    // Regression: A partial frame used to consume the next record.
+    #[test]
+    fn framing() {}
+invalid:
+  - '#[test] fn example() {}'
+  - 'mod inner { #[ test ] fn example() { assert_eq!(sum(1, 2), 3); } }'
+  - |
+    // Integration:
+    #[test]
+    fn empty_reason() {}
+  - |
+    // Integration: These writes share a transaction.
+    #[test] fn rollback() {}
+    #[test] fn unrelated() {}
+  - '#[test] fn example() { println!("insta::assert_snapshot!"); }'

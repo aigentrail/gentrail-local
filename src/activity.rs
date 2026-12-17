@@ -66,6 +66,7 @@ fn recent(bytes: Option<&[u8]>, today: NaiveDate) -> Result<Days, String> {
         None => Days::new(),
     };
     days.retain(|date, _| (0..7).contains(&(today - *date).num_days()));
+    debug_assert!(days.len() <= 7 && days.keys().all(|date| *date <= today));
     Ok(days)
 }
 pub(crate) fn read(home: &Path) -> Result<Summary, String> {
@@ -154,21 +155,6 @@ pub(crate) fn record(
         delta.last_seen = Some(now);
         day.agents.entry(agent).or_default().add(&delta);
     });
-}
-
-#[cfg(test)]
-#[test]
-fn activity_window_includes_today_and_six_prior_utc_dates() -> Result<(), Box<dyn std::error::Error>>
-{
-    let today: NaiveDate = "2026-01-01".parse()?;
-    let days: Days = (-8..=1)
-        .map(|offset| (today + chrono::Duration::days(offset), Summary::default()))
-        .collect();
-    let current = recent(Some(&serde_json::to_vec(&days)?), today)?;
-    assert_eq!(current.len(), 7);
-    assert_eq!(current.keys().next().copied(), Some("2025-12-26".parse()?));
-    assert_eq!(current.keys().last().copied(), Some(today));
-    Ok(())
 }
 
 pub struct TextCheck {

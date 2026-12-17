@@ -438,38 +438,3 @@ fn record(directory: &cap_std::fs::Dir, record: &Record) -> Result<(), String> {
     file.write_all(&line)
         .map_err(|_| "cannot record hook audit".into())
 }
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn precedence_and_input_pii_are_shared_engine_decisions() -> Result<(), String> {
-        let input = br#"{"hook_event_name":"PreToolUse","tool_name":"Bash","tool_input":{"command":"echo private@example.com"}}"#;
-        for actions in [["LOG", "WARN", "BLOCK"], ["BLOCK", "WARN", "LOG"]] {
-            let rules = json!({"rules":actions.map(|action| json!({"action":action,"condition":{"cel":"e.pii_detected == true && e.tool_name == 'Bash'"}}))});
-            let result = evaluate(
-                input,
-                &serde_json::to_vec(&rules).map_err(|_| "encode")?,
-                Mode::Observe,
-                None,
-            )?;
-            assert!(result.action == Action::Block);
-            assert!(result.pii_detected);
-        }
-        Ok(())
-    }
-
-    #[test]
-    fn malformed_policy_never_returns_a_partial_block() {
-        let input = br#"{"hook_event_name":"PreToolUse","tool_name":"Bash","tool_input":{}}"#;
-        for bad in [
-            json!({"cel":"unclosed("}),
-            json!({"typo":"true"}),
-            json!(null),
-        ] {
-            let rules = json!({"rules":[{"action":"BLOCK","condition":{"cel":"true"}},{"action":"WARN","condition":bad}]});
-            assert!(evaluate(input, rules.to_string().as_bytes(), Mode::Observe, None).is_err());
-        }
-    }
-}

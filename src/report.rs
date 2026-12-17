@@ -3,7 +3,8 @@ use crate::scope::Scope;
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
 pub enum Source {
     Claude,
     Codex,
@@ -13,6 +14,7 @@ pub enum Source {
 }
 
 impl Source {
+    pub(crate) const ALL: [Source; 5] = [Self::Claude, Self::Codex, Self::Omp, Self::Pi, Self::Agy];
     pub(crate) fn identity(self) -> (&'static str, &'static str) {
         match self {
             Self::Claude => ("claude", "Claude Code"),
@@ -36,11 +38,30 @@ pub struct Counts {
 }
 
 #[derive(Clone, Default, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SourceCoverage {
+    pub roots: u32,
+    pub files: u32,
+    pub unsupported: u32,
+    #[serde(default)]
+    pub outside_scope: u32,
+    pub unreadable: u32,
+    pub skipped_records: u64,
+    pub unknown: u64,
+    pub unmatched: u64,
+    pub unresolved: u64,
+    pub limited: bool,
+}
+
+#[derive(Clone, Default, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Coverage {
+    #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
+    pub by_source: std::collections::BTreeMap<Source, SourceCoverage>,
     pub files: u32,
     pub missing_roots: u32,
     pub unreadable_entries: u32,
     pub unsupported_files: u32,
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub outside_scope_files: u32,
     pub invalid_records: u64,
     pub unsupported_records: u64,
     pub undated_records: u64,
@@ -58,6 +79,10 @@ pub struct ScanBounds {
     pub traversal_limited: bool,
 }
 
+fn is_zero(value: &u32) -> bool {
+    *value == 0
+}
+
 impl Coverage {
     pub(crate) fn has_read_gaps(&self) -> bool {
         self.bounded.is_some()
@@ -66,6 +91,14 @@ impl Coverage {
             || self.invalid_records > 0
             || self.unsupported_records > 0
             || self.undated_records > 0
+    }
+
+    pub(crate) fn uncertain(&self) -> bool {
+        self.by_source.values().any(|source| source.roots == 0)
+            || self.has_read_gaps()
+            || self.unmatched_tool_results > 0
+            || self.unknown_tool_outcomes > 0
+            || self.unresolved_tool_calls > 0
     }
 
     pub(crate) fn bound(&mut self) -> &mut ScanBounds {

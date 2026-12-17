@@ -1,5 +1,6 @@
 use super::*;
 
+// Integration: A failed database transaction must not advance a cursor.
 #[test]
 fn cursor_batches_and_replacement_transactions_are_atomic() -> Result<(), Box<dyn std::error::Error>>
 {
@@ -74,6 +75,7 @@ fn cursor_batches_and_replacement_transactions_are_atomic() -> Result<(), Box<dy
     Ok(())
 }
 
+// Exhaustive: Cover every planned and executed risk combination.
 #[test]
 fn executed_arguments_correct_the_original_summary_without_negative_counters() -> Result<(), String>
 {

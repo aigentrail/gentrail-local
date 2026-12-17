@@ -28,7 +28,6 @@ enum Command {
     Send(fix::Agent),
     Mode,
     Install,
-    Protection(hooks::Agent),
     Remove,
     Edit,
     Detect,
@@ -46,7 +45,6 @@ enum Confirmation {
     Repair(hooks::Agent),
     ChangeMode(hooks::Agent, ProtectionMode),
     Install(Mode),
-    Protection(hooks::Agent, hooks::Action),
     Send(fix::Handoff),
     Review(fix::Handoff),
     Remove,
@@ -84,7 +82,6 @@ pub(super) struct Screen {
     mode: Mode,
     scope: Scope,
     hook_status: Result<Vec<hooks::Status>, String>,
-    protection: Vec<(hooks::Agent, Result<hooks::State, String>)>,
     input: String,
     editing: bool,
     confirmation: Option<Confirmation>,
@@ -214,23 +211,6 @@ impl Screen {
             scroll: 0,
             mode: configuration.mode,
             scope: configuration.scope.clone(),
-            protection: if page == Page::Hooks {
-                hooks::Agent::ALL
-                    .into_iter()
-                    .map(|agent| {
-                        (
-                            agent,
-                            crate::guard::configure(
-                                agent,
-                                hooks::Action::Status,
-                                configuration.hook_home(),
-                            ),
-                        )
-                    })
-                    .collect()
-            } else {
-                Vec::new()
-            },
             hook_status: if page == Page::Hooks {
                 hooks::run(
                     hooks::Action::Status,
@@ -318,8 +298,6 @@ impl Screen {
                 Confirmation::Repair(_) => "Repair protection",
                 Confirmation::ChangeMode(..) => "Apply mode",
                 Confirmation::Install(_) => "Apply hooks",
-                Confirmation::Protection(_, hooks::Action::Install) => "Enable protection",
-                Confirmation::Protection(..) => "Remove protection",
                 Confirmation::Remove => "Confirm removal",
                 Confirmation::Send(_) | Confirmation::Review(_) => "Start agent",
                 Confirmation::Update => "Check for updates",
@@ -338,26 +316,7 @@ impl Screen {
                 ("Mode", Command::Mode),
                 ("Apply rule hooks…", Command::Install),
                 ("Remove rule hooks…", Command::Remove),
-                (
-                    "Claude Code protection (user)",
-                    Command::Protection(hooks::Agent::Claude),
-                ),
-                (
-                    "Codex protection (user)",
-                    Command::Protection(hooks::Agent::Codex),
-                ),
-                (
-                    "pi protection (user)",
-                    Command::Protection(hooks::Agent::Pi),
-                ),
-                (
-                    "omp protection (user)",
-                    Command::Protection(hooks::Agent::Omp),
-                ),
-                (
-                    "agy protection (user)",
-                    Command::Protection(hooks::Agent::Agy),
-                ),
+                ("Protect sensitive data…", Command::Modes),
             ],
             Page::Pii => vec![
                 ("Enter or paste text", Command::Edit),
@@ -385,7 +344,9 @@ impl Screen {
                 .collect(),
         };
         let mut stale = self.stale_agents();
-        if let Some(agent) = stale.next() {
+        if self.page == Page::Activity
+            && let Some(agent) = stale.next()
+        {
             let command = if stale.next().is_some() {
                 Command::ChooseRepairAgent
             } else {
@@ -592,6 +553,7 @@ impl Screen {
             }
             Command::Modes => {
                 let installed = fix::native_agents();
+                self.activity = Some(crate::guard::dashboard(configuration.hook_home()));
                 let rows: Vec<_> = self
                     .activity
                     .iter()
@@ -606,7 +568,7 @@ impl Screen {
                     .collect();
                 if rows.is_empty() {
                     self.output =
-                        "No editable agents. Check Agent hooks or repair protection first.".into();
+                        "No editable agents. Check your PATH or repair protection in Protection activity.".into();
                 } else {
                     self.confirmation = Some(Confirmation::Modes(rows));
                 }
@@ -719,21 +681,6 @@ impl Screen {
                 };
                 return ScreenAction::Continue;
             }
-            Command::Protection(agent) => {
-                match self.change_protection(agent, hooks::Action::Status, configuration) {
-                    Ok(state) => {
-                        let action = if state == hooks::State::Absent {
-                            hooks::Action::Install
-                        } else {
-                            hooks::Action::Remove
-                        };
-                        self.confirmation = Some(Confirmation::Protection(agent, action));
-                        self.selected = 0;
-                    }
-                    Err(error) => self.output = error,
-                }
-                return ScreenAction::Continue;
-            }
             Command::Install => {
                 self.confirmation = Some(Confirmation::Install(self.mode));
                 self.selected = 0;
@@ -759,15 +706,6 @@ impl Screen {
                 match confirmation {
                     Some(Confirmation::Review(handoff)) => return ScreenAction::Review(handoff),
                     Some(Confirmation::Send(handoff)) => return ScreenAction::Launch(handoff),
-                    Some(Confirmation::Protection(agent, action)) => self
-                        .change_protection(agent, action, configuration)
-                        .map(|state| match state {
-                            hooks::State::Configured => {
-                                "Protection configured. Restart the agent and review hook trust."
-                                    .into()
-                            }
-                            _ => "Protection removed. Restart the agent.".into(),
-                        }),
                     Some(Confirmation::Repair(agent)) => {
                         let result = crate::guard::repair(agent, configuration.hook_home());
                         self.activity = Some(crate::guard::dashboard(configuration.hook_home()));
@@ -870,19 +808,6 @@ impl Screen {
         self.scroll = 0;
     }
 
-    fn change_protection(
-        &mut self,
-        agent: hooks::Agent,
-        action: hooks::Action,
-        configuration: &Configuration,
-    ) -> Result<hooks::State, String> {
-        let result = crate::guard::configure(agent, action, configuration.hook_home());
-        if let Some((_, state)) = self.protection.iter_mut().find(|(a, _)| *a == agent) {
-            *state = result.clone();
-        }
-        result
-    }
-
     fn hooks(
         &mut self,
         action: hooks::Action,
@@ -966,15 +891,6 @@ impl Screen {
                 }
                 Some(Confirmation::Install(mode)) => format!("Apply {} hooks?", mode_label(*mode)),
                 Some(Confirmation::Remove) => "Remove Gentrail rule hooks?".into(),
-                Some(Confirmation::Protection(agent, action)) => {
-                    let verb = if *action == hooks::Action::Install {
-                        "Enable"
-                    } else {
-                        "Remove"
-                    };
-                    let name = agent.label();
-                    format!("{verb} {name} protection for all projects?")
-                }
                 Some(Confirmation::Update) => "Check release metadata on api.github.com?".into(),
                 None => unreachable!("pending confirmation"),
             };
@@ -1055,14 +971,25 @@ impl Screen {
                     Line::raw("Keep the current mode. Restart the agent and review hook trust."),
                 ]
             }
-            Page::Activity if matches!(self.confirmation, Some(Confirmation::Modes(_))) => {
+            Page::Activity | Page::Hooks
+                if matches!(self.confirmation, Some(Confirmation::Modes(_))) =>
+            {
                 vec![Line::raw(
                     "Review and save one agent at a time. Changes apply across projects.",
                 )]
             }
-            Page::Activity if self.confirmation.is_some() => {
+            Page::Activity | Page::Hooks if self.confirmation.is_some() => {
                 let mut details = Vec::new();
                 if let Some(Confirmation::ChangeMode(agent, mode)) = self.confirmation {
+                    if let Ok((_, path)) = crate::guard::paths(agent, configuration.hook_home()) {
+                        details.push(Line::raw(format!(
+                            "Configuration: {}",
+                            path.to_string_lossy()
+                                .chars()
+                                .filter(|ch| !ch.is_control())
+                                .collect::<String>()
+                        )));
+                    }
                     details.push(Line::raw(match mode {
                         ProtectionMode::Off => "Remove sensitive data protection. Rule hooks stay unchanged.",
                         ProtectionMode::Ask if matches!(agent, hooks::Agent::Pi | hooks::Agent::Omp) => "Ask about prompts, tool calls and results. Approved text can stay in history. Without an interactive UI, matches are withheld.",
@@ -1072,6 +999,14 @@ impl Screen {
                         ProtectionMode::Redact => "Replace matches in prompts and results. Original text cannot be restored.",
                         ProtectionMode::Block => "Withhold sensitive prompts and supported tool inputs and results.",
                     }));
+                    if !matches!(mode, ProtectionMode::Off | ProtectionMode::Tokenize) {
+                        details.push(Line::raw(
+                            "If enabled for hooks, Presidio receives text for checking.",
+                        ));
+                    }
+                    if agent == hooks::Agent::Claude && mode != ProtectionMode::Off {
+                        details.push(Line::raw("Only Bash and Read results are covered. Tool inputs may already be in model history."));
+                    }
                     if matches!(agent, hooks::Agent::Pi | hooks::Agent::Omp) {
                         details.push(Line::raw(
                             "If pi and omp share a profile, this affects both.",
@@ -1142,24 +1077,10 @@ impl Screen {
                     Style::default().fg(palette.warning),
                 ));
             }
-            if let Some(Confirmation::Protection(agent, action)) = &self.confirmation {
-                if *action == hooks::Action::Install {
-                    lines.push(Line::raw("Block sensitive prompts and tool calls. Tool inputs may already be in model history."));
-                    lines.push(Line::raw(if *agent == hooks::Agent::Claude {
-                        "Withhold matching Bash and Read results. Other outputs are not covered."
-                    } else if *agent == hooks::Agent::Omp {
-                        "Withhold sensitive tool text. In print mode the model may receive a notice instead of the prompt."
-                    } else {
-                        "Withhold sensitive tool result text before the model sees it."
-                    }));
-                    lines.push(Line::raw(
-                        "If enabled for hooks, Presidio receives text for checking.",
-                    ));
-                }
-                lines.push(Line::raw(
-                    "Separate from rule hooks. Restart the agent and review hook trust.",
-                ));
-            } else if self.confirmation.is_some() {
+            if matches!(
+                self.confirmation,
+                Some(Confirmation::Install(_) | Confirmation::Remove)
+            ) {
                 let root = match &self.scope {
                     Scope::User => &configuration.home,
                     Scope::Repo(root) | Scope::Dir(root) => root,
@@ -1221,20 +1142,6 @@ impl Screen {
             .take(usize::from(controls.height))
         {
             let label = match command {
-                Command::Protection(agent) => {
-                    let status = match self
-                        .protection
-                        .iter()
-                        .find(|(a, _)| *a == agent)
-                        .map(|(_, s)| s)
-                    {
-                        Some(Ok(hooks::State::Configured)) => "Configured",
-                        Some(Ok(hooks::State::Absent)) => "Off",
-                        Some(Ok(hooks::State::Modified)) => "Review",
-                        _ => "Unavailable",
-                    };
-                    format!("{label}: {status}…")
-                }
                 Command::ChangeMode(agent, mode) => mode.agent_label(agent),
                 Command::Scope => format!("Scope: {}", self.scope.name()),
                 Command::Mode => format!("Mode: {}", mode_label(self.mode)),

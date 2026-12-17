@@ -286,8 +286,32 @@ fn parse_findings(text: &str, body: &[u8], local: &[Finding]) -> Result<Vec<Find
 mod tests {
     use super::*;
 
+    #[hegel::test]
+    fn origins_cannot_redirect_text_off_loopback(tc: hegel::TestCase) {
+        use hegel::generators as gs;
+        let scheme = tc.draw(gs::sampled_from(vec!["http", "https"]));
+        let port = tc.draw(gs::integers::<u16>().min_value(1));
+        let address = std::net::Ipv4Addr::from(tc.draw(gs::integers::<u32>()));
+        let origin = format!("{scheme}://{address}:{port}");
+        assert_eq!(Client::endpoint(&origin).is_ok(), address.is_loopback());
+        for (host, canonical) in [
+            ("localhost", "127.0.0.1"),
+            ("[::1]", "[::1]"),
+            ("127.0.0.1", "127.0.0.1"),
+        ] {
+            let origin = format!("{scheme}://{host}:{port}/");
+            assert_eq!(
+                Client::endpoint(&origin).unwrap(),
+                format!("{scheme}://{canonical}:{port}/analyze")
+            );
+            let suffix = tc.draw(gs::text().max_size(64));
+            assert!(Client::endpoint(&format!("{origin}?{suffix}")).is_err());
+        }
+    }
+
+    // Regression: Reject alternate address spellings and URL parser ambiguities.
     #[test]
-    fn origins_cannot_redirect_text_off_loopback() {
+    fn reject_ambiguous_and_nonlocal_origins() {
         for url in [
             "http://example.com",
             "http://127.0.0.1.example.com",
@@ -311,77 +335,109 @@ mod tests {
         ] {
             assert!(Client::new(url).is_err(), "{url:?}");
         }
-        assert_eq!(
-            Client::new("http://localhost:5001/").unwrap().endpoint,
-            "http://127.0.0.1:5001/analyze"
-        );
-        assert_eq!(
-            Client::new("https://[::1]:5001").unwrap().endpoint,
-            "https://[::1]:5001/analyze"
-        );
     }
 
-    #[test]
-    fn unicode_spans_merge_deterministically_and_remain_masked() {
-        // Explore byte widths, response permutations, exact ties and overlaps.
-        for prefix in ["", "é", "東京", "🙂", "e\u{301}"] {
-            let text = format!("{prefix}Alice a@example.com [PERSON]");
-            let offset = prefix.chars().count();
-            let local = pii::detect(&text).unwrap();
-            let mut entities = vec![
-                serde_json::json!({"entity_type":"PERSON","start":offset,"end":offset+5,"score":0.9}),
-                serde_json::json!({"entity_type":"PERSON","start":offset,"end":offset+5,"score":0.8}),
-                serde_json::json!({"entity_type":"EMAIL_ADDRESS","start":offset+6,"end":offset+19,"score":1}),
-                serde_json::json!({"entity_type":"PERSON","start":offset+21,"end":offset+27,"score":1}),
-            ];
-            let mut previous = None;
-            for _ in 0..entities.len() {
-                entities.rotate_left(1);
-                let mut combined = local.clone();
-                combined.extend(
-                    parse_findings(&text, &serde_json::to_vec(&entities).unwrap(), &local).unwrap(),
-                );
-                let merged = pii::merge_findings(combined);
-                assert_eq!(merged.len(), 3);
-                assert!(
-                    merged
-                        .windows(2)
-                        .all(|pair| pair[0].end_byte <= pair[1].start_byte)
-                );
-                let redacted = pii::redact_findings(&text, &merged);
-                assert_eq!(redacted, format!("{prefix}[PERSON] [EMAIL] [PERSON]"));
-                assert_eq!(pii::redact(&redacted).unwrap(), redacted);
-                if let Some(previous) = &previous {
-                    assert_eq!(&merged, previous);
-                }
-                previous = Some(merged);
+    #[hegel::test]
+    fn unicode_spans_merge_deterministically_and_remain_masked(tc: hegel::TestCase) {
+        use hegel::generators as gs;
+        let prefix: String = tc
+            .draw(gs::vecs(gs::sampled_from(vec!['é', '東', '🙂', 'e', '\u{301}'])).max_size(32))
+            .into_iter()
+            .collect();
+        let text = format!("{prefix}Alice a@example.com [PERSON]");
+        let offset = prefix.chars().count();
+        let local = pii::detect(&text).unwrap();
+        let mut entities = vec![
+            serde_json::json!({"entity_type":"PERSON","start":offset,"end":offset+5,"score":0.9}),
+            serde_json::json!({"entity_type":"PERSON","start":offset,"end":offset+5,"score":0.8}),
+            serde_json::json!({"entity_type":"EMAIL_ADDRESS","start":offset+6,"end":offset+19,"score":1}),
+            serde_json::json!({"entity_type":"PERSON","start":offset+21,"end":offset+27,"score":1}),
+        ];
+        let mut previous = None;
+        for _ in 0..entities.len() {
+            entities.rotate_left(1);
+            let mut combined = local.clone();
+            combined.extend(
+                parse_findings(&text, &serde_json::to_vec(&entities).unwrap(), &local).unwrap(),
+            );
+            let merged = pii::merge_findings(combined);
+            assert_eq!(merged.len(), 3);
+            assert!(
+                merged
+                    .windows(2)
+                    .all(|pair| pair[0].end_byte <= pair[1].start_byte)
+            );
+            let redacted = pii::redact_findings(&text, &merged);
+            assert_eq!(redacted, format!("{prefix}[PERSON] [EMAIL] [PERSON]"));
+            assert_eq!(pii::redact(&redacted).unwrap(), redacted);
+            if let Some(previous) = &previous {
+                assert_eq!(&merged, previous);
             }
+            previous = Some(merged);
         }
-        let text = "Alice in Paris";
-        let body = br#"[{"entity_type":"PERSON","start":0,"end":8,"score":1},{"entity_type":"LOCATION","start":6,"end":14,"score":1}]"#;
-        let merged = pii::merge_findings(parse_findings(text, body, &[]).unwrap());
-        assert_eq!(pii::redact_findings(text, &merged), "[SECRET]");
+        let length = prefix.chars().count() + 3;
+        let text = format!("x{prefix}yz");
+        let body = serde_json::json!([
+            {"entity_type":"PERSON","start":0,"end":length-1,"score":1},
+            {"entity_type":"LOCATION","start":1,"end":length,"score":1}
+        ]);
+        let merged = pii::merge_findings(
+            parse_findings(&text, &serde_json::to_vec(&body).unwrap(), &[]).unwrap(),
+        );
+        assert_eq!(pii::redact_findings(&text, &merged), "[SECRET]");
     }
 
-    #[test]
-    fn invalid_results_fail_closed() {
-        for body in [
-            "{}",
-            "null",
-            "[] trailing",
-            "[{\"entity_type\":\"PERSON\",\"start\":0,\"end\":1}]",
-            r#"[{"entity_type":"PERSON","start":0,"end":99,"score":1}]"#,
-            r#"[{"entity_type":"PERSON","start":1,"end":1,"score":1}]"#,
-            r#"[{"entity_type":"PERSON","start":-1,"end":1,"score":1}]"#,
-            r#"[{"entity_type":"PERSON","start":0,"end":1,"score":1.01}]"#,
-        ] {
-            assert!(parse_findings("é", body.as_bytes(), &[]).is_err(), "{body}");
+    #[hegel::test]
+    fn entity_spans_require_valid_character_offsets_and_scores(tc: hegel::TestCase) {
+        use hegel::generators as gs;
+        let text = tc.draw(gs::text().max_size(32));
+        let length = text.chars().count() as i32;
+        let offset = || tc.draw(gs::integers::<i32>().min_value(-1).max_value(length + 1));
+        let start = offset();
+        let end = offset();
+        let score = tc.draw(gs::integers::<i16>().min_value(-10).max_value(110));
+        let mut entities = serde_json::json!([{
+            "entity_type": "PERSON",
+            "start": start,
+            "end": end,
+            "score": f64::from(score) / 100.0,
+        }]);
+        let mut body = serde_json::to_vec(&entities).unwrap();
+        let result = parse_findings(&text, &body, &[]);
+        let valid = 0 <= start && start < end && end <= length && (0..=100).contains(&score);
+        assert_eq!(result.is_ok(), valid);
+        if let Ok(findings) = result {
+            let [finding] = findings.as_slice() else {
+                panic!("expected one finding")
+            };
+            let span = &text[finding.start_byte as usize..finding.end_byte as usize];
+            assert_eq!(span.chars().count(), (end - start) as usize);
         }
+        body.push(b'!');
+        assert!(parse_findings(&text, &body, &[]).is_err());
+        let key = tc.draw(gs::sampled_from(vec![
+            "entity_type",
+            "start",
+            "end",
+            "score",
+        ]));
+        entities[0].as_object_mut().unwrap().remove(key);
+        for invalid in [&entities, &entities[0], &serde_json::Value::Null] {
+            let body = serde_json::to_vec(invalid).unwrap();
+            assert!(parse_findings(&text, &body, &[]).is_err());
+        }
+    }
+
+    // Regression: Local and remote findings must not each get a separate budget.
+    #[test]
+    fn combined_findings_share_one_limit() {
         let body = serde_json::to_vec(&vec![
             serde_json::json!({"entity_type":"PERSON","start":0,"end":1,"score":1});
-            4097
+            pii::FINDINGS_MAX as usize
         ])
         .unwrap();
-        assert!(parse_findings("é", &body, &[]).is_err());
+        let findings = parse_findings("é", &body, &[]).unwrap();
+        assert_eq!(findings.len(), pii::FINDINGS_MAX as usize);
+        assert!(parse_findings("é", &body, &findings[..1]).is_err());
     }
 }

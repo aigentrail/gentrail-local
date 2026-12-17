@@ -98,6 +98,7 @@ fn protect(text: &str) -> Result<(String, TokenMap), String> {
     }
 
     append_bounded(&mut output, &text[cursor..])?;
+    debug_assert_eq!(entries.len(), value_to_token.len());
     let map = TokenMap {
         version: 1,
         entries,
@@ -179,58 +180,50 @@ fn is_valid_token(candidate: &str) -> bool {
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn round_trip_preserves_repeated_values_and_placeholders() -> Result<(), String> {
-        let text = "日本 [EMAIL] alice@example.com or alice@example.com";
-        let (protected, map) = protect(text)?;
-        assert_eq!(map.entries.len(), 1);
-        assert_eq!(protected.matches(&map.entries[0].0).count(), 2);
-        assert!(protected.contains("[EMAIL]"));
-        assert!(!protected.contains("alice@example.com"));
-        assert_eq!(restore(&protected, &map.entries)?, text);
-        assert!(protect(&protected).is_err());
-        let repeated = map.entries[0].0.repeat(2);
-        assert!(
-            restore(
-                &repeated,
-                &[(map.entries[0].0.clone(), "x".repeat(TEXT_BYTES_MAX))]
-            )
-            .is_err()
+#[hegel::test]
+#[allow(clippy::unwrap_used)]
+fn tokens_preserve_identity_and_reject_corrupt_maps(tc: hegel::TestCase) {
+    use hegel::generators as gs;
+    let ids = tc.draw(
+        gs::vecs(gs::integers::<u8>().max_value(7))
+            .min_size(1)
+            .max_size(24),
+    );
+    let addresses = ids
+        .iter()
+        .map(|id| format!("person{id}@example.com"))
+        .collect::<Vec<_>>();
+    let text = format!("日本 [EMAIL] {}", addresses.join(" "));
+    let (masked, map) = protect(&text).unwrap();
+    assert!(masked.starts_with("日本 [EMAIL] "));
+    assert!(!masked.contains("@example.com"));
+    assert!(protect(&masked).is_err());
+    assert_eq!(
+        map.entries.len(),
+        ids.iter().collect::<std::collections::BTreeSet<_>>().len()
+    );
+    for (token, value) in &map.entries {
+        assert_eq!(
+            masked.matches(token).count(),
+            addresses.iter().filter(|addr| *addr == value).count()
         );
-        Ok(())
     }
-
-    #[test]
-    fn restore_fails_closed_on_malformed_unknown_duplicate_and_invalid_entries() {
-        let valid_tok = "[GT_0123456789abcdef0123456789abcdef]".to_owned();
-        let entries = vec![(valid_tok.clone(), "secret@example.com".to_owned())];
-
-        // Unknown token
-        let unknown = "[GT_fedcba9876543210fedcba9876543210]";
-        let err = restore(unknown, &entries);
-        assert!(err.is_err());
-        if let Err(msg) = err {
-            assert!(!msg.contains("fedcba9876543210"));
-            assert!(!msg.contains("secret@example.com"));
-        }
-
-        // Malformed tokens (uppercase hex, truncated, wrong length)
-        assert!(restore("[GT_0123456789ABCDEF0123456789abcdef]", &entries).is_err());
-        assert!(restore("[GT_0123]", &entries).is_err());
-        assert!(restore("[GT_0123456789abcdef0123456789abcdef", &entries).is_err());
-
-        // Duplicate map entry
-        let dup_entries = vec![
-            (valid_tok.clone(), "a@example.com".to_owned()),
-            (valid_tok.clone(), "b@example.com".to_owned()),
-        ];
-        assert!(restore(&valid_tok, &dup_entries).is_err());
-
-        // Map value containing reserved prefix
-        let recursive_entries = vec![(valid_tok.clone(), format!("nested {valid_tok}"))];
-        assert!(restore(&valid_tok, &recursive_entries).is_err());
-    }
+    let (token, value) = &map.entries[0];
+    let cut = tc.draw(
+        gs::integers::<u8>()
+            .min_value(TOKEN_PREFIX.len() as u8)
+            .max_value(TOKEN_LEN as u8 - 1),
+    );
+    assert!(restore(&token[..usize::from(cut)], &map.entries).is_err());
+    let error = restore(token, &map.entries[1..]).unwrap_err();
+    assert!(!error.contains(token) && !error.contains(value));
+    assert!(restore(token, &[map.entries[0].clone(), map.entries[0].clone()]).is_err());
+    assert!(restore(token, &[(token.clone(), token.clone())]).is_err());
+    assert!(
+        restore(
+            &token.repeat(2),
+            &[(token.clone(), "x".repeat(TEXT_BYTES_MAX / 2 + 1))]
+        )
+        .is_err()
+    );
 }

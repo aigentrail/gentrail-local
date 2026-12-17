@@ -1434,6 +1434,7 @@ User: {message}"#
 }
 
 #[cfg(all(test, unix))]
+// Integration: Exercise reviewer output and exit status across the process boundary.
 #[test]
 fn print_reviewers_keep_context_and_reject_failed_turns() -> Result<(), Box<dyn std::error::Error>>
 {

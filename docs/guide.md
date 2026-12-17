@@ -1,69 +1,168 @@
 # Using Gentrail Local
 
-[Install](../README.md#install) · [Scan](#scan-and-review) · [Reviewers](#ai-reviewers) · [Changes](#approve-changes-individually) · [Settings](#settings) · [Protection](protection.md) · [CLI](#command-line-tools) · [Backups](#back-up-and-restore-local) · [MCP](#local-mcp-tools) · [Privacy](#what-can-leave-your-machine)
+[Install](../README.md#install) · [Scan](#scan-and-review) ·
+[Reviewers](#ai-reviewers) · [Changes](#approve-changes-individually) ·
+[Settings](#settings) · [Protection](protection.md) · [CLI](#command-line-tools)
+· [Backups](#back-up-and-restore-local) · [MCP](#local-mcp-tools) ·
+[Privacy](#what-can-leave-your-machine)
 
 ## Scan and review
 
-On first launch, choose your work and priorities, then select **Local analysis**. On **Protect sensitive data?**, leave **No changes** selected or press ↓ then Enter to enable [blocking](protection.md#agent-protection-hooks) for every listed agent and start scanning. Choose **Customize by agent** to set each mode with ←/→, including [session tokens in pi or omp](protection.md#session-tokens-in-pi-and-omp). Restart protected agents and review their hook trust prompts. **Scan later** saves your choices without reading sessions.
+1. Choose one question with ↑/↓ and press Enter. Gentrail checks all patterns.
+   Your answer changes the order of the suggestions.
+2. Check the project, dates and session folders. Space toggles a source, `s`
+   switches between the project and all projects, and ←/→ moves the 30-day
+   window one day at a time. UTC start is inclusive and end is exclusive. Press
+   `?` for details, `t` for a sample or Esc to go back. Folder discovery checks
+   for accessible directories, not session contents.
+3. Press Enter to scan locally. Gentrail opens logs in the selected folders to
+   check dates and project metadata. Those logs can include conversations and
+   tool activity from other projects. It saves summaries, not transcript text.
+   Esc requests cancellation between files. No hooks are installed. If no source
+   is selected, Enter shows a sample instead and saves no results.
 
-| Choice | What happens |
-| --- | --- |
-| Local analysis (default) | Gentrail finds patterns such as repeated failed commands, recurring corrections and possible personal data in tool output. No AI provider is involved. |
-| Message agent | You choose an installed CLI to discuss one proposal. Its provider can receive your message, the evidence and project context. This doesn’t enable future reviews. |
-| Local analysis + [reviewer](#ai-reviewers) | Each subsequent scan sends aggregate findings to that reviewer’s provider with tools disabled. Switch back to **Local analysis** in Settings to stop. |
+**Read the evidence.** Open a suggestion with Enter or press `e` to inspect the
+evidence. Suggestions need a pattern in at least two sessions. If there’s no
+open fix, Gentrail opens **Scan details** instead. Check for unsupported files,
+missing project metadata or unknown outcomes before interpreting a low count.
+Press `r` to change sources or dates. The preview shows any saved services.
+Press `l` for a local-only scan without changing those settings.
 
-[Presidio](#optional-presidio-detection) is a separate option for detecting personal data. You can enable it independently for scans, text checks and hooks. It receives the full text it checks, not just counts.
+**Calls and results are different counts.** Calls count requests. An unknown
+outcome is a result without a recognized status, not a success. It can also be
+unmatched if there’s no corresponding pending call. An unresolved call has no
+matching result. Coverage checks include whole files, while activity counts use
+the scan window. Don’t add these categories together or divide unknown outcomes
+by calls.
 
-The terminal interface defaults to the nearest Git worktree, or the current directory outside Git. Use `gentrail tui --scope user` to review all projects together.
+| Choice                                     | What happens                                                                                                                                                      |
+| ------------------------------------------ | ----------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| Local analysis (default)                   | Gentrail finds patterns such as repeated failed commands, recurring corrections and possible personal data in tool output. No AI provider is involved.            |
+| Message agent                              | You choose an installed CLI to discuss one proposal. Its provider can receive your message, the evidence and project context. This doesn’t enable future reviews. |
+| Local analysis + [reviewer](#ai-reviewers) | Each subsequent scan sends aggregate findings to that reviewer’s provider with tools disabled. Switch back to **Local analysis** in Settings to stop.             |
 
-- **Home:** Select an action with ↑/↓ and Enter. **View suggestions** reopens saved results without rescanning. Press `r` for a fresh scan.
-- **Scan tabs:** Use ←/→ or `1` for **Suggestions**, `2` for **Scan details**, and `3` for **Tracked changes** when changes are tracked. Tab and Shift+Tab move focus between controls. Scan details includes counts and coverage gaps.
-- **Suggestions:** Press Enter to review a proposed change, or `Ctrl+D` for evidence and secondary actions. Space checks a suggestion, `a` selects or clears all open suggestions, and `i` reviews the checked items.
-- **Navigation:** Esc goes back. `?` or `Ctrl+K` opens commands on Home or a scan tab. `q` quits outside text entry.
+[Presidio](#optional-presidio-detection) is a separate option for detecting
+personal data. You can enable it independently for scans, text checks and hooks.
+It receives the full text it checks, not just counts.
 
-Failed tool calls are not failed tasks. Risk and PII flags are potential matches, not proof of a violation or complete detection. Antigravity support covers a subset of records and is available only in user-wide scans. Check coverage before drawing conclusions.
+The terminal interface defaults to the nearest Git worktree, or the current
+directory outside Git. Use `gentrail tui --scope user` to review all projects
+together.
+
+- **Home:** Select an action with ↑/↓ and Enter. **View suggestions** or
+  **Review coverage** reopens saved results without rescanning. Press `r` for a
+  fresh scan.
+- **Scan tabs:** Use ←/→ or `1` for **Suggestions**, `2` for **Scan details**,
+  and `3` for **Tracked changes** when changes are tracked. Tab and Shift+Tab
+  move focus between controls. Scan details includes counts and coverage gaps.
+- **Suggestions:** Press Enter to review a proposed change, or `Ctrl+D` for
+  evidence and secondary actions. Space checks a suggestion, `a` selects or
+  clears all open suggestions, and `i` reviews the checked items.
+- **Navigation:** Esc goes back. `?` or `Ctrl+K` opens commands on Home or a
+  scan tab. `q` quits outside text entry.
+
+Failed tool calls are not failed tasks. Risk and PII flags are potential
+matches, not proof of a violation or complete detection. Antigravity support
+covers a subset of records and is available only in user-wide scans. Check
+coverage before drawing conclusions.
 
 ## AI reviewers
 
-**Inline discussion uses your installed CLI.** Sign in as usual with Claude Code (`claude`), Codex (`codex`), pi, omp, or Antigravity (`agy`). No separate SDK or Gentrail API key is needed. You can discuss a suggestion with a different agent from the one that produced the session. Your provider’s usual usage limits and charges apply.
+**Inline discussion uses your installed CLI.** Sign in as usual with Claude Code
+(`claude`), Codex (`codex`), pi, omp, or Antigravity (`agy`). No separate SDK or
+Gentrail API key is needed. You can discuss a suggestion with a different agent
+from the one that produced the session. Your provider’s usual usage limits and
+charges apply.
 
-**Background review is separate and off by default.** Choose a reviewer in **Settings → Analysis** to send aggregate findings on future scans. Gentrail runs the reviewer in a temporary directory with tools and project instructions disabled. If it can’t start that way, Gentrail keeps the local suggestions and never switches agents or starts an interactive session.
+**Background review is separate and off by default.** Choose a reviewer in
+**Settings → Analysis** to send aggregate findings on future scans. Gentrail
+runs the reviewer in a temporary directory with tools and project instructions
+disabled. If it can’t start that way, Gentrail keeps the local suggestions and
+never switches agents or starts an interactive session.
 
-| Agent | Background review |
-| --- | --- |
-| Claude Code | Configured provider and `--safe-mode` support (tested with 2.1.348) |
-| Codex | `CODEX_API_KEY` (tested with 0.175.0). An isolated Codex home excludes global instructions and your ChatGPT login. |
-| pi | Configured provider (tested with 1.10.0) |
-| omp | Configured provider and tool-free print mode (tested with 19.7.0) |
-| Antigravity | Unavailable. `agy` doesn’t offer a tool-free mode. Use inline discussion instead. |
+| Agent       | Background review                                                                                                  |
+| ----------- | ------------------------------------------------------------------------------------------------------------------ |
+| Claude Code | Configured provider and `--safe-mode` support (tested with 2.1.348)                                                |
+| Codex       | `CODEX_API_KEY` (tested with 0.175.0). An isolated Codex home excludes global instructions and your ChatGPT login. |
+| pi          | Configured provider (tested with 1.10.0)                                                                           |
+| omp         | Configured provider and tool-free print mode (tested with 19.7.0)                                                  |
+| Antigravity | Unavailable. `agy` doesn’t offer a tool-free mode. Use inline discussion instead.                                  |
 
 ## Approve changes individually
 
-Gentrail previews an instructions update, a skill, or an eligible Gentrail rule. Direct instruction and skill changes support Claude Code, Codex, and pi. Review the destination and full diff with `Ctrl+D`, then scroll to the end before approving. **Approve change** applies only the displayed change. Each target in a batch needs separate approval. Skipping or cancelling does not approve the rest.
+Gentrail previews an instructions update, a skill, or an eligible Gentrail rule.
+Direct instruction and skill changes support Claude Code, Codex, and pi. Review
+the destination and full diff with `Ctrl+D`, then scroll to the end before
+approving. **Approve change** applies only the displayed change. Each target in
+a batch needs separate approval. Skipping or cancelling does not approve the
+rest.
 
-Where available, `Ctrl+G` switches between guidance and a rule. Rules offer **Remind agent**, **Block command**, or **Track only**. Enabling enforcement activates all enabled rules for that agent in the selected scope, not just the new rule. Restart the agent after hook installation or mode changes.
+Where available, `Ctrl+G` switches between guidance and a rule. Rules offer
+**Remind agent**, **Block command**, or **Track only**. Enabling enforcement
+activates all enabled rules for that agent in the selected scope, not just the
+new rule. Restart the agent after hook installation or mode changes.
 
-Opening a preview does not launch an agent. **Message agent** lets you discuss or revise the proposal. Press `Ctrl+R` in the message field to choose a reviewer before your first message, then Enter to send. This choice does not enable background review. The CLI runs in the selected project (the current directory for user scope). It can load instructions and skills and send project context, your proposal, evidence and conversation to its provider. Use only trusted projects and don’t paste secrets. Gentrail requests read-only discussion and does not approve commands or MCP actions. `Ctrl+C` stops the conversation but does not undo approved edits.
+Opening a preview does not launch an agent. **Message agent** lets you discuss
+or revise the proposal. Press `Ctrl+R` in the message field to choose a reviewer
+before your first message, then Enter to send. This choice does not enable
+background review. The CLI runs in the selected project (the current directory
+for user scope). It can load instructions and skills and send project context,
+your proposal, evidence and conversation to its provider. Use only trusted
+projects and don’t paste secrets. Gentrail requests read-only discussion and
+does not approve commands or MCP actions. `Ctrl+C` stops the conversation but
+does not undo approved edits.
 
-Verified changes appear in **Tracked changes**. Rescan to compare later observations. A lower match rate alone does not prove that a change caused an improvement.
+Verified changes appear in **Tracked changes**. Rescan to compare later
+observations. A lower match rate alone does not prove that a change caused an
+improvement.
 
-**Undo is limited to Gentrail-owned changes.** Gentrail can remove its unchanged instruction blocks and skill files, and tracked rules can be disabled or removed. Removing a rule does not uninstall hooks or restore their previous mode. Edited blocks, occupied skill files, symlinks, and files changed after preview require manual review. Undo is not a rollback of arbitrary agent edits or commands. In suggestion details, `s` saves a draft without installing it.
+**Undo is limited to Gentrail-owned changes.** Gentrail can remove its unchanged
+instruction blocks and skill files, and tracked rules can be disabled or
+removed. Removing a rule does not uninstall hooks or restore their previous
+mode. Edited blocks, occupied skill files, symlinks, and files changed after
+preview require manual review. Undo is not a rollback of arbitrary agent edits
+or commands. In suggestion details, `s` saves a draft without installing it.
 
 ## Settings
 
-Open **Settings** on Home, or press `s` on a scan tab outside suggestion details. Edit **Work**, **Priorities**, **Analysis**, **Pi protection**, or **PII detection**, then choose **Save changes**. **Cancel**, or Esc from the Settings overview, discards unsaved changes. Work and priorities affect ranking without hiding suggestions. The saved analysis choice controls agent-assisted review on future scans.
+Open **Settings** on Home, or press `s` on a scan tab outside suggestion
+details. Edit **Work**, **Priorities**, **Analysis**, **Pi protection**, or
+**PII detection**, then choose **Save changes**. **Cancel**, or Esc from the
+Settings overview, discards unsaved changes. Work and priorities affect ranking
+without hiding suggestions. The saved analysis choice controls agent-assisted
+review on future scans.
 
-Protection lives in each agent’s configuration. Other settings stay in `~/.gentrail/history.db` alongside local scan summaries and tracking. Use `--home DIRECTORY` for a separate Gentrail home. Theme is an invocation option: `gentrail tui --theme auto|dark|light`.
+Protection lives in each agent’s configuration. Other settings stay in
+`~/.gentrail/history.db` alongside local scan summaries and tracking. Use
+`--home DIRECTORY` for a separate Gentrail home. Theme is an invocation option:
+`gentrail tui --theme auto|dark|light`.
 
 ### Optional Presidio detection
 
-The built-in detector runs offline without setup. To add an English-language Presidio Analyzer you operate, open **Settings → PII detection**. Enter its loopback origin (for example, `http://127.0.0.1:5002`). **Test connection** sends a fixed sample, not your data. Select the uses you trust the service with, then choose **Done → Save changes**. All three are off by default and independent of AI review.
+The built-in detector runs offline without setup. To add an English-language
+Presidio Analyzer you operate, open **Settings → PII detection**. Enter its
+loopback origin (for example, `http://127.0.0.1:5002`). **Test connection**
+sends a fixed sample, not your data. Select the uses you trust the service with,
+then choose **Done → Save changes**. All three are off by default and
+independent of AI review.
 
-- **Session scans** can send full assistant and tool outputs within the selected scope and 30-day window. This also applies to scans run by other commands, including `fix` and `connect`. Changing scan detection or the active endpoint invalidates saved scan results. Press `r` to rescan.
-- **Text checks and redaction** send the complete selected text from the TUI, `gentrail pii`, or `gentrail redact`. An explicit `--presidio-url` overrides the saved endpoint for that command only.
-- **Hooks** can send complete tool inputs, even in observe mode. Block and Ask protection hooks can also send prompt text and tool results. If Presidio fails or exceeds the 250 ms request timeout, rule hooks warn and continue with built-in detection. Protection hooks withhold the event instead. Pi’s Warn, Redact and Tokenize modes use only built-in detection.
+- **Session scans** can send full assistant and tool outputs within the selected
+  scope and 30-day window. This also applies to scans run by other commands,
+  including `fix` and `connect`. Changing scan detection or the active endpoint
+  invalidates saved scan results. Press `r` to rescan.
+- **Text checks and redaction** send the complete selected text from the TUI,
+  `gentrail pii`, or `gentrail redact`. An explicit `--presidio-url` overrides
+  the saved endpoint for that command only.
+- **Hooks** can send complete tool inputs, even in observe mode. Block and Ask
+  protection hooks can also send prompt text and tool results. If Presidio fails
+  or exceeds the 250 ms request timeout, rule hooks warn and continue with
+  built-in detection. Protection hooks withhold the event instead. Pi’s Warn,
+  Redact and Tokenize modes use only built-in detection.
 
-Scans and hooks skip the request when built-in detection already flagged that output or input. If a required Presidio check fails, scans and text commands report an error instead of returning incomplete results. Uncheck a use and save to stop future requests for it.
+Scans and hooks skip the request when built-in detection already flagged that
+output or input. If a required Presidio check fails, scans and text commands
+report an error instead of returning incomplete results. Uncheck a use and save
+to stop future requests for it.
 
 ## Command-line tools
 
@@ -79,13 +178,17 @@ CLI scans default to user-wide logs, unlike the terminal interface.
 | Check installed rule hooks                            | `gentrail hooks status`             |
 | Test configured protection hooks                      | `gentrail verify`                   |
 
-Rule hooks observe Claude Code, Codex, pi, omp and Antigravity (agy) tool calls locally. Choose one agent or use `--agent all` for all five:
+Rule hooks observe Claude Code, Codex, pi, omp and Antigravity (agy) tool calls
+locally. Choose one agent or use `--agent all` for all five:
 
 ```sh
 gentrail hooks install --agent claude --scope user --mode observe
 ```
 
-Restart the agent and review its native trust prompt. Remove with `gentrail hooks remove --agent claude --scope user`, then restart again. Observe mode does not block calls. Enforcement requires rules, fails open on operational errors, and is not a sandbox.
+Restart the agent and review its native trust prompt. Remove with
+`gentrail hooks remove --agent claude --scope user`, then restart again. Observe
+mode does not block calls. Enforcement requires rules, fails open on operational
+errors, and is not a sandbox.
 
 ## Back up and restore Local
 
@@ -98,15 +201,28 @@ chmod 600 local.gt
 gentrail restore local.gt
 ```
 
-The file includes local history summaries, saved findings, work and priority preferences, recommendation tracking and user rules (`~/.config/gentrail/rules.json`). It is **not encrypted**. Rules can contain private text. The checksum detects corruption, not malicious changes. Only restore your own trusted files (up to 512 MiB). This format is separate from Go deployment snapshots.
+The file includes local history summaries, saved findings, work and priority
+preferences, recommendation tracking and user rules
+(`~/.config/gentrail/rules.json`). It is **not encrypted**. Rules can contain
+private text. The checksum detects corruption, not malicious changes. Only
+restore your own trusted files (up to 512 MiB). This format is separate from Go
+deployment snapshots.
 
-Restore refuses to overwrite local data by default. Back up the destination before using `gentrail restore local.gt --replace`. This replaces the covered data rather than merging it, including removing user rules if the backup has none. Existing user hooks can apply restored rules immediately. Upload cursors reset. Project histories use path-based keys, so a moved repository may need a fresh scan.
+Restore refuses to overwrite local data by default. Back up the destination
+before using `gentrail restore local.gt --replace`. This replaces the covered
+data rather than merging it, including removing user rules if the backup has
+none. Existing user hooks can apply restored rules immediately. Upload cursors
+reset. Project histories use path-based keys, so a moved repository may need a
+fresh scan.
 
-Transcripts, project files and rules, token maps, hook installations, AI review consent and Presidio settings don’t transfer. Check **Settings** and **Agent hooks** on the destination. Run `gentrail verify` after installing protection.
+Transcripts, project files and rules, token maps, hook installations, AI review
+consent and Presidio settings don’t transfer. Check **Settings** and **Agent
+hooks** on the destination. Run `gentrail verify` after installing protection.
 
 ## Local MCP tools
 
-Run `gentrail scan --recommendations` once, then add this stdio server to an MCP client that uses `mcpServers`:
+Run `gentrail scan --recommendations` once, then add this stdio server to an MCP
+client that uses `mcpServers`:
 
 ```json
 {
@@ -116,15 +232,24 @@ Run `gentrail scan --recommendations` once, then add this stdio server to an MCP
 }
 ```
 
-- `latest_findings` reads the last saved aggregate report and recommendations. It omits session evidence and never starts a scan. Use `--scope repo` or `--scope dir` on **both** commands to limit results to the working tree or directory where the client starts Gentrail.
-- `check_pii` returns match types and byte ranges. `redact_pii` returns masked text. Both use built-in detection only.
-- `evaluate_cel` tests a supplied expression against a supplied JSON event. It doesn't run tools or change rules.
+- `latest_findings` reads the last saved aggregate report and recommendations.
+  It omits session evidence and never starts a scan. Use `--scope repo` or
+  `--scope dir` on **both** commands to limit results to the working tree or
+  directory where the client starts Gentrail.
+- `check_pii` returns match types and byte ranges. `redact_pii` returns masked
+  text. Both use built-in detection only.
+- `evaluate_cel` tests a supplied expression against a supplied JSON event. It
+  doesn't run tools or change rules.
 
-The server uses stdin and stdout, not a network port. It doesn't contact providers or Presidio. **Your MCP client may share tool arguments and results with its model.** Don't give a model a secret to have it call the redactor. Use `gentrail redact` before pasting instead.
+The server uses stdin and stdout, not a network port. It doesn't contact
+providers or Presidio. **Your MCP client may share tool arguments and results
+with its model.** Don't give a model a secret to have it call the redactor. Use
+`gentrail redact` before pasting instead.
 
 ## Which gentrail is running?
 
-Gentrail Local and the older Go CLI both install a command named `gentrail`. Compare what your shell runs with the standalone copy:
+Gentrail Local and the older Go CLI both install a command named `gentrail`.
+Compare what your shell runs with the standalone copy:
 
 ```sh
 type -a gentrail
@@ -132,28 +257,62 @@ gentrail --version
 ~/.local/bin/gentrail --version
 ```
 
-If they differ, check for an alias or an older executable earlier on your `PATH`. Run `~/.local/bin/gentrail` directly to use the standalone copy. Keep the Go CLI if you manage deployments. If you installed Local from the old tap, [switch from Homebrew](../INSTALL.md#switch-from-homebrew).
+If they differ, check for an alias or an older executable earlier on your
+`PATH`. Run `~/.local/bin/gentrail` directly to use the standalone copy. Keep
+the Go CLI if you manage deployments. If you installed Local from the old tap,
+[switch from Homebrew](../INSTALL.md#switch-from-homebrew).
 
-The first line of `gentrail --help` identifies the local edition. If you see the local edition but a feature is missing, check the [release notes](https://github.com/aigentrail/gentrail-local/releases/latest). The development branch can include features that haven’t shipped yet.
+The first line of `gentrail --help` identifies the local edition. If you see the
+local edition but a feature is missing, check the
+[release notes](https://github.com/aigentrail/gentrail-local/releases/latest).
+The development branch can include features that haven’t shipped yet.
 
 ## Moving from the Go CLI
 
-Both programs use the name `gentrail`. Check `gentrail --help` before reusing scripts. Local handles standalone scans and common PII masking. It does not host a network service or manage deployments.
+Both programs use the name `gentrail`. Check `gentrail --help` before reusing
+scripts. Local handles standalone scans and common PII masking. It does not host
+a network service or manage deployments.
 
-- Use `gentrail scan --json` for machine-readable output. The old `connect --send --approve-sha256` flags don’t carry over. Use `gentrail connect --dry-run` to review the payload before choosing an endpoint.
-- Local `pii` reports matches and `redact` masks them. The built-in detector checks common personal data and uses 217 Gitleaks rules for secrets including AWS access keys, GitHub tokens, private keys and API key assignments. Example values and low-entropy strings can be excluded. Review the result before sharing it.
-- The Go CLI’s connected token references and enterprise PII documents are not interchangeable with local token maps.
-- Local hooks evaluate rules on this machine. They don’t replace a connected agent’s server policy checks.
-- Keep the Go CLI for `serve`, snapshots, account setup and deployment management. Local `update` updates the executable, not a deployment.
+- Use `gentrail scan --json` for machine-readable output. The old
+  `connect --send --approve-sha256` flags don’t carry over. Use
+  `gentrail connect --dry-run` to review the payload before choosing an
+  endpoint.
+- Local `pii` reports matches and `redact` masks them. The built-in detector
+  checks common personal data and uses 217 Gitleaks rules for secrets including
+  AWS access keys, GitHub tokens, private keys and API key assignments. Example
+  values and low-entropy strings can be excluded. Review the result before
+  sharing it.
+- The Go CLI’s connected token references and enterprise PII documents are not
+  interchangeable with local token maps.
+- Local hooks evaluate rules on this machine. They don’t replace a connected
+  agent’s server policy checks.
+- Keep the Go CLI for `serve`, snapshots, account setup and deployment
+  management. Local `update` updates the executable, not a deployment.
 
 ## What can leave your machine?
 
 Gentrail runs offline by default. These actions have separate opt-in boundaries:
 
-- **Saved background review:** Gentrail sends aggregate findings, not raw transcripts. Reviewers run with tools disabled and without project context files. Organization-managed policies may still apply. Choose **Local analysis** in Settings to turn off future reviews.
-- **Interactive agent handoff:** Explicitly requesting a native agent review or launching `gentrail fix` is separate from the saved background choice. Handoffs use aggregate evidence rather than raw transcripts. The interactive harness still has its own permissions and may read files or contact its provider. Inline discussion uses the native CLI with restricted permissions instead.
-- **Summary upload:** `gentrail connect` saves and previews aggregate JSON locally. Upload requires an explicit HTTPS endpoint and confirmation, or `--yes`. `gentrail connect --dry-run --output summary.json` writes a preview without sending it. There is no default receiver or background sync.
-- **Updates:** `gentrail update --check` contacts GitHub without installing. `gentrail update` downloads and verifies a release before replacing the executable. The TUI’s confirmed update check does not install anything.
-- **Presidio:** Only [enabled uses](#optional-presidio-detection) or a one-time `--presidio-url` send text to your loopback analyzer. The text is not redacted before it reaches that service.
+- **Saved background review:** Gentrail sends aggregate findings, not raw
+  transcripts. Reviewers run with tools disabled and without project context
+  files. Organization-managed policies may still apply. Choose **Local
+  analysis** in Settings to turn off future reviews.
+- **Interactive agent handoff:** Explicitly requesting a native agent review or
+  launching `gentrail fix` is separate from the saved background choice.
+  Handoffs use aggregate evidence rather than raw transcripts. The interactive
+  harness still has its own permissions and may read files or contact its
+  provider. Inline discussion uses the native CLI with restricted permissions
+  instead.
+- **Summary upload:** `gentrail connect` saves and previews aggregate JSON
+  locally. Upload requires an explicit HTTPS endpoint and confirmation, or
+  `--yes`. `gentrail connect --dry-run --output summary.json` writes a preview
+  without sending it. There is no default receiver or background sync.
+- **Updates:** `gentrail update --check` contacts GitHub without installing.
+  `gentrail update` downloads and verifies a release before replacing the
+  executable. The TUI’s confirmed update check does not install anything.
+- **Presidio:** Only [enabled uses](#optional-presidio-detection) or a one-time
+  `--presidio-url` send text to your loopback analyzer. The text is not redacted
+  before it reaches that service.
 
-Review redacted output before sharing it. The built-in detector does not cover every kind of personal data or secret, and zero matches do not prove safety.
+Review redacted output before sharing it. The built-in detector does not cover
+every kind of personal data or secret, and zero matches do not prove safety.

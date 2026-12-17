@@ -1014,7 +1014,7 @@ impl Panel {
                 KeyCode::Char('n') if self.in_detail() => Command::Next,
                 KeyCode::Char('a') => Command::Change,
                 KeyCode::Char('s') if self.in_detail() => Command::Draft,
-                KeyCode::Char('e') if self.in_detail() => Command::Evidence,
+                KeyCode::Char('e') => Command::Evidence,
                 KeyCode::Char('d') if key.modifiers.contains(KeyModifiers::CONTROL) => {
                     Command::Evidence
                 }
@@ -1449,6 +1449,35 @@ impl Panel {
             y += 1;
         } else if let Some(note) = &self.batch_note {
             frame.render_widget(Span::styled(note.as_str(), muted), row(y));
+            y += 1;
+        }
+        if open && count > 0 && !analysis.coverage.by_source.is_empty() && area.height >= 6 {
+            let totals = analysis.totals();
+            let coverage = if analysis.coverage.uncertain() {
+                "Partial coverage · 2 Details"
+            } else {
+                "30 days"
+            };
+            frame.render_widget(
+                Span::styled(
+                    format!(
+                        "{} tasks · {} calls · {} retry loops · {coverage}",
+                        format_count(totals.tasks),
+                        format_count(totals.tool_calls),
+                        format_count(totals.retry_loops)
+                    ),
+                    muted,
+                ),
+                row(y),
+            );
+            y += 1;
+            frame.render_widget(
+                Span::styled(
+                    "Enter  Review a fix    e  Evidence    ↑↓  Other findings",
+                    Style::default().fg(palette.accent),
+                ),
+                row(y),
+            );
             y += 1;
         }
         if count == 0 {

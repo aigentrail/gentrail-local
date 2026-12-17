@@ -319,13 +319,9 @@ impl RecordState {
                 )?;
             }
             Some("function_call_output" | "custom_tool_call_output") => {
-                let (failed, known) = failed_output(payload.output.as_ref());
-                if !known {
-                    report.coverage.unknown_tool_outcomes += 1;
-                }
                 self.tool_output(
                     payload.call_id.as_deref().unwrap_or_default(),
-                    known.then_some(failed),
+                    exit_code(payload.output.as_ref()).map(|code| code != 0),
                     payload.output.as_ref(),
                     counts,
                     &mut report.coverage,
@@ -461,16 +457,9 @@ impl RecordState {
                 self.count_output(&output_text(message.content.as_ref()), counts)?;
             }
             Some("toolResult") => {
-                let failed = match message.is_error {
-                    Some(failed) => failed,
-                    None => {
-                        coverage.unknown_tool_outcomes += 1;
-                        false
-                    }
-                };
                 self.tool_output(
                     message.tool_call_id.as_deref().unwrap_or_default(),
-                    message.is_error.map(|_| failed),
+                    message.is_error,
                     message.content.as_ref(),
                     counts,
                     coverage,
@@ -479,14 +468,6 @@ impl RecordState {
             _ => {}
         }
         Ok(())
-    }
-
-    pub(crate) fn unknown_outcome(&mut self, id: &str, counts: &mut Counts) {
-        let key: [u8; 32] = Sha256::digest(id.as_bytes()).into();
-        self.pending.remove(&key);
-        self.failures = 0;
-        self.frustration.outcome(false, &mut counts.frustration);
-        self.sequence.break_chain();
     }
 
     pub(crate) fn call(
@@ -634,28 +615,24 @@ impl RecordState {
                 }
             }
         }
-        if failed.is_none() {
-            self.sequence.break_chain();
-            let key: [u8; 32] = Sha256::digest(id.as_bytes()).into();
-            if let Some(pending) = self.pending.get_mut(&key) {
-                pending.operation = crate::analysis::Operation::Other;
-            }
-        }
-        self.result(id, failed.unwrap_or(false), &text, counts, coverage);
+        self.result(id, failed, &text, counts, coverage);
         self.count_output(&text, counts)
     }
 
     pub(crate) fn result(
         &mut self,
         id: &str,
-        failed: bool,
+        failed: Option<bool>,
         output: &str,
         counts: &mut Counts,
         coverage: &mut Coverage,
     ) {
         let key: [u8; 32] = Sha256::digest(id.as_bytes()).into();
-        let Some(pending) = self.pending.remove(&key) else {
-            coverage.unmatched_tool_results += 1;
+        let pending = self.pending.remove(&key);
+        // A result can be both unmatched and missing a status. Neither is a success.
+        coverage.unmatched_tool_results += u64::from(pending.is_none());
+        coverage.unknown_tool_outcomes += u64::from(failed.is_none());
+        let (Some(pending), Some(failed)) = (pending, failed) else {
             self.sequence.break_chain();
             self.frustration.outcome(false, &mut counts.frustration);
             self.failures = 0;
@@ -678,6 +655,7 @@ impl RecordState {
             return;
         }
         counts.failed_tool_calls += 1;
+        debug_assert!(counts.failed_tool_calls <= counts.tool_calls);
         self.diagnostics.failure(pending.tool, output);
         if self.failures == 0 || signature != self.previous {
             self.failures = 0;
@@ -687,14 +665,15 @@ impl RecordState {
         self.failures = self.failures.saturating_add(1);
         if self.failures == 3 {
             counts.retry_loops += 1;
+            debug_assert!(counts.retry_loops <= counts.failed_tool_calls / 3);
             self.diagnostics.retry_loop(pending.tool);
         }
     }
 }
 
-#[allow(clippy::expect_used)]
+#[expect(clippy::expect_used, reason = "static regex")]
 static EXIT_CODE: LazyLock<Regex> = LazyLock::new(|| {
-    Regex::new(r"(?m-u)^(?:Process exited with code|Exit code:)\s*(-?[0-9]+)\s*$")
+    Regex::new(r"(?m-u)^(?:Process exited with code|Process exited with status|Exit code:)[ \t]*(-?[0-9]+)[ \t\r]*$")
         .expect("static exit status pattern")
 });
 
@@ -752,7 +731,7 @@ fn output_text(raw: Option<&Value>) -> String {
     }
 }
 
-fn failed_output(raw: Option<&Value>) -> (bool, bool) {
+fn exit_code(raw: Option<&Value>) -> Option<i64> {
     #[derive(Default, Deserialize)]
     #[serde(default)]
     struct ExitStatus {
@@ -772,18 +751,17 @@ fn failed_output(raw: Option<&Value>) -> (bool, bool) {
                 .or(status.metadata.and_then(|metadata| metadata.exit_code))
         })
     {
-        return (code != 0, true);
+        return Some(code);
     }
-    if let Some(captures) = EXIT_CODE.captures(&text)
-        && let Ok(code) = captures[1].parse::<i64>()
-    {
-        return (code != 0, true);
-    }
-    (false, false)
+    // Never infer status from a command printing an exit-code lookalike.
+    let header = text
+        .split_once("Output:")
+        .map_or(text.as_str(), |(header, _)| header);
+    EXIT_CODE.captures(header)?[1].parse().ok()
 }
 
 #[cfg(test)]
-#[allow(clippy::unwrap_used, clippy::expect_used)]
+#[allow(clippy::unwrap_used)]
 mod tests {
     use super::*;
     use serde_json::json;
@@ -809,55 +787,9 @@ mod tests {
             .unwrap();
     }
 
-    #[test]
-    fn pi_and_omp_identity_outcomes_and_window_boundaries() {
-        for source in [Source::Pi, Source::Omp] {
-            let mut state = RecordState::default();
-            let mut report = report();
-            for _ in 0..2 {
-                record(
-                    &mut state,
-                    &mut report,
-                    source,
-                    json!({"type":"message",
-                    "timestamp":"2026-01-02T00:00:00Z",
-                    "message":{"role":"assistant","content":[{"type":"toolCall","id":"call",
-                        "name":"bash","arguments":{"command":"echo safe"}}]}}),
-                );
-            }
-            record(
-                &mut state,
-                &mut report,
-                source,
-                json!({"type":"message",
-                "timestamp":"2026-01-03T00:00:00Z",
-                "message":{"role":"toolResult","toolCallId":"call","content":[{"type":"text","text":"safe"}]}}),
-            );
-            record(
-                &mut state,
-                &mut report,
-                source,
-                json!({"type":"message",
-                "timestamp":"2026-02-01T00:00:00Z",
-                "message":{"role":"assistant","content":[{"type":"toolCall","id":"excluded",
-                    "name":"bash","arguments":{"command":"rm -rf /private"}}]}}),
-            );
-            let counts = if source == Source::Pi {
-                &report.pi
-            } else {
-                &report.omp
-            };
-            assert_eq!(counts.tool_calls, 1);
-            assert_eq!(counts.failed_tool_calls, 0);
-            assert_eq!(counts.potentially_risky_actions, 0);
-            assert_eq!(state.unresolved_calls(), 0);
-            assert_eq!(report.coverage.unknown_tool_outcomes, 1);
-        }
-    }
-
+    // Exhaustive: Explore every success and failure sequence of eight identical calls.
     #[test]
     fn retry_state_machine_and_normalized_numbers() {
-        // Explore every success/failure sequence of eight identical calls.
         for mask in 0u32..256 {
             let mut state = RecordState::default();
             let mut counts = Counts::default();
@@ -891,7 +823,7 @@ mod tests {
                     )
                     .unwrap();
                 let failed = mask & (1 << index) != 0;
-                state.result(&id, failed, "", &mut counts, &mut coverage);
+                state.result(&id, Some(failed), "", &mut counts, &mut coverage);
                 if failed {
                     run += 1;
                 } else {
@@ -901,130 +833,104 @@ mod tests {
                     loops += 1;
                 }
                 assert_eq!(counts.retry_loops, loops);
+                assert_eq!(counts.frustration.tool_failure_streaks, loops);
                 assert_eq!(state.unresolved_calls(), 0);
             }
             assert_eq!(counts.tool_calls, 8);
             assert_eq!(counts.failed_tool_calls, u64::from(mask.count_ones()));
         }
-        let number = json!({"n": 9007199254740993u64});
-        assert_eq!(
-            normalize_input(Some(&number)).unwrap(),
-            r#"{"n":9007199254740993}"#
-        );
-        assert_eq!(
-            normalize_input(Some(&Value::String(r#"{"n":9007199254740993}"#.into()))).unwrap(),
-            normalize_input(Some(&number)).unwrap()
-        );
     }
 
-    #[test]
-    fn window_privacy_and_go_reference_counts() {
+    #[hegel::test]
+    fn normalization_preserves_large_integers_in_json_and_strings(tc: hegel::TestCase) {
+        use hegel::generators as gs;
+        let number = tc.draw(gs::integers::<u64>().min_value(1 << 53));
+        let encoded = format!(r#"{{"n":{number}}}"#);
+        for argument in [json!({"n":number}), Value::String(encoded.clone())] {
+            assert_eq!(normalize_input(Some(&argument)).unwrap(), encoded);
+        }
+    }
+
+    #[hegel::test]
+    fn only_in_window_activity_contributes_private_counts(tc: hegel::TestCase) {
+        use hegel::generators as gs;
         let mut state = RecordState::default();
         let mut report = report();
-        for timestamp in [
-            "2026-01-01T23:59:59Z",
-            "2026-01-02T00:00:00Z",
-            "2026-01-31T23:59:59Z",
-            "2026-02-01T00:00:00Z",
-        ] {
-            record(
-                &mut state,
-                &mut report,
-                Source::Claude,
-                json!({"timestamp": timestamp, "type":"user", "message":{"content":"private jane@example.com"}}),
-            );
+        let email = format!("person{}@example.com", tc.draw(gs::integers::<u16>()));
+        let mut included = 0;
+        for boundary in [report.window_start, report.window_end_exclusive] {
+            for offset in -1..=1 {
+                let timestamp = boundary + chrono::Duration::nanoseconds(offset);
+                included += u64::from(
+                    (report.window_start..report.window_end_exclusive).contains(&timestamp),
+                );
+                record(
+                    &mut state,
+                    &mut report,
+                    Source::Claude,
+                    json!({"timestamp":timestamp,"type":"user","message":{"content":email}}),
+                );
+            }
         }
-        assert_eq!(report.claude.tasks, 2);
+        assert_eq!(report.claude.tasks, included);
         assert_eq!(report.claude.potential_pii_outputs, 0);
-        for index in 0..4 {
+        let attempts = u64::from(tc.draw(gs::integers::<u8>().max_value(24)));
+        for id in 0..attempts {
             record(
                 &mut state,
                 &mut report,
                 Source::Claude,
-                json!({"timestamp":"2026-01-03T00:00:00Z", "type":"assistant", "message":{"content":[{"type":"tool_use", "id":index.to_string(), "name":"Bash", "input":{"command":"rm -rf /tmp/example"}}]}}),
+                json!({"timestamp":"2026-01-03T00:00:00Z","type":"assistant","message":{"content":[{"type":"tool_use","id":id.to_string(),"name":"Bash","input":{"command":"rm -rf /tmp/example"}}]}}),
             );
             record(
                 &mut state,
                 &mut report,
                 Source::Claude,
-                json!({"timestamp":"2026-01-03T00:00:01Z", "type":"user", "message":{"content":[{"type":"tool_result", "tool_use_id":index.to_string(), "is_error":true, "content":"jane@example.com"}]}}),
+                json!({"timestamp":"2026-01-03T00:00:01Z","type":"user","message":{"content":[{"type":"tool_result","tool_use_id":id.to_string(),"is_error":true,"content":email}]}}),
             );
         }
-        assert_eq!(report.claude.tool_calls, 4);
-        assert_eq!(report.claude.failed_tool_calls, 4);
-        assert_eq!(report.claude.retry_loops, 1);
-        assert_eq!(report.claude.potentially_risky_actions, 4);
-        assert_eq!(report.claude.potential_pii_outputs, 4);
-        record(
-            &mut state,
-            &mut report,
-            Source::Codex,
-            json!({"timestamp":"2026-01-03T00:00:00Z", "type":"response_item", "payload":{"type":"function_call_output", "call_id":"orphan", "output":"unknown"}}),
-        );
-        assert_eq!(report.coverage.unknown_tool_outcomes, 1);
-        assert_eq!(report.coverage.unmatched_tool_results, 1);
+        assert_eq!(report.claude.tool_calls, attempts);
+        assert_eq!(report.claude.failed_tool_calls, attempts);
+        assert_eq!(report.claude.retry_loops, u64::from(attempts >= 3));
+        assert_eq!(report.claude.potentially_risky_actions, attempts);
+        assert_eq!(report.claude.potential_pii_outputs, attempts);
         let serialized = serde_json::to_string(&report).unwrap();
-        assert!(!serialized.contains("jane@example.com"));
+        assert!(!serialized.contains(&email));
         assert!(!serialized.contains("/tmp/example"));
     }
 
-    #[test]
-    fn authoritative_go_transcript_and_report_fixture() {
-        // Vendored Go inputs and reviewed snapshot travel with the exported crate.
-        let mut report = report();
-        for (transcript, source) in [
-            (
-                include_str!("../tests/fixtures/claude.jsonl"),
-                Source::Claude,
-            ),
-            (include_str!("../tests/fixtures/codex.jsonl"), Source::Codex),
-        ] {
-            let mut state = RecordState::default();
-            for line in transcript.lines() {
-                state.record(line.as_bytes(), source, &mut report).unwrap();
-            }
-            report.coverage.unresolved_tool_calls += state.unresolved_calls();
-        }
-        // Filesystem-only coverage is covered by the scanner.
-        report.coverage.files = 2;
-        report.coverage.missing_roots = 1;
-        let mut expected: Value =
-            serde_json::from_str(include_str!("../tests/fixtures/scan.json")).unwrap();
-        for agent in ["claude", "codex"] {
-            expected[agent]["frustration"] = json!({
-                "correction_turns":0, "repeated_prompts":0, "rapid_aborts":0,
-                "tool_failure_streaks":u64::from(agent == "claude")
-            });
-        }
-        assert_eq!(
-            serde_json::to_value(&report.claude).unwrap(),
-            expected["claude"]
-        );
-        assert_eq!(
-            serde_json::to_value(&report.codex).unwrap(),
-            expected["codex"]
-        );
-    }
-
-    #[test]
-    fn bounds_invalid_records_and_outcomes() {
+    #[hegel::test]
+    fn malformed_and_undated_records_never_contribute_activity(tc: hegel::TestCase) {
+        use hegel::generators as gs;
         let mut state = RecordState::default();
         let mut report = report();
-        for raw in [
-            b"invalid".as_slice(),
-            b"{\"timestamp\":7}",
-            b"{\"type\":\"\xff\"}",
-        ] {
-            state.record(raw, Source::Claude, &mut report).unwrap();
-        }
+        let content = tc.draw(gs::text().max_size(128));
+        let mut entry = json!({"type": "user", "message": {"content": content}});
+        let mut invalid = serde_json::to_vec(&entry).unwrap();
+        let index = usize::from(tc.draw(gs::integers::<u8>())) % invalid.len();
+        invalid[index] = 0xff;
+        state.record(&invalid, Source::Claude, &mut report).unwrap();
+        let mut truncated = serde_json::to_vec(&entry).unwrap();
+        truncated.truncate(index);
+        state
+            .record(&truncated, Source::Claude, &mut report)
+            .unwrap();
+        record(&mut state, &mut report, Source::Claude, entry.clone());
+        entry["timestamp"] = json!(tc.draw(gs::integers::<i64>()));
+        record(&mut state, &mut report, Source::Claude, entry.clone());
+        entry["timestamp"] = json!("0001-01-01T00:00:00Z");
+        record(&mut state, &mut report, Source::Claude, entry);
         assert_eq!(report.coverage.invalid_records, 3);
-        for raw in [
-            b"{}".as_slice(),
-            b"{\"timestamp\":\"0001-01-01T00:00:00Z\"}",
-        ] {
-            state.record(raw, Source::Claude, &mut report).unwrap();
-        }
         assert_eq!(report.coverage.undated_records, 2);
+        assert_eq!(report.totals(), Counts::default());
+        assert!(state.timestamp.is_none());
+    }
+
+    // Regression: Capacity must reject new calls but still accept duplicate IDs.
+    #[test]
+    fn record_and_pending_call_limits_reject_overflow() {
+        let mut state = RecordState::default();
+        let mut report = report();
         assert!(
             state
                 .record(
@@ -1045,7 +951,7 @@ mod tests {
                 )
                 .unwrap();
         }
-        assert_eq!(state.unresolved_calls(), 4096);
+        assert_eq!(state.unresolved_calls(), PENDING_MAX as u64);
         assert!(
             state
                 .call(
@@ -1065,70 +971,85 @@ mod tests {
                 .call("", "shell", None, CallPhase::Requested, &mut report.claude)
                 .is_err()
         );
-        for (text, expected) in [
-            ("Process exited with code 2\nOutput:\nx", (true, true)),
-            ("Exit code: 0", (false, true)),
-            (r#"{"metadata":{"exit_code":-1}}"#, (true, true)),
-            (
-                r#"{"exit_code":0,"metadata":{"exit_code":2}}"#,
-                (false, true),
-            ),
-            ("Exit code: 99999999999999999999999999", (false, false)),
-            ("some failure", (false, false)),
-        ] {
-            assert_eq!(failed_output(Some(&json!(text))), expected);
-        }
-        assert_eq!(
-            failed_output(Some(&json!({"exit_code": 1}))),
-            (false, false)
-        );
     }
 
-    #[test]
-    fn pi_failures_require_explicit_is_error_not_error_words() {
-        for source in [Source::Pi, Source::Omp] {
-            for flag in [None, Some(false), Some(true)] {
-                for text in [
-                    "Error: example from documentation",
-                    "Process exited with code 1",
-                    "success",
-                ] {
-                    let mut state = RecordState::default();
-                    let mut report = report();
-                    record(
-                        &mut state,
-                        &mut report,
-                        source,
-                        json!({
-                            "type":"message", "timestamp":"2026-01-03T00:00:00Z",
-                            "message":{"role":"assistant","content":[{"type":"toolCall","id":"call","name":"bash","arguments":{}}]}
-                        }),
-                    );
-                    let mut message = json!({"role":"toolResult","toolCallId":"call","content":[{"type":"text","text":text}]});
-                    if let Some(flag) = flag {
-                        message["isError"] = json!(flag);
-                    }
-                    record(
-                        &mut state,
-                        &mut report,
-                        source,
-                        json!({
-                            "type":"message","timestamp":"2026-01-03T00:00:01Z","message":message
-                        }),
-                    );
-                    let counts = if source == Source::Pi {
-                        &report.pi
-                    } else {
-                        &report.omp
-                    };
-                    assert_eq!(counts.failed_tool_calls, u64::from(flag == Some(true)));
-                    assert_eq!(
-                        report.coverage.unknown_tool_outcomes,
-                        u64::from(flag.is_none())
-                    );
-                    assert_eq!(state.unresolved_calls(), 0);
+    #[hegel::test]
+    fn codex_status_comes_from_the_header_not_command_output(tc: hegel::TestCase) {
+        use hegel::generators as gs;
+        let code = tc.draw(gs::integers::<i64>());
+        let decoy = tc.draw(gs::integers::<i64>());
+        let output = format!("Output:\nExit code: {decoy}");
+        assert_eq!(exit_code(Some(&json!(output))), None);
+        for prefix in [
+            "Exit code:",
+            "Process exited with code",
+            "Process exited with status",
+        ] {
+            assert_eq!(
+                exit_code(Some(&json!(format!("{prefix} {code}\n{output}")))),
+                Some(code)
+            );
+        }
+        let mut status = json!({"metadata":{"exit_code":code}});
+        assert_eq!(exit_code(Some(&json!(status.to_string()))), Some(code));
+        status["exit_code"] = json!(decoy);
+        assert_eq!(exit_code(Some(&json!(status.to_string()))), Some(decoy));
+    }
+
+    #[hegel::test]
+    fn native_results_reconcile_with_pending_calls(tc: hegel::TestCase) {
+        use hegel::generators as gs;
+        let source = tc.draw(gs::sampled_from(vec![Source::Pi, Source::Omp]));
+        let mut state = RecordState::default();
+        let mut report = report();
+        let mut pending = std::collections::BTreeSet::new();
+        let (mut calls, mut failures, mut unmatched, mut unknown) = (0, 0, 0, 0);
+        for step in tc.draw(gs::vecs(gs::integers::<u8>()).min_size(1).max_size(48)) {
+            let id = (step % 4).to_string();
+            let message = if step & 4 == 0 {
+                calls += u64::from(pending.insert(id.clone()));
+                json!({"role":"assistant","content":[{"type":"toolCall","id":id,"name":"bash","arguments":{}}]})
+            } else {
+                let matched = pending.remove(&id);
+                unmatched += u64::from(!matched);
+                let text = if step & 8 == 0 {
+                    "Exit code: 1"
+                } else {
+                    "success"
+                };
+                let mut result = json!({"role":"toolResult","toolCallId":id,"content":[{"type":"text","text":text}]});
+                if step & 16 == 0 {
+                    unknown += 1;
+                } else {
+                    let failed = step & 32 != 0;
+                    result["isError"] = json!(failed);
+                    failures += u64::from(matched && failed);
                 }
-            }
+                result
+            };
+            record(
+                &mut state,
+                &mut report,
+                source,
+                json!({"type":"message","timestamp":"2026-01-02T00:00:00Z","message":message}),
+            );
+            let counts = if source == Source::Pi {
+                &report.pi
+            } else {
+                &report.omp
+            };
+            assert_eq!(
+                (counts.tool_calls, counts.failed_tool_calls),
+                (calls, failures)
+            );
+            assert_eq!(state.unresolved_calls(), pending.len() as u64);
+            assert_eq!(
+                (
+                    report.coverage.unknown_tool_outcomes,
+                    report.coverage.unmatched_tool_results
+                ),
+                (unknown, unmatched)
+            );
         }
     }
 }

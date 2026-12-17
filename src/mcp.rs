@@ -325,6 +325,7 @@ mod tests {
         Ok(responses)
     }
 
+    // Integration: Exercise the MCP handshake through the framed transport.
     #[test]
     fn initialize_notifications_ping_and_tools_list() -> Result<(), Box<dyn std::error::Error>> {
         let home = tempfile::tempdir()?;
@@ -355,6 +356,7 @@ mod tests {
         Ok(())
     }
 
+    // Integration: A read-only MCP request must leave an empty home untouched.
     #[test]
     fn latest_findings_is_read_only_and_never_creates_database()
     -> Result<(), Box<dyn std::error::Error>> {
@@ -376,6 +378,7 @@ mod tests {
         Ok(())
     }
 
+    // Integration: Check disclosure at the serialized MCP response boundary.
     #[test]
     fn pii_redact_and_cel_tools_keep_secrets_private() -> Result<(), Box<dyn std::error::Error>> {
         let home = tempfile::tempdir()?;
@@ -412,6 +415,7 @@ mod tests {
         Ok(())
     }
 
+    // Integration: Recover safely from invalid or oversized MCP input frames.
     #[test]
     fn rejects_malformed_unknown_and_oversized_requests() -> Result<(), Box<dyn std::error::Error>>
     {

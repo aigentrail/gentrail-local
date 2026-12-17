@@ -27,7 +27,7 @@ Buffer {
         "                                                                                                    ",
         "                                                                                                    ",
         "                                                                                                    ",
-        " Enter Select    ^K Commands                 ? Help                                                 ",
+        " Enter Select    Esc Exit    q Quit    ^K    ? Help                                                 ",
         "                                                                                                    ",
     ],
     styles: [

@@ -255,33 +255,6 @@ pub fn configure(
     Ok(state)
 }
 
-pub(crate) fn enable_missing(
-    choices: &[(Agent, Mode)],
-    home_override: Option<&Path>,
-    finish: impl FnOnce() -> Result<(), String>,
-) -> Result<(), String> {
-    let mut plans = Vec::new();
-    for &(agent, mode) in choices {
-        if mode == Mode::Off {
-            continue;
-        }
-        let status = configure(agent, Action::Status, home_override)?;
-        match status {
-            State::Configured => continue,
-            State::Modified => {
-                return Err(format!(
-                    "Review {} in Agent hooks before enabling protection.",
-                    agent.label()
-                ));
-            }
-            State::Absent => {}
-        }
-        prepare(agent, Action::Install, mode, home_override, &mut plans)
-            .map_err(|error| format!("{}: {error}", agent.label()))?;
-    }
-    crate::hook_files::commit(&plans, finish)
-}
-
 fn prepare(
     agent: Agent,
     action: Action,
@@ -322,7 +295,10 @@ fn prepare(
     }
     Ok(state)
 }
-fn paths(agent: Agent, home_override: Option<&Path>) -> Result<(PathBuf, PathBuf), String> {
+pub(crate) fn paths(
+    agent: Agent,
+    home_override: Option<&Path>,
+) -> Result<(PathBuf, PathBuf), String> {
     let home = home_override
         .map(Path::to_owned)
         .or_else(|| std::env::var_os("HOME").map(PathBuf::from))

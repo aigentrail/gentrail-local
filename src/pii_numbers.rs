@@ -6,17 +6,17 @@ use crate::iban_validator_gen::{iban_checksum_valid, iban_country_length};
 use crate::pii::{Finding, Kind};
 use crate::pii_normalize::NormalizedText;
 
-#[allow(clippy::expect_used)]
+#[expect(clippy::expect_used, reason = "static regex")]
 static SSN_DASHED: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r"[0-9]{3}-[0-9]{2}-[0-9]{4}").expect("static SSN pattern"));
-#[allow(clippy::expect_used)]
+#[expect(clippy::expect_used, reason = "static regex")]
 static SSN_CONTEXT: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(r"[0-9]{3} [0-9]{2} [0-9]{4}|[0-9]{9}").expect("static SSN pattern")
 });
-#[allow(clippy::expect_used)]
+#[expect(clippy::expect_used, reason = "static regex")]
 static PHONE_INTERNATIONAL: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r"\+[0-9][0-9 ().-]{6,22}[0-9]").expect("static phone pattern"));
-#[allow(clippy::expect_used)]
+#[expect(clippy::expect_used, reason = "static regex")]
 static PHONE_NATIONAL: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(r"\(?[0-9]{3}\)?[ .-]?[0-9]{3}[ .-][0-9]{4}").expect("static phone pattern")
 });
