@@ -755,11 +755,13 @@ mod tests {
     }
 
     #[test]
-    fn failed_mode_change_preserves_the_previous_mode() {
-        replay(&[
-            Operation::Save(Mode::Warn),
-            Operation::FailSave(Mode::Block),
-        ]);
+    fn every_mode_change_can_be_retried_after_repeated_failures() {
+        use Operation::{FailSave, Reload, Save};
+        for from in Mode::ALL {
+            for to in Mode::ALL {
+                replay(&[Save(from), FailSave(to), FailSave(to), Save(to), Reload]);
+            }
+        }
     }
 
     #[hegel::test]
