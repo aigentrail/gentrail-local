@@ -7,9 +7,6 @@ on:
 permissions:
   contents: read
 
-env:
-  CARGO_BUILD_JOBS: 8
-
 jobs:
   qualify:
     if: github.event.created && !github.event.deleted
@@ -18,6 +15,9 @@ jobs:
     permissions:
       contents: read
       actions: read
+    outputs:
+      run: ${{ steps.candidate.outputs.run }}
+      ids: ${{ steps.candidate.outputs.ids }}
     steps:
       - name: Require a matching version and green public main CI
         env:
@@ -32,103 +32,42 @@ jobs:
           test "$(sed -nE 's/^version = "([0-9]+\.[0-9]+\.[0-9]+)"$/v\1/p' Cargo.toml)" = "$TAG"
           gh api "$repo/actions/workflows/ci.yml/runs?branch=main&event=push&head_sha=$GITHUB_SHA&per_page=1" \
             --jq '.workflow_runs[0].conclusion' | grep -qx success
-
-  build:
-    needs: qualify
-    strategy:
-      fail-fast: false
-      matrix:
-        include:
-          - os: ubuntu-24.04
-            target: x86_64-unknown-linux-musl
-            artifact: gentrail-linux-x86_64
-          - os: ubuntu-24.04-arm
-            target: aarch64-unknown-linux-musl
-            artifact: gentrail-linux-aarch64
-          - os: macos-15
-            target: aarch64-apple-darwin
-            artifact: gentrail-darwin-arm64
-          - os: macos-15-intel
-            target: x86_64-apple-darwin
-            artifact: gentrail-darwin-x86_64
-    runs-on: ${{ matrix.os }}
-    timeout-minutes: 45
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          persist-credentials: false
-      - name: Rust toolchain
-        run: rustup toolchain install 1.99.1 --profile minimal --component rustfmt,clippy --target '${{ matrix.target }}' --no-self-update
-      - name: Native musl toolchain
-        if: runner.os == 'Linux'
-        run: |
-          sudo apt-get update
-          sudo apt-get install --yes musl-tools build-essential cmake ninja-build perl pkg-config
-          echo 'CC=musl-gcc' >> "$GITHUB_ENV"
-          echo 'RUSTFLAGS=-C linker=musl-gcc -C target-feature=+crt-static' >> "$GITHUB_ENV"
-      - name: Check and build
+      - name: Select tested archives from the exact main push
+        id: candidate
         env:
-          TARGET: ${{ matrix.target }}
-          TAG: ${{ github.ref_name }}
-        shell: bash
+          GH_TOKEN: ${{ github.token }}
         run: |
           set -euo pipefail
-          cargo +1.99.1 fmt --all --check
-          cargo +1.99.1 clippy --locked --all-targets --target "$TARGET" -- -D warnings
-          cargo +1.99.1 test --locked --all-targets --target "$TARGET"
-          cargo +1.99.1 build --release --locked --target "$TARGET" --bin gentrail
-          test "$(target/"$TARGET"/release/gentrail --version)" = "gentrail ${TAG#v}"
-          test "$(printf 'hello\n' | target/"$TARGET"/release/gentrail redact -)" = hello
-      - name: Verify static Linux executable
-        if: runner.os == 'Linux'
-        env:
-          TARGET: ${{ matrix.target }}
-        shell: bash
-        run: |
-          set -euo pipefail
-          readelf -l "target/$TARGET/release/gentrail" > program-headers.txt
-          readelf -d "target/$TARGET/release/gentrail" > dynamic-section.txt
-          if grep -q INTERP program-headers.txt || grep -q NEEDED dynamic-section.txt; then
-            echo 'Linux executable is not static' >&2
-            exit 1
-          fi
-      - name: Package and smoke check archive
-        env:
-          TARGET: ${{ matrix.target }}
-          ARTIFACT: ${{ matrix.artifact }}
-        shell: bash
-        run: |
-          set -euo pipefail
-          mkdir -p dist unpacked
-          COPYFILE_DISABLE=1 tar --format=ustar -C "target/$TARGET/release" -czf "dist/$ARTIFACT.tar.gz" gentrail
-          test "$(tar -tzf "dist/$ARTIFACT.tar.gz")" = gentrail
-          tar -xzf "dist/$ARTIFACT.tar.gz" -C unpacked
-          cmp "target/$TARGET/release/gentrail" unpacked/gentrail
-          unpacked/gentrail --version
-          test "$(printf 'hello\n' | unpacked/gentrail redact -)" = hello
-      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
-        with:
-          name: ${{ matrix.artifact }}
-          path: dist/${{ matrix.artifact }}.tar.gz
-          if-no-files-found: error
-      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
-        if: matrix.target == 'x86_64-unknown-linux-musl'
-        with:
-          name: release-license
-          path: LICENSE
-          if-no-files-found: error
+          api="repos/$GITHUB_REPOSITORY/actions"
+          run=$(gh api "$api/workflows/candidate.yml/runs?branch=main&event=push&head_sha=$GITHUB_SHA&per_page=1" |
+            jq -er --arg sha "$GITHUB_SHA" --arg repo "$GITHUB_REPOSITORY" '
+              .workflow_runs[0] | select(.event == "push" and .head_branch == "main" and
+                .head_repository.full_name == $repo and .head_sha == $sha and .conclusion == "success") | .id')
+          ids=$(gh api "$api/runs/$run/artifacts" | jq -er '
+            [.artifacts[] | select(.name | startswith("candidate-"))]
+            | select(all(.expired == false) and (map(.name) | sort) == [
+                "candidate-gentrail-darwin-arm64", "candidate-gentrail-darwin-x86_64",
+                "candidate-gentrail-linux-aarch64", "candidate-gentrail-linux-x86_64"])
+            | map(.id) | join(",")')
+          echo "run=$run" >> "$GITHUB_OUTPUT"
+          echo "ids=$ids" >> "$GITHUB_OUTPUT"
+          echo "Promoting [candidate $run]($GITHUB_SERVER_URL/$GITHUB_REPOSITORY/actions/runs/$run) for $GITHUB_SHA." >> "$GITHUB_STEP_SUMMARY"
 
   publish:
-    needs: build
+    needs: qualify
     runs-on: ubuntu-24.04
     timeout-minutes: 10
     permissions:
+      actions: read
       contents: write
       id-token: write
     steps:
       # Never check out source, extract archives, or execute release binaries here.
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
+          github-token: ${{ github.token }}
+          run-id: ${{ needs.qualify.outputs.run }}
+          artifact-ids: ${{ needs.qualify.outputs.ids }}
           path: dist
           merge-multiple: true
       - uses: sigstore/cosign-installer@881c63bd87e38389154debd8331404ce7ca8a3ab # v4.1.4

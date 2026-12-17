@@ -4,6 +4,7 @@ on:
   push:
     branches: [main]
   pull_request:
+  workflow_dispatch:
 
 permissions:
   contents: read
@@ -18,11 +19,65 @@ env:
   CARGO_PROFILE_DEV_DEBUG: '0'
 
 jobs:
+  reuse:
+    if: github.event_name == 'push'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    permissions:
+      contents: read
+      pull-requests: read
+      actions: read
+    outputs:
+      verified: ${{ steps.match.outcome == 'success' }}
+    steps:
+      # Read only GitHub metadata, never PR artifacts, logs or code.
+      - name: Match the merged tree to both successful PR checkouts
+        id: match
+        continue-on-error: true
+        env:
+          GH_TOKEN: ${{ github.token }}
+          BASE: ${{ github.event.before }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          repo="repos/$GITHUB_REPOSITORY"
+          pr=$(gh api "$repo/commits/$GITHUB_SHA/pulls" | jq -er --arg repo "$GITHUB_REPOSITORY" --arg sha "$GITHUB_SHA" '
+            [.[] | select(.merged_at and .merge_commit_sha == $sha and .base.ref == "main" and .head.repo.full_name == $repo)]
+            | select(length == 1) | .[0]')
+          head=$(jq -er .head.sha <<< "$pr")
+          number=$(jq -er .number <<< "$pr")
+          # A change to the verifier or job definitions must pass a fresh main run.
+          workflow="$repo/contents/.github/workflows/ci.yml"
+          trusted=$(gh api "$workflow?ref=$BASE" --jq .sha)
+          [[ $trusted =~ ^[0-9a-f]{40}$ ]]
+          test "$trusted" = "$(gh api "$workflow?ref=$GITHUB_SHA" --jq .sha)"
+          run=$(gh api "$repo/actions/workflows/ci.yml/runs?event=pull_request&head_sha=$head&per_page=1" |
+            jq -er --arg repo "$GITHUB_REPOSITORY" --arg head "$head" '
+              .workflow_runs[0] | select(.conclusion == "success" and .head_sha == $head and .head_repository.full_name == $repo) | .id')
+          # github.sha on pull_request is the synthetic merge, not the branch tip.
+          tested=$(gh api "$repo/actions/runs/$run/jobs" | jq -er --arg prefix "Checkout PR $number at " '
+            [.jobs[] | select(.name == "check" or .name == "test (macos-15-intel)")]
+            | select((map(.name) | sort) == ["check", "test (macos-15-intel)"] and all(.conclusion == "success"))
+            | map(.steps[] | select(.conclusion == "success" and (.name | startswith($prefix))) | .name | ltrimstr($prefix))
+            | select(length == 2 and .[0] == .[1]) | .[0]')
+          [[ $tested =~ ^[0-9a-f]{40}$ ]]
+          tree=$(gh api "$repo/commits/$GITHUB_SHA" --jq .commit.tree.sha)
+          [[ $tree =~ ^[0-9a-f]{40}$ ]]
+          gh api "$repo/commits/$tested" | jq -e --arg base "$BASE" --arg head "$head" --arg tree "$tree" '
+            [.parents[].sha] == [$base, $head] and .commit.tree.sha == $tree'
+          echo "Reused PR #$number [CI run $run]($GITHUB_SERVER_URL/$GITHUB_REPOSITORY/actions/runs/$run) for tree $tree." >> "$GITHUB_STEP_SUMMARY"
+      - name: Fall back to full CI
+        if: steps.match.outcome != 'success'
+        run: echo 'No matching PR validation. Running full CI.' >> "$GITHUB_STEP_SUMMARY"
+
   check:
+    needs: reuse
+    if: ${{ !cancelled() && needs.reuse.outputs.verified != 'true' }}
     runs-on: ubuntu-24.04
     timeout-minutes: 30
     steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - name: Checkout PR ${{ github.event.number }} at ${{ github.sha }}
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
       - uses: cachix/install-nix-action@3dc140bfc76c49fbd4dd958429132e3746bcb086 # v31
@@ -32,7 +87,7 @@ jobs:
         if: vars.CACHIX_CACHE_NAME == ''
         with:
           primary-key: nix-linux-x64-${{ hashFiles('flake.lock', 'flake.nix', 'package.nix', 'Cargo.lock', 'Cargo.toml') }}
-          save: ${{ github.event_name == 'push' && github.ref == 'refs/heads/main' }}
+          save: ${{ github.event_name != 'pull_request' && github.ref == 'refs/heads/main' }}
       - uses: cachix/cachix-action@982fc1dcbd6f7b2fc2fffb14df5755bd482f4a1d # v18.0.0
         if: vars.CACHIX_CACHE_NAME != ''
         with:
@@ -46,53 +101,7 @@ jobs:
           nix build . --print-build-logs
           result/bin/gentrail-local --version
           test "$(printf 'demo@example.com' | result/bin/gentrail redact -)" = '[EMAIL]'
-      - name: Publish the checked package and reusable Rust dependencies
-        if: github.event_name == 'push' && github.ref == 'refs/heads/main' && vars.CACHIX_CACHE_NAME != ''
-        env:
-          CACHIX_AUTH_TOKEN: ${{ secrets.CACHIX_AUTH_TOKEN }}
-          CACHE_NAME: ${{ vars.CACHIX_CACHE_NAME }}
-        run: |
-          set -euo pipefail
-          : "${CACHIX_AUTH_TOKEN:?Configure a cache-scoped write token}"
-          nix build . .#default.dependencies --no-link --print-out-paths | cachix push "$CACHE_NAME"
-
-  test:
-    strategy:
-      fail-fast: false
-      matrix:
-        # Native ARM64 coverage stays in the release matrix.
-        os: [ubuntu-24.04, macos-15-intel]
-    runs-on: ${{ matrix.os }}
-    env:
-      RUSTUP_TOOLCHAIN: 1.99.1
-    timeout-minutes: 30
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          persist-credentials: false
-      - name: Rust toolchain
-        run: rustup toolchain install "$RUSTUP_TOOLCHAIN" --profile minimal --component rustfmt,clippy --no-self-update
-      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
-        with:
-          key: ${{ matrix.os }}
-          cache-bin: false
-          save-if: ${{ github.event_name == 'push' }}
-      - name: Format check
-        run: cargo fmt --all --check
-      - name: Clippy
-        run: cargo clippy --locked --all-targets -- -D warnings
-      - name: Test
-        run: cargo test --locked --all-targets
-      - name: CLI smoke check
-        shell: bash
-        run: |
-          set -euo pipefail
-          # The integration tests already built and ran this exact CLI.
-          test -x target/debug/gentrail
-          target/debug/gentrail --version | grep -E '^gentrail [0-9]+\.[0-9]+\.[0-9]+'
-          test "$(printf 'hello\n' | target/debug/gentrail redact -)" = hello
       - name: Upgrade history from the checksum-pinned public release
-        if: runner.os == 'Linux'
         shell: bash
         run: |
           set -euo pipefail
@@ -114,11 +123,46 @@ jobs:
           "$work/gentrail" "${scan[@]}" >/dev/null
           "$work/gentrail" "${export_history[@]}" "$work/before.json" >/dev/null
           jq -e '(.sessions | length) == 1 and (.sessions[0].events | length) > 0' "$work/before.json"
-          target/debug/gentrail "${export_history[@]}" "$work/after.json" >/dev/null
+          result/bin/gentrail "${export_history[@]}" "$work/after.json" >/dev/null
           # Detector upgrades can legitimately refresh the cached session revision.
           jq -S 'del(.through_revision, .sessions[].revision)' "$work/before.json" > "$work/expected"
           jq -S 'del(.through_revision, .sessions[].revision)' "$work/after.json" > "$work/actual"
           cmp "$work/expected" "$work/actual"
-          target/debug/gentrail "${scan[@]}" >/dev/null
-          target/debug/gentrail "${export_history[@]}" "$work/rescan.json" >/dev/null
+          result/bin/gentrail "${scan[@]}" >/dev/null
+          result/bin/gentrail "${export_history[@]}" "$work/rescan.json" >/dev/null
           cmp "$work/after.json" "$work/rescan.json"
+
+  test:
+    needs: reuse
+    if: ${{ !cancelled() && needs.reuse.outputs.verified != 'true' }}
+    name: test (macos-15-intel)
+    runs-on: macos-15-intel
+    env:
+      RUSTUP_TOOLCHAIN: 1.99.1
+    timeout-minutes: 30
+    steps:
+      - name: Checkout PR ${{ github.event.number }} at ${{ github.sha }}
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Rust toolchain
+        run: rustup toolchain install "$RUSTUP_TOOLCHAIN" --profile minimal --component rustfmt,clippy --no-self-update
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          key: macos-15-intel
+          cache-bin: false
+          save-if: ${{ github.event_name != 'pull_request' && github.ref == 'refs/heads/main' }}
+      - name: Format check
+        run: cargo fmt --all --check
+      - name: Clippy
+        run: cargo clippy --locked --all-targets -- -D warnings
+      - name: Test
+        run: cargo test --locked --all-targets
+      - name: CLI smoke check
+        shell: bash
+        run: |
+          set -euo pipefail
+          # The integration tests already built and ran this exact CLI.
+          test -x target/debug/gentrail
+          target/debug/gentrail --version | grep -E '^gentrail [0-9]+\.[0-9]+\.[0-9]+'
+          test "$(printf 'hello\n' | target/debug/gentrail redact -)" = hello

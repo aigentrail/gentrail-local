@@ -1,0 +1,211 @@
+name: Release candidate
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    paths:
+      - .github/workflows/candidate.yml
+      - .github/workflows/release.yml
+      - flake.nix
+
+permissions:
+  contents: read
+
+env:
+  CARGO_BUILD_JOBS: 8
+
+jobs:
+  version:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    outputs:
+      version: ${{ steps.read.outputs.version }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - id: read
+        run: |
+          set -euo pipefail
+          version=$(sed -nE 's/^version = "([0-9]+\.[0-9]+\.[0-9]+)"$/\1/p' Cargo.toml)
+          [[ $version =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]
+          # Exercise packaging changes on PRs, but never promote PR artifacts.
+          if [[ $GITHUB_EVENT_NAME == push ]] && grep -Fq "releases/download/v$version/" install.sh; then
+            echo 'Installer already pins this version. No new release candidate.'
+          else
+            echo "version=$version" >> "$GITHUB_OUTPUT"
+          fi
+
+  linux:
+    needs: version
+    if: needs.version.outputs.version != ''
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: ubuntu-24.04
+            target: x86_64-unknown-linux-musl
+            artifact: gentrail-linux-x86_64
+          - os: ubuntu-24.04-arm
+            target: aarch64-unknown-linux-musl
+            artifact: gentrail-linux-aarch64
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 30
+    env:
+      TARGET: ${{ matrix.target }}
+      ARTIFACT: ${{ matrix.artifact }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Rust toolchain
+        run: rustup toolchain install 1.99.1 --profile minimal --target '${{ matrix.target }}' --no-self-update
+      - name: Native musl toolchain
+        run: |
+          sudo apt-get update
+          sudo apt-get install --yes musl-tools build-essential cmake ninja-build perl pkg-config
+          echo 'CC=musl-gcc' >> "$GITHUB_ENV"
+          echo 'RUSTFLAGS=-C linker=musl-gcc -C target-feature=+crt-static' >> "$GITHUB_ENV"
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          cache-bin: false
+          save-if: ${{ github.ref == 'refs/heads/main' && github.event_name == 'push' }}
+          key: candidate-${{ matrix.target }}
+      - name: Build and package static Linux executable
+        run: |
+          set -euo pipefail
+          cargo +1.99.1 build --release --locked --target "$TARGET" --bin gentrail
+          readelf -l "target/$TARGET/release/gentrail" > program-headers.txt
+          readelf -d "target/$TARGET/release/gentrail" > dynamic-section.txt
+          if grep -q INTERP program-headers.txt || grep -q NEEDED dynamic-section.txt; then
+            echo 'Linux executable is not static' >&2
+            exit 1
+          fi
+          mkdir dist
+          tar --format=ustar -C "target/$TARGET/release" -czf "dist/$ARTIFACT.tar.gz" gentrail
+          if [[ $ARTIFACT == gentrail-linux-x86_64 ]]; then cp LICENSE dist/; fi
+      - &unpack
+        name: Check and extract the candidate archive
+        run: |
+          set -euo pipefail
+          archive="dist/$ARTIFACT.tar.gz"
+          test "$(tar -tzf "$archive")" = gentrail
+          tar -xzf "$archive"
+          test -x gentrail
+      - &smoke
+        name: Exercise the packaged CLI in a temporary home
+        shell: bash
+        env:
+          VERSION: ${{ needs.version.outputs.version }}
+        run: |
+          set -euo pipefail
+          # macOS can put TMPDIR under /var, a symlink to /private/var.
+          home=$(mktemp -d)
+          home=$(cd "$home" && pwd -P)
+          trap 'rm -rf "$home"' EXIT
+          mkdir -p "$home/.claude/projects/demo" "$home/.pi/agent"
+          cp tests/fixtures/claude.jsonl "$home/.claude/projects/demo/session.jsonl"
+          cli() {
+            env -i HOME="$home" PATH="$PATH" PI_CODING_AGENT_DIR="$home/.pi/agent" ./gentrail "$@"
+          }
+          test "$(cli --version)" = "gentrail $VERSION"
+          test "$(printf hello | cli redact -)" = hello
+          test "$(printf demo@example.com | cli redact -)" = '[EMAIL]'
+          cli scan --scope user --as-of 2026-02-01T00:00:00Z --json | jq -e '.claude.tasks == 1 and .claude.tool_calls == 4'
+          cli hooks install --agent pi --protection --ask | jq -e '.mode == "ask"'
+          extension="$home/.pi/agent/extensions/gentrail-protection.js"
+          test -s "$extension"
+          cli verify --agent pi | jq -e '.passed == true'
+          cli hooks remove --agent pi --protection | jq -e '.protection == "absent"'
+          test ! -e "$extension"
+      - &upload
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: candidate-${{ env.ARTIFACT }}
+          path: dist/
+          if-no-files-found: error
+          retention-days: 14
+
+  darwin:
+    needs: version
+    if: needs.version.outputs.version != ''
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: cachix/install-nix-action@3dc140bfc76c49fbd4dd958429132e3746bcb086 # v31
+        with:
+          github_access_token: ''
+      - uses: nix-community/cache-nix-action@7df957e333c1e5da7721f60227dbba6d06080569 # v7.0.2
+        with:
+          primary-key: candidate-zig-${{ hashFiles('flake.lock', 'flake.nix') }}
+          save: ${{ github.event_name == 'push' }}
+      - name: Prepare Darwin toolchains
+        run: |
+          nix develop .#darwin -c rustup toolchain install 1.99.1 --profile minimal --no-self-update \
+            --target aarch64-apple-darwin,x86_64-apple-darwin
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          cache-bin: false
+          save-if: ${{ github.ref == 'refs/heads/main' && github.event_name == 'push' }}
+          key: candidate-darwin-${{ hashFiles('flake.lock', 'flake.nix') }}
+          workspaces: . -> target/zig-darwin
+      - name: Cross-compile both architectures
+        run: |
+          nix develop .#darwin -c cargo zigbuild --release --locked --bin gentrail \
+            --target aarch64-apple-darwin --target x86_64-apple-darwin
+          for arch in aarch64 x86_64; do
+            tar --format=ustar -C "target/zig-darwin/$arch-apple-darwin/release" \
+              -czf "gentrail-darwin-${arch/aarch64/arm64}.tar.gz" gentrail
+          done
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: unverified-darwin
+          path: gentrail-darwin-*.tar.gz
+          if-no-files-found: error
+          retention-days: 14
+
+  macos:
+    needs: [version, darwin]
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: macos-15
+            arch: arm64
+            minimum: '11.0'
+          - os: macos-15-intel
+            arch: x86_64
+            minimum: '10.12'
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 10
+    env:
+      ARTIFACT: gentrail-darwin-${{ matrix.arch }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: unverified-darwin
+      - run: mkdir dist && mv "$ARTIFACT.tar.gz" dist/
+      - *unpack
+      - name: Inspect native architecture, deployment target and signing
+        env:
+          ARCH: ${{ matrix.arch }}
+          MINIMUM: ${{ matrix.minimum }}
+        run: |
+          set -euo pipefail
+          test "$(uname -m)" = "$ARCH"
+          test "$(lipo -archs gentrail)" = "$ARCH"
+          otool -L gentrail
+          otool -l gentrail | awk '/cmd LC_VERSION_MIN_MACOSX/{legacy=1} $1=="minos" || (legacy && $1=="version"){print $2; legacy=0}' > minimum
+          test "$(cat minimum)" = "$MINIMUM"
+          if [[ "$ARCH" == arm64 ]] || codesign -d ./gentrail 2>/dev/null; then
+            codesign --verify --strict --verbose ./gentrail
+          fi
+      - *smoke
+      - *upload

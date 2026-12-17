@@ -8,7 +8,7 @@ For a bug report, include the commit or version, operating system, exact command
 
 Open pull requests here against `main`. Maintainers integrate changes to `src/`, `tests/`, `Cargo.toml`, `Cargo.lock` and `README.md` in the upstream monorepo and review the resulting public changes here. Contributors do not need access to the monorepo. This repository owns its standalone workflows, packaging, demo and releases.
 
-After Linux and macOS CI pass on public `main`, a maintainer can tag that commit manually. From a clean checkout of this repository:
+Wait for both `ci` and [Release candidate](.github/workflows/candidate.yml) to pass on the same public `main` commit. Check that the candidate run uploaded four tested archives before tagging that commit. From a clean checkout of this repository:
 
 ```sh
 git switch main
@@ -18,7 +18,7 @@ git tag "v$version"
 git push origin "refs/tags/v$version"
 ```
 
-Only a matching release tag starts the four-platform release. The workflow signs and publishes the archives, then updates the version and checksums in [install.sh](install.sh). If distribution fails, rerun the failed job without moving the tag.
+A matching tag promotes the tested archives by artifact ID without rebuilding them. The release workflow signs the checksums, publishes the archives and updates [install.sh](install.sh). Candidates expire after 14 days. If a candidate expires, rerun all jobs on its original main push before tagging. If distribution fails, rerun the failed job without moving the tag.
 
 ### Registry packages
 
@@ -47,11 +47,30 @@ cargo build --release --locked -j 8
 ./target/release/gentrail --help
 ```
 
-Apply formatting with `cargo fmt --all` before rerunning the checks. CI runs formatting, Clippy and locked tests on Linux and macOS. The smoke checks use the CLI built by the integration tests. Only successful pushes to `main` save Cargo dependency caches. Pull requests can reuse them, but release builds start clean.
+Apply formatting with `cargo fmt --all` before rerunning the checks. Pull requests run the full checks once per platform. Linux uses the Crane package for both smoke and upgrade checks. macOS uses the CLI built by Cargo’s integration tests.
+
+On `main`, CI compares GitHub’s recorded PR checkouts with the merged Git tree. Both jobs must have passed on the same merge of the previous main commit and the PR head. Direct pushes, forks, changes to the CI workflow, missing evidence and mismatches run full CI instead. Run the `ci` workflow manually on `main` to force full checks and refresh dependency caches. PRs can read these caches but never publish them.
+
+When the Cargo version differs from the installer pin, a push to `main` builds all four archives on Linux in parallel with CI. Linux runners check static linking. Each Mac runs the matching Linux-built archive. All four platforms test the packaged CLI with a synthetic transcript and a temporary pi home. PRs that change the release workflows or flake exercise the same builds, but their artifacts cannot be promoted.
 
 `nix build .` uses Crane to build dependencies separately, so editing Rust sources doesn’t rebuild dependencies. The package runs tests, formatting and Clippy before installation. Build tools may download dependencies. Use `--offline` only when the required dependencies are cached.
 
-The Linux Nix job caches the store in GitHub Actions by default. To share binaries with Nix users, configure a public Cachix cache, set the repository variable `CACHIX_CACHE_NAME` and add a cache-scoped write token as `CACHIX_AUTH_TOKEN`. Only successful package checks on pushes to `main` can upload the package and Crane dependencies. Pull requests only read the cache. Users can opt in with `cachix use CACHE_NAME` after verifying the cache and its signing key.
+The Linux Nix job caches the store in GitHub Actions by default. To share binaries with Nix users, configure a public Cachix cache, set the repository variable `CACHIX_CACHE_NAME` and add a cache-scoped write token as `CACHIX_AUTH_TOKEN`. After successful push CI on `main`, a separate workflow builds that commit and uploads the package and Crane dependencies without blocking the release. Pull requests only read the cache. Users can opt in with `cachix use CACHE_NAME` after verifying the cache and its signing key.
+
+## Build macOS binaries on Linux
+
+From the repository root, use the separate Zig shell. It pins Zig and cargo-zigbuild through Nix. Rustup downloads the matching upstream compiler and target libraries. No Xcode SDK is required.
+
+```sh
+nix develop .#darwin
+rustup toolchain install 1.99.1 --profile minimal --no-self-update \
+  --target aarch64-apple-darwin,x86_64-apple-darwin
+cargo zigbuild --release --locked --bin gentrail \
+  --target aarch64-apple-darwin --target x86_64-apple-darwin
+objdump --macho --private-headers target/zig-darwin/*-apple-darwin/release/gentrail
+```
+
+Rust may warn that it cannot find `xcrun`. Zig supplies the system library stubs. Check the Mach-O deployment targets against the native builds: macOS 11.0 for Apple Silicon and 10.12 for Intel. These headers don't prove runtime compatibility. The candidate workflow checks both binaries on native Mac runners before uploading the tested archives.
 
 ## Change and test expectations
 
