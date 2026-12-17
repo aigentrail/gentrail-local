@@ -47,11 +47,15 @@ cargo build --release --locked -j 8
 ./target/release/gentrail --help
 ```
 
-Apply formatting with `cargo fmt --all` before rerunning the checks. CI runs formatting, Clippy and locked tests on Linux and macOS. The smoke checks use the CLI built by the integration tests. Only successful pushes to `main` save Cargo dependency caches. Pull requests can reuse them, but release builds start clean.
+Apply formatting with `cargo fmt --all` before rerunning the checks. Pull requests run the full checks once per platform. Linux uses the Crane package for both smoke and upgrade checks. macOS uses the CLI built by Cargo’s integration tests.
+
+On `main`, CI compares GitHub’s recorded PR checkouts with the merged Git tree. Both jobs must have passed on the same merge of the previous main commit and the PR head. Direct pushes, forks, changes to the CI workflow, missing evidence and mismatches run full CI instead. Run the `ci` workflow manually on `main` to force full checks and refresh dependency caches. PRs can read these caches but never publish them.
+
+Release tags still require green CI on the exact main commit. The release workflow builds fresh binaries on each platform and tests the packaged CLI, including redaction and protection hooks.
 
 `nix build .` uses Crane to build dependencies separately, so editing Rust sources doesn’t rebuild dependencies. The package runs tests, formatting and Clippy before installation. Build tools may download dependencies. Use `--offline` only when the required dependencies are cached.
 
-The Linux Nix job caches the store in GitHub Actions by default. To share binaries with Nix users, configure a public Cachix cache, set the repository variable `CACHIX_CACHE_NAME` and add a cache-scoped write token as `CACHIX_AUTH_TOKEN`. Only successful package checks on pushes to `main` can upload the package and Crane dependencies. Pull requests only read the cache. Users can opt in with `cachix use CACHE_NAME` after verifying the cache and its signing key.
+The Linux Nix job caches the store in GitHub Actions by default. To share binaries with Nix users, configure a public Cachix cache, set the repository variable `CACHIX_CACHE_NAME` and add a cache-scoped write token as `CACHIX_AUTH_TOKEN`. After successful push CI on `main`, a separate workflow builds that commit and uploads the package and Crane dependencies without blocking the release. Pull requests only read the cache. Users can opt in with `cachix use CACHE_NAME` after verifying the cache and its signing key.
 
 ## Change and test expectations
 
