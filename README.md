@@ -17,19 +17,27 @@
 
 ## Install
 
-macOS and Linux · [Installation guide](INSTALL.md) · [Switch from Homebrew](INSTALL.md#switch-from-homebrew)
+macOS and Linux · [Installation guide](INSTALL.md) ·
+[Switch from Homebrew](INSTALL.md#switch-from-homebrew)
 
 ```sh
 curl -fsSL https://raw.githubusercontent.com/aigentrail/gentrail-local/main/install.sh | sh
 ~/.local/bin/gentrail
 ```
 
-Choose a question, then review the sources, project and dates before scanning. The first scan runs offline. No account, telemetry or hook installation. Press `t` on the second screen to see a sample without reading your sessions.
+Choose a question, then review the sources, project and dates before scanning.
+The first scan runs offline. No account, telemetry or hook installation. Press
+`t` on the second screen to see a sample without reading your sessions.
 
 ## What it does
 
-- [**Scan sessions**](docs/guide.md#scan-and-review) for repeated failures and corrections in Claude Code, Codex, pi, omp and Antigravity.
-- [**Review fixes**](docs/guide.md#approve-changes-individually) to instructions, skills and rules. Preview each edit before applying it.
-- [**Protect sensitive data**](docs/protection.md) with optional hooks that check prompts and tool calls for personal data and secrets.
+- [**Scan sessions**](docs/guide.md#scan-and-review) for repeated failures and
+  corrections in Claude Code, Codex, pi, omp and Antigravity.
+- [**Review fixes**](docs/guide.md#approve-changes-individually) to
+  instructions, skills and rules. Preview each edit before applying it.
+- [**Protect sensitive data**](docs/protection.md) with optional hooks that
+  check prompts and tool calls for personal data and secrets.
 
-Local analysis works offline. No account or telemetry. [Privacy](docs/guide.md#what-can-leave-your-machine) · [Security](SECURITY.md) · [License](LICENSE)
+Local analysis works offline. No account or telemetry.
+[Privacy](docs/guide.md#what-can-leave-your-machine) · [Security](SECURITY.md) ·
+[License](LICENSE)

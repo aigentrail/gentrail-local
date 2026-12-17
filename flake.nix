@@ -66,6 +66,7 @@
               cargo
               clippy
               cmake
+              (mdformat.withPlugins (plugins: [ plugins.mdformat-gfm ]))
               nixfmt
               perl
               rustc
@@ -77,6 +78,7 @@
                 command = ''
                   set -eu
                   nixfmt --check flake.nix package.nix
+                  mdformat --check --wrap 80 --number *.md docs/*.md tests/fixtures/*.md
                   ast-grep test --skip-snapshot-tests
                   ast-grep scan src
                 '';
