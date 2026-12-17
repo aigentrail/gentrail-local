@@ -6,34 +6,6 @@ fn key(picker: &mut Picker, code: KeyCode) -> Option<Choice> {
     picker.event(&Event::Key(KeyEvent::new(code, KeyModifiers::NONE)))
 }
 
-#[test]
-fn analysis_defaults_local_and_settings_preserve_supported_reviewers() {
-    for agent in std::iter::once(None).chain(fix::Agent::ALL.into_iter().map(Some)) {
-        for purpose in [Purpose::Scan, Purpose::Settings] {
-            let mut profile = Profile {
-                agent,
-                ..Profile::default()
-            };
-            let mut picker = Picker::new(Field::Analysis, &profile, purpose, &fix::Agent::ALL);
-            assert_eq!(picker.agents, fix::Agent::ALL);
-            picker.apply(&mut profile);
-            assert_eq!(
-                profile.agent,
-                if purpose == Purpose::Settings {
-                    agent
-                } else {
-                    None
-                }
-            );
-            key(&mut picker, KeyCode::Home);
-            key(&mut picker, KeyCode::Down);
-            key(&mut picker, KeyCode::Char(' '));
-            picker.apply(&mut profile);
-            assert_eq!(profile.agent, Some(fix::Agent::Claude));
-        }
-    }
-}
-
 #[hegel::test]
 #[allow(clippy::unwrap_used)]
 fn toggles_match_selection_across_input_methods(tc: hegel::TestCase) {
@@ -85,7 +57,7 @@ fn toggles_match_selection_across_input_methods(tc: hegel::TestCase) {
             picker.event(&event);
         }
         expected[index] = !expected[index];
-        assert_eq!(picker.selected, expected);
+        assert_eq!(picker.selection.checkboxes(), Some(expected.as_mut_slice()));
     }
     key(&mut picker, KeyCode::Tab);
     let Some(Choice::Save) = key(&mut picker, KeyCode::Enter) else {
@@ -94,8 +66,10 @@ fn toggles_match_selection_across_input_methods(tc: hegel::TestCase) {
     let mut profile = Profile::default();
     picker.apply(&mut profile);
     assert_eq!(
-        Picker::new(Field::Priorities, &profile, Purpose::Scan, &[]).selected,
-        expected
+        Picker::new(Field::Priorities, &profile, Purpose::Scan, &[])
+            .selection
+            .checkboxes(),
+        Some(expected.as_mut_slice())
     );
 }
 

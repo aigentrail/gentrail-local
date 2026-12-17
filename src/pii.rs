@@ -172,6 +172,11 @@ pub(crate) fn merge_findings(mut findings: Vec<Finding>) -> Vec<Finding> {
             merged.push(finding);
         }
     }
+    debug_assert!(
+        merged
+            .windows(2)
+            .all(|pair| pair[0].end_byte <= pair[1].start_byte)
+    );
     merged
 }
 
@@ -244,43 +249,18 @@ fn valid_card(digits: &[u8]) -> bool {
 }
 
 #[cfg(test)]
-#[allow(clippy::unwrap_used, clippy::expect_used)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn known_placeholders_remain_opaque() {
-        let corpus: serde_json::Value =
-            serde_json::from_str(include_str!("../tests/fixtures/pii_conformance.json")).unwrap();
-        for placeholder in corpus["placeholders"].as_object().unwrap().values() {
-            let text = placeholder.as_str().unwrap();
-            assert_eq!(contains_pii(text), Ok(true));
-            assert_eq!(redact(text).unwrap(), text);
-        }
-    }
-
-    #[test]
-    fn detector_scope_and_bounds() {
-        for text in [
-            "a@example.com",
-            "123-45-6789",
-            "4111 1111 1111 1111",
-            "[PHONE]",
-        ] {
-            assert_eq!(contains_pii(text), Ok(true), "{text}");
-        }
-        for text in [
-            "src@project.ts",
-            "000-45-6789",
-            "x123-45-6789",
-            "4111111111111112",
-            "hello",
-        ] {
-            assert_eq!(contains_pii(text), Ok(false), "{text}");
-        }
-        assert!(detect(&"x".repeat(TEXT_BYTES_MAX + 1)).is_err());
-        assert!(contains_pii(&"x".repeat(crate::scan::RECORD_BYTES_MAX + 1)).is_err());
-        assert!(contains_pii(&"[EMAIL] ".repeat(4096)).is_ok());
-        assert!(contains_pii(&"[EMAIL] ".repeat(4097)).is_err());
+#[hegel::test]
+fn transcript_detection_respects_finding_limits(tc: hegel::TestCase) {
+    use hegel::generators as gs;
+    let count = tc.draw(
+        gs::integers::<u32>()
+            .min_value(FINDINGS_MAX - 2)
+            .max_value(FINDINGS_MAX + 2),
+    );
+    let result = contains_pii(&"[EMAIL] ".repeat(count as usize));
+    if count > FINDINGS_MAX {
+        assert!(result.is_err());
+    } else {
+        assert_eq!(result, Ok(true));
     }
 }

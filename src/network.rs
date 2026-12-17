@@ -48,8 +48,8 @@ pub(crate) fn get(url: &str, limit: u64) -> Result<Vec<u8>, String> {
 
 // A fresh agent has no stale pooled connection to replay. Mutation redirects
 // are disabled, and neither credentials nor response bodies are retained.
-pub(crate) fn post(endpoint: &str, payload: &[u8]) -> Result<(), String> {
-    validate_endpoint(endpoint)?;
+pub(crate) fn post(upload: crate::connect::ApprovedUpload<'_>) -> Result<(), String> {
+    let (endpoint, payload) = upload.into_parts();
     let response = client(0)
         .post(endpoint)
         .header("Content-Type", "application/json")
@@ -62,24 +62,16 @@ pub(crate) fn post(endpoint: &str, payload: &[u8]) -> Result<(), String> {
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn endpoints_cannot_smuggle_credentials_or_downgrade_tls() {
-        for endpoint in [
-            "http://localhost/upload",
-            "file:///tmp/summary",
-            "https://user:password@example.com/upload",
-            "https://example.com/upload?token=secret",
-            "https://example.com/upload#secret",
-            "https://example.com/\nheader",
-            "https:///",
-            "https://example.com/has space",
-        ] {
-            assert!(validate_endpoint(endpoint).is_err(), "{endpoint:?}");
-        }
-        assert!(validate_endpoint("https://example.com/api/report").is_ok());
-        assert!(validate_endpoint("https://127.0.0.1:8443/report").is_ok());
-    }
+#[hegel::test]
+fn endpoints_require_https_and_exclude_private_components(tc: hegel::TestCase) {
+    use hegel::generators as gs;
+    let port = tc.draw(gs::integers::<u16>().min_value(1));
+    let host = tc.draw(gs::sampled_from(vec!["example.test", "127.0.0.1", "[::1]"]));
+    let target = format!("{host}:{port}/report");
+    assert!(validate_endpoint(&format!("https://{target}")).is_ok());
+    assert!(validate_endpoint(&format!("http://{target}")).is_err());
+    let private = tc.draw(gs::text().max_size(64));
+    assert!(validate_endpoint(&format!("https://{private}@{target}")).is_err());
+    let delimiter = tc.draw(gs::sampled_from(vec!['#', '?', ' ', '\n', '\r', '\0']));
+    assert!(validate_endpoint(&format!("https://{target}{delimiter}{private}")).is_err());
 }

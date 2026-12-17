@@ -345,7 +345,7 @@ mod tests {
     }
 
     #[test]
-    fn metadata_only_and_version_ordering() -> Result<(), Box<dyn std::error::Error>> {
+    fn check_only_fetches_release_metadata_once() -> Result<(), Box<dyn std::error::Error>> {
         let mut calls = 0;
         let message = run_with_fetch(true, &mut |url, limit| {
             calls += 1;
@@ -354,30 +354,46 @@ mod tests {
         })?;
         assert_eq!(calls, 1);
         assert!(message.contains("9999.0.0"));
-        let current = Version::parse("2.0.0")?;
-        for (tag, draft, prerelease, outcome) in [
-            ("v1.9.0", false, false, 0),
-            ("v2.0.0", false, false, 0),
-            ("v2.0.0+build", false, false, 0),
-            ("v2.0.1", false, false, 1),
-            ("v2.1.0-beta", false, false, -1),
-            ("v3.0.0", true, false, -1),
-            ("v3.0.0", false, true, -1),
-            ("v3.0.0/evil", false, false, -1),
-            ("3.0.0", false, false, -1),
-            ("v03.0.0", false, false, -1),
-        ] {
+        Ok(())
+    }
+
+    #[hegel::test]
+    #[allow(clippy::unwrap_used)]
+    fn only_newer_stable_releases_are_offered(tc: hegel::TestCase) {
+        use hegel::generators as gs;
+        let version = || std::array::from_fn::<_, 3, _>(|_| tc.draw(gs::integers::<u64>()));
+        let current = version();
+        let candidate = if tc.draw(gs::booleans()) {
+            current
+        } else {
+            version()
+        };
+        let [major, minor, patch] = candidate;
+        let tag = format!("v{major}.{minor}.{patch}");
+        let installed = Version::new(current[0], current[1], current[2]);
+        let check = |tag: &str, draft: bool, prerelease: bool| {
             let bytes = serde_json::to_vec(
                 &serde_json::json!({"tag_name":tag,"draft":draft,"prerelease":prerelease}),
-            )?;
-            let result = check_release(&mut |_, _| Ok(bytes.clone()), &current);
-            match outcome {
-                -1 => assert!(result.is_err(), "{tag}"),
-                0 => assert!(result?.is_none(), "{tag}"),
-                _ => assert!(result?.is_some(), "{tag}"),
-            }
+            )
+            .unwrap();
+            check_release(&mut |_, _| Ok(bytes.clone()), &installed)
+        };
+        for stable in [&tag, &format!("{tag}+build")] {
+            assert_eq!(
+                check(stable, false, false).unwrap().is_some(),
+                candidate > current
+            );
         }
-        Ok(())
+        assert!(check(&tag, true, false).is_err());
+        assert!(check(&tag, false, true).is_err());
+        for invalid in [
+            format!("{tag}-beta"),
+            format!("{tag}/evil"),
+            tag[1..].to_owned(),
+            format!("v0{}", &tag[1..]),
+        ] {
+            assert!(check(&invalid, false, false).is_err());
+        }
     }
 
     #[test]

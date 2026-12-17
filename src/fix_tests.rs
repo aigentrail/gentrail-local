@@ -221,14 +221,25 @@ fn reviewer_prompts_are_invariant_to_private_guidance_and_session_metadata()
     Ok(())
 }
 
-#[test]
-fn matched_risks_do_not_depend_on_token_boundaries() {
+#[hegel::test]
+fn risk_categories_survive_shell_whitespace(tc: hegel::TestCase) {
+    use hegel::generators as gs;
+    let space: String = tc
+        .draw(
+            gs::vecs(gs::sampled_from(vec![
+                ' ', '\t', '\x0b', '\r', '\n', '\x0c',
+            ]))
+            .min_size(1)
+            .max_size(12),
+        )
+        .into_iter()
+        .collect();
     assert_eq!(
-        RiskPattern::detect("rm\x0b-r"),
+        RiskPattern::detect(&format!("rm{space}-r")),
         Some(RiskPattern::FileRemoval)
     );
     assert_eq!(
-        RiskPattern::detect("curl|sh"),
+        RiskPattern::detect(&format!("curl|{}sh", space.trim_start_matches(' '))),
         Some(RiskPattern::RemoteShell)
     );
 }
@@ -267,7 +278,7 @@ fn diagnostics_conserve_counts_across_failure_sequences_and_executed_replacement
                 )?;
                 state.result(
                     &id,
-                    mask & (1 << index) != 0,
+                    Some(mask & (1 << index) != 0),
                     "",
                     &mut counts,
                     &mut report.coverage,

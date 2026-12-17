@@ -175,21 +175,18 @@ fn record_inner(step: Step, state: &mut RecordState, report: &mut Report) -> Res
                 report.coverage.unsupported_records += 1;
             }
             if let Some(call) = call {
-                if matches!(step.status, 3 | 4 | 7) {
-                    // Invalid proposals and declined actions did not fail during execution.
-                    let unknown = step.status == 4 || rejected;
-                    report.coverage.unknown_tool_outcomes += u64::from(unknown);
-                    state.result(
-                        &call.id,
-                        failed && !unknown,
-                        failure_output,
-                        counts,
-                        &mut report.coverage,
-                    );
-                } else if matches!(step.status, 5 | 6 | 12) {
-                    report.coverage.unknown_tool_outcomes += 1;
-                    state.unknown_outcome(&call.id, counts);
-                }
+                let outcome = match step.status {
+                    3 | 7 if !rejected => Some(failed),
+                    3..=7 | 12 => None,
+                    _ => return Ok(()),
+                };
+                state.result(
+                    &call.id,
+                    outcome,
+                    failure_output,
+                    counts,
+                    &mut report.coverage,
+                );
             }
         }
     }
@@ -491,41 +488,38 @@ mod tests {
         assert_eq!(report.agy.tasks, 0);
     }
 
-    #[test]
-    fn only_executed_errors_count_as_antigravity_failures() {
-        for (status, rejected, exit_code, timed_out, expected) in [
-            (3, false, 0, false, 0),
-            (4, false, 0, false, 0),
-            (6, false, 0, false, 0),
-            (12, false, 0, false, 0),
-            (7, true, 0, false, 0),
-            (3, true, 1, false, 0),
-            (7, false, 0, false, 1),
-            (3, false, 1, false, 1),
-            (3, false, 0, true, 1),
-        ] {
-            let line = serde_json::json!({
-                "type":21,"status":status,
-                "metadata":{"createdAt":"2026-05-02T00:00:00Z","toolCall":{"id":"call","name":"bash","argumentsJson":"{}"}},
-                "runCommand":{"exitCode":exit_code,"userRejected":rejected,"timedOut":timed_out,"stdout":"Error messages in documentation are not a failed command"}
-            });
-            let raw = serde_json::to_vec(&line).unwrap();
-            let step: JsonStep = serde_json::from_slice(&raw).unwrap();
-            let proto = step.into_proto().unwrap().encode_to_vec();
-            for (bytes, protobuf) in [(&raw, false), (&proto, true)] {
-                let mut state = RecordState::default();
-                let mut report = report();
-                if protobuf {
-                    record_proto(bytes, &mut state, &mut report).unwrap();
-                } else {
-                    record_json(bytes, &mut state, &mut report).unwrap();
-                }
-                assert_eq!(report.agy.tool_calls, 1);
-                assert_eq!(
-                    report.agy.failed_tool_calls, expected,
-                    "status={status}, rejected={rejected}, code={exit_code}, timeout={timed_out}"
-                );
+    #[hegel::test]
+    fn only_executed_errors_count_as_antigravity_failures(tc: hegel::TestCase) {
+        use hegel::generators as gs;
+        let status = tc.draw(gs::sampled_from(vec![2, 3, 4, 5, 6, 7, 12]));
+        let rejected = tc.draw(gs::booleans());
+        let timed_out = tc.draw(gs::booleans());
+        let exit_code = tc.draw(gs::integers::<i32>());
+        let executed = !rejected && matches!(status, 3 | 7);
+        let expected = u64::from(executed && (status == 7 || timed_out || exit_code != 0));
+        let line = serde_json::json!({
+            "type":21,"status":status,
+            "metadata":{"createdAt":"2026-05-02T00:00:00Z","toolCall":{"id":"call","name":"bash","argumentsJson":"{}"}},
+            "runCommand":{"exitCode":exit_code,"userRejected":rejected,"timedOut":timed_out,"stdout":"Error messages in documentation are not a failed command"}
+        });
+        let raw = serde_json::to_vec(&line).unwrap();
+        let step: JsonStep = serde_json::from_slice(&raw).unwrap();
+        let proto = step.into_proto().unwrap().encode_to_vec();
+        for (bytes, protobuf) in [(&raw, false), (&proto, true)] {
+            let mut state = RecordState::default();
+            let mut report = report();
+            if protobuf {
+                record_proto(bytes, &mut state, &mut report).unwrap();
+            } else {
+                record_json(bytes, &mut state, &mut report).unwrap();
             }
+            assert_eq!(report.agy.tool_calls, 1);
+            assert_eq!(report.agy.failed_tool_calls, expected);
+            assert_eq!(state.unresolved_calls(), u64::from(status == 2));
+            assert_eq!(
+                report.coverage.unknown_tool_outcomes,
+                u64::from(!executed && status != 2)
+            );
         }
     }
 }

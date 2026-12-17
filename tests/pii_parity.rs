@@ -22,6 +22,12 @@ struct Field {
 fn every_non_secret_corpus_case_matches_go_classes_spans_and_redaction() {
     let corpus: serde_json::Value =
         serde_json::from_str(include_str!("fixtures/pii_conformance.json")).unwrap();
+    for placeholder in corpus["placeholders"].as_object().unwrap().values() {
+        let text = placeholder.as_str().unwrap();
+        let findings = pii::detect(text).unwrap();
+        assert!(!findings.is_empty());
+        assert_eq!(pii::redact(text).unwrap(), text);
+    }
     let references: Vec<Reference> =
         serde_json::from_str(include_str!("fixtures/pii_non_secret_reference.json")).unwrap();
     // The span reference predates secret detection. Check those cases separately.
@@ -255,7 +261,7 @@ fn existing_history_reclassifies_legacy_fingerprints_once() {
     let connection = rusqlite::Connection::open(home.path().join(".gentrail/history.db")).unwrap();
     // Model an old detector's cached zero count without changing the source.
     connection
-        .execute("UPDATE sessions SET fingerprint=replace(fingerprint, 'analysis-v12:', 'analysis-v11:')", [])
+        .execute("UPDATE sessions SET fingerprint=replace(fingerprint, 'analysis-v13:', 'analysis-v12:')", [])
         .unwrap();
     assert!(
         connection

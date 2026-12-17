@@ -4,6 +4,12 @@ Work from this standalone `gentrail-local` repository. Its Cargo build and tests
 
 For a bug report, include the commit or version, operating system, exact command, expected behavior, and a minimal synthetic reproduction. For a substantial behavior change, discuss the scope in an issue first. Report vulnerabilities privately as described in [SECURITY.md](SECURITY.md).
 
+## Verification
+
+Retire example-based unit tests as their guarantees move into types, checked constructors and assertions at the point where a value is produced. Validate external input in release builds. Never put side effects in assertions.
+
+Use Hegel for general laws and generated sequences, snapshots for observable output, and integration checks for filesystem, process, network and CLI boundaries. Keep a regression case when those checks cannot express the failure. Before removing a test, identify which guarantee replaces it.
+
 ## Development and releases
 
 Open pull requests here against `main`. Maintainers integrate changes to `src/`, `tests/`, `Cargo.toml`, `Cargo.lock` and `README.md` in the upstream monorepo and review the resulting public changes here. Contributors do not need access to the monorepo. This repository owns its standalone workflows, packaging, demo and releases.

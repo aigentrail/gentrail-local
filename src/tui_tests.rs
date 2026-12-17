@@ -121,26 +121,32 @@ fn text_position(terminal: &Terminal<TestBackend>, needle: &str) -> (u16, u16) {
     panic!("missing visible control {needle}");
 }
 
-#[test]
-fn themes_detect_background_hints_and_explicit_overrides_win() {
-    for hint in [
-        None,
-        Some(""),
-        Some("garbage"),
-        Some("15;0"),
-        Some("0;8"),
-        Some("15;232"),
-        Some("15;256"),
-        Some("0;15\u{1b}"),
-    ] {
-        assert_eq!(Theme::Auto.resolve(hint).text, Palette::DARK.text);
-        assert_eq!(Theme::Light.resolve(hint).text, Palette::LIGHT.text);
+#[hegel::test]
+fn explicit_themes_ignore_background_hints(tc: hegel::TestCase) {
+    use hegel::generators as gs;
+    let hint = tc.draw(gs::text().max_size(128));
+    assert_eq!(Theme::Light.resolve(Some(&hint)).text, Palette::LIGHT.text);
+    assert_eq!(Theme::Dark.resolve(Some(&hint)).text, Palette::DARK.text);
+    let index = tc.draw(gs::integers::<u16>().max_value(300));
+    let value = format!("0;default;{index}");
+    let parsed = terminal_background(&value);
+    assert_eq!(parsed.is_some(), index <= 255);
+    assert_eq!(terminal_background(&format!("{value}\x1b")), None);
+    assert_eq!(
+        terminal_background(&format!("{};{index}", "0".repeat(64))),
+        None
+    );
+    if !(16..232).contains(&index) {
+        let light = matches!(index, 7 | 15 | 244..=255);
+        assert_eq!(
+            Theme::Auto.resolve(Some(&value)).text,
+            if light {
+                Palette::LIGHT.text
+            } else {
+                Palette::DARK.text
+            }
+        );
     }
-    for hint in ["0;7", "0;15", "0;default;15", "0;231", "0;255"] {
-        assert_eq!(Theme::Auto.resolve(Some(hint)).text, Palette::LIGHT.text);
-        assert_eq!(Theme::Dark.resolve(Some(hint)).text, Palette::DARK.text);
-    }
-    assert!(terminal_background(&"0;".repeat(40)).is_none());
 }
 
 #[test]
@@ -228,10 +234,12 @@ fn local_rescan_keeps_saved_services_and_existing_hooks_untouched()
     let mut terminal = Terminal::new(TestBackend::new(70, 10))?;
     terminal.draw(|frame| app.draw(frame))?;
     text_position(&terminal, "Scan locally");
-    assert_eq!(press(&mut app, KeyCode::Enter), Action::Rescan);
-    let (end, plan) = app.approved.take().ok_or("no approved scan")?;
-    assert!(plan.reviewer.is_none() && plan.presidio_origin.is_none());
-    let report = scan::analyze_selected(home.path(), end, &Scope::User, &plan, &|_| {})?;
+    press(&mut app, KeyCode::Enter);
+    let ScanState::Loading(receiver, _, progress) = &app.scan else {
+        return Err("expected scan".into());
+    };
+    assert!(progress.reviewer.is_none());
+    let report = receiver.recv_timeout(Duration::from_secs(5))??;
     assert_eq!(report.claude.tool_calls, 4);
     assert!(matches!(listener.accept(),Err(e) if e.kind()==std::io::ErrorKind::WouldBlock));
     assert_eq!(std::fs::read(hook)?, b"untouched");
@@ -260,7 +268,7 @@ fn launcher_stays_idle_until_an_explicit_scan() -> Result<(), Box<dyn std::error
     press(&mut app, KeyCode::Esc);
     press(&mut app, KeyCode::Esc);
     assert_eq!(press(&mut app, KeyCode::Esc), Action::Quit);
-    assert!(app.approved.is_none());
+    assert!(matches!(app.scan, ScanState::Idle));
     assert!(onboarding::Profile::load(&crate::history::History::open(home.path())?)?.is_none());
     onboarding::Profile::default().save(home.path())?;
     let mut app = App::new(app.configuration);
@@ -316,7 +324,7 @@ fn launcher_stays_idle_until_an_explicit_scan() -> Result<(), Box<dyn std::error
     assert_eq!(press(&mut app, KeyCode::Enter), Action::Continue);
     assert!(matches!(app.scan, ScanState::Idle));
     assert_eq!(press(&mut app, KeyCode::Enter), Action::Continue);
-    assert!(app.setup.is_some() && app.approved.is_none());
+    assert!(app.setup.is_some() && matches!(app.scan, ScanState::Idle));
     Ok(())
 }
 
@@ -751,10 +759,8 @@ fn navigation_and_scan_workers_remain_bounded() -> Result<(), Box<dyn std::error
     assert_eq!(app.key(release), Action::Continue);
     let (sender, receiver) = mpsc::sync_channel(1);
     app.scan = ScanState::Loading(receiver, Scope::User, ScanProgress::new(Instant::now()).1);
-    app.refresh();
     app.configuration.scope = Scope::Dir("/synthetic/changed".into());
     assert_eq!(press(&mut app, KeyCode::Char('r')), Action::Continue);
-    app.refresh();
     sender.send(Ok(report().into()))?;
     app.poll()?;
     assert!(matches!(app.scan, ScanState::Idle));

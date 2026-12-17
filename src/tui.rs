@@ -250,7 +250,6 @@ pub fn run(configuration: Configuration) -> Result<(), String> {
         }
         match action {
             Action::Quit => return clear_inline(),
-            Action::Rescan => app.refresh(),
             Action::Continue => {}
             Action::Review(handoff) => app.start_review(&handoff),
             Action::LaunchAgent(handoff) => {
@@ -417,7 +416,6 @@ enum ScanState {
 #[derive(Debug, PartialEq, Eq)]
 enum Action {
     Continue,
-    Rescan,
     Quit,
     Review(fix::Handoff),
     LaunchAgent(fix::Handoff),
@@ -444,7 +442,6 @@ struct App {
     screen: Option<actions::Screen>,
     implementation: Option<implementation::Session>,
     setup: Option<onboarding::Setup>,
-    approved: Option<(DateTime<Utc>, scan::Selection)>,
     settings: Option<settings::Settings>,
     preferred: Option<fix::Agent>,
     notice: Option<Notice>,
@@ -477,19 +474,9 @@ impl App {
             screen: None,
             implementation: None,
             setup: None,
-            approved: None,
             settings: None,
             preferred: None,
             notice: None,
-        }
-    }
-
-    fn refresh(&mut self) {
-        if matches!(self.scan, ScanState::Loading(..)) {
-            return;
-        }
-        if let Some((end, selection)) = self.approved.take() {
-            self.start_scan(end, selection);
         }
     }
 
@@ -613,27 +600,21 @@ impl App {
         }
     }
 
-    fn start_scan(&mut self, end: DateTime<Utc>, selection: scan::Selection) {
-        let configuration = self.configuration.clone();
+    fn start_scan(&mut self, selection: scan::Selection, reviewer: Option<fix::Agent>) {
+        debug_assert!(!matches!(self.scan, ScanState::Loading(..)));
+        self.configuration.scope = selection.scope().clone();
+        let home = self.configuration.home.clone();
         let (sender, receiver) = mpsc::sync_channel(1);
         let (reading, mut progress) = ScanProgress::new(Instant::now());
         // Bind the executable to this scan, not a later settings change.
         progress.cancelled = selection.cancelled.clone();
-        progress.reviewer = selection
-            .reviewer
-            .map(|agent| fix::select(&fix::reviewers(), Some(agent)));
+        progress.reviewer = reviewer.map(|agent| fix::select(&fix::reviewers(), Some(agent)));
         let worker = std::thread::Builder::new()
             .name("gentrail-scan".into())
             .spawn(move || {
-                let result = scan::analyze_selected(
-                    &configuration.home,
-                    end,
-                    &configuration.scope,
-                    &selection,
-                    &|source| {
-                        let _ = reading.send(source);
-                    },
-                );
+                let result = selection.analyze(&home, &|source| {
+                    let _ = reading.send(source);
+                });
                 // Quitting may discard the UI result. Redacted history remains local.
                 let _ = sender.send(result);
             });
@@ -833,13 +814,11 @@ impl App {
                 Ok(onboarding::Outcome::Stay) => {}
                 Ok(onboarding::Outcome::Back) => self.setup = None,
                 Ok(onboarding::Outcome::Exit) => return Action::Quit,
-                Ok(onboarding::Outcome::Scan(scope, end, selection)) => {
-                    self.configuration.scope = scope;
-                    self.approved = Some((end, selection));
+                Ok(onboarding::Outcome::Scan(selection, reviewer)) => {
                     self.setup = None;
                     self.home_selected = 0;
                     self.view = View::Recommendations;
-                    return Action::Rescan;
+                    self.start_scan(selection, reviewer);
                 }
             }
             return Action::Continue;

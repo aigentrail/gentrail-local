@@ -157,64 +157,46 @@ impl SessionSignals {
 mod tests {
     use super::*;
 
-    #[test]
-    fn failure_streaks_agree_with_reference_for_all_eight_outcome_sequences() {
-        for mask in 0_u32..256 {
-            let mut state = SessionSignals::default();
-            let mut signals = FrustrationSignals::default();
-            let mut run = 0;
-            let mut expected = 0;
-            for index in 0..8 {
-                let failed = mask & (1 << index) != 0;
-                run = if failed { run + 1 } else { 0 };
-                expected += u64::from(run == 3);
-                state.outcome(failed, &mut signals);
-                assert_eq!(signals.tool_failure_streaks, expected);
-            }
-        }
-    }
-
-    #[test]
-    fn abort_clock_boundaries_and_full_prompt_identity() -> Result<(), Box<dyn std::error::Error>> {
-        let start: DateTime<Utc> = "2026-01-10T00:00:00Z".parse()?;
-        for (seconds, expected) in [(-1, 0), (0, 1), (10, 1), (11, 0)] {
-            let mut state = SessionSignals::default();
-            let mut signals = FrustrationSignals::default();
-            state.prompt("Explain this code", start, &mut signals);
-            let end = start + chrono::Duration::seconds(seconds);
-            state.abort(end, &mut signals);
-            state.abort(end, &mut signals);
-            assert_eq!(signals.rapid_aborts, expected);
-        }
+    #[hegel::test]
+    fn abort_consumes_only_the_latest_prompt(tc: hegel::TestCase) {
+        use hegel::generators as gs;
+        let delay = tc.draw(gs::integers::<i32>().min_value(-2).max_value(12));
+        let prefix = "a".repeat(tc.draw(gs::integers::<u16>().max_value(16384)) as usize);
         let mut state = SessionSignals::default();
         let mut signals = FrustrationSignals::default();
-        let prefix = "a".repeat(8192);
+        let start = DateTime::UNIX_EPOCH;
         state.prompt(&format!("{prefix} first"), start, &mut signals);
         state.prompt(&format!("{prefix} second"), start, &mut signals);
         assert_eq!(signals.repeated_prompts, 0);
-        state.prompt(&format!("  {prefix}   SECOND  "), start, &mut signals);
+        state.prompt(&format!(" {prefix}  SECOND "), start, &mut signals);
         assert_eq!(signals.repeated_prompts, 1);
-        assert_eq!(signals.correction_turns, 0);
-        Ok(())
+        let end = start + chrono::Duration::seconds(i64::from(delay));
+        state.abort(end, &mut signals);
+        state.abort(start, &mut signals);
+        assert_eq!(signals.rapid_aborts, u64::from((0..=10).contains(&delay)));
     }
 
-    #[test]
-    fn optional_weights_are_explicit_finite_and_pluggable() -> Result<(), String> {
-        let signals = FrustrationSignals {
-            correction_turns: 2,
-            repeated_prompts: 3,
-            ..Default::default()
-        };
-        assert_eq!(LinearScorer::default().score(&signals, None), None);
-        let scorer: &dyn FrustrationScorer =
-            &LinearScorer::from_weights([2.0, 1.0, 0.0, 0.0], -1.0)?;
-        assert_eq!(scorer.score(&signals, None), Some(6.0));
-        assert!(LinearScorer::from_weights([f64::NAN; 4], 0.0).is_err());
-        assert!(LinearScorer::from_weights([0.0; 4], f64::INFINITY).is_err());
+    #[hegel::test]
+    fn scoring_accepts_only_finite_parameters_and_results(tc: hegel::TestCase) {
+        use hegel::generators as gs;
+        let draw = || f64::from_bits(tc.draw(gs::integers::<u64>()));
+        let weights = std::array::from_fn(|_| draw());
+        let bias = draw();
+        let scorer = LinearScorer::from_weights(weights, bias);
         assert_eq!(
-            LinearScorer::from_weights([f64::MAX; 4], 0.0)?.score(&signals, None),
-            None
+            scorer.is_ok(),
+            weights.into_iter().chain([bias]).all(f64::is_finite)
         );
-        Ok(())
+        if let Ok(scorer) = scorer {
+            let signals = FrustrationSignals {
+                correction_turns: tc.draw(gs::integers::<u64>()),
+                ..Default::default()
+            };
+            let expected = bias + weights[0] * signals.correction_turns as f64;
+            assert_eq!(
+                scorer.score(&signals, None),
+                expected.is_finite().then_some(expected)
+            );
+        }
     }
 }

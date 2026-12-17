@@ -129,7 +129,7 @@ pub(super) enum Outcome {
     Stay,
     Exit,
     Back,
-    Scan(Scope, DateTime<Utc>, scan::Selection),
+    Scan(scan::Selection, Option<fix::Agent>),
 }
 
 impl Setup {
@@ -246,21 +246,14 @@ impl Setup {
                     self.profile.presidio = crate::presidio::Settings::read(home)?;
                     self.profile.save(home)?;
                 }
-                return Ok(Outcome::Scan(
+                let services = (!self.local()).then_some(&self.profile);
+                let selection = scan::Selection::new(
                     self.scope.clone(),
                     self.end,
-                    scan::Selection {
-                        sources: self.sources.clone(),
-                        reviewer: self.profile.agent.filter(|_| !self.local()),
-                        presidio_origin: self
-                            .profile
-                            .presidio
-                            .scan_origin()
-                            .filter(|_| !self.local())
-                            .map(str::to_owned),
-                        cancelled: Default::default(),
-                    },
-                ));
+                    self.sources.clone(),
+                    services.and_then(|p| p.presidio.scan_origin()),
+                )?;
+                return Ok(Outcome::Scan(selection, services.and_then(|p| p.agent)));
             }
             _ => {}
         }

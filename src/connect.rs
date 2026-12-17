@@ -2,7 +2,7 @@ use crate::{network, report::Report};
 use std::io::{BufRead, Read, Write};
 use std::path::{Path, PathBuf};
 
-#[derive(Clone, Copy, Default)]
+#[derive(Clone, Copy, Debug, Default)]
 pub enum Consent {
     #[default]
     Prompt,
@@ -32,7 +32,15 @@ pub fn run(report: &Report, options: Options, console: &mut Console<'_>) -> Resu
     let saved = save_summary(&payload, options.output.as_deref())?;
     writeln!(console.notice, "Local summary: {}", saved.display())
         .map_err(|_| "cannot write summary location")?;
-    preview_and_send(&payload, &options, console, network::post)
+    if let Some(upload) = preview(&payload, &options, console)? {
+        network::post(upload)?;
+        writeln!(
+            console.notice,
+            "Summary uploaded once. No connection or automatic sync was installed."
+        )
+        .map_err(|_| "cannot write upload result")?;
+    }
+    Ok(())
 }
 
 /// Explicit local handoff only. Existing consented aggregate uploads are separate.
@@ -107,12 +115,23 @@ fn save_summary(payload: &[u8], output: Option<&Path>) -> Result<PathBuf, String
     }
 }
 
-fn preview_and_send(
-    payload: &[u8],
-    options: &Options,
+/// Only a successful preview and consent can produce this single-use request.
+pub(crate) struct ApprovedUpload<'a> {
+    endpoint: &'a str,
+    payload: &'a [u8],
+}
+
+impl<'a> ApprovedUpload<'a> {
+    pub(crate) fn into_parts(self) -> (&'a str, &'a [u8]) {
+        (self.endpoint, self.payload)
+    }
+}
+
+fn preview<'a>(
+    payload: &'a [u8],
+    options: &'a Options,
     console: &mut Console<'_>,
-    send: impl FnOnce(&str, &[u8]) -> Result<(), String>,
-) -> Result<(), String> {
+) -> Result<Option<ApprovedUpload<'a>>, String> {
     console
         .preview
         .write_all(payload)
@@ -121,7 +140,7 @@ fn preview_and_send(
     if matches!(options.consent, Consent::DryRun) {
         writeln!(console.notice, "Dry run. Nothing sent.")
             .map_err(|_| "cannot write dry-run notice")?;
-        return Ok(());
+        return Ok(None);
     }
     let Some(endpoint) = options.endpoint.as_deref() else {
         writeln!(
@@ -129,7 +148,7 @@ fn preview_and_send(
             "Nothing sent. To upload, run connect with an explicit --endpoint HTTPS_URL."
         )
         .map_err(|_| "cannot write local-only notice")?;
-        return Ok(());
+        return Ok(None);
     };
     network::validate_endpoint(endpoint)?;
     writeln!(console.notice, "Destination: {endpoint}\nThe JSON preview above is the entire request body. No transcript text or identifiers are included.")
@@ -147,17 +166,10 @@ fn preview_and_send(
         {
             writeln!(console.notice, "Declined. Nothing sent.")
                 .map_err(|_| "cannot write declined notice")?;
-            return Ok(());
+            return Ok(None);
         }
     }
-    // Send these in-memory bytes, not a second scan or a reread of the file.
-    send(endpoint, payload)?;
-    writeln!(
-        console.notice,
-        "Summary uploaded once. No connection or automatic sync was installed."
-    )
-    .map_err(|_| "cannot write upload result")?;
-    Ok(())
+    Ok(Some(ApprovedUpload { endpoint, payload }))
 }
 
 #[cfg(test)]
@@ -165,104 +177,73 @@ mod tests {
     use super::*;
     use std::io::Cursor;
 
-    #[test]
-    fn consent_gates_all_network_work_and_preserves_preview_bytes() -> Result<(), String> {
-        let payload = b"{\"schema_version\":1,\"tasks\":12}\n";
-        for (consent, answer, endpoint, expected_sends) in [
-            (
-                Consent::DryRun,
-                "yes\n",
-                Some("https://example.test/upload"),
-                0,
-            ),
-            (
-                Consent::Prompt,
-                "no\n",
-                Some("https://example.test/upload"),
-                0,
-            ),
-            (Consent::Prompt, "", Some("https://example.test/upload"), 0),
-            (
-                Consent::Prompt,
-                "maybe\n",
-                Some("https://example.test/upload"),
-                0,
-            ),
-            (
-                Consent::Prompt,
-                "yes\n",
-                Some("https://example.test/upload"),
-                1,
-            ),
-            (Consent::Yes, "", Some("https://example.test/upload"), 1),
-            (Consent::Prompt, "yes\n", None, 0),
-        ] {
-            let mut preview = Vec::new();
-            let mut notice = Vec::new();
-            let mut sends = 0;
-            preview_and_send(
-                payload,
-                &Options {
-                    endpoint: endpoint.map(str::to_owned),
-                    output: None,
-                    consent,
-                },
-                &mut Console {
-                    input: &mut Cursor::new(answer),
-                    preview: &mut preview,
-                    notice: &mut notice,
-                },
-                |destination, body| {
-                    sends += 1;
-                    assert_eq!(destination, "https://example.test/upload");
-                    assert_eq!(body, payload);
-                    Ok(())
-                },
-            )?;
-            assert_eq!(sends, expected_sends);
-            assert_eq!(preview, payload);
-        }
-        Ok(())
-    }
-
-    #[test]
-    fn preview_failure_and_upload_failure_never_retry() -> Result<(), String> {
-        let options = Options {
-            endpoint: Some("https://example.test/upload".into()),
-            consent: Consent::Yes,
-            ..Options::default()
+    #[hegel::test]
+    #[allow(clippy::unwrap_used)]
+    fn only_the_complete_consented_preview_can_leave(tc: hegel::TestCase) {
+        use hegel::generators as gs;
+        let payload = tc.draw(gs::vecs(gs::integers::<u8>()).min_size(1).max_size(256));
+        let mut output = vec![0; payload.len() - usize::from(tc.draw(gs::booleans()))];
+        let answer = if tc.draw(gs::booleans()) {
+            tc.draw(gs::sampled_from(vec![
+                " YES ",
+                "Y\n",
+                "no\nyes",
+                "yes             ",
+            ]))
+            .to_owned()
+        } else {
+            tc.draw(gs::text().max_size(24))
         };
-        let mut notice = Vec::new();
-        let failed = preview_and_send(
-            b"{}\n",
+        let consent = tc.draw(gs::sampled_from(vec![
+            Consent::Yes,
+            Consent::DryRun,
+            Consent::Prompt,
+        ]));
+        let options = Options {
+            endpoint: tc
+                .draw(gs::booleans())
+                .then(|| "https://example.test/upload".into()),
+            consent,
+            output: None,
+        };
+        let result = preview(
+            &payload,
             &options,
             &mut Console {
-                input: &mut Cursor::new(""),
-                preview: &mut std::io::Cursor::new(&mut [0_u8; 0][..]),
-                notice: &mut notice,
+                input: &mut Cursor::new(&answer),
+                preview: &mut Cursor::new(output.as_mut_slice()),
+                notice: &mut Vec::new(),
             },
-            |_, _| panic!("failed preview must not upload"),
         );
-        assert!(failed.is_err());
-        let mut sends = 0;
-        assert!(
-            preview_and_send(
-                b"{}\n",
-                &options,
-                &mut Console {
-                    input: &mut Cursor::new(""),
-                    preview: &mut Vec::new(),
-                    notice: &mut notice,
-                },
-                |_, _| {
-                    sends += 1;
-                    Err("synthetic receiver failure".into())
-                }
-            )
-            .is_err()
-        );
-        assert_eq!(sends, 1);
-        Ok(())
+        if output.len() != payload.len() {
+            assert!(result.is_err());
+            return;
+        }
+        assert_eq!(output, payload);
+        let response = answer.split_inclusive('\n').next().unwrap_or_default();
+        // A bounded read can stop inside a UTF-8 character. It must not authorize a send.
+        if matches!(consent, Consent::Prompt) && options.endpoint.is_some() && response.len() >= 16
+        {
+            assert!(matches!(result, Ok(None) | Err(_)));
+            return;
+        }
+        let accepted = ["y", "yes"]
+            .iter()
+            .any(|word| response.trim().eq_ignore_ascii_case(word));
+        let authorized = options.endpoint.is_some()
+            && match consent {
+                Consent::Yes => true,
+                Consent::DryRun => false,
+                Consent::Prompt => accepted,
+            };
+        let upload = result.unwrap();
+        assert_eq!(upload.is_some(), authorized);
+        if let Some(upload) = upload {
+            assert_eq!(
+                upload.into_parts(),
+                ("https://example.test/upload", output.as_slice())
+            );
+        }
     }
 
     #[test]

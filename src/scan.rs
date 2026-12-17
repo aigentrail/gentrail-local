@@ -54,32 +54,46 @@ pub fn analyze(home: &Path, end: DateTime<Utc>, scope: &Scope) -> Result<Analysi
     scan_impl(home, end, scope, ScanMode::Analyze(None, &|_| {}))
 }
 
-#[derive(Clone)]
+/// One approved scan. The scope and source set cannot change independently.
 pub(crate) struct Selection {
-    pub sources: Vec<Source>,
-    pub reviewer: Option<crate::fix::Agent>,
-    pub presidio_origin: Option<String>,
+    sources: Vec<Source>,
+    scope: Scope,
+    end: DateTime<Utc>,
+    presidio_origin: Option<String>,
     pub cancelled: std::sync::Arc<std::sync::atomic::AtomicBool>,
 }
 
-pub(crate) fn analyze_selected(
-    home: &Path,
-    end: DateTime<Utc>,
-    scope: &Scope,
-    selection: &Selection,
-    reading: &dyn Fn(Source),
-) -> Result<Analysis, String> {
-    if selection.sources.is_empty()
-        || (!matches!(scope, Scope::User) && selection.sources.contains(&Source::Agy))
-    {
-        return Err("Choose session sources available for this scope.".into());
+impl Selection {
+    pub(crate) fn new(
+        scope: Scope,
+        end: DateTime<Utc>,
+        sources: Vec<Source>,
+        presidio_origin: Option<&str>,
+    ) -> Result<Self, String> {
+        if sources.is_empty() || (scope != Scope::User && sources.contains(&Source::Agy)) {
+            return Err("Choose session sources available for this scope.".into());
+        }
+        Ok(Self {
+            scope,
+            end,
+            sources,
+            presidio_origin: presidio_origin.map(str::to_owned),
+            cancelled: Default::default(),
+        })
     }
-    scan_impl(
-        home,
-        end,
-        scope,
-        ScanMode::Analyze(Some(selection), reading),
-    )
+
+    pub(crate) fn scope(&self) -> &Scope {
+        &self.scope
+    }
+
+    pub(crate) fn analyze(self, home: &Path, reading: &dyn Fn(Source)) -> Result<Analysis, String> {
+        scan_impl(
+            home,
+            self.end,
+            &self.scope,
+            ScanMode::Analyze(Some(&self), reading),
+        )
+    }
 }
 
 pub(crate) fn discover(home: &Path) -> Vec<Source> {
@@ -685,8 +699,8 @@ fn fingerprint(
             elapsed.subsec_nanos()
         ))
     }
-    // Reclassify unknown results and Codex exit headers.
-    let mut result = format!("analysis-v12:{}", stamp(metadata)?);
+    // Unknown Antigravity results now interrupt success and recovery sequences.
+    let mut result = format!("analysis-v13:{}", stamp(metadata)?);
     if sqlite {
         for suffix in ["-wal", "-journal"] {
             let mut sidecar = name.clone();

@@ -19,18 +19,41 @@ pub(super) enum Field {
     Protection,
 }
 
-impl Field {
-    fn is_radio(self) -> bool {
-        matches!(self, Self::Analysis | Self::Protection)
+enum Selection {
+    Work([bool; WORK.len()]),
+    Priorities([bool; GOALS.len()]),
+    Analysis {
+        choices: Vec<Option<fix::Agent>>,
+        selected: Option<fix::Agent>,
+    },
+    Protection(crate::protection::Mode),
+}
+
+impl Selection {
+    fn checkboxes(&mut self) -> Option<&mut [bool]> {
+        match self {
+            Self::Work(values) => Some(values),
+            Self::Priorities(values) => Some(values),
+            Self::Analysis { .. } | Self::Protection(_) => None,
+        }
+    }
+    fn checked(&self, index: usize) -> bool {
+        match self {
+            Self::Work(values) => values[index],
+            Self::Priorities(values) => values[index],
+            Self::Analysis { choices, selected } => choices[index] == *selected,
+            Self::Protection(mode) => crate::protection::Mode::ALL[index] == *mode,
+        }
+    }
+    fn is_radio(&self) -> bool {
+        matches!(self, Self::Analysis { .. } | Self::Protection(_))
     }
 }
 
 pub(super) struct Picker {
-    field: Field,
     purpose: Purpose,
     labels: Vec<String>,
-    selected: Vec<bool>,
-    agents: Vec<fix::Agent>,
+    selection: Selection,
     focus: usize,
     columns: usize,
     pub(super) targets: Vec<(Rect, usize)>,
@@ -43,85 +66,65 @@ impl Picker {
         purpose: Purpose,
         agents: &[fix::Agent],
     ) -> Self {
-        let (labels, selected): (Vec<_>, Vec<_>) = match field {
-            Field::Work => WORK
-                .iter()
-                .map(|w| (w.label().to_owned(), profile.work.contains(w)))
-                .unzip(),
-            Field::Priorities => GOALS
-                .iter()
-                .map(|g| (g.label().to_owned(), profile.goals.contains(g)))
-                .unzip(),
-            Field::Analysis => std::iter::once(None)
-                .chain(agents.iter().copied().map(Some))
-                .map(|agent| {
-                    (
-                        analysis_label(agent),
-                        agent
-                            == profile.agent.filter(|agent| {
-                                purpose == Purpose::Settings && agents.contains(agent)
-                            }),
-                    )
-                })
-                .unzip(),
-            Field::Protection => crate::protection::Mode::ALL
-                .into_iter()
-                .map(|mode| (mode.label().to_owned(), mode == profile.protection))
-                .unzip(),
+        let selection = match field {
+            Field::Work => Selection::Work(WORK.map(|w| profile.work.contains(&w))),
+            Field::Priorities => Selection::Priorities(GOALS.map(|g| profile.goals.contains(&g))),
+            Field::Analysis => Selection::Analysis {
+                choices: std::iter::once(None)
+                    .chain(agents.iter().copied().map(Some))
+                    .collect(),
+                selected: profile
+                    .agent
+                    .filter(|a| purpose == Purpose::Settings && agents.contains(a)),
+            },
+            Field::Protection => Selection::Protection(profile.protection),
         };
-        let focus = if field.is_radio() {
-            debug_assert_eq!(selected.iter().filter(|&&v| v).count(), 1);
-            selected.iter().position(|&v| v).unwrap_or_default()
+        let labels: Vec<_> = match &selection {
+            Selection::Work(_) => WORK.iter().map(|w| w.label().to_owned()).collect(),
+            Selection::Priorities(_) => GOALS.iter().map(|g| g.label().to_owned()).collect(),
+            Selection::Analysis { choices, .. } => {
+                choices.iter().copied().map(analysis_label).collect()
+            }
+            Selection::Protection(_) => crate::protection::Mode::ALL
+                .iter()
+                .map(|mode| mode.label().to_owned())
+                .collect(),
+        };
+        let focus = if selection.is_radio() {
+            (0..labels.len())
+                .find(|&i| selection.checked(i))
+                .unwrap_or_default()
         } else {
             0
         };
         Self {
-            field,
             purpose,
             labels,
-            selected,
-            agents: if field == Field::Analysis {
-                agents.to_vec()
-            } else {
-                Vec::new()
-            },
+            selection,
             focus,
             columns: 1,
             targets: Vec::new(),
         }
     }
     pub(super) fn apply(&self, profile: &mut Profile) {
-        match self.field {
-            Field::Work => {
+        match &self.selection {
+            Selection::Work(values) => {
                 profile.work = WORK
                     .into_iter()
-                    .zip(&self.selected)
-                    .filter_map(|(v, &on)| on.then_some(v))
+                    .zip(values)
+                    .filter_map(|(w, &on)| on.then_some(w))
                     .collect()
             }
-            Field::Priorities => {
+            Selection::Priorities(values) => {
                 profile.goals = GOALS
                     .into_iter()
-                    .zip(&self.selected)
-                    .filter_map(|(v, &on)| on.then_some(v))
+                    .zip(values)
+                    .filter_map(|(g, &on)| on.then_some(g))
                     .collect()
             }
-            Field::Analysis => profile.agent = self.agent(),
-            Field::Protection => profile.protection = self.protection_mode(),
+            Selection::Analysis { selected, .. } => profile.agent = *selected,
+            Selection::Protection(mode) => profile.protection = *mode,
         }
-    }
-    fn agent(&self) -> Option<fix::Agent> {
-        self.agents
-            .iter()
-            .zip(self.selected.iter().skip(1))
-            .find_map(|(agent, &on)| on.then_some(*agent))
-    }
-    fn protection_mode(&self) -> crate::protection::Mode {
-        crate::protection::Mode::ALL
-            .into_iter()
-            .zip(&self.selected)
-            .find_map(|(mode, &on)| on.then_some(mode))
-            .unwrap_or(crate::protection::Mode::Off)
     }
     fn buttons(&self) -> (&'static str, &'static str) {
         match self.purpose {
@@ -145,7 +148,7 @@ impl Picker {
             };
             return format!("{arrows} Move  Enter {action}  Esc {esc}");
         }
-        if self.field.is_radio() {
+        if self.selection.is_radio() {
             return format!("↑↓ Move  Space Select  Enter {primary}  Esc {esc}");
         }
         format!("{arrows} Move  Enter/Space Toggle  a All/none  Tab {primary}  Esc {esc}")
@@ -167,25 +170,25 @@ impl Picker {
         self.targets.clear();
         area.width = area.width.min(68);
         let count = self.labels.len();
-        let radio = self.field.is_radio();
-        let (title, hint) = match self.field {
-            Field::Work => (
+        let radio = self.selection.is_radio();
+        let (title, hint) = match &self.selection {
+            Selection::Work(_) => (
                 "What do you do?",
                 "Choose all that apply. This helps rank suggestions.",
             ),
-            Field::Priorities => (
+            Selection::Priorities(_) => (
                 "What would you like to improve?",
                 "Choose all that apply. These suggestions appear first.",
             ),
-            Field::Analysis => (
+            Selection::Analysis { choices, .. } => (
                 "How should Gentrail analyze your sessions?",
-                if self.agents.is_empty() {
+                if choices.len() == 1 {
                     "No eligible CLI on PATH. Codex needs CODEX_API_KEY. Antigravity supports discussion only."
                 } else {
                     "AI review sends summaries to its provider on subsequent scans."
                 },
             ),
-            Field::Protection => (
+            Selection::Protection(_) => (
                 "Pi data protection?",
                 "Applies across projects. Block and Ask also check tool arguments. Ask lets you allow the original value once. Restart pi after saving.",
             ),
@@ -197,12 +200,14 @@ impl Picker {
         let row = |y| Rect::new(area.x, area.y + y, area.width, 1).intersection(area);
         frame.render_widget(Span::styled(title, bold), row(0));
         let roomy = area.height >= 16 && usize::from(area.height) >= 5 + count * 2;
-        let gap =
-            u16::from(area.height >= 10 && (self.field != Field::Protection || area.height >= 15));
+        let gap = u16::from(
+            area.height >= 10
+                && (!matches!(self.selection, Selection::Protection(_)) || area.height >= 15),
+        );
         let hint_y = 1 + u16::from(roomy);
-        let hint = if self.field == Field::Protection && area.height < 10 {
+        let hint = if matches!(self.selection, Selection::Protection(_)) && area.height < 10 {
             "All pi projects. Restart pi."
-        } else if area.width < 60 && self.field == Field::Priorities {
+        } else if area.width < 60 && matches!(self.selection, Selection::Priorities(_)) {
             "Show these suggestions first."
         } else {
             hint
@@ -219,7 +224,10 @@ impl Picker {
         );
         let start = hint_y + hint_lines + gap;
         let available = usize::from(area.height.saturating_sub(start + gap + 1));
-        self.columns = if available < count && area.width >= 66 && self.field == Field::Priorities {
+        self.columns = if available < count
+            && area.width >= 66
+            && matches!(self.selection, Selection::Priorities(_))
+        {
             2
         } else {
             1
@@ -238,9 +246,9 @@ impl Picker {
             let y = area.y + start + ((r - offset) * stride) as u16;
             let target = Rect::new(x, y, width, 1);
             let marker = if radio {
-                Some(ListMark::Radio(self.selected[i]))
+                Some(ListMark::Radio(self.selection.checked(i)))
             } else {
-                Some(ListMark::Checkbox(self.selected[i]))
+                Some(ListMark::Checkbox(self.selection.checked(i)))
             };
             frame.render_widget(
                 palette.list_line(self.focus == i, marker, label.as_str()),
@@ -280,9 +288,10 @@ impl Picker {
                 KeyCode::Esc => return Some(Choice::Cancel),
                 KeyCode::Enter => accept = true,
                 KeyCode::Char(' ') => {}
-                KeyCode::Char('a') if !self.field.is_radio() => {
-                    let all = self.selected.iter().all(|&on| on);
-                    self.selected.fill(!all);
+                KeyCode::Char('a') => {
+                    let values = self.selection.checkboxes()?;
+                    let all = values.iter().all(|&on| on);
+                    values.fill(!all);
                     return None;
                 }
                 code => {
@@ -320,16 +329,16 @@ impl Picker {
         if self.focus == count {
             return Some(Choice::Save);
         }
-        if self.field.is_radio() {
-            self.selected.fill(false);
-            self.selected[self.focus] = true;
-            if accept {
-                return Some(Choice::Save);
+        match &mut self.selection {
+            Selection::Analysis { choices, selected } => *selected = choices[self.focus],
+            Selection::Protection(mode) => *mode = crate::protection::Mode::ALL[self.focus],
+            other => {
+                let values = other.checkboxes()?;
+                values[self.focus] = !values[self.focus];
+                return None;
             }
-        } else {
-            self.selected[self.focus] = !self.selected[self.focus];
         }
-        None
+        accept.then_some(Choice::Save)
     }
 }
 #[cfg(test)]

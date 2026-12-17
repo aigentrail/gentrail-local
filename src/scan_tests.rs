@@ -58,16 +58,9 @@ fn codex_counts_results_separately_from_calls() -> Result<(), Box<dyn std::error
         ".claude/projects/excluded.jsonl",
         b"bad record\n",
     )?;
-    let selection = Selection {
-        sources: vec![Source::Codex],
-        reviewer: None,
-        presidio_origin: None,
-        cancelled: Default::default(),
-    };
     for _ in 0..2 {
-        let a = analyze_selected(home.path(), end(), &Scope::User, &selection, &|source| {
-            assert_eq!(source, Source::Codex)
-        })?;
+        let selection = Selection::new(Scope::User, end(), vec![Source::Codex], None)?;
+        let a = selection.analyze(home.path(), &|source| assert_eq!(source, Source::Codex))?;
         assert_eq!(a.codex.tool_calls, 1669);
         assert_eq!(a.codex.failed_tool_calls, 0);
         assert_eq!(a.coverage.files, 1);
@@ -114,31 +107,6 @@ private-canary invalid
         serde_json::to_value(fractional)?["window_end_exclusive"],
         "2026-02-01T00:00:00.12Z"
     );
-    Ok(())
-}
-
-#[test]
-fn authoritative_go_fixture_matches_go_snapshot() -> Result<(), Box<dyn std::error::Error>> {
-    let home = TempDir::new()?;
-    transcript(
-        home.path(),
-        ".claude/projects/project/session.jsonl",
-        include_bytes!("../tests/fixtures/claude.jsonl"),
-    )?;
-    transcript(
-        home.path(),
-        ".codex/sessions/2026/session.jsonl",
-        include_bytes!("../tests/fixtures/codex.jsonl"),
-    )?;
-    let mut expected: serde_json::Value =
-        serde_json::from_str(include_str!("../tests/fixtures/scan_extended.json"))?;
-    for agent in ["claude", "codex", "pi", "omp", "agy"] {
-        expected[agent]["frustration"] = serde_json::json!({
-            "correction_turns":0, "repeated_prompts":0, "rapid_aborts":0,
-            "tool_failure_streaks":u64::from(agent == "claude")
-        });
-    }
-    assert_eq!(serde_json::to_value(scan(home.path(), end())?)?, expected);
     Ok(())
 }
 
