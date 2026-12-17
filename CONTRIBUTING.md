@@ -4,6 +4,12 @@ Work from this standalone `gentrail-local` repository. Its Cargo build and tests
 
 For a bug report, include the commit or version, operating system, exact command, expected behavior, and a minimal synthetic reproduction. For a substantial behavior change, discuss the scope in an issue first. Report vulnerabilities privately as described in [SECURITY.md](SECURITY.md).
 
+## Rust style
+
+Follow the [Google Rust Style Guide](https://google.github.io/styleguide/rustguide.html). Use the pinned stable rustfmt with the repository’s Rust 2024 settings and 100-column default. Review naming, module boundaries, and error handling separately. Formatters cannot check those decisions.
+
+Run `nix develop . -c cargo fmt --all` to format Rust, then `nix develop . -c check` to verify the changes. CI checks formatting and treats Clippy warnings as errors on both Linux and macOS. Linux also checks Nix formatting and runs the ast-grep rules and their fixtures.
+
 ## Verification
 
 Retire example-based unit tests as their guarantees move into types, checked constructors and assertions at the point where a value is produced. Validate external input in release builds. Never put side effects in assertions.
@@ -46,14 +52,14 @@ nix build .
 Without Nix, run these Cargo checks from the repository root:
 
 ```sh
-cargo fmt --all -- --check
+cargo fmt --all --check
 cargo test --locked -j 8
 cargo clippy --locked --all-targets -j 8 -- -D warnings
 cargo build --release --locked -j 8
 ./target/release/gentrail --help
 ```
 
-Apply formatting with `cargo fmt --all` before rerunning the checks. Pull requests run the full checks once per platform. Linux uses the Crane package for both smoke and upgrade checks. macOS uses the CLI built by Cargo’s integration tests.
+Pull requests run the full checks once per platform. Linux uses the Crane package for both smoke and upgrade checks. macOS uses the CLI built by Cargo’s integration tests.
 
 On `main`, CI compares GitHub’s recorded PR checkouts with the merged Git tree. Both jobs must have passed on the same merge of the previous main commit and the PR head. Direct pushes, forks, changes to the CI workflow, missing evidence and mismatches run full CI instead. Run the `ci` workflow manually on `main` to force full checks and refresh dependency caches. PRs can read these caches but never publish them.
 

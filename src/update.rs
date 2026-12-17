@@ -41,12 +41,31 @@ fn run_with_fetch(
     Ok(format!("Updated gentrail from {current} to {version}."))
 }
 
-fn target_asset(os: &str, arch: &str, linux_abi_supported: bool) -> Result<&'static str, String> {
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum Asset {
+    LinuxX86_64,
+    LinuxArm64,
+    MacX86_64,
+    MacArm64,
+}
+
+impl Asset {
+    fn filename(self) -> &'static str {
+        match self {
+            Self::LinuxX86_64 => "gentrail-linux-x86_64.tar.gz",
+            Self::LinuxArm64 => "gentrail-linux-aarch64.tar.gz",
+            Self::MacX86_64 => "gentrail-darwin-x86_64.tar.gz",
+            Self::MacArm64 => "gentrail-darwin-arm64.tar.gz",
+        }
+    }
+}
+
+fn target_asset(os: &str, arch: &str, linux_abi_supported: bool) -> Result<Asset, String> {
     match (os, arch, linux_abi_supported) {
-        ("linux", "x86_64", true) => Ok("gentrail-linux-x86_64.tar.gz"),
-        ("linux", "aarch64", true) => Ok("gentrail-linux-aarch64.tar.gz"),
-        ("macos", "aarch64", _) => Ok("gentrail-darwin-arm64.tar.gz"),
-        ("macos", "x86_64", _) => Ok("gentrail-darwin-x86_64.tar.gz"),
+        ("linux", "x86_64", true) => Ok(Asset::LinuxX86_64),
+        ("linux", "aarch64", true) => Ok(Asset::LinuxArm64),
+        ("macos", "aarch64", _) => Ok(Asset::MacArm64),
+        ("macos", "x86_64", _) => Ok(Asset::MacX86_64),
         _ => Err("Self-update is unsupported for this OS, architecture, or ABI. Use your package manager.".into()),
     }
 }
@@ -92,8 +111,9 @@ fn check_release(
 fn download(
     fetch: &mut impl FnMut(&str, u64) -> Result<Vec<u8>, String>,
     tag: &str,
-    asset: &str,
+    target: Asset,
 ) -> Result<Vec<u8>, String> {
+    let asset = target.filename();
     let base = format!("https://github.com/aigentrail/gentrail-local/releases/download/{tag}");
     let sums = fetch(&format!("{base}/SHA256SUMS"), CHECKSUM_LIMIT)?;
     let expected = checksum(&sums, asset)?;
@@ -102,11 +122,11 @@ fn download(
         return Err("Release archive checksum mismatch or size limit exceeded.".into());
     }
     let binary = unpack(&archive)?;
-    validate_format(&binary, asset)?;
+    validate_format(&binary, target)?;
     Ok(binary)
 }
 
-fn checksum(bytes: &[u8], asset: &str) -> Result<Vec<u8>, String> {
+fn checksum(bytes: &[u8], asset: &str) -> Result<[u8; 32], String> {
     if bytes.len() as u64 > CHECKSUM_LIMIT {
         return Err("SHA256SUMS exceeds limit.".into());
     }
@@ -137,13 +157,12 @@ fn checksum(bytes: &[u8], asset: &str) -> Result<Vec<u8>, String> {
             if result.is_some() {
                 return Err("Duplicate archive checksum.".into());
             }
-            let decoded = (0..64)
-                .step_by(2)
-                .map(|index| {
-                    u8::from_str_radix(&digest[index..index + 2], 16)
-                        .map_err(|error| error.to_string())
-                })
-                .collect::<Result<Vec<_>, _>>()?;
+            let mut decoded = [0; 32];
+            for (index, byte) in decoded.iter_mut().enumerate() {
+                let start = 2 * index;
+                *byte = u8::from_str_radix(&digest[start..start + 2], 16)
+                    .map_err(|error| error.to_string())?;
+            }
             result = Some(decoded);
         }
     }
@@ -197,27 +216,21 @@ fn unpack(archive: &[u8]) -> Result<Vec<u8>, String> {
     Ok(bytes[512..end].to_vec())
 }
 
-fn validate_format(binary: &[u8], asset: &str) -> Result<(), String> {
-    let machine = match asset {
-        "gentrail-linux-x86_64.tar.gz" => Some([62, 0]),
-        "gentrail-linux-aarch64.tar.gz" => Some([183, 0]),
-        _ => None,
+fn validate_format(binary: &[u8], asset: Asset) -> Result<(), String> {
+    let elf = |machine| {
+        binary.len() >= 64
+            && &binary[..7] == b"\x7fELF\x02\x01\x01"
+            && matches!(binary[16..18], [2 | 3, 0])
+            && binary[18..20] == [machine, 0]
+            && binary[20..24] == [1, 0, 0, 0]
+            && binary[52..54] == [64, 0]
     };
+    let macho = |cpu| binary.starts_with(&[0xcf, 0xfa, 0xed, 0xfe, cpu, 0, 0, 1]);
     let valid = match asset {
-        "gentrail-darwin-arm64.tar.gz" => {
-            binary.len() >= 8 && binary[..8] == [0xcf, 0xfa, 0xed, 0xfe, 12, 0, 0, 1]
-        }
-        "gentrail-darwin-x86_64.tar.gz" => {
-            binary.len() >= 8 && binary[..8] == [0xcf, 0xfa, 0xed, 0xfe, 7, 0, 0, 1]
-        }
-        _ => machine.is_some_and(|machine| {
-            binary.len() >= 64
-                && &binary[..7] == b"\x7fELF\x02\x01\x01"
-                && matches!(binary[16..18], [2 | 3, 0])
-                && binary[18..20] == machine
-                && binary[20..24] == [1, 0, 0, 0]
-                && binary[52..54] == [64, 0]
-        }),
+        Asset::LinuxX86_64 => elf(62),
+        Asset::LinuxArm64 => elf(183),
+        Asset::MacX86_64 => macho(7),
+        Asset::MacArm64 => macho(12),
     };
     if valid {
         Ok(())
@@ -397,102 +410,82 @@ mod tests {
     }
 
     #[test]
-    fn linux_assets_require_supported_abi_and_exact_elf_format()
-    -> Result<(), Box<dyn std::error::Error>> {
-        for (arch, asset, machine) in [
-            ("x86_64", ASSET, 62),
-            ("aarch64", "gentrail-linux-aarch64.tar.gz", 183),
-        ] {
-            assert_eq!(target_asset("linux", arch, true)?, asset);
-            assert!(target_asset("linux", arch, false).is_err());
-            for os in ["windows", "freebsd"] {
-                assert!(target_asset(os, arch, true).is_err());
+    fn executable_headers_identify_exactly_one_supported_target() -> Result<(), String> {
+        let targets = [
+            ("linux", "x86_64", "linux-x86_64", 62),
+            ("linux", "aarch64", "linux-aarch64", 183),
+            ("macos", "aarch64", "darwin-arm64", 12),
+            ("macos", "x86_64", "darwin-x86_64", 7),
+        ];
+        for (os, arch, name, machine) in targets {
+            let asset = target_asset(os, arch, true)?;
+            assert_eq!(asset.filename(), format!("gentrail-{name}.tar.gz"));
+            assert_eq!(target_asset(os, arch, false).is_ok(), os == "macos");
+            for unsupported in ["windows", "freebsd"] {
+                assert!(target_asset(unsupported, arch, true).is_err());
             }
-            let mut binary = executable();
-            binary[18] = machine;
-            for kind in [2, 3] {
-                binary[16] = kind;
+            for unsupported in ["x86", "arm", "riscv64"] {
+                assert!(target_asset(os, unsupported, true).is_err());
+            }
+            let (binary, identity): (Vec<u8>, Vec<usize>) = if os == "linux" {
+                let mut binary = executable();
+                binary[18] = machine;
                 validate_format(&binary, asset)?;
+                binary[16] = 2;
+                (binary, (0..7).chain(16..24).chain(52..54).collect())
+            } else {
+                (
+                    vec![0xcf, 0xfa, 0xed, 0xfe, machine, 0, 0, 1],
+                    (0..8).collect(),
+                )
+            };
+            for (other_os, other_arch, _, _) in targets {
+                let other = target_asset(other_os, other_arch, true)?;
+                assert_eq!(validate_format(&binary, other).is_ok(), other == asset);
             }
-            for length in 0..64 {
+            for length in 0..binary.len() {
                 assert!(validate_format(&binary[..length], asset).is_err());
             }
-            // Every byte defining the required ELF identity must match exactly.
-            for index in (0..7).chain(16..24).chain(52..54) {
+            for index in identity {
                 let mut invalid = binary.clone();
                 invalid[index] ^= 0xff;
                 assert!(validate_format(&invalid, asset).is_err(), "{index}");
             }
-            let other = if arch == "x86_64" {
-                "gentrail-linux-aarch64.tar.gz"
-            } else {
-                ASSET
-            };
-            assert!(validate_format(&binary, other).is_err());
-            assert!(validate_format(&binary, "gentrail-darwin-arm64.tar.gz").is_err());
-        }
-        for arch in ["x86", "arm", "riscv64"] {
-            assert!(target_asset("linux", arch, true).is_err());
         }
         Ok(())
     }
 
-    #[test]
-    fn macos_assets_preserve_exact_macho_validation() -> Result<(), Box<dyn std::error::Error>> {
-        for (arch, asset, cpu) in [
-            ("aarch64", "gentrail-darwin-arm64.tar.gz", 12),
-            ("x86_64", "gentrail-darwin-x86_64.tar.gz", 7),
-        ] {
-            for linux_abi_supported in [false, true] {
-                assert_eq!(target_asset("macos", arch, linux_abi_supported)?, asset);
-            }
-            let binary = [0xcf, 0xfa, 0xed, 0xfe, cpu, 0, 0, 1];
-            validate_format(&binary, asset)?;
-            for length in 0..binary.len() {
-                assert!(validate_format(&binary[..length], asset).is_err());
-            }
-            for index in 0..binary.len() {
-                let mut invalid = binary;
-                invalid[index] ^= 0xff;
-                assert!(validate_format(&invalid, asset).is_err(), "{index}");
-            }
-            for other in [
-                ASSET,
-                "gentrail-linux-aarch64.tar.gz",
-                if arch == "aarch64" {
-                    "gentrail-darwin-x86_64.tar.gz"
-                } else {
-                    "gentrail-darwin-arm64.tar.gz"
-                },
-            ] {
-                assert!(validate_format(&binary, other).is_err());
-            }
-            assert!(validate_format(&executable(), asset).is_err());
+    #[hegel::test]
+    fn checksums_require_one_canonical_entry(tc: hegel::TestCase) {
+        use hegel::generators as gs;
+        let bytes = tc.draw(gs::vecs(gs::integers::<u8>()).max_size(256));
+        let digest = Sha256::digest(&bytes);
+        let separator = tc.draw(gs::sampled_from(vec!["  ", " *"]));
+        let line = format!("{digest:x}{separator}{ASSET}\n");
+        let copies = tc.draw(gs::integers::<u8>().max_value(4));
+        let manifest = line.repeat(usize::from(copies));
+        let result = checksum(manifest.as_bytes(), ASSET);
+        assert_eq!(result.is_ok(), copies == 1);
+        if let Ok(decoded) = result {
+            assert_eq!(decoded.as_slice(), digest.as_slice());
         }
-        assert!(target_asset("macos", "arm", false).is_err());
-        Ok(())
+        let prefix = tc.draw(gs::sampled_from(vec!["./", "../", "dir/", "/"]));
+        let alias = format!("{digest:x}{separator}{prefix}{ASSET}\n");
+        let index = usize::from(tc.draw(gs::integers::<u8>().max_value(63)));
+        let mut corrupt = line.clone().into_bytes();
+        corrupt[index] = b'z';
+        assert!(checksum(&corrupt, ASSET).is_err());
+        for malformed in [alias.as_bytes(), &line.as_bytes()[..=index]] {
+            let mixed = [line.as_bytes(), malformed].concat();
+            assert!(checksum(&mixed, ASSET).is_err());
+        }
     }
 
     #[test]
     fn checksum_and_download_fail_closed() -> Result<(), Box<dyn std::error::Error>> {
         let archive = compress(&archive_raw(b"gentrail", b'0', 64)?)?;
         let good = sums(&archive);
-        assert!(checksum(&good, ASSET).is_ok());
-        let mut duplicate = good.clone();
-        duplicate.extend(&good);
-        let digest = format!("{:x}", Sha256::digest(&archive));
-        for invalid in [
-            duplicate,
-            format!("{digest}  ./{ASSET}\n").into_bytes(),
-            format!("{digest}  ../{ASSET}\n").into_bytes(),
-            format!("{digest}  dir/{ASSET}\n").into_bytes(),
-            format!("{}  {ASSET}\n", "z".repeat(64)).into_bytes(),
-            b"malformed".to_vec(),
-            Vec::new(),
-            vec![b'x'; CHECKSUM_LIMIT as usize + 1],
-        ] {
-            assert!(checksum(&invalid, ASSET).is_err());
-        }
+        assert!(checksum(&vec![b'x'; CHECKSUM_LIMIT as usize + 1], ASSET).is_err());
         let base = "https://github.com/aigentrail/gentrail-local/releases/download/v2.0.0";
         let mut calls = 0;
         let binary = download(
@@ -509,7 +502,7 @@ mod tests {
                 }
             },
             "v2.0.0",
-            ASSET,
+            Asset::LinuxX86_64,
         )?;
         assert_eq!(binary, executable());
         assert_eq!(calls, 2);
@@ -527,7 +520,7 @@ mod tests {
                     Ok(altered.clone())
                 },
                 "v2.0.0",
-                ASSET,
+                Asset::LinuxX86_64,
             )
             .is_err()
         );
@@ -544,7 +537,7 @@ mod tests {
                         }
                     },
                     "v2.0.0",
-                    ASSET
+                    Asset::LinuxX86_64
                 )
                 .is_err()
             );
@@ -558,7 +551,7 @@ mod tests {
                     Ok(b"corrupt".to_vec())
                 },
                 "v2.0.0",
-                ASSET
+                Asset::LinuxX86_64
             )
             .is_err()
         );
@@ -603,8 +596,6 @@ mod tests {
         compressed[index] ^= 1;
         assert!(unpack(&compressed).is_err());
         assert!(unpack(&compress(&raw[..1024])?).is_err());
-        assert!(validate_format(b"not an executable", ASSET).is_err());
-        assert!(validate_format(&executable(), "gentrail-darwin-arm64.tar.gz").is_err());
         Ok(())
     }
 

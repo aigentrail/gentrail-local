@@ -386,25 +386,56 @@ mod tests {
         assert_eq!(pii::redact_findings(&text, &merged), "[SECRET]");
     }
 
-    #[test]
-    fn invalid_results_fail_closed() {
-        for body in [
-            "{}",
-            "null",
-            "[] trailing",
-            "[{\"entity_type\":\"PERSON\",\"start\":0,\"end\":1}]",
-            r#"[{"entity_type":"PERSON","start":0,"end":99,"score":1}]"#,
-            r#"[{"entity_type":"PERSON","start":1,"end":1,"score":1}]"#,
-            r#"[{"entity_type":"PERSON","start":-1,"end":1,"score":1}]"#,
-            r#"[{"entity_type":"PERSON","start":0,"end":1,"score":1.01}]"#,
-        ] {
-            assert!(parse_findings("é", body.as_bytes(), &[]).is_err(), "{body}");
+    #[hegel::test]
+    fn entity_spans_require_valid_character_offsets_and_scores(tc: hegel::TestCase) {
+        use hegel::generators as gs;
+        let text = tc.draw(gs::text().max_size(32));
+        let length = text.chars().count() as i32;
+        let offset = || tc.draw(gs::integers::<i32>().min_value(-1).max_value(length + 1));
+        let start = offset();
+        let end = offset();
+        let score = tc.draw(gs::integers::<i16>().min_value(-10).max_value(110));
+        let mut entities = serde_json::json!([{
+            "entity_type": "PERSON",
+            "start": start,
+            "end": end,
+            "score": f64::from(score) / 100.0,
+        }]);
+        let mut body = serde_json::to_vec(&entities).unwrap();
+        let result = parse_findings(&text, &body, &[]);
+        let valid = 0 <= start && start < end && end <= length && (0..=100).contains(&score);
+        assert_eq!(result.is_ok(), valid);
+        if let Ok(findings) = result {
+            let [finding] = findings.as_slice() else {
+                panic!("expected one finding")
+            };
+            let span = &text[finding.start_byte as usize..finding.end_byte as usize];
+            assert_eq!(span.chars().count(), (end - start) as usize);
         }
+        body.push(b'!');
+        assert!(parse_findings(&text, &body, &[]).is_err());
+        let key = tc.draw(gs::sampled_from(vec![
+            "entity_type",
+            "start",
+            "end",
+            "score",
+        ]));
+        entities[0].as_object_mut().unwrap().remove(key);
+        for invalid in [&entities, &entities[0], &serde_json::Value::Null] {
+            let body = serde_json::to_vec(invalid).unwrap();
+            assert!(parse_findings(&text, &body, &[]).is_err());
+        }
+    }
+
+    #[test]
+    fn combined_findings_share_one_limit() {
         let body = serde_json::to_vec(&vec![
             serde_json::json!({"entity_type":"PERSON","start":0,"end":1,"score":1});
-            4097
+            pii::FINDINGS_MAX as usize
         ])
         .unwrap();
-        assert!(parse_findings("é", &body, &[]).is_err());
+        let findings = parse_findings("é", &body, &[]).unwrap();
+        assert_eq!(findings.len(), pii::FINDINGS_MAX as usize);
+        assert!(parse_findings("é", &body, &findings[..1]).is_err());
     }
 }

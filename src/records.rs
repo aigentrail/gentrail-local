@@ -898,25 +898,37 @@ mod tests {
         assert!(!serialized.contains("/tmp/example"));
     }
 
-    #[test]
-    fn bounds_invalid_records_and_outcomes() {
+    #[hegel::test]
+    fn malformed_and_undated_records_never_contribute_activity(tc: hegel::TestCase) {
+        use hegel::generators as gs;
         let mut state = RecordState::default();
         let mut report = report();
-        for raw in [
-            b"invalid".as_slice(),
-            b"{\"timestamp\":7}",
-            b"{\"type\":\"\xff\"}",
-        ] {
-            state.record(raw, Source::Claude, &mut report).unwrap();
-        }
+        let content = tc.draw(gs::text().max_size(128));
+        let mut entry = json!({"type": "user", "message": {"content": content}});
+        let mut invalid = serde_json::to_vec(&entry).unwrap();
+        let index = usize::from(tc.draw(gs::integers::<u8>())) % invalid.len();
+        invalid[index] = 0xff;
+        state.record(&invalid, Source::Claude, &mut report).unwrap();
+        let mut truncated = serde_json::to_vec(&entry).unwrap();
+        truncated.truncate(index);
+        state
+            .record(&truncated, Source::Claude, &mut report)
+            .unwrap();
+        record(&mut state, &mut report, Source::Claude, entry.clone());
+        entry["timestamp"] = json!(tc.draw(gs::integers::<i64>()));
+        record(&mut state, &mut report, Source::Claude, entry.clone());
+        entry["timestamp"] = json!("0001-01-01T00:00:00Z");
+        record(&mut state, &mut report, Source::Claude, entry);
         assert_eq!(report.coverage.invalid_records, 3);
-        for raw in [
-            b"{}".as_slice(),
-            b"{\"timestamp\":\"0001-01-01T00:00:00Z\"}",
-        ] {
-            state.record(raw, Source::Claude, &mut report).unwrap();
-        }
         assert_eq!(report.coverage.undated_records, 2);
+        assert_eq!(report.totals(), Counts::default());
+        assert!(state.timestamp.is_none());
+    }
+
+    #[test]
+    fn record_and_pending_call_limits_reject_overflow() {
+        let mut state = RecordState::default();
+        let mut report = report();
         assert!(
             state
                 .record(
@@ -937,7 +949,7 @@ mod tests {
                 )
                 .unwrap();
         }
-        assert_eq!(state.unresolved_calls(), 4096);
+        assert_eq!(state.unresolved_calls(), PENDING_MAX as u64);
         assert!(
             state
                 .call(
