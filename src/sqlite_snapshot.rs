@@ -117,6 +117,7 @@ mod tests {
     use rusqlite::{Connection, MAIN_DB};
     use std::fs;
 
+    // Integration: Read only the active generation of a restarted SQLite WAL.
     #[test]
     fn restarted_wal_ignores_old_generation_tail() -> Result<(), Box<dyn std::error::Error>> {
         let directory = tempfile::TempDir::new()?;
@@ -156,6 +157,7 @@ mod tests {
         Ok(())
     }
 
+    // Integration: Materialize a serialized SQLite database beyond the old size cap.
     #[test]
     fn large_conversation_uses_the_scanner_file_budget() -> Result<(), Box<dyn std::error::Error>> {
         let mut connection = Connection::open_in_memory()?;
@@ -166,6 +168,7 @@ mod tests {
         Ok(())
     }
 
+    // Integration: Check SQLite commit visibility and corrupt WAL handling.
     #[test]
     fn committed_wal_snapshot_and_corruption_bounds() -> Result<(), Box<dyn std::error::Error>> {
         let directory = tempfile::TempDir::new()?;

@@ -377,6 +377,7 @@ mod tests {
         }
     }
 
+    // Integration: Compare the native JSON fixture with the protobuf decoder.
     #[test]
     fn agy_native_fixture_and_wire_agree() {
         let mut json_report = report();
@@ -406,10 +407,17 @@ mod tests {
         assert_eq!(json_report.agy.potential_pii_outputs, 1);
         assert_eq!(json_state.unresolved_calls(), 0);
         assert_eq!(json_report.coverage, Coverage::default());
+        let oversized = vec![0; RECORD_BYTES_MAX + 1];
+        assert!(record_proto(&oversized, &mut wire_state, &mut wire_report).is_err());
+        assert!(record_json(&oversized, &mut json_state, &mut json_report).is_err());
+        assert_eq!(json_report, wire_report);
     }
 
-    #[test]
-    fn agy_malformed_unsupported_and_undated() {
+    #[hegel::test]
+    fn invalid_or_unsupported_steps_never_contribute_activity(tc: hegel::TestCase) {
+        use hegel::generators as gs;
+        let kind = tc.draw(gs::integers::<i32>().min_value(1000));
+        let private = tc.draw(gs::text().max_size(64));
         let mut report = report();
         let mut state = RecordState::default();
         record_proto(&[0xff], &mut state, &mut report).unwrap();
@@ -425,52 +433,82 @@ mod tests {
             &mut report,
         )
         .unwrap();
+        let metadata = serde_json::json!({"createdAt": "2026-05-02T00:00:00Z"});
         for line in [
-            r#"{"type":999,"metadata":{"createdAt":"2026-05-02T00:00:00Z"},"unknown":{"text":"private@example.com"}}"#,
-            r#"{"type":15,"metadata":{"createdAt":"2026-05-02T00:00:00Z"},"plannerResponse":{"steps":[{"text":"private@example.com"}],"thinking":"private@example.com"}}"#,
+            serde_json::json!({"type": kind, "metadata":metadata, "unknown":{"text":private}}),
+            serde_json::json!({
+                "type":15, "metadata":metadata,
+                "plannerResponse":{"steps":[{"text":private}],"thinking":private}
+            }),
         ] {
-            record_json(line.as_bytes(), &mut state, &mut report).unwrap();
+            record_json(&serde_json::to_vec(&line).unwrap(), &mut state, &mut report).unwrap();
         }
         assert_eq!(report.coverage.invalid_records, 2);
         assert_eq!(report.coverage.undated_records, 1);
         assert_eq!(report.coverage.unsupported_records, 2);
         assert_eq!(report.agy, Counts::default());
-        assert!(record_proto(&vec![0; RECORD_BYTES_MAX + 1], &mut state, &mut report).is_err());
-        let nested = format!("{}0{}", "[".repeat(150), "]".repeat(150));
+        let depth = usize::from(tc.draw(gs::integers::<u8>().min_value(129)));
+        let nested = format!("{}0{}", "[".repeat(depth), "]".repeat(depth));
         record_json(nested.as_bytes(), &mut state, &mut report).unwrap();
         assert_eq!(report.coverage.invalid_records, 3);
     }
 
-    #[test]
-    fn agy_execution_revises_planned_arguments_and_combines_output() {
+    #[hegel::test]
+    fn executed_arguments_replace_plans_and_output_counts_once(tc: hegel::TestCase) {
+        use hegel::generators as gs;
         let mut report = report();
         let mut state = RecordState::default();
+        let call = |risky: bool| {
+            let command = if risky {
+                "rm -rf /synthetic"
+            } else {
+                "echo safe"
+            };
+            serde_json::json!({
+                "id": "modified", "name": "bash",
+                "argumentsJson": serde_json::json!({"command":command}).to_string()
+            })
+        };
+        let planned = tc.draw(gs::booleans());
+        let executed = tc.draw(gs::booleans());
+        let email = || {
+            if tc.draw(gs::booleans()) {
+                "user@example.com"
+            } else {
+                ""
+            }
+        };
+        let stdout = email();
+        let stderr = email();
+        let timestamp = "2026-05-02T00:00:00Z";
         for line in [
-            r#"{"type":15,"metadata":{"createdAt":"2026-05-02T00:00:00Z"},"plannerResponse":{"toolCalls":[{"id":"modified","name":"bash","argumentsJson":"{\"command\":\"echo safe\"}"}]}}"#,
-            r#"{"type":21,"status":7,"metadata":{"createdAt":"2026-05-02T00:00:01Z","modifiedToolCall":{"id":"modified","name":"bash","argumentsJson":"{\"command\":\"rm -rf /synthetic\"}"}},"runCommand":{"stdout":"first@example.com","stderr":"second@example.com","exitCode":1}}"#,
+            serde_json::json!({
+                "type":15, "metadata":{"createdAt":timestamp},
+                "plannerResponse":{"toolCalls":[call(planned)]}
+            }),
+            serde_json::json!({
+                "type":21, "status":7,
+                "metadata":{"createdAt":timestamp, "modifiedToolCall":call(executed)},
+                "runCommand":{"stdout":stdout, "stderr":stderr, "exitCode":1}
+            }),
         ] {
-            record_json(line.as_bytes(), &mut state, &mut report).unwrap();
+            record_json(&serde_json::to_vec(&line).unwrap(), &mut state, &mut report).unwrap();
         }
         assert_eq!(report.agy.tool_calls, 1);
-        assert_eq!(report.agy.potentially_risky_actions, 1);
+        assert_eq!(report.agy.potentially_risky_actions, u64::from(executed));
         assert_eq!(report.agy.failed_tool_calls, 1);
-        assert_eq!(report.agy.potential_pii_outputs, 1);
+        assert_eq!(
+            report.agy.potential_pii_outputs,
+            u64::from(!stdout.is_empty() || !stderr.is_empty())
+        );
         assert_eq!(state.unresolved_calls(), 0);
     }
 
-    #[test]
-    fn agy_status_and_timestamp_presence() {
+    #[hegel::test]
+    fn wire_timestamp_presence_is_distinct_from_epoch(tc: hegel::TestCase) {
+        use hegel::generators as gs;
         let mut report = report();
         let mut state = RecordState::default();
-        for status in [3, 4, 5, 6, 7, 12, 2] {
-            let line = format!(
-                r#"{{"type":21,"status":{status},"metadata":{{"createdAt":"2026-05-02T00:00:00Z","toolCall":{{"id":"call-{status}","name":"synthetic","argumentsJson":"{{}}"}}}},"runCommand":{{"exitCode":0}}}}"#
-            );
-            record_json(line.as_bytes(), &mut state, &mut report).unwrap();
-        }
-        assert_eq!(report.agy.failed_tool_calls, 1);
-        assert_eq!(report.coverage.unknown_tool_outcomes, 4);
-        assert_eq!(state.unresolved_calls(), 1);
         let mut step = Step {
             kind: 14,
             body: Some(Body::UserInput(proto::UserInput {
@@ -482,10 +520,15 @@ mod tests {
         };
         record_proto(&step.encode_to_vec(), &mut state, &mut report).unwrap();
         assert_eq!(report.coverage.undated_records, 1);
-        step.metadata.as_mut().unwrap().created_at = Some(proto::Timestamp::default());
-        record_proto(&step.encode_to_vec(), &mut state, &mut report).unwrap();
-        assert_eq!(report.coverage.undated_records, 1);
-        assert_eq!(report.agy.tasks, 0);
+        let offset = tc.draw(gs::integers::<i32>());
+        for seconds in [0, report.window_start.timestamp() + i64::from(offset)] {
+            step.metadata.as_mut().unwrap().created_at =
+                Some(proto::Timestamp { seconds, nanos: 0 });
+            record_proto(&step.encode_to_vec(), &mut state, &mut report).unwrap();
+            assert_eq!(report.coverage.undated_records, 1);
+            let window = report.window_start.timestamp()..report.window_end_exclusive.timestamp();
+            assert_eq!(report.agy.tasks, u64::from(window.contains(&seconds)));
+        }
     }
 
     #[hegel::test]

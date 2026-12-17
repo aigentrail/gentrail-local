@@ -9,16 +9,16 @@ pub const TEXT_BYTES_MAX: usize = 1 << 20;
 pub const FINDINGS_MAX: u32 = 4096;
 
 // Static patterns are program invariants, never caller-provided expressions.
-#[allow(clippy::expect_used)]
+#[expect(clippy::expect_used, reason = "static regex")]
 pub(crate) static PLACEHOLDER: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(r"\[(?:AADHAAR|AWS_KEY|CREDIT_CARD|DATE_TIME|DRIVERS_LICENSE|EMAIL|GSTIN|IBAN|IFSC|LOCATION|ORGANIZATION|PAN|PASSPORT|PERSON|PHONE|SECRET|SSN|UPI)\]")
         .expect("static placeholder pattern")
 });
-#[allow(clippy::expect_used)]
+#[expect(clippy::expect_used, reason = "static regex")]
 static EMAIL: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(r"[A-Za-z0-9._%+\-]+@[A-Za-z0-9.\-]+\.[A-Za-z]{2,}").expect("static email pattern")
 });
-#[allow(clippy::expect_used)]
+#[expect(clippy::expect_used, reason = "static regex")]
 static DIGIT_RUN: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r"[0-9](?:[ -]?[0-9])*").expect("static digit pattern"));
 

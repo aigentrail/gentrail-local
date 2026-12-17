@@ -7,6 +7,7 @@ fn press(app: &mut App, code: KeyCode) -> Action {
     app.event(Event::Key(KeyEvent::new(code, KeyModifiers::NONE)))
 }
 
+// Integration: Recheck consent before launching a reviewer process.
 #[test]
 fn changed_consent_never_launches_a_stale_reviewer() -> Result<(), Box<dyn std::error::Error>> {
     let home = tempfile::tempdir()?;

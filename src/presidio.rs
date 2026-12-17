@@ -309,6 +309,7 @@ mod tests {
         }
     }
 
+    // Regression: Reject alternate address spellings and URL parser ambiguities.
     #[test]
     fn reject_ambiguous_and_nonlocal_origins() {
         for url in [
@@ -427,6 +428,7 @@ mod tests {
         }
     }
 
+    // Regression: Local and remote findings must not each get a separate budget.
     #[test]
     fn combined_findings_share_one_limit() {
         let body = serde_json::to_vec(&vec![

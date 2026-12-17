@@ -357,19 +357,6 @@ mod tests {
         format!("{:x}  {ASSET}\n", Sha256::digest(archive)).into_bytes()
     }
 
-    #[test]
-    fn check_only_fetches_release_metadata_once() -> Result<(), Box<dyn std::error::Error>> {
-        let mut calls = 0;
-        let message = run_with_fetch(true, &mut |url, limit| {
-            calls += 1;
-            assert_eq!((url, limit), (API, METADATA_LIMIT));
-            Ok(br#"{"tag_name":"v9999.0.0","draft":false,"prerelease":false,"assets":[{"browser_download_url":"http://invalid"}]}"#.to_vec())
-        })?;
-        assert_eq!(calls, 1);
-        assert!(message.contains("9999.0.0"));
-        Ok(())
-    }
-
     #[hegel::test]
     #[allow(clippy::unwrap_used)]
     fn only_newer_stable_releases_are_offered(tc: hegel::TestCase) {
@@ -384,6 +371,23 @@ mod tests {
         let [major, minor, patch] = candidate;
         let tag = format!("v{major}.{minor}.{patch}");
         let installed = Version::new(current[0], current[1], current[2]);
+        let mut calls = 0;
+        let message = run_with_fetch(true, &mut |url, limit| {
+            calls += 1;
+            assert_eq!((url, limit), (API, METADATA_LIMIT));
+            Ok(serde_json::to_vec(&serde_json::json!({
+                "tag_name": tag, "draft": false, "prerelease": false,
+                "assets": [{"browser_download_url": "http://invalid"}]
+            }))
+            .unwrap())
+        })
+        .unwrap();
+        assert_eq!(calls, 1);
+        let package = Version::parse(env!("CARGO_PKG_VERSION")).unwrap();
+        assert!(message.contains(&package.to_string()));
+        if Version::new(major, minor, patch) > package {
+            assert!(message.contains(&tag[1..]));
+        }
         let check = |tag: &str, draft: bool, prerelease: bool| {
             let bytes = serde_json::to_vec(
                 &serde_json::json!({"tag_name":tag,"draft":draft,"prerelease":prerelease}),
@@ -409,6 +413,7 @@ mod tests {
         }
     }
 
+    // Exhaustive: Cross all supported targets with every truncated or altered header field.
     #[test]
     fn executable_headers_identify_exactly_one_supported_target() -> Result<(), String> {
         let targets = [
@@ -481,6 +486,7 @@ mod tests {
         }
     }
 
+    // Integration: Reject a valid archive with a different digest before installation.
     #[test]
     fn checksum_and_download_fail_closed() -> Result<(), Box<dyn std::error::Error>> {
         let archive = compress(&archive_raw(b"gentrail", b'0', 64)?)?;
@@ -558,6 +564,7 @@ mod tests {
         Ok(())
     }
 
+    // Regression: Reject unsafe tar layouts even when gzip decompression succeeds.
     #[test]
     fn archives_reject_unsafe_layouts_and_corruption() -> Result<(), Box<dyn std::error::Error>> {
         let raw = archive_raw(b"gentrail", b'0', 64)?;
@@ -600,6 +607,7 @@ mod tests {
     }
 
     #[cfg(unix)]
+    // Integration: Preserve the installed executable across failed replacement.
     #[test]
     fn atomic_replacement_and_failure_preserve_original() -> Result<(), Box<dyn std::error::Error>>
     {

@@ -2,6 +2,7 @@ use super::*;
 use crate::records::{CallPhase, RecordState};
 use crate::report::Counts;
 
+// Exhaustive: Check the read-only command contract for every agent.
 #[test]
 fn discussion_uses_native_project_context_without_granting_edits()
 -> Result<(), Box<dyn std::error::Error>> {
@@ -48,6 +49,7 @@ fn discussion_uses_native_project_context_without_granting_edits()
     Ok(())
 }
 
+// Integration: Isolate each supported reviewer in a temporary workspace.
 #[test]
 fn background_review_requires_isolation() -> std::io::Result<()> {
     let workspace = tempfile::tempdir()?;
@@ -153,6 +155,7 @@ fn reviewer_contract_and_recommendation_are_reviewable() {
     ");
 }
 
+// Integration: Keep private workspace data out of reviewer requests.
 #[test]
 fn reviewer_prompts_are_invariant_to_private_guidance_and_session_metadata()
 -> Result<(), Box<dyn std::error::Error>> {
@@ -244,6 +247,7 @@ fn risk_categories_survive_shell_whitespace(tc: hegel::TestCase) {
     );
 }
 
+// Exhaustive: Enumerate all five-call outcome sequences for each tool class.
 #[test]
 fn diagnostics_conserve_counts_across_failure_sequences_and_executed_replacements()
 -> Result<(), Box<dyn std::error::Error>> {

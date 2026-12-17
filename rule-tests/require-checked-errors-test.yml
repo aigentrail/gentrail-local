@@ -1,0 +1,14 @@
+id: require-checked-errors
+valid:
+  - '#[cfg(test)] #[allow(clippy::unwrap_used)] mod tests {}'
+  - '#[cfg(all(test, unix))] #[allow(clippy::unwrap_used)] mod properties {}'
+  - '#[hegel::test] #[allow(clippy::unwrap_used)] fn property() {}'
+  - '#[expect(clippy::expect_used, reason = "static pattern")] static R: u8 = 1;'
+  - '#[allow(clippy::too_many_arguments)] fn parse() {}'
+invalid:
+  - '#![allow(clippy::unwrap_used)]'
+  - '#[allow(clippy::expect_used)] fn parse() {}'
+  - '#[expect(clippy::expect_used)] fn parse() {}'
+  - '#[expect(clippy::unwrap_used, reason = "input")] fn parse() {}'
+  - 'mod service { #[allow(dead_code, clippy::unwrap_used)] fn parse() {} }'
+  - '#[cfg(not(test))] #[allow(clippy::unwrap_used)] fn parse() {}'

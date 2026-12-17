@@ -38,13 +38,26 @@ output, and integration checks for filesystem, process, network and CLI
 boundaries. Keep a regression case when those checks cannot express the failure.
 Before removing a test, identify which guarantee replaces it.
 
+In `src/`, use `#[hegel::test]` for properties. A plain `#[test]` must call an
+Insta snapshot macro or explain its contract immediately above the attribute:
+
+- `// Integration:` Name the boundary and the observable outcome.
+- `// Exhaustive:` Identify the finite set of cases the check covers.
+- `// Regression:` Explain the specific failure a general check would miss.
+
+The ast-grep rule checks the annotation, not the strength of the guarantee.
+Review the reason along with the code. CLI integration tests in `tests/` are
+outside this rule.
+
+Clippy rejects `unwrap()` and `expect()` by default. Handle operational failures
+explicitly. For a static invariant, use a narrow
+`#[expect(clippy::expect_used, reason = "...")]`. Don't disable these lints for
+production modules.
+
 ## Development and releases
 
-Open pull requests here against `main`. Maintainers integrate changes to `src/`,
-`tests/`, `Cargo.toml`, `Cargo.lock` and `README.md` in the upstream monorepo
-and review the resulting public changes here. Contributors do not need access to
-the monorepo. This repository owns its standalone workflows, packaging, demo and
-releases.
+Open pull requests against `main` in this repository. Gentrail Local source,
+packaging, and releases live here. No monorepo checkout is required.
 
 Wait for both `ci` and [Release candidate](.github/workflows/candidate.yml) to
 pass on the same public `main` commit. Check that the candidate run uploaded
@@ -124,9 +137,11 @@ never publish them.
 When the Cargo version differs from the installer pin, a push to `main` builds
 all four archives on Linux in parallel with CI. Linux runners check static
 linking. Each Mac runs the matching Linux-built archive. All four platforms test
-the packaged CLI with a synthetic transcript and a temporary pi home. PRs that
-change the release workflows or flake exercise the same builds, but their
-artifacts cannot be promoted.
+the packaged CLI in a temporary home. They check consent before importing a
+synthetic session, scan counts, redaction, pi hook installation and removal, and
+history migration from the installer-pinned release. PRs that change the release
+workflows or flake exercise the same builds, but their artifacts cannot be
+promoted.
 
 `nix build .` uses Crane to build dependencies separately, so editing Rust
 sources doesn’t rebuild dependencies. The package runs tests, formatting and

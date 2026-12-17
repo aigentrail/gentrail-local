@@ -30,6 +30,7 @@ fn transcript(home: &Path, relative: &str, data: &[u8]) -> io::Result<()> {
     fs::write(path, data)
 }
 
+// Integration: Reconcile calls across a complete Codex transcript on disk.
 #[test]
 fn codex_counts_results_separately_from_calls() -> Result<(), Box<dyn std::error::Error>> {
     use std::fmt::Write;
@@ -71,6 +72,7 @@ fn codex_counts_results_separately_from_calls() -> Result<(), Box<dyn std::error
     Ok(())
 }
 
+// Integration: Restrict filesystem discovery and verify the serialized report.
 #[test]
 fn fixed_roots_window_and_aggregate_privacy() -> Result<(), Box<dyn std::error::Error>> {
     let home = TempDir::new()?;
@@ -110,6 +112,7 @@ private-canary invalid
     Ok(())
 }
 
+// Exhaustive: Cover every line ending and both sides of the record limit.
 #[test]
 fn line_framing_and_record_budget() -> Result<(), Box<dyn std::error::Error>> {
     let raw = br#"{"timestamp":"2026-01-03T00:00:00Z","type":"user","message":{"content":"task"}}"#;
@@ -155,6 +158,7 @@ fn line_framing_and_record_budget() -> Result<(), Box<dyn std::error::Error>> {
     Ok(())
 }
 
+// Regression: A fragmented oversized line must break pending call associations.
 #[test]
 fn oversized_records_resume_at_line_boundaries_without_bridging_calls()
 -> Result<(), Box<dyn std::error::Error>> {
@@ -216,6 +220,7 @@ fn oversized_records_resume_at_line_boundaries_without_bridging_calls()
     Ok(())
 }
 
+// Exhaustive: Cross both restricted scopes with file and total budget exhaustion.
 #[test]
 fn bounded_scope_files_are_excluded_atomically() -> Result<(), Box<dyn std::error::Error>> {
     let admitted = b"{\"timestamp\":\"2026-01-03T00:00:00Z\",\"cwd\":\"/selected\",\"type\":\"user\",\"message\":{\"content\":\"task\"}}\n";
@@ -256,6 +261,7 @@ fn bounded_scope_files_are_excluded_atomically() -> Result<(), Box<dyn std::erro
     Ok(())
 }
 
+// Integration: Keep other agents visible after a large transcript hits its limit.
 #[test]
 fn many_records_and_other_agents_survive_oversized_local_data()
 -> Result<(), Box<dyn std::error::Error>> {
@@ -279,6 +285,7 @@ fn many_records_and_other_agents_survive_oversized_local_data()
     Ok(())
 }
 
+// Regression: Readers may probe one byte past the limit but must then stop.
 #[test]
 fn byte_budget_enforced_while_reading() -> Result<(), Box<dyn std::error::Error>> {
     let mut total = TOTAL_BYTES_MAX - 5;
@@ -357,23 +364,34 @@ fn byte_budget_enforced_while_reading() -> Result<(), Box<dyn std::error::Error>
     );
     assert_eq!(total, FILE_BYTES_MAX + 1);
 
-    let mut total = TOTAL_BYTES_MAX - 5;
-    let mut blob = Cursor::new(b"123456789".as_slice());
-    let data = read_blob(&mut blob, &mut total)?;
-    assert!(data.is_none());
-    assert_eq!(blob.position(), 6);
-    assert_eq!(total, TOTAL_BYTES_MAX + 1);
-    let data = read_blob(&mut blob, &mut total)?;
-    assert!(data.is_none());
-    assert_eq!(
-        blob.position(),
-        6,
-        "an exhausted budget must not read again"
-    );
     Ok(())
 }
 
+#[hegel::test]
+#[allow(clippy::unwrap_used)]
+fn blob_reads_stop_after_the_first_excess_byte(tc: hegel::TestCase) {
+    use hegel::generators as gs;
+    let bytes = tc.draw(gs::vecs(gs::integers::<u8>()).max_size(128));
+    let remaining = tc.draw(gs::integers::<u64>().max_value(128));
+    let initial = TOTAL_BYTES_MAX - remaining;
+    let mut total = initial;
+    let mut reader = Cursor::new(&bytes);
+    let data = read_blob(&mut reader, &mut total).unwrap();
+    let consumed = (bytes.len() as u64).min(remaining + 1);
+    assert_eq!(reader.position(), consumed);
+    assert_eq!(total, initial + consumed);
+    if consumed <= remaining {
+        assert_eq!(data.as_ref(), Some(&bytes));
+    } else {
+        assert!(data.is_none());
+        assert!(read_blob(&mut reader, &mut total).unwrap().is_none());
+        assert_eq!(reader.position(), consumed);
+        assert_eq!(total, TOTAL_BYTES_MAX + 1);
+    }
+}
+
 #[cfg(unix)]
+// Integration: Verify OS-level link and special file handling.
 #[test]
 fn links_and_special_files_are_not_followed() -> Result<(), Box<dyn std::error::Error>> {
     use std::os::unix::fs::symlink;
@@ -403,6 +421,7 @@ fn links_and_special_files_are_not_followed() -> Result<(), Box<dyn std::error::
     Ok(())
 }
 
+// Integration: Exercise traversal limits against real directories.
 #[test]
 fn missing_roots_and_graceful_filesystem_bounds() -> Result<(), Box<dyn std::error::Error>> {
     let home = TempDir::new()?;
@@ -487,6 +506,7 @@ fn missing_roots_and_graceful_filesystem_bounds() -> Result<(), Box<dyn std::err
     Ok(())
 }
 
+// Integration: Scan large on-disk histories without truncating valid sessions.
 #[test]
 fn developer_histories_admit_large_outputs_and_long_sessions()
 -> Result<(), Box<dyn std::error::Error>> {

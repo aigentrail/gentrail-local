@@ -246,6 +246,7 @@ mod tests {
         }
     }
 
+    // Integration: Check permissions and exclusive creation on disk.
     #[test]
     fn summary_files_are_private_and_never_clobber() -> Result<(), Box<dyn std::error::Error>> {
         let directory = tempfile::tempdir()?;

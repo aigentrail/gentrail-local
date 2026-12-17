@@ -149,6 +149,7 @@ fn explicit_themes_ignore_background_hints(tc: hegel::TestCase) {
     }
 }
 
+// Exhaustive: Check every text role on both supported palettes and backgrounds.
 #[test]
 fn palette_text_meets_wcag_contrast_on_terminal_and_panel_backgrounds() {
     fn luminance(color: Color) -> f64 {
@@ -200,6 +201,7 @@ fn screen_text(terminal: &Terminal<TestBackend>) -> String {
         .join("\n")
 }
 
+// Integration: Monitor the local listener and installed hooks during a rescan.
 #[test]
 fn local_rescan_keeps_saved_services_and_existing_hooks_untouched()
 -> Result<(), Box<dyn std::error::Error>> {
@@ -613,6 +615,7 @@ fn compact_and_wide_layouts_keep_actions_and_exact_counts_reachable()
     Ok(())
 }
 
+// Integration: Hit-test the rendered list after scrolling and switching tabs.
 #[test]
 fn mouse_targets_follow_tabs_list_offsets_and_home_selection()
 -> Result<(), Box<dyn std::error::Error>> {
@@ -711,6 +714,7 @@ fn hook_controls_stay_local_and_do_not_scan() -> Result<(), Box<dyn std::error::
     Ok(())
 }
 
+// Integration: Check worker lifetimes across navigation and cancellation.
 #[test]
 fn navigation_and_scan_workers_remain_bounded() -> Result<(), Box<dyn std::error::Error>> {
     let mut app = app(Theme::Dark);
@@ -891,6 +895,7 @@ fn home_actions_confirm_mutations_and_keep_previews_local() -> Result<(), Box<dy
     Ok(())
 }
 
+// Integration: Compare rendered action targets with keyboard and scroll behavior.
 #[test]
 fn action_screens_keep_mouse_keyboard_and_compact_scroll_in_agreement()
 -> Result<(), Box<dyn std::error::Error>> {
@@ -946,71 +951,59 @@ fn action_screens_keep_mouse_keyboard_and_compact_scroll_in_agreement()
     Ok(())
 }
 
-#[test]
-fn scan_details_review_shortcut_returns_to_the_report() -> Result<(), Box<dyn std::error::Error>> {
+#[hegel::test]
+#[allow(clippy::unwrap_used)]
+fn home_and_scan_align_with_the_prompt(tc: hegel::TestCase) {
+    use hegel::generators as gs;
+    let width = tc.draw(gs::integers::<u16>().min_value(70).max_value(250));
+    let height = tc.draw(gs::integers::<u16>().min_value(10).max_value(70));
     let mut app = app(Theme::Dark);
+    app.view = View::Home;
+    let mut terminal = Terminal::new(TestBackend::new(width, height)).unwrap();
+    terminal.draw(|frame| app.draw(frame)).unwrap();
+    let (x, y) = text_position(&terminal, "Review coverage");
+    assert_eq!(x, app.targets.body.x + 2);
+    assert_eq!(app.targets.body.x, 1);
+    assert!(app.targets.tabs.iter().all(|area| area.is_empty()));
+    let cell = &terminal.backend().buffer()[(x + 4, y)];
+    assert!(cell.modifier.contains(Modifier::BOLD));
+    assert!(!screen_text(&terminal).contains("Suggestions   Scan details"));
+    assert!(!screen_text(&terminal).contains("Find or mask"));
     press(&mut app, KeyCode::Enter);
-    assert!(app.screen.is_none());
-    press(&mut app, KeyCode::Char('g'));
-    assert!(app.screen.is_some());
-    press(&mut app, KeyCode::Esc);
     assert_eq!(app.view, View::ScanDetails);
-    assert!(app.screen.is_none());
-    Ok(())
-}
-
-#[test]
-fn home_and_scan_align_with_the_prompt() -> Result<(), Box<dyn std::error::Error>> {
-    for (width, height) in [(70, 10), (100, 24), (250, 70)] {
-        let mut app = app(Theme::Dark);
-        app.view = View::Home;
-        let mut terminal = Terminal::new(TestBackend::new(width, height))?;
-        terminal.draw(|frame| app.draw(frame))?;
-        let (x, y) = text_position(&terminal, "Review coverage");
-        assert_eq!(x, app.targets.body.x + 2);
-        assert_eq!(app.targets.body.x, 1);
-        assert!(app.targets.tabs.iter().all(|area| area.is_empty()));
-        let cell = &terminal.backend().buffer()[(x + 4, y)];
-        assert!(cell.modifier.contains(Modifier::BOLD));
-        assert!(!screen_text(&terminal).contains("Suggestions   Scan details"));
-        assert!(!screen_text(&terminal).contains("Find or mask"));
-        press(&mut app, KeyCode::Enter);
-        assert_eq!(app.view, View::ScanDetails);
-        press(&mut app, KeyCode::Char('1'));
-        terminal.draw(|frame| app.draw(frame))?;
-        let x = app.targets.body.x;
-        assert_eq!(x, 1);
-        assert_eq!(app.targets.body.width, (width - 2).min(82));
-        assert_eq!(text_position(&terminal, "gentrail").0, x);
-        assert_eq!(app.scan_tabs().len(), 2);
-        assert!(app.targets.tabs[2].is_empty());
-        let overview = app.targets.tabs[0];
-        assert_eq!(x, overview.x);
-        for tab in &app.targets.tabs[..app.scan_tabs().len()] {
-            assert!(
-                terminal.backend().buffer()[(tab.x, tab.y)]
-                    .modifier
-                    .contains(Modifier::BOLD)
-            );
-        }
+    press(&mut app, KeyCode::Char('1'));
+    terminal.draw(|frame| app.draw(frame)).unwrap();
+    let x = app.targets.body.x;
+    assert_eq!(x, 1);
+    assert_eq!(app.targets.body.width, (width - 2).min(82));
+    assert_eq!(text_position(&terminal, "gentrail").0, x);
+    assert_eq!(app.scan_tabs().len(), 2);
+    assert!(app.targets.tabs[2].is_empty());
+    let overview = app.targets.tabs[0];
+    assert_eq!(x, overview.x);
+    for tab in &app.targets.tabs[..app.scan_tabs().len()] {
         assert!(
-            terminal.backend().buffer()[(overview.x, overview.y)]
+            terminal.backend().buffer()[(tab.x, tab.y)]
                 .modifier
-                .contains(Modifier::UNDERLINED)
+                .contains(Modifier::BOLD)
         );
-        let details = app.targets.tabs[1];
-        mouse(
-            &mut app,
-            MouseEventKind::Down(MouseButton::Left),
-            details.x,
-            details.y,
-        );
-        terminal.draw(|frame| app.draw(frame))?;
-        assert_eq!(app.view, View::ScanDetails);
-        terminal.draw(|frame| app.draw(frame))?;
-        assert_eq!(app.targets.body.x, x);
     }
-    Ok(())
+    assert!(
+        terminal.backend().buffer()[(overview.x, overview.y)]
+            .modifier
+            .contains(Modifier::UNDERLINED)
+    );
+    let details = app.targets.tabs[1];
+    mouse(
+        &mut app,
+        MouseEventKind::Down(MouseButton::Left),
+        details.x,
+        details.y,
+    );
+    terminal.draw(|frame| app.draw(frame)).unwrap();
+    assert_eq!(app.view, View::ScanDetails);
+    terminal.draw(|frame| app.draw(frame)).unwrap();
+    assert_eq!(app.targets.body.x, x);
 }
 
 #[hegel::test]
@@ -1037,6 +1030,15 @@ fn details_paging_covers_the_report_without_moving_tabs(tc: hegel::TestCase) {
         )
     };
     let shared = footer(&terminal);
+    press(&mut app, KeyCode::Enter);
+    assert!(app.screen.is_none());
+    press(&mut app, KeyCode::Char('g'));
+    assert!(app.screen.is_some());
+    press(&mut app, KeyCode::Esc);
+    assert_eq!(app.view, View::ScanDetails);
+    assert!(app.screen.is_none());
+    terminal.draw(|frame| app.draw(frame)).unwrap();
+    assert_eq!(footer(&terminal), shared);
     let page = app.details.height;
     let last = app.details.max_offset;
     assert!(page > 0);
@@ -1073,48 +1075,49 @@ fn details_paging_covers_the_report_without_moving_tabs(tc: hegel::TestCase) {
     assert_eq!(app.details.offset, 0);
 }
 
-#[test]
-fn scan_navigation_uses_only_visible_tabs() -> Result<(), Box<dyn std::error::Error>> {
-    for (width, height) in [(70, 10), (100, 24)] {
-        let mut app = app(Theme::Dark);
-        let mut terminal = Terminal::new(TestBackend::new(width, height))?;
-        let views = [View::Recommendations, View::ScanDetails];
-        for (index, view) in views.into_iter().enumerate() {
-            press(&mut app, KeyCode::Char(char::from(b'1' + index as u8)));
-            assert_eq!(app.view, view);
-            terminal.draw(|frame| app.draw(frame))?;
-            let target = app.targets.tabs[(index + 1) % views.len()];
-            mouse(
-                &mut app,
-                MouseEventKind::Down(MouseButton::Left),
-                target.x,
-                target.y,
-            );
-            assert_eq!(app.view, views[(index + 1) % views.len()]);
-            press(&mut app, KeyCode::Left);
-            assert_eq!(app.view, view);
-            press(&mut app, KeyCode::Right);
-            assert_eq!(app.view, views[(index + 1) % views.len()]);
-        }
-        press(&mut app, KeyCode::Char('2'));
-        terminal.draw(|frame| app.draw(frame))?;
-        let target = app.targets.tabs[0];
-        app.event(Event::Resize(width, height));
+#[hegel::test]
+#[allow(clippy::unwrap_used)]
+fn scan_navigation_uses_only_visible_tabs(tc: hegel::TestCase) {
+    use hegel::generators as gs;
+    let width = tc.draw(gs::integers::<u16>().min_value(70).max_value(250));
+    let height = tc.draw(gs::integers::<u16>().min_value(10).max_value(70));
+    let mut app = app(Theme::Dark);
+    let mut terminal = Terminal::new(TestBackend::new(width, height)).unwrap();
+    let views = [View::Recommendations, View::ScanDetails];
+    for (index, view) in views.into_iter().enumerate() {
+        press(&mut app, KeyCode::Char(char::from(b'1' + index as u8)));
+        assert_eq!(app.view, view);
+        terminal.draw(|frame| app.draw(frame)).unwrap();
+        let target = app.targets.tabs[(index + 1) % views.len()];
         mouse(
             &mut app,
             MouseEventKind::Down(MouseButton::Left),
             target.x,
             target.y,
         );
-        assert_eq!(
-            app.view,
-            View::ScanDetails,
-            "resize must discard stale tab targets"
-        );
-        press(&mut app, KeyCode::Esc);
-        assert_eq!(app.view, View::Home);
+        assert_eq!(app.view, views[(index + 1) % views.len()]);
+        press(&mut app, KeyCode::Left);
+        assert_eq!(app.view, view);
+        press(&mut app, KeyCode::Right);
+        assert_eq!(app.view, views[(index + 1) % views.len()]);
     }
-    Ok(())
+    press(&mut app, KeyCode::Char('2'));
+    terminal.draw(|frame| app.draw(frame)).unwrap();
+    let target = app.targets.tabs[0];
+    app.event(Event::Resize(width, height));
+    mouse(
+        &mut app,
+        MouseEventKind::Down(MouseButton::Left),
+        target.x,
+        target.y,
+    );
+    assert_eq!(
+        app.view,
+        View::ScanDetails,
+        "resize must discard stale tab targets"
+    );
+    press(&mut app, KeyCode::Esc);
+    assert_eq!(app.view, View::Home);
 }
 
 fn progress_app(home: &std::path::Path, theme: Theme) -> Result<App, String> {

@@ -703,6 +703,7 @@ export default function (pi) {
 mod tests {
     use super::*;
 
+    // Integration: Preserve user files through a failed settings transaction.
     #[test]
     fn changes_preserve_user_edits_and_roll_back_failed_saves()
     -> Result<(), Box<dyn std::error::Error>> {
@@ -726,6 +727,7 @@ mod tests {
         Ok(())
     }
 
+    // Integration: Migrate existing extension files without leaving stale hooks.
     #[test]
     fn recognizes_upgrades_and_removes_legacy_v1_extensions()
     -> Result<(), Box<dyn std::error::Error>> {
@@ -756,6 +758,7 @@ mod tests {
         Ok(())
     }
 
+    // Integration: Resolve the real installation home before editing agent settings.
     #[test]
     fn set_mode_supports_pi_and_omp_with_canonical_home_and_rejects_other_agents()
     -> Result<(), Box<dyn std::error::Error>> {

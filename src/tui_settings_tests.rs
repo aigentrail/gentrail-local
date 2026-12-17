@@ -20,6 +20,7 @@ fn fixture() -> Settings {
     settings
 }
 
+// Integration: Migrate stored reviewer choices without granting new consent.
 #[test]
 fn old_saved_reviewers_load_as_local() -> Result<(), String> {
     let home = tempfile::tempdir().map_err(|error| error.to_string())?;
@@ -229,6 +230,7 @@ fn settings_snapshots_and_input_agreement() -> Result<(), Box<dyn std::error::Er
     Ok(())
 }
 
+// Integration: Discard stale pointer targets when the terminal resizes.
 #[test]
 fn reviewer_focus_does_not_change_selection_and_resize_invalidates_clicks()
 -> Result<(), Box<dyn std::error::Error>> {
@@ -266,6 +268,7 @@ fn reviewer_focus_does_not_change_selection_and_resize_invalidates_clicks()
     Ok(())
 }
 
+// Integration: Apply only explicit mode changes to installed protection.
 #[test]
 fn protection_settings_preserves_unchanged_and_saves_explicit_mode()
 -> Result<(), Box<dyn std::error::Error>> {

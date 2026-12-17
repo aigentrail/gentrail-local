@@ -666,8 +666,8 @@ impl Policy {
 }
 
 #[cfg(all(test, unix))]
+#[allow(clippy::unwrap_used)]
 mod properties {
-    #![allow(clippy::unwrap_used)]
     use super::*;
     use crate::hook::Outcome;
     use hegel::{TestCase, generators as gs};

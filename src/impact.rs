@@ -596,6 +596,7 @@ mod tests {
             .unwrap()
     }
 
+    // Integration: Retracking must preserve the baseline across database writes.
     #[test]
     fn non_overlapping_rates_keep_baseline_across_retracking_and_hide_partial_data() {
         let home = tempfile::tempdir().unwrap();
@@ -662,6 +663,7 @@ mod tests {
         );
     }
 
+    // Integration: Read legacy baselines without starting a new collection window.
     #[test]
     fn historical_apply_is_immediately_active_and_legacy_baseline_is_not_collecting() {
         let home = tempfile::tempdir().unwrap();
@@ -787,6 +789,7 @@ mod tests {
         );
     }
 
+    // Integration: Compare cold and cached transcript scans against stored observations.
     #[test]
     fn real_scan_records_denominators_including_nonmatching_and_cached_sessions() {
         let home = tempfile::tempdir().unwrap();

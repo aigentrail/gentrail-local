@@ -628,7 +628,7 @@ impl RiskPattern {
     pub(crate) fn detect(command: &str) -> Option<Self> {
         // One capture per category. Never tokenize the matched text a second time:
         // regex whitespace and ASCII word boundaries differ from split_whitespace.
-        #[allow(clippy::expect_used)]
+        #[expect(clippy::expect_used, reason = "static regex")]
         static PATTERN: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| {
             regex::Regex::new(concat!(
                 r"(?i-u)\b(?:",

@@ -202,6 +202,7 @@ fn batch_review_applies_only_explicitly_approved_checked_changes()
     Ok(())
 }
 
+// Integration: Route keyboard input through the rendered evidence view.
 #[test]
 fn suggestion_evidence_is_keyboard_accessible() -> Result<(), Box<dyn std::error::Error>> {
     let mut app = app(Theme::Dark);

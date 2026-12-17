@@ -671,7 +671,7 @@ impl RecordState {
     }
 }
 
-#[allow(clippy::expect_used)]
+#[expect(clippy::expect_used, reason = "static regex")]
 static EXIT_CODE: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(r"(?m-u)^(?:Process exited with code|Process exited with status|Exit code:)[ \t]*(-?[0-9]+)[ \t\r]*$")
         .expect("static exit status pattern")
@@ -761,7 +761,7 @@ fn exit_code(raw: Option<&Value>) -> Option<i64> {
 }
 
 #[cfg(test)]
-#[allow(clippy::unwrap_used, clippy::expect_used)]
+#[allow(clippy::unwrap_used)]
 mod tests {
     use super::*;
     use serde_json::json;
@@ -787,9 +787,9 @@ mod tests {
             .unwrap();
     }
 
+    // Exhaustive: Explore every success and failure sequence of eight identical calls.
     #[test]
     fn retry_state_machine_and_normalized_numbers() {
-        // Explore every success/failure sequence of eight identical calls.
         for mask in 0u32..256 {
             let mut state = RecordState::default();
             let mut counts = Counts::default();
@@ -839,15 +839,16 @@ mod tests {
             assert_eq!(counts.tool_calls, 8);
             assert_eq!(counts.failed_tool_calls, u64::from(mask.count_ones()));
         }
-        let number = json!({"n": 9007199254740993u64});
-        assert_eq!(
-            normalize_input(Some(&number)).unwrap(),
-            r#"{"n":9007199254740993}"#
-        );
-        assert_eq!(
-            normalize_input(Some(&Value::String(r#"{"n":9007199254740993}"#.into()))).unwrap(),
-            normalize_input(Some(&number)).unwrap()
-        );
+    }
+
+    #[hegel::test]
+    fn normalization_preserves_large_integers_in_json_and_strings(tc: hegel::TestCase) {
+        use hegel::generators as gs;
+        let number = tc.draw(gs::integers::<u64>().min_value(1 << 53));
+        let encoded = format!(r#"{{"n":{number}}}"#);
+        for argument in [json!({"n":number}), Value::String(encoded.clone())] {
+            assert_eq!(normalize_input(Some(&argument)).unwrap(), encoded);
+        }
     }
 
     #[hegel::test]
@@ -925,6 +926,7 @@ mod tests {
         assert!(state.timestamp.is_none());
     }
 
+    // Regression: Capacity must reject new calls but still accept duplicate IDs.
     #[test]
     fn record_and_pending_call_limits_reject_overflow() {
         let mut state = RecordState::default();
