@@ -20,6 +20,12 @@
 macOS and Linux · [Installation guide](INSTALL.md) ·
 [Switch from Homebrew](INSTALL.md#switch-from-homebrew)
 
+**Already installed with this script?** Run `~/.local/bin/gentrail update`, then
+open `~/.local/bin/gentrail` from your project. The installer won't overwrite a
+different binary.
+
+**New installation:**
+
 ```sh
 curl -fsSL https://raw.githubusercontent.com/aigentrail/gentrail-local/main/install.sh | sh
 ~/.local/bin/gentrail
