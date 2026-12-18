@@ -204,17 +204,21 @@ impl ScopePicker {
             .fg(palette.text)
             .add_modifier(Modifier::BOLD);
         let muted = Style::default().fg(palette.muted);
-        let mut lines = vec![Line::from(vec![
-            Span::styled("  > ", accent),
-            Span::styled(
-                if self.query.is_empty() {
-                    "Type folder name or path…".to_owned()
-                } else {
-                    format!("{}▎", self.query)
-                },
-                if self.query.is_empty() { muted } else { bold },
-            ),
-        ])];
+        let mut lines = vec![
+            Line::raw(""),
+            Line::from(vec![
+                Span::styled("  > ", accent),
+                Span::styled(
+                    if self.query.is_empty() {
+                        "Type folder name or path…".to_owned()
+                    } else {
+                        format!("{}▎", self.query)
+                    },
+                    if self.query.is_empty() { muted } else { bold },
+                ),
+            ]),
+            Line::raw(""),
+        ];
         let items = self.filtered(home);
         if items.is_empty() {
             lines.push(Line::styled("    No matching directories", muted));
@@ -223,7 +227,10 @@ impl ScopePicker {
                 let focused = idx == self.selected;
                 lines.push(Line::from(vec![
                     Span::styled(if focused { "  › " } else { "    " }, accent),
-                    Span::styled(entry.label.clone(), if focused { accent } else { bold }),
+                    Span::styled(
+                        format!("{:<26}", entry.label),
+                        if focused { accent } else { bold },
+                    ),
                     Span::styled(format!("  {}", entry.detail), muted),
                 ]));
             }

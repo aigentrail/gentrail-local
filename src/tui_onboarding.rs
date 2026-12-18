@@ -911,7 +911,7 @@ impl Setup {
                     ])
                     .areas(columns_area);
 
-                    let scope_h = if self.scope_picker.is_some() { 10 } else { 5 };
+                    let scope_h = if self.scope_picker.is_some() { 14 } else { 5 };
                     let [
                         card_scope,
                         _,
@@ -1044,7 +1044,7 @@ impl Setup {
                         radio_line(self.scope_choice == 2, custom_label),
                     ];
                     if let Some(picker) = &self.scope_picker {
-                        scope_lines.extend(picker.inline_lines(palette, &self.home, 4));
+                        scope_lines.extend(picker.inline_lines(palette, &self.home, 6));
                     }
                     frame.render_widget(
                         Paragraph::new(scope_lines).block(card(scope_title, scope_focused)),
