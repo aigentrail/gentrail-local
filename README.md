@@ -31,18 +31,22 @@ curl -fsSL https://raw.githubusercontent.com/aigentrail/gentrail-local/main/inst
 ~/.local/bin/gentrail
 ```
 
-Choose a question, then review the sources, project and dates before scanning.
-The first scan runs offline. No account, telemetry or hook installation. Press
-`t` on the second screen to see a sample without reading your sessions.
+Pick what you want to improve, review your detected agents and scope, then scan.
+The first scan runs offline with no account, telemetry or hook installation.
+Press `p` anytime to switch folders or scan all projects, or `t` during setup to
+try a sample without reading your sessions.
 
 ## What it does
 
-- [**Scan sessions**](docs/guide.md#scan-and-review) for repeated failures and
-  corrections in Claude Code, Codex, pi, omp and Antigravity.
-- [**Review fixes**](docs/guide.md#approve-changes-individually) to
-  instructions, skills and rules. Preview each edit before applying it.
-- [**Protect sensitive data**](docs/protection.md) with optional hooks that
-  check prompts and tool calls for personal data and secrets.
+- [**See**](docs/guide.md#scan-and-review) — Scan local transcripts in parallel
+  across Claude Code, Codex, pi, omp and Antigravity for tool failure rates,
+  failure streaks, rapid aborts, corrections and potential PII or risky
+  commands.
+- [**Optimise**](docs/guide.md#approve-changes-individually) — Turn recurring
+  patterns into reviewed edits to instructions, skills and rules. Preview each
+  diff before applying it.
+- [**Control**](docs/protection.md) — Simulate and install optional local hooks
+  that block or ask before sensitive data or risky commands run.
 
 Local analysis works offline. No account or telemetry.
 [Privacy](docs/guide.md#what-can-leave-your-machine) · [Security](SECURITY.md) ·
