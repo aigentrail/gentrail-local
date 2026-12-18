@@ -2157,6 +2157,24 @@ fn panel(palette: &Palette, title: &str) -> Block<'static> {
     }
 }
 
+fn focused_panel(palette: &Palette, title: &str) -> Block<'static> {
+    let block = Block::bordered()
+        .border_type(BorderType::Rounded)
+        .border_style(Style::default().fg(palette.accent))
+        .style(Style::default().bg(Color::Reset).fg(palette.text))
+        .padding(PANEL_PADDING);
+    if title.is_empty() {
+        block
+    } else {
+        block.title(Line::styled(
+            format!(" {title} "),
+            Style::default()
+                .fg(palette.accent)
+                .add_modifier(Modifier::BOLD),
+        ))
+    }
+}
+
 fn spinner(elapsed: Duration) -> char {
     const FRAMES: [char; 10] = ['⠋', '⠙', '⠹', '⠸', '⠼', '⠴', '⠦', '⠧', '⠇', '⠏'];
     FRAMES[(elapsed.as_millis() / 100 % FRAMES.len() as u128) as usize]
@@ -2591,9 +2609,9 @@ fn draw_overview_dashboard(
 
     // TOP FINDINGS card (top 3 actionable recommendations with interactive selector)
     if !top_findings.is_empty() && findings_row.height >= 4 {
-        let f_card = panel(
+        let f_card = focused_panel(
             palette,
-            "TOP FINDINGS · ↑↓ select · Enter review in 2 Optimize",
+            "TOP FINDINGS · ↑↓ select · Enter open in 2 Optimize",
         );
         let f_inner = f_card.inner(findings_row);
         frame.render_widget(f_card, findings_row);

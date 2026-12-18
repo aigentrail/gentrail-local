@@ -4,13 +4,93 @@ use crate::history::History;
 use crate::scope::Scope;
 use chrono::{DateTime, NaiveDate, Utc};
 use rusqlite::{Connection, OptionalExtension, TransactionBehavior, params};
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, BTreeSet};
 
 const ITEMS_MAX: usize = 256;
 const EVIDENCE_MAX: usize = 64;
 const ERROR: &str = "cannot read or update local recommendation state";
+
+#[derive(Default, Serialize, Deserialize)]
+struct CountEnrichments {
+    #[serde(default)]
+    tool_stats: BTreeMap<String, crate::report::ToolStats>,
+    #[serde(default)]
+    failure_categories: BTreeMap<String, u64>,
+    #[serde(default)]
+    internal_advisor_messages: u64,
+    #[serde(default)]
+    turns_with_errors: u64,
+    #[serde(default)]
+    turns_with_three_plus_errors: u64,
+    #[serde(default)]
+    turns_with_fifty_plus_calls: u64,
+    #[serde(default)]
+    repeated_tool_approaches: u64,
+}
+
+impl CountEnrichments {
+    fn from_counts(counts: &crate::report::Counts) -> Self {
+        Self {
+            tool_stats: counts.tool_stats.clone(),
+            failure_categories: counts.failure_categories.clone(),
+            internal_advisor_messages: counts.internal_advisor_messages,
+            turns_with_errors: counts.turns_with_errors,
+            turns_with_three_plus_errors: counts.turns_with_three_plus_errors,
+            turns_with_fifty_plus_calls: counts.turns_with_fifty_plus_calls,
+            repeated_tool_approaches: counts.repeated_tool_approaches,
+        }
+    }
+
+    fn apply_to(self, counts: &mut crate::report::Counts) {
+        counts.tool_stats = self.tool_stats;
+        counts.failure_categories = self.failure_categories;
+        counts.internal_advisor_messages = self.internal_advisor_messages;
+        counts.turns_with_errors = self.turns_with_errors;
+        counts.turns_with_three_plus_errors = self.turns_with_three_plus_errors;
+        counts.turns_with_fifty_plus_calls = self.turns_with_fifty_plus_calls;
+        counts.repeated_tool_approaches = self.repeated_tool_approaches;
+    }
+}
+
+#[derive(Default, Serialize, Deserialize)]
+struct ReportEnrichments {
+    #[serde(default)]
+    claude: CountEnrichments,
+    #[serde(default)]
+    codex: CountEnrichments,
+    #[serde(default)]
+    pi: CountEnrichments,
+    #[serde(default)]
+    omp: CountEnrichments,
+    #[serde(default)]
+    agy: CountEnrichments,
+    #[serde(default)]
+    projects: BTreeMap<String, crate::report::ProjectMetrics>,
+}
+
+impl ReportEnrichments {
+    fn from_report(report: &crate::report::Report) -> Self {
+        Self {
+            claude: CountEnrichments::from_counts(&report.claude),
+            codex: CountEnrichments::from_counts(&report.codex),
+            pi: CountEnrichments::from_counts(&report.pi),
+            omp: CountEnrichments::from_counts(&report.omp),
+            agy: CountEnrichments::from_counts(&report.agy),
+            projects: report.projects.clone(),
+        }
+    }
+
+    fn apply_to(self, report: &mut crate::report::Report) {
+        self.claude.apply_to(&mut report.claude);
+        self.codex.apply_to(&mut report.codex);
+        self.pi.apply_to(&mut report.pi);
+        self.omp.apply_to(&mut report.omp);
+        self.agy.apply_to(&mut report.agy);
+        report.projects = self.projects;
+    }
+}
 
 /// Supply fresh observations, not the output of an earlier reconciliation.
 /// Historical scans apply dismissal for display only and never write latest state.
@@ -83,6 +163,14 @@ pub(crate) fn reconcile(
             .execute(
                 "INSERT OR REPLACE INTO scan_reports(scope, snapshot) VALUES(?, ?)",
                 params![scope, snapshot],
+            )
+            .map_err(|_| ERROR)?;
+        let enrichments =
+            serde_json::to_string(&ReportEnrichments::from_report(report)).map_err(|_| ERROR)?;
+        transaction
+            .execute(
+                "INSERT OR REPLACE INTO scan_report_enrichments(scope, payload) VALUES(?, ?)",
+                params![scope, enrichments],
             )
             .map_err(|_| ERROR)?;
     }
@@ -198,6 +286,17 @@ pub(crate) fn saved_report(
         return Err(ERROR.into());
     }
     report.diagnostics = diagnostics;
+    if let Ok(Some(payload)) = db
+        .query_row(
+            "SELECT payload FROM scan_report_enrichments WHERE scope=?",
+            [&key],
+            |row| row.get::<_, String>(0),
+        )
+        .optional()
+        && let Ok(enrichments) = serde_json::from_str::<ReportEnrichments>(&payload)
+    {
+        enrichments.apply_to(&mut report);
+    }
     let mut analysis = crate::analysis::Analysis::from(report);
 
     let mut stored = load(db, &key)?;
@@ -211,13 +310,16 @@ pub(crate) fn saved_report(
 
 pub(crate) fn invalidate_reports(tx: &rusqlite::Transaction<'_>) -> Result<(), String> {
     initialize(tx).map_err(|_| ERROR)?;
-    tx.execute_batch("DELETE FROM scan_reports; DELETE FROM recommendation_scans;")
-        .map_err(|_| ERROR.into())
+    tx.execute_batch(
+        "DELETE FROM scan_reports; DELETE FROM scan_report_enrichments; DELETE FROM recommendation_scans;",
+    )
+    .map_err(|_| ERROR.into())
 }
 
 pub(crate) fn initialize(connection: &Connection) -> rusqlite::Result<()> {
     connection.execute_batch("
         CREATE TABLE IF NOT EXISTS scan_reports (scope TEXT PRIMARY KEY, snapshot TEXT NOT NULL);
+        CREATE TABLE IF NOT EXISTS scan_report_enrichments (scope TEXT PRIMARY KEY, payload TEXT NOT NULL);
         CREATE TABLE IF NOT EXISTS recommendation_scans (
             scope TEXT PRIMARY KEY, seconds INTEGER NOT NULL, nanos INTEGER NOT NULL CHECK(nanos BETWEEN 0 AND 999999999)
         );

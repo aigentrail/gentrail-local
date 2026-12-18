@@ -39,7 +39,7 @@ pub struct EvidenceSample {
     pub snippet: String,
 }
 
-#[derive(Clone, Default, Debug, PartialEq, Eq)]
+#[derive(Clone, Default, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ProjectMetrics {
     pub sessions: u32,
     pub tool_calls: u64,
