@@ -864,7 +864,12 @@ fn parse(arguments: impl Iterator<Item = OsString>) -> Result<Command, String> {
             continue;
         }
         let text = argument.to_str().ok_or("option names must be UTF-8")?;
+        let (ignored, unprefixed) = strip_commented_flag(text);
+        let text = unprefixed.as_str();
         if text == "--help" || text == "-h" {
+            if ignored {
+                continue;
+            }
             return if command == "hook" {
                 Err("use gentrail --help for hook usage".into())
             } else {
@@ -875,38 +880,48 @@ fn parse(arguments: impl Iterator<Item = OsString>) -> Result<Command, String> {
             .split_once('=')
             .map_or((text, None), |(name, value)| (name, Some(value)));
         if command == "hook" && name == "--agy" && !agy && inline.is_none() {
-            agy = true;
+            if !ignored {
+                agy = true;
+            }
             continue;
         }
         if command == "hooks" && matches!(name, "--ask" | "--tokenize") && inline.is_none() {
-            if protection_mode.is_some() {
-                return Err("Choose only one of --ask or --tokenize".into());
+            if !ignored {
+                if protection_mode.is_some() {
+                    return Err("Choose only one of --ask or --tokenize".into());
+                }
+                protection_mode = Some(if name == "--ask" {
+                    ProtectionMode::Ask
+                } else {
+                    ProtectionMode::Tokenize
+                });
             }
-            protection_mode = Some(if name == "--ask" {
-                ProtectionMode::Ask
-            } else {
-                ProtectionMode::Tokenize
-            });
             continue;
         }
         if command == "hooks" && name == "--protection" && !protection && inline.is_none() {
-            protection = true;
+            if !ignored {
+                protection = true;
+            }
             continue;
         }
         if command == "scan" && name == "--recommendations" && !recommendations && inline.is_none()
         {
-            recommendations = true;
+            if !ignored {
+                recommendations = true;
+            }
             continue;
         }
         if command == "scan" && matches!(name, "--text" | "--json") {
-            if inline.is_some() || format.is_some() {
+            if inline.is_some() || (!ignored && format.is_some()) {
                 return Err("unknown, duplicate, or conflicting option".into());
             }
-            format = Some(if name == "--text" {
-                ScanFormat::Text
-            } else {
-                ScanFormat::Json
-            });
+            if !ignored {
+                format = Some(if name == "--text" {
+                    ScanFormat::Text
+                } else {
+                    ScanFormat::Json
+                });
+            }
             continue;
         }
         if (command == "connect" && matches!(name, "--dry-run" | "--yes"))
@@ -1218,6 +1233,16 @@ fn write_output(bytes: &[u8]) -> Result<(), String> {
         .map_err(|_| "cannot write result".into())
 }
 
+fn strip_commented_flag(text: &str) -> (bool, String) {
+    if let Some(rest) = text.strip_prefix("--/") {
+        (true, format!("--{rest}"))
+    } else if let Some(rest) = text.strip_prefix("-/") {
+        (true, format!("-{rest}"))
+    } else {
+        (false, text.to_owned())
+    }
+}
+
 fn parse_saas(raw_args: &[OsString]) -> Result<Command, String> {
     let args: Vec<String> = raw_args
         .iter()
@@ -1241,42 +1266,71 @@ fn parse_saas(raw_args: &[OsString]) -> Result<Command, String> {
 
     let mut i = 0;
     while i < rest.len() {
-        match rest[i].as_str() {
-            "--help" | "-h" => return Ok(Command::Help),
+        let (ignored, unprefixed) = strip_commented_flag(&rest[i]);
+        match unprefixed.as_str() {
+            "--help" | "-h" => {
+                if !ignored {
+                    return Ok(Command::Help);
+                }
+            }
             "--agent" => {
                 i += 1;
                 let value = rest.get(i).ok_or("--agent requires a value")?;
-                agent = Some(fix::Agent::parse(value)?);
+                let parsed = fix::Agent::parse(value)?;
+                if !ignored {
+                    agent = Some(parsed);
+                }
             }
             "--server" => {
                 i += 1;
-                server = Some(rest.get(i).ok_or("--server requires a value")?.clone());
+                let value = rest.get(i).ok_or("--server requires a value")?.clone();
+                if !ignored {
+                    server = Some(value);
+                }
             }
             "--api-key" => {
                 i += 1;
-                api_key = Some(rest.get(i).ok_or("--api-key requires a value")?.clone());
+                let value = rest.get(i).ok_or("--api-key requires a value")?.clone();
+                if !ignored {
+                    api_key = Some(value);
+                }
             }
             "--ingest" => {
                 i += 1;
-                ingest = Some(rest.get(i).ok_or("--ingest requires a value")?.clone());
+                let value = rest.get(i).ok_or("--ingest requires a value")?.clone();
+                if !ignored {
+                    ingest = Some(value);
+                }
             }
             "--when-unreachable" => {
                 i += 1;
                 let value = rest.get(i).ok_or("--when-unreachable requires a value")?;
-                when_unreachable = gentrail_local::saas::WhenUnreachable::parse(value)?;
+                let parsed = gentrail_local::saas::WhenUnreachable::parse(value)?;
+                if !ignored {
+                    when_unreachable = parsed;
+                }
             }
             "--scope" => {
                 i += 1;
                 let value = rest.get(i).ok_or("--scope requires a value")?;
-                scope = Scope::resolve(value)?;
+                let parsed = Scope::resolve(value)?;
+                if !ignored {
+                    scope = parsed;
+                }
             }
             "--home" => {
                 i += 1;
-                home = Some(PathBuf::from(rest.get(i).ok_or("--home requires a value")?));
+                let value = PathBuf::from(rest.get(i).ok_or("--home requires a value")?);
+                if !ignored {
+                    home = Some(value);
+                }
             }
             "--as-of" => {
                 i += 1;
-                end = Some(rest.get(i).ok_or("--as-of requires a value")?.clone());
+                let value = rest.get(i).ok_or("--as-of requires a value")?.clone();
+                if !ignored {
+                    end = Some(value);
+                }
             }
             other => return Err(format!("unknown saas option: {other}")),
         }
