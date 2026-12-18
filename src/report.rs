@@ -213,6 +213,15 @@ impl Counts {
 }
 
 impl Report {
+    pub(crate) fn merge(&mut self, other: &Self) {
+        self.claude.merge(&other.claude);
+        self.codex.merge(&other.codex);
+        self.pi.merge(&other.pi);
+        self.omp.merge(&other.omp);
+        self.agy.merge(&other.agy);
+        crate::history::merge_coverage(&mut self.coverage, &other.coverage);
+        self.diagnostics.merge(other.diagnostics.clone());
+    }
     pub(crate) fn sources(&self) -> [(Source, &Counts); AGENT_COUNT] {
         [
             (Source::Claude, &self.claude),

@@ -419,6 +419,104 @@ impl ScanCache {
     }
 }
 
+struct PendingTranscript {
+    name: OsString,
+    format: TranscriptFormat,
+    transcript: cap_std::fs::File,
+    wal: Option<cap_std::fs::File>,
+    opened_len: u64,
+    key: String,
+    fingerprint: String,
+    cache_key: String,
+}
+
+fn empty_file_report(template: &Report, cached: bool) -> Report {
+    Report {
+        schema_version: template.schema_version,
+        window_start: if cached {
+            DateTime::<Utc>::MIN_UTC
+        } else {
+            template.window_start
+        },
+        window_end_exclusive: if cached {
+            DateTime::<Utc>::MAX_UTC
+        } else {
+            template.window_end_exclusive
+        },
+        claude: Counts::default(),
+        codex: Counts::default(),
+        pi: Counts::default(),
+        omp: Counts::default(),
+        agy: Counts::default(),
+        coverage: Coverage::default(),
+        diagnostics: crate::fix::Diagnostics::default(),
+    }
+}
+
+type ScannedTranscript = Result<
+    (
+        PendingTranscript,
+        Report,
+        Option<Vec<crate::history::Event>>,
+        u64,
+    ),
+    String,
+>;
+
+fn process_pending_transcript(
+    mut item: PendingTranscript,
+    template: &Report,
+    source: Source,
+    scope: &Scope,
+    cached: bool,
+) -> ScannedTranscript {
+    let mut file_report = empty_file_report(template, cached);
+    let mut events = cached.then(Vec::new);
+    let mut bytes = 0_u64;
+    match item.format {
+        TranscriptFormat::JsonLines => {
+            if cached {
+                scan_file_records(
+                    &mut (&mut item.transcript).take(item.opened_len),
+                    source,
+                    &mut file_report,
+                    &mut bytes,
+                    scope,
+                    &mut events,
+                    None,
+                )?;
+            } else {
+                scan_file(
+                    &mut item.transcript,
+                    source,
+                    &mut file_report,
+                    &mut bytes,
+                    scope,
+                    None,
+                )?;
+            }
+        }
+        TranscriptFormat::Sqlite => {
+            let Some(data) = read_blob(&mut item.transcript, &mut bytes)? else {
+                file_report.coverage.bound().skipped_files += 1;
+                return Ok((item, file_report, events, bytes));
+            };
+            let wal = if let Some(mut wal_file) = item.wal.take() {
+                file_report.coverage.files += 1;
+                let Some(wal_bytes) = read_blob(&mut wal_file, &mut bytes)? else {
+                    file_report.coverage.bound().skipped_files += 1;
+                    return Ok((item, file_report, events, bytes));
+                };
+                Some(wal_bytes)
+            } else {
+                None
+            };
+            crate::agy_database::scan(data, wal.as_deref(), &mut file_report, &mut events, None)?;
+        }
+    }
+    Ok((item, file_report, events, bytes))
+}
+
 fn scan_directory(
     directory: &Dir,
     depth: u32,
@@ -444,6 +542,7 @@ fn scan_directory(
         }
     }
     names.sort_unstable();
+    let mut pending: Vec<PendingTranscript> = Vec::new();
     for name in names {
         budget.check()?;
         if excluded_entry(&name) {
@@ -525,6 +624,53 @@ fn scan_directory(
                     cache.outside_window += 1;
                 }
                 cache.apply(report, source, &key, &coverage, &events);
+                continue;
+            }
+            if cache.presidio.is_none() {
+                let wal = if matches!(format, TranscriptFormat::Sqlite) {
+                    let mut journal_name = name.clone();
+                    journal_name.push("-journal");
+                    match directory.symlink_metadata(&journal_name) {
+                        Ok(_) => {
+                            report.coverage.unsupported_files += 1;
+                            continue;
+                        }
+                        Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+                        Err(_) => return Err("cannot inspect conversation journal".into()),
+                    }
+                    let mut wal_name = name.clone();
+                    wal_name.push("-wal");
+                    match directory.symlink_metadata(&wal_name) {
+                        Ok(metadata) => {
+                            if !metadata.is_file() || metadata.file_type().is_symlink() {
+                                return Err("conversation journal must be a regular file".into());
+                            }
+                            let file = open_transcript(directory, &wal_name)
+                                .map_err(|_| "cannot open conversation journal")?;
+                            let opened = file
+                                .metadata()
+                                .map_err(|_| "cannot inspect conversation journal")?;
+                            if !opened.is_file() {
+                                return Err("invalid conversation journal file".into());
+                            }
+                            Some(file)
+                        }
+                        Err(error) if error.kind() == io::ErrorKind::NotFound => None,
+                        Err(_) => return Err("cannot inspect conversation journal".into()),
+                    }
+                } else {
+                    None
+                };
+                pending.push(PendingTranscript {
+                    name,
+                    format,
+                    transcript,
+                    wal,
+                    opened_len: opened.len(),
+                    key,
+                    fingerprint,
+                    cache_key,
+                });
                 continue;
             }
             let mut file_report = report.clone();
@@ -679,6 +825,124 @@ fn scan_directory(
                 );
             } else {
                 *report = file_report;
+            }
+        }
+    }
+    if !pending.is_empty() {
+        let cached = cache.history.is_some();
+        let template = empty_file_report(report, false);
+        let workers = std::thread::available_parallelism()
+            .map_or(4, usize::from)
+            .min(pending.len());
+        let results: Vec<ScannedTranscript> = if workers <= 1 {
+            pending
+                .into_iter()
+                .map(|item| process_pending_transcript(item, &template, source, scope, cached))
+                .collect()
+        } else {
+            let total_items = pending.len();
+            let out: Vec<std::sync::Mutex<Option<ScannedTranscript>>> = (0..total_items)
+                .map(|_| std::sync::Mutex::new(None))
+                .collect();
+            let out_ref = &out;
+            let template_ref = &template;
+            let queue = std::sync::Mutex::new(
+                pending
+                    .into_iter()
+                    .enumerate()
+                    .collect::<std::collections::VecDeque<_>>(),
+            );
+            std::thread::scope(|s| {
+                for _ in 0..workers {
+                    let queue = &queue;
+                    s.spawn(move || {
+                        loop {
+                            let next_item = {
+                                let Ok(mut guard) = queue.lock() else {
+                                    break;
+                                };
+                                guard.pop_front()
+                            };
+                            let Some((idx, item)) = next_item else {
+                                break;
+                            };
+                            let res = process_pending_transcript(
+                                item,
+                                template_ref,
+                                source,
+                                scope,
+                                cached,
+                            );
+                            if let Ok(mut slot) = out_ref[idx].lock() {
+                                *slot = Some(res);
+                            }
+                        }
+                    });
+                }
+            });
+            out.into_iter()
+                .filter_map(|m| m.into_inner().ok().flatten())
+                .collect()
+        };
+        for result in results {
+            let (item, mut file_report, events, bytes) = result?;
+            budget.bytes += bytes;
+            if let Some(history) = cache.history.as_mut() {
+                let after = item
+                    .transcript
+                    .metadata()
+                    .map_err(|_| "cannot inspect scanned transcript")?;
+                if item.fingerprint
+                    != self::fingerprint(
+                        directory,
+                        &item.name,
+                        &after,
+                        matches!(item.format, TranscriptFormat::Sqlite),
+                    )?
+                {
+                    if matches!(item.format, TranscriptFormat::JsonLines)
+                        && after.len() > item.opened_len
+                        && file_report.coverage.bounded.is_none()
+                        && matches!(scope, Scope::User)
+                    {
+                        cache.apply(
+                            report,
+                            source,
+                            &item.key,
+                            &file_report.coverage,
+                            events.as_deref().unwrap_or_default(),
+                        );
+                    } else {
+                        report.coverage.bound().skipped_files += 1;
+                    }
+                    continue;
+                }
+                if file_report.coverage.bounded.is_some() {
+                    let mut events = events.unwrap_or_default();
+                    if !matches!(scope, Scope::User) {
+                        events.clear();
+                        file_report.coverage.bound().skipped_files += 1;
+                    }
+                    cache.apply(report, source, &item.key, &file_report.coverage, &events);
+                    continue;
+                }
+                history.replace(
+                    &item.key,
+                    &item.cache_key,
+                    source,
+                    &file_report.coverage,
+                    matches!(scope, Scope::User),
+                    events.as_deref().unwrap_or_default(),
+                )?;
+                cache.apply(
+                    report,
+                    source,
+                    &item.key,
+                    &file_report.coverage,
+                    events.as_deref().unwrap_or_default(),
+                );
+            } else {
+                report.merge(&file_report);
             }
         }
     }
