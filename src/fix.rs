@@ -443,8 +443,8 @@ pub(crate) fn workflow_prompt(analysis: &crate::analysis::Analysis, scope: &Scop
     let mut output = String::from("Workflow review · last 30 days\n");
     output.push_str(r#"Use the evidence below. You may read project files (such as AGENTS.md, CLAUDE.md, or config files) to tailor your suggestions, but do not edit files or run destructive commands.
 Return newline-delimited JSON, one complete object per line, no markdown or commentary.
-Schema: {"title":"Short imperative title","reason":"Brief observed problem.","evidence_ids":["finding-1"],"proposed_change":"One concrete change.","confidence":"high"}
-Use high, medium or low confidence. Title at most 58 characters, reason 90, proposed_change 300. No digits or counts in prose. The UI supplies statistics.
+Schema: {"title":"Short imperative title","reason":"Punchy one-line summary.","details":"Fuller explanation with counts and root cause.","evidence_ids":["finding-1"],"proposed_change":"One concrete change.","confidence":"high"}
+Use high, medium or low confidence. Title at most 58 characters, reason 90 (punchy for list), details 600 (fuller explanation with counts for side preview), proposed_change 300. No digits in title, reason, or proposed_change; put exact counts and context in details.
 Prioritize the user's goals. Merge the same problem across harnesses into one suggestion. Tailor every suggestion dynamically to the user's actual tool failures, failure categories, excessive turns, aborts, repeated prompts, and project files. Cite matching finding IDs when applicable, or use [] for newly synthesized findings. Never invent statistics or causes.
 "#);
     if !analysis.ranking.work.is_empty() {

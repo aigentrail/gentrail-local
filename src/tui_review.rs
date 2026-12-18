@@ -29,6 +29,8 @@ impl Confidence {
 struct Record {
     title: String,
     reason: String,
+    #[serde(default)]
+    details: String,
     proposed_change: String,
     confidence: Confidence,
     evidence_ids: Vec<String>,
@@ -38,6 +40,7 @@ struct Record {
 pub(super) struct Suggestion {
     pub title: String,
     pub reason: String,
+    pub details: String,
     pub proposed_change: String,
     pub confidence: Confidence,
     pub problem: String,
@@ -153,6 +156,15 @@ fn pi_deltas_preserve_records_across_chunk_boundaries(tc: hegel::TestCase) {
     assert_eq!(actual, expected);
 }
 
+fn detail_prose(text: &str, limit: usize) -> bool {
+    !text.trim().is_empty()
+        && text.chars().count() <= limit
+        && !text.chars().any(|c| {
+            (c.is_control() && c != '\n')
+                || matches!(c,'\u{2028}'..='\u{202e}'|'\u{2066}'..='\u{2069}')
+        })
+}
+
 fn prose(text: &str, limit: usize) -> bool {
     !text.trim().is_empty()
         && text.chars().count() <= limit
@@ -218,6 +230,7 @@ impl Review {
             || record.evidence_ids.len() > analysis.recommendations.len()
             || !prose(&record.title, 58)
             || !prose(&record.reason, 90)
+            || (!record.details.is_empty() && !detail_prose(&record.details, 600))
             || !prose(&record.proposed_change, 300)
         {
             return;
@@ -257,6 +270,7 @@ impl Review {
         self.suggestions.push(Suggestion {
             title: record.title,
             reason: record.reason,
+            details: record.details,
             proposed_change: record.proposed_change,
             confidence: record.confidence,
             problem: problem.to_owned(),

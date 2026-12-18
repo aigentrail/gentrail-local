@@ -260,6 +260,20 @@ impl Report {
         crate::history::merge_coverage(&mut self.coverage, &other.coverage);
         self.diagnostics.merge(other.diagnostics.clone());
     }
+
+    pub(crate) fn hydrate_evidence(&mut self, fresh: &Self) {
+        for (dst, src) in [
+            (&mut self.claude, &fresh.claude),
+            (&mut self.codex, &fresh.codex),
+            (&mut self.pi, &fresh.pi),
+            (&mut self.omp, &fresh.omp),
+            (&mut self.agy, &fresh.agy),
+        ] {
+            dst.error_signatures = src.error_signatures.clone();
+            dst.recurring_prompts = src.recurring_prompts.clone();
+            dst.sampled_evidence = src.sampled_evidence.clone();
+        }
+    }
     pub(crate) fn sources(&self) -> [(Source, &Counts); AGENT_COUNT] {
         [
             (Source::Claude, &self.claude),

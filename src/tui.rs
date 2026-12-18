@@ -622,8 +622,20 @@ impl App {
         {
             return;
         }
-        if let ScanState::Ready(analysis) = &self.scan {
-            self.review(fix::workflow_prompt(analysis, &self.configuration.scope));
+        if let ScanState::Ready(analysis) = &mut self.scan {
+            let totals = analysis.totals();
+            if totals.failed_tool_calls > 0
+                && totals.error_signatures.is_empty()
+                && let Ok(fresh) = scan::scan_scoped(
+                    &self.configuration.home,
+                    analysis.report.window_end_exclusive,
+                    &self.configuration.scope,
+                )
+            {
+                analysis.report.hydrate_evidence(&fresh);
+            }
+            let prompt = fix::workflow_prompt(analysis, &self.configuration.scope);
+            self.review(prompt);
         }
     }
 

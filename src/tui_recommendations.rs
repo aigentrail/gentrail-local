@@ -2132,7 +2132,15 @@ impl Panel {
                         .fg(palette.text)
                         .add_modifier(Modifier::BOLD);
                     if let Some(s) = suggestion {
-                        lines.push(Line::raw(s.reason.clone()));
+                        let body = if s.details.is_empty() {
+                            s.reason.as_str()
+                        } else {
+                            s.details.as_str()
+                        };
+                        for line in body.lines() {
+                            lines.push(Line::raw(line.to_owned()));
+                        }
+                        lines.push(Line::raw(""));
                         lines.push(Line::raw(format!(
                             "Agent proposal ({} confidence): {}",
                             s.confidence.label(),
