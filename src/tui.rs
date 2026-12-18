@@ -1609,47 +1609,7 @@ impl App {
         {
             return;
         }
-        if self.screen.is_none() && show_inner_tabs {
-            frame.render_widget(
-                Tabs::new(self.scan_tabs().iter().map(|&(_, label)| label))
-                    .select(self.view.tab_index())
-                    .padding("", "")
-                    .divider("   ")
-                    .style(
-                        Style::default()
-                            .fg(palette.muted)
-                            .add_modifier(Modifier::BOLD),
-                    )
-                    .highlight_style(
-                        Style::default()
-                            .fg(palette.accent)
-                            .bg(Color::Reset)
-                            .add_modifier(Modifier::BOLD | Modifier::UNDERLINED),
-                    ),
-                tabs,
-            );
-            if let Some(progress) = scanning {
-                // Tab targets need a completed report.
-                frame.render_widget(
-                    Span::styled(
-                        scan_indicator(progress, now),
-                        Style::default().fg(palette.accent),
-                    ),
-                    body,
-                );
-                frame.render_widget(
-                    Span::styled("Esc Home   q Quit", Style::default().fg(palette.muted)),
-                    footer,
-                );
-                return;
-            }
-            let mut column = tabs.x;
-            for (index, (_, label)) in self.scan_tabs().iter().enumerate() {
-                let width = label.len() as u16;
-                self.targets.tabs[index] = Rect::new(column, tabs.y, width, 1).intersection(tabs);
-                column = column.saturating_add(width + 3);
-            }
-        } else if let Some(progress) = scanning {
+        if let Some(progress) = scanning {
             let card_w = body.width.min(56);
             let card_h = 7_u16.min(body.height);
             let card_rect = Rect::new(
@@ -1686,26 +1646,34 @@ impl App {
                 .block(card),
                 card_rect,
             );
-            frame.render_widget(
-                Line::from(vec![
-                    Span::styled(
-                        "esc",
-                        Style::default()
-                            .fg(palette.text)
-                            .add_modifier(Modifier::BOLD),
-                    ),
-                    Span::styled(" cancel   ", Style::default().fg(palette.muted)),
-                    Span::styled(
-                        "q",
-                        Style::default()
-                            .fg(palette.text)
-                            .add_modifier(Modifier::BOLD),
-                    ),
-                    Span::styled(" quit", Style::default().fg(palette.muted)),
-                ]),
-                footer,
-            );
+            draw_key_footer(frame, footer, palette, &[("esc", "cancel"), ("q", "quit")]);
             return;
+        }
+        if self.screen.is_none() && show_inner_tabs {
+            frame.render_widget(
+                Tabs::new(self.scan_tabs().iter().map(|&(_, label)| label))
+                    .select(self.view.tab_index())
+                    .padding("", "")
+                    .divider("   ")
+                    .style(
+                        Style::default()
+                            .fg(palette.muted)
+                            .add_modifier(Modifier::BOLD),
+                    )
+                    .highlight_style(
+                        Style::default()
+                            .fg(palette.accent)
+                            .bg(Color::Reset)
+                            .add_modifier(Modifier::BOLD | Modifier::UNDERLINED),
+                    ),
+                tabs,
+            );
+            let mut column = tabs.x;
+            for (index, (_, label)) in self.scan_tabs().iter().enumerate() {
+                let width = label.len() as u16;
+                self.targets.tabs[index] = Rect::new(column, tabs.y, width, 1).intersection(tabs);
+                column = column.saturating_add(width + 3);
+            }
         }
         let body = if self.screen.is_none() && !show_inner_tabs {
             tabs.union(body)
