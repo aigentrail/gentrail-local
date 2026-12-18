@@ -731,6 +731,21 @@ impl Panel {
         commands
     }
 
+    pub(super) fn focus(&mut self, index: usize, analysis: &Analysis) {
+        let Some(item) = analysis.recommendations.get(index) else {
+            return;
+        };
+        self.filter = item.state;
+        self.presentation = Presentation::List;
+        let rows = self.indices(analysis);
+        let pos = rows
+            .iter()
+            .position(|&row| row == index || self.members(analysis, row).contains(&index))
+            .unwrap_or(0);
+        self.list.select(Some(pos));
+        self.invalidate();
+    }
+
     pub(super) fn open(
         &mut self,
         index: usize,

@@ -1410,10 +1410,10 @@ impl App {
             }
             KeyCode::Down | KeyCode::Char('j')
                 if self.view == View::ScanDetails
-                    && matches!(&self.scan, ScanState::Ready(report) if report.open_suggestions() > 0) =>
+                    && matches!(&self.scan, ScanState::Ready(report) if !recommendations::Panel::highlights(report).is_empty()) =>
             {
                 if let ScanState::Ready(report) = &self.scan {
-                    let count = report.open_suggestions().min(3);
+                    let count = recommendations::Panel::highlights(report).len();
                     if count > 0 {
                         self.see_selected = (self.see_selected + 1) % count;
                     }
@@ -1421,18 +1421,23 @@ impl App {
             }
             KeyCode::Up | KeyCode::Char('k')
                 if self.view == View::ScanDetails
-                    && matches!(&self.scan, ScanState::Ready(report) if report.open_suggestions() > 0) =>
+                    && matches!(&self.scan, ScanState::Ready(report) if !recommendations::Panel::highlights(report).is_empty()) =>
             {
                 if let ScanState::Ready(report) = &self.scan {
-                    let count = report.open_suggestions().min(3);
+                    let count = recommendations::Panel::highlights(report).len();
                     if count > 0 {
                         self.see_selected = (self.see_selected + count - 1) % count;
                     }
                 }
             }
             KeyCode::Enter if self.view == View::ScanDetails => {
-                if matches!(&self.scan, ScanState::Ready(report) if report.open_suggestions() > 0) {
-                    self.view = View::Recommendations;
+                if let ScanState::Ready(report) = &self.scan {
+                    let highlights = recommendations::Panel::highlights(report);
+                    if !highlights.is_empty() {
+                        let chosen = highlights[self.see_selected.min(highlights.len() - 1)];
+                        self.recommendations.focus(chosen, report);
+                        self.view = View::Recommendations;
+                    }
                 }
             }
             code if self.view == View::ScanDetails => self.details.key(code),
@@ -2457,12 +2462,11 @@ fn draw_overview_dashboard(
     let mut cats: Vec<_> = total.failure_categories.iter().collect();
     cats.sort_by(|a, b| b.1.cmp(a.1));
 
-    let top_findings: Vec<&crate::analysis::Recommendation> = analysis
-        .recommendations
-        .iter()
-        .filter(|item| analysis.actionable(item))
-        .take(3)
-        .collect();
+    let top_findings: Vec<&crate::analysis::Recommendation> =
+        recommendations::Panel::highlights(analysis)
+            .into_iter()
+            .filter_map(|i| analysis.recommendations.get(i))
+            .collect();
     let mut top_projects: Vec<_> = analysis
         .report
         .projects
