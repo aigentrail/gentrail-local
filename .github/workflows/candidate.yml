@@ -136,7 +136,7 @@ jobs:
           screen 'Scan locally'
           pane send-keys Enter
           screen 'Partial coverage'
-          screen 'Claude Code: 1 session · 1 file'
+          screen 'Claude Code · 1 session counted · 1 file checked'
           pane send-keys q
           for ((attempt=0; attempt<100; attempt++)); do
             if ! pane has-session -t onboarding 2>/dev/null; then break; fi

@@ -20,7 +20,7 @@
     },
     "coverage": {
         "files": 2,
-        "missing_roots": 6,
+        "missing_roots": 11,
         "unreadable_entries": 0,
         "invalid_records": 1,
         "undated_records": 1,

@@ -127,10 +127,12 @@ in **Change protection modes** and restart the agent.
 
 ## Protection activity
 
-Open **Protection activity** on Home (`6`) or run `gentrail activity` for JSON.
-The screen shows seven UTC calendar days across all projects, including today.
-Choose **Refresh activity** after using an agent. No scan or background service
-is needed.
+Open **Protection activity** on Home (`a` or `6`) or run `gentrail activity` for
+JSON. The screen shows seven UTC calendar days across all projects, including
+today. The daily bars run from oldest to newest, with today on the right. A dot
+means no checks were recorded for that day. The table hides agents that are off
+and have no recent activity. Choose **Refresh activity** after using an agent.
+No scan or background service is needed.
 
 Choose **Change protection modes** to edit an installed or configured agent. Use
 ↑/↓ to select the agent and ←/→ to cycle through its supported modes. Press

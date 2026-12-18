@@ -101,6 +101,10 @@ jobs:
           nix build . --print-build-logs
           result/bin/gentrail-local --version
           test "$(printf 'demo@example.com' | result/bin/gentrail redact -)" = '[EMAIL]'
+      - name: Exercise the packaged TUI in a NixOS VM
+        run: |
+          sudo chgrp nixbld /dev/kvm
+          nix build --no-link -L .#checks.x86_64-linux.tui
       - name: Upgrade history from the checksum-pinned public release
         shell: bash
         run: |

@@ -264,6 +264,7 @@ pub(super) struct Panel {
     order: Vec<usize>,
     grouped: bool,
     action: usize,
+    preview_evidence: bool,
     picker: Option<priorities::Picker>,
     filter: State,
     list: ListState,
@@ -284,6 +285,7 @@ impl Default for Panel {
             order: Vec::new(),
             grouped: false,
             action: 0,
+            preview_evidence: false,
             picker: None,
             filter: State::Open,
             list: ListState::default().with_selected(Some(0)),
@@ -660,7 +662,7 @@ impl Panel {
     }
 
     fn indices(&self, analysis: &Analysis) -> Vec<usize> {
-        let mut ranked = self.ranked(analysis);
+        let mut ranked = Self::ranked(analysis, self.filter);
         if self.filter != State::Open {
             return ranked;
         }
@@ -684,15 +686,23 @@ impl Panel {
         ranked
     }
 
-    fn ranked(&self, analysis: &Analysis) -> Vec<usize> {
+    pub(super) fn highlights(analysis: &Analysis) -> Vec<usize> {
+        let mut seen = BTreeSet::new();
+        Self::ranked(analysis, State::Open)
+            .into_iter()
+            .filter(|&i| seen.insert(analysis.recommendations[i].suggestion()))
+            .take(3)
+            .collect()
+    }
+
+    fn ranked(analysis: &Analysis, filter: State) -> Vec<usize> {
         let mut indices: Vec<_> = analysis
             .recommendations
             .iter()
             .enumerate()
             .filter_map(|(index, item)| {
-                (item.state == self.filter
-                    && (self.filter != State::Open || analysis.actionable(item)))
-                .then_some(index)
+                (item.state == filter && (filter != State::Open || analysis.actionable(item)))
+                    .then_some(index)
             })
             .collect();
         indices.sort_by(|left, right| {
@@ -722,13 +732,6 @@ impl Panel {
             }
         }
         commands
-    }
-
-    pub(super) fn detail_height(&self, rows: u16) -> u16 {
-        match &self.presentation {
-            Presentation::Detail(review) if review.show_evidence => rows,
-            _ => 26,
-        }
     }
 
     pub(super) fn open(
@@ -903,7 +906,7 @@ impl Panel {
                     if self.filter == State::Open {
                         help.push_str("  Space Toggle  a All/none");
                         if !self.checked.is_empty() {
-                            help.push_str("  i Implement");
+                            help.push_str("  ⏎ Implement");
                         }
                     }
                 } else if self
@@ -961,7 +964,17 @@ impl Panel {
         let command = match event {
             Event::Key(key) if key.kind == KeyEventKind::Press => match key.code {
                 KeyCode::Enter if matches!(self.presentation, Presentation::List) => {
-                    *self.list_commands(analysis).get(self.list.selected()?)?
+                    if self.filter == State::Open && !self.checked.is_empty() {
+                        Command::Implement
+                    } else {
+                        *self.list_commands(analysis).get(self.list.selected()?)?
+                    }
+                }
+                KeyCode::Esc
+                    if matches!(self.presentation, Presentation::List) && self.preview_evidence =>
+                {
+                    self.preview_evidence = false;
+                    return Some(Outcome::Continue);
                 }
                 KeyCode::Esc if matches!(self.presentation, Presentation::Detail(_)) => {
                     Command::Back
@@ -974,6 +987,10 @@ impl Panel {
                 }
                 KeyCode::Char('i') if !self.in_detail() && self.filter == State::Open => {
                     Command::Implement
+                }
+                KeyCode::Char('e') if matches!(self.presentation, Presentation::List) => {
+                    self.preview_evidence = !self.preview_evidence;
+                    return Some(Outcome::Continue);
                 }
                 KeyCode::Char('p') if !self.in_detail() => Command::Priorities,
                 KeyCode::Char('g') if matches!(self.presentation, Presentation::List) => {
@@ -1353,11 +1370,20 @@ impl Panel {
     fn move_selection(&mut self, analysis: &Analysis, down: bool) {
         match self.presentation {
             Presentation::List => {
-                let count = self.list_commands(analysis).len();
+                let commands = self.list_commands(analysis);
+                let open_count = commands
+                    .iter()
+                    .take_while(|cmd| matches!(cmd, Command::Open(_)))
+                    .count();
+                let count = if open_count > 0 {
+                    open_count
+                } else {
+                    commands.len()
+                };
                 self.list.select(if count == 0 {
                     None
                 } else {
-                    let index = self.list.selected().unwrap_or(0);
+                    let index = self.list.selected().unwrap_or(0).min(count - 1);
                     Some(if down {
                         index.saturating_add(1).min(count - 1)
                     } else {
@@ -1431,7 +1457,29 @@ impl Panel {
         let muted = Style::default().fg(palette.muted);
         if open {
             if let Some(message) = self.agent_review.as_ref().and_then(review::Review::status) {
-                frame.render_widget(Span::styled(message, muted), status);
+                let line = if self.streaming() {
+                    const FRAMES: [&str; 10] = ["⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧", "⠇", "⠏"];
+                    let tick = std::time::SystemTime::now()
+                        .duration_since(std::time::UNIX_EPOCH)
+                        .map_or(0, |d| (d.as_millis() / 100) as usize);
+                    Line::from(vec![
+                        Span::styled(
+                            format!("{} ", FRAMES[tick % FRAMES.len()]),
+                            Style::default()
+                                .fg(palette.accent)
+                                .add_modifier(Modifier::BOLD),
+                        ),
+                        Span::styled(
+                            message,
+                            Style::default()
+                                .fg(palette.accent)
+                                .add_modifier(Modifier::BOLD),
+                        ),
+                    ])
+                } else {
+                    Line::styled(message, muted)
+                };
+                frame.render_widget(line, status);
                 if count == 0 && self.streaming() {
                     return;
                 }
@@ -1470,15 +1518,7 @@ impl Panel {
                 ),
                 row(y),
             );
-            y += 1;
-            frame.render_widget(
-                Span::styled(
-                    "Enter  Review a fix    e  Evidence    ↑↓  Other findings",
-                    Style::default().fg(palette.accent),
-                ),
-                row(y),
-            );
-            y += 1;
+            y += 2;
         }
         if count == 0 {
             let hint = if !open {
@@ -1504,18 +1544,255 @@ impl Panel {
         }
         let selected = self.list.selected().unwrap_or(0).min(commands.len() - 1);
         self.list.select(Some(selected));
-        let pinned = commands.len() > count && content.height >= 4;
+        let pinned = false;
+        let mut list = content;
+        let preview_index = match commands[selected] {
+            Command::Open(index) => Some(index),
+            _ => commands.iter().rev().find_map(|cmd| match cmd {
+                Command::Open(index) => Some(*index),
+                _ => None,
+            }),
+        };
+        if open
+            && content.width >= 88
+            && content.height >= 14
+            && let Some(index) = preview_index
+        {
+            let [left, _, right] = Layout::horizontal([
+                Constraint::Percentage(46),
+                Constraint::Length(3),
+                Constraint::Fill(1),
+            ])
+            .areas(content);
+            let show_inline_evidence = right.height >= 26;
+            let card_title = if self.preview_evidence {
+                " Evidence   esc back "
+            } else if show_inline_evidence {
+                " Preview "
+            } else {
+                " Preview   e evidence "
+            };
+            let panel = Block::new()
+                .title(Line::styled(card_title, Style::default().fg(palette.muted)))
+                .borders(ratatui::widgets::Borders::ALL)
+                .border_type(ratatui::widgets::BorderType::Rounded)
+                .border_style(Style::default().fg(if self.preview_evidence {
+                    palette.accent
+                } else {
+                    palette.border
+                }))
+                .padding(ratatui::widgets::Padding::new(2, 2, 1, 1));
+            let inner = panel.inner(right);
+            frame.render_widget(panel, right);
+
+            if self.preview_evidence {
+                let item = &analysis.recommendations[index];
+                let bold = Style::default()
+                    .fg(palette.text)
+                    .add_modifier(Modifier::BOLD);
+                let mut ev_lines = vec![
+                    Line::styled(display_text(&item.title), bold),
+                    Line::styled(summary(item), muted),
+                    Line::raw(""),
+                    Line::styled(
+                        "MATCHED SESSIONS",
+                        Style::default()
+                            .fg(palette.accent)
+                            .add_modifier(Modifier::BOLD),
+                    ),
+                    Line::raw(""),
+                ];
+                for i in self.members(analysis, index) {
+                    let entry = &analysis.recommendations[i];
+                    for ev in &entry.evidence {
+                        ev_lines.push(Line::from(vec![
+                            Span::styled("• ", Style::default().fg(palette.accent)),
+                            Span::styled(display_text(&ev.date), bold),
+                            Span::styled(format!("  {} matches", format_count(ev.count)), muted),
+                        ]));
+                    }
+                }
+                ev_lines.push(Line::raw(""));
+                ev_lines.push(Line::styled("Press esc or e to return to Preview", muted));
+                frame.render_widget(Paragraph::new(ev_lines).wrap(Wrap { trim: true }), inner);
+                list = left;
+            } else {
+                let item = &analysis.recommendations[index];
+                let suggestion = self.suggestion(item);
+                let reason = suggestion.map_or_else(|| item.reason(), |s| s.reason.as_str());
+                let proposal = match suggestion {
+                    Some(s) => s.proposed_change.as_str(),
+                    None => item.proposed_change(),
+                };
+                let bold = Style::default()
+                    .fg(palette.text)
+                    .add_modifier(Modifier::BOLD);
+                let members = self.members(analysis, index);
+                let total_events: u64 = members
+                    .iter()
+                    .map(|&i| {
+                        analysis.recommendations[i]
+                            .evidence
+                            .iter()
+                            .map(|e| e.count)
+                            .sum::<u64>()
+                    })
+                    .sum();
+                let total_sessions: usize = members
+                    .iter()
+                    .map(|&i| analysis.recommendations[i].evidence.len())
+                    .sum();
+
+                let [
+                    head,
+                    metrics_area,
+                    _,
+                    diff_area,
+                    _,
+                    ev_area,
+                    _,
+                    action_bar,
+                    _,
+                ] = Layout::vertical([
+                    Constraint::Length(5),
+                    Constraint::Length(4),
+                    Constraint::Length(1),
+                    Constraint::Length(7),
+                    Constraint::Length(u16::from(show_inline_evidence)),
+                    Constraint::Length(if show_inline_evidence { 7 } else { 0 }),
+                    Constraint::Length(1),
+                    Constraint::Length(1),
+                    Constraint::Min(0),
+                ])
+                .areas(inner);
+
+                frame.render_widget(
+                    Paragraph::new(vec![
+                        Line::styled(display_text(&item.title), bold),
+                        Line::styled(summary(item), muted),
+                        Line::raw(""),
+                        Line::raw(display_text(reason)),
+                    ])
+                    .wrap(Wrap { trim: true }),
+                    head,
+                );
+
+                let metric_block = Block::new()
+                    .borders(ratatui::widgets::Borders::ALL)
+                    .border_type(ratatui::widgets::BorderType::Rounded)
+                    .border_style(Style::default().fg(palette.border));
+                let metric_inner = metric_block.inner(metrics_area);
+                frame.render_widget(metric_block, metrics_area);
+                let cols = Layout::horizontal([
+                    Constraint::Ratio(1, 3),
+                    Constraint::Ratio(1, 3),
+                    Constraint::Ratio(1, 3),
+                ])
+                .split(metric_inner);
+                let metric = |value: String, label: &'static str, color: Color| {
+                    Paragraph::new(vec![
+                        Line::styled(
+                            value,
+                            Style::default().fg(color).add_modifier(Modifier::BOLD),
+                        ),
+                        Line::styled(label, muted),
+                    ])
+                };
+                frame.render_widget(
+                    metric(format_count(total_events), "events", palette.danger),
+                    cols[0],
+                );
+                frame.render_widget(
+                    metric(
+                        format_count(total_sessions as u64),
+                        "sessions",
+                        palette.text,
+                    ),
+                    cols[1],
+                );
+                frame.render_widget(
+                    metric(
+                        format_count(members.len() as u64),
+                        "patterns",
+                        palette.accent,
+                    ),
+                    cols[2],
+                );
+
+                let diff_block = Block::new()
+                    .title(Line::styled(" PROPOSED CHANGE ", muted))
+                    .borders(ratatui::widgets::Borders::ALL)
+                    .border_type(ratatui::widgets::BorderType::Rounded)
+                    .border_style(Style::default().fg(palette.border))
+                    .padding(ratatui::widgets::Padding::new(1, 1, 0, 0));
+                let diff_lines: Vec<Line<'static>> = display_text(proposal)
+                    .lines()
+                    .map(|line| {
+                        Line::styled(format!("+ {line}"), Style::default().fg(palette.success))
+                    })
+                    .collect();
+                frame.render_widget(
+                    Paragraph::new(diff_lines)
+                        .wrap(Wrap { trim: false })
+                        .block(diff_block),
+                    diff_area,
+                );
+
+                if show_inline_evidence {
+                    let ev_block = Block::new()
+                        .title(Line::styled(" EVIDENCE ", muted))
+                        .borders(ratatui::widgets::Borders::ALL)
+                        .border_type(ratatui::widgets::BorderType::Rounded)
+                        .border_style(Style::default().fg(palette.border))
+                        .padding(ratatui::widgets::Padding::new(1, 1, 0, 0));
+                    let mut ev_lines = Vec::new();
+                    for &i in &members {
+                        let entry = &analysis.recommendations[i];
+                        for ev in &entry.evidence {
+                            ev_lines.push(Line::from(vec![
+                                Span::styled("• ", Style::default().fg(palette.accent)),
+                                Span::styled(display_text(&ev.date), bold),
+                                Span::styled(
+                                    format!("  {} matches", format_count(ev.count)),
+                                    muted,
+                                ),
+                            ]));
+                        }
+                    }
+                    frame.render_widget(
+                        Paragraph::new(ev_lines)
+                            .wrap(Wrap { trim: true })
+                            .block(ev_block),
+                        ev_area,
+                    );
+                }
+
+                if !show_inline_evidence {
+                    frame.render_widget(
+                        Line::from(vec![
+                            Span::styled("e", bold),
+                            Span::styled(" Evidence", muted),
+                        ]),
+                        action_bar,
+                    );
+                }
+                list = left;
+            }
+        }
+        let split = list != content;
 
         let available = content.height - u16::from(pinned);
         let stride = if available >= 4 || (count == 1 && available >= 3) {
             4
+        } else if split {
+            3
         } else if available >= 2 && count <= 1 {
             2
         } else {
             1
         };
         let capacity =
-            usize::from((available.saturating_add(u16::from(stride == 4)) / stride).max(1));
+            usize::from((available.saturating_add(u16::from(stride >= 3)) / stride).max(1));
         let scrolling_rows = if pinned { count } else { commands.len() };
         let first = selected
             .min(scrolling_rows.saturating_sub(1))
@@ -1543,7 +1820,12 @@ impl Panel {
         }
         for (position, &command) in commands.iter().enumerate() {
             let y = if pinned && position >= count {
-                content.y + (visible as u16 * stride).min(available)
+                content.y
+                    + if split {
+                        available
+                    } else {
+                        (visible as u16 * stride).min(available)
+                    }
             } else if (first..first + visible).contains(&position) {
                 content.y + (position - first) as u16 * stride
             } else {
@@ -1586,27 +1868,37 @@ impl Panel {
                             _ => false,
                         })
                         .count();
-                    let key = if focused { "Enter" } else { "i" };
                     let noun = if selected_count == 1 {
                         "suggestion"
                     } else {
                         "suggestions"
                     };
-                    Line::styled(
-                        format!(
-                            "Press {key} to implement {selected_count} selected {noun}{}",
-                            self.reviewer.map_or_else(String::new, |agent| format!(
-                                " with {}",
-                                agent.label()
-                            ))
-                        ),
-                        palette.primary_action(focused),
-                    )
+                    Line::raw(format!(
+                        "Implement {selected_count} selected {noun}{}",
+                        self.reviewer
+                            .map_or_else(String::new, |agent| format!(" with {}", agent.label()))
+                    ))
                 }
                 Command::ScanDetails => palette.list_line(focused, None, "View scan details"),
                 _ => unreachable!("not a result row"),
             };
-            let mut lines = vec![title];
+            let mut lines = if command == Command::Implement {
+                let label = title.to_string();
+                let cta_style = Style::default()
+                    .fg(palette.accent)
+                    .add_modifier(Modifier::BOLD | Modifier::REVERSED);
+                let width = usize::from(list.width).max(label.chars().count() + 6);
+                let full_blank = " ".repeat(width);
+                let inner_pad = width.saturating_sub(label.chars().count() + 5);
+                let mid = format!("  {label}{}⏎  ", " ".repeat(inner_pad));
+                vec![
+                    Line::styled(full_blank.clone(), cta_style),
+                    Line::styled(mid, cta_style),
+                    Line::styled(full_blank, cta_style),
+                ]
+            } else {
+                vec![title]
+            };
             if let Command::Open(index) = command
                 && stride >= 2
             {
@@ -1622,7 +1914,7 @@ impl Panel {
                     }
                 }
                 let indent = if open { "      " } else { "  " };
-                if stride >= 3 {
+                if stride == 4 {
                     let reason = self
                         .suggestion(item)
                         .map_or_else(|| item.reason(), |s| s.reason.as_str());
@@ -1648,7 +1940,12 @@ impl Panel {
                     muted,
                 ));
             }
-            let target = Rect::new(content.x, y, content.width, lines.len() as u16);
+            let width = if split && matches!(command, Command::Open(_)) {
+                list.width - 1
+            } else {
+                content.width
+            };
+            let target = Rect::new(content.x, y, width, lines.len() as u16);
             frame.render_widget(Paragraph::new(lines), target);
             self.targets.push((target, command));
         }

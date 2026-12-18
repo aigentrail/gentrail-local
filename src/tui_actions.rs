@@ -75,7 +75,7 @@ enum TaskState {
 
 pub(super) struct Screen {
     page: Page,
-    activity: Option<Result<crate::guard::Dashboard, String>>,
+    activity: Option<Result<crate::guard::WeeklyActivity, String>>,
     selected: usize,
     height: u16,
     scroll: u16,
@@ -94,12 +94,256 @@ pub(super) struct Screen {
     pub(super) implementation: Option<Implementation>,
 }
 
+fn draw_activity_dashboard(
+    week: &crate::guard::WeeklyActivity,
+    palette: &Palette,
+    frame: &mut Frame,
+    area: Rect,
+    output: &str,
+) {
+    use crate::guard::Health;
+    let data = &week.dashboard;
+    let bold = Style::default()
+        .fg(palette.text)
+        .add_modifier(Modifier::BOLD);
+    let muted = Style::default().fg(palette.muted);
+    let accent = Style::default()
+        .fg(palette.accent)
+        .add_modifier(Modifier::BOLD);
+
+    let mut totals = crate::activity::Counts::default();
+    for row in &data.agents {
+        totals.add(&row.counts);
+    }
+    let peak = week.checks.iter().copied().max().unwrap_or_default();
+
+    let area = Rect {
+        width: area.width.min(128),
+        ..area
+    };
+    let [cards_row, _, agents_row, _, breakdown_row] = Layout::vertical([
+        Constraint::Length(5),
+        Constraint::Length(1),
+        Constraint::Percentage(45),
+        Constraint::Length(1),
+        Constraint::Min(0),
+    ])
+    .areas(area);
+
+    let [c1_area, _, c2_area, _, c3_area] = Layout::horizontal([
+        Constraint::Ratio(1, 3),
+        Constraint::Length(2),
+        Constraint::Ratio(1, 3),
+        Constraint::Length(2),
+        Constraint::Ratio(1, 3),
+    ])
+    .areas(cards_row);
+
+    // Card 1: Checks
+    let c1 = panel(palette, "Checks (7 days)");
+    let c1_inner = c1.inner(c1_area);
+    frame.render_widget(c1, c1_area);
+    frame.render_widget(
+        Paragraph::new(vec![
+            Line::from(vec![
+                Span::styled(format_count(totals.checks()), accent),
+                Span::styled(" total checks", bold),
+            ]),
+            Line::styled(
+                format!(
+                    "Today {} · Peak {}",
+                    format_count(week.checks[6]),
+                    format_count(peak)
+                ),
+                muted,
+            ),
+        ]),
+        c1_inner,
+    );
+
+    // Card 2: Blocked & Errors
+    let c2 = panel(palette, "Blocked");
+    let c2_inner = c2.inner(c2_area);
+    frame.render_widget(c2, c2_area);
+    frame.render_widget(
+        Paragraph::new(vec![
+            Line::from(vec![
+                Span::styled(
+                    format_count(totals.blocked),
+                    Style::default()
+                        .fg(if totals.blocked > 0 {
+                            palette.warning
+                        } else {
+                            palette.text
+                        })
+                        .add_modifier(Modifier::BOLD),
+                ),
+                Span::styled(" blocked", muted),
+            ]),
+            Line::styled(
+                format!(
+                    "{} errors · {} rule blocks",
+                    format_count(totals.errors),
+                    format_count(data.rule_blocks)
+                ),
+                Style::default().fg(if totals.errors > 0 {
+                    palette.warning
+                } else {
+                    palette.muted
+                }),
+            ),
+        ]),
+        c2_inner,
+    );
+
+    // Card 3: Daily trend sparkline
+    let c3 = panel(palette, "Daily checks");
+    let c3_inner = c3.inner(c3_area);
+    frame.render_widget(c3, c3_area);
+    let bars = if peak > 0 {
+        week.checks
+            .map(|checks| {
+                let level = (u128::from(checks) * 8).div_ceil(u128::from(peak)) as usize;
+                ['·', '▁', '▂', '▃', '▄', '▅', '▆', '▇', '█'][level]
+            })
+            .iter()
+            .collect::<String>()
+    } else {
+        "·······".into()
+    };
+    frame.render_widget(
+        Paragraph::new(vec![
+            Line::styled(bars, Style::default().fg(palette.accent)),
+            Line::styled("Last 7 UTC days · All projects", muted),
+        ]),
+        c3_inner,
+    );
+
+    // Middle card: Agents
+    let agents_card = panel(palette, "Agents");
+    let agents_inner = agents_card.inner(agents_row);
+    frame.render_widget(agents_card, agents_row);
+    let mut agent_lines = Vec::new();
+    let visible: Vec<_> = data
+        .agents
+        .iter()
+        .filter(|row| {
+            !matches!(row.health, Health::Off)
+                || row.counts.checks() > 0
+                || row.counts.last_seen.is_some()
+        })
+        .collect();
+    if visible.is_empty() {
+        agent_lines.push(Line::styled(
+            "No agent protection activity recorded yet.",
+            muted,
+        ));
+    } else {
+        agent_lines.push(Line::styled(
+            format!(
+                "{:<16}{:<12}{:>10}{:>10}   {}",
+                "Agent", "Mode", "Checks", "Blocked", "Last check UTC"
+            ),
+            muted,
+        ));
+        agent_lines.push(Line::styled(
+            "─".repeat(agents_inner.width.min(68) as usize),
+            Style::default().fg(palette.border),
+        ));
+        for row in visible {
+            let mode = match row.health {
+                Health::Off => "Off",
+                Health::Review => "Review",
+                Health::Stale => "Repair",
+                Health::Legacy => "Reinstall",
+                Health::Ask => "Ask",
+                Health::Block => "Block",
+                Health::Warn => "Warn",
+                Health::Tokenize => "Tokenize",
+                Health::Redact => "Redact",
+            };
+            let time = row
+                .counts
+                .last_seen
+                .map(|now| now.format("%b %d %H:%M").to_string())
+                .unwrap_or_else(|| "—".into());
+            let name = if row.agent == hooks::Agent::Agy {
+                "agy"
+            } else {
+                row.agent.label()
+            };
+            let color = match row.health {
+                Health::Review | Health::Stale | Health::Legacy => palette.warning,
+                Health::Off => palette.muted,
+                _ => palette.text,
+            };
+            agent_lines.push(Line::styled(
+                format!(
+                    "{name:<16}{mode:<12}{:>10}{:>10}   {time}",
+                    row.counts.checks(),
+                    row.counts.blocked
+                ),
+                Style::default().fg(color),
+            ));
+        }
+    }
+    frame.render_widget(Paragraph::new(agent_lines), agents_inner);
+
+    // Bottom card: Breakdown
+    let breakdown_card = panel(palette, "Breakdown");
+    let breakdown_inner = breakdown_card.inner(breakdown_row);
+    frame.render_widget(breakdown_card, breakdown_row);
+    let mut b_lines = Vec::new();
+    if !output.is_empty() {
+        b_lines.push(Line::styled(output.to_owned(), bold));
+        b_lines.push(Line::raw(""));
+    }
+    b_lines.push(Line::from(vec![
+        Span::styled(format!("{:<16}", "Prompts"), muted),
+        Span::styled(format!("{:<10}", format_count(totals.prompts)), bold),
+        Span::styled(format!("{:<16}", "Tool inputs"), muted),
+        Span::styled(format!("{:<10}", format_count(totals.inputs)), bold),
+        Span::styled(format!("{:<16}", "Results"), muted),
+        Span::styled(format_count(totals.outputs), bold),
+    ]));
+    b_lines.push(Line::from(vec![
+        Span::styled(format!("{:<16}", "Rule blocks"), muted),
+        Span::styled(format!("{:<10}", data.rule_blocks), bold),
+        Span::styled(format!("{:<16}", "Warnings"), muted),
+        Span::styled(format!("{:<10}", totals.warned), bold),
+        Span::styled(format!("{:<16}", "Redactions"), muted),
+        Span::styled(format!("{:<10}", totals.redacted), bold),
+        Span::styled(format!("{:<16}", "Token matches"), muted),
+        Span::styled(format!("{}", totals.tokenization_matches), bold),
+    ]));
+    if !totals.findings.is_empty() {
+        b_lines.push(Line::raw(""));
+        b_lines.push(Line::from(vec![
+            Span::styled("Findings: ", muted),
+            Span::styled(
+                totals
+                    .findings
+                    .iter()
+                    .map(|(kind, n)| format!("{kind:?} {n}"))
+                    .collect::<Vec<_>>()
+                    .join(" · "),
+                bold,
+            ),
+        ]));
+    }
+    frame.render_widget(
+        Paragraph::new(b_lines).wrap(Wrap { trim: false }),
+        breakdown_inner,
+    );
+}
+
 fn activity_lines(
-    data: &crate::guard::Dashboard,
+    week: &crate::guard::WeeklyActivity,
     palette: &Palette,
     width: u16,
 ) -> Vec<Line<'static>> {
     use crate::guard::Health;
+    let data = &week.dashboard;
     let mut lines = vec![Line::styled(
         "Last 7 UTC days · All projects",
         Style::default()
@@ -108,7 +352,32 @@ fn activity_lines(
     )];
     let mut totals = crate::activity::Counts::default();
     let mut legacy = false;
-    if width >= 60 {
+    let peak = week.checks.iter().copied().max().unwrap_or_default();
+    if peak > 0 {
+        let bars = week.checks.map(|checks| {
+            let level = (u128::from(checks) * 8).div_ceil(u128::from(peak)) as usize;
+            ['·', '▁', '▂', '▃', '▄', '▅', '▆', '▇', '█'][level]
+        });
+        lines.push(Line::from(vec![
+            Span::raw("Daily checks   "),
+            Span::styled(
+                bars.iter().collect::<String>(),
+                Style::default().fg(palette.accent),
+            ),
+            Span::raw(format!(
+                "   Today {} · Peak {}",
+                format_count(week.checks[6]),
+                format_count(peak)
+            )),
+        ]));
+    }
+    lines.push(Line::raw(""));
+    let visible = data.agents.iter().filter(|row| {
+        !matches!(row.health, Health::Off)
+            || row.counts.checks() > 0
+            || row.counts.last_seen.is_some()
+    });
+    if width >= 60 && visible.clone().next().is_some() {
         lines.push(Line::styled(
             format!(
                 "{:<14}{:<12}{:>8}{:>9}   {}",
@@ -118,8 +387,10 @@ fn activity_lines(
         ));
     }
     for row in &data.agents {
+        totals.add(&row.counts);
+    }
+    for row in visible {
         let counts = &row.counts;
-        totals.add(counts);
         let mode = match row.health {
             Health::Off => "Off",
             Health::Review => "Review",
@@ -163,9 +434,49 @@ fn activity_lines(
         };
         lines.push(Line::styled(line, Style::default().fg(color)));
     }
+    if totals.checks() == 0 && totals.errors == 0 && data.rule_blocks == 0 && !legacy {
+        if data
+            .agents
+            .iter()
+            .all(|row| matches!(row.health, Health::Off))
+        {
+            lines.push(Line::styled(
+                "Sensitive data protection is off",
+                section_style(palette),
+            ));
+            lines.push(Line::raw(
+                "Choose Change protection modes to set up an agent.",
+            ));
+        } else {
+            lines.push(Line::raw(""));
+            lines.push(Line::styled(
+                "No checks recorded. Restart agents and review hook trust.",
+                Style::default().fg(palette.muted),
+            ));
+        }
+        return lines;
+    }
+    lines.push(Line::raw(""));
+    lines.push(Line::styled(
+        format!(
+            "{} checks · {} blocked · {} errors",
+            format_count(totals.checks()),
+            format_count(totals.blocked),
+            format_count(totals.errors)
+        ),
+        Style::default()
+            .fg(if totals.errors > 0 {
+                palette.warning
+            } else {
+                palette.text
+            })
+            .add_modifier(Modifier::BOLD),
+    ));
     lines.push(Line::raw(format!(
-        "Prompts {} · Tool inputs {} · Results {} · Errors {}",
-        totals.prompts, totals.inputs, totals.outputs, totals.errors
+        "Prompts {} · Tool inputs {} · Results {}",
+        format_count(totals.prompts),
+        format_count(totals.inputs),
+        format_count(totals.outputs)
     )));
     lines.push(Line::raw(format!(
         "Rule blocks {} · Warnings {} · Redactions {} · Token matches {}",
@@ -192,12 +503,6 @@ fn activity_lines(
             "Reinstall older hooks to record activity. Check shared pi/omp profiles.",
         ));
     }
-    if totals.checks() == 0 {
-        lines.push(Line::styled(
-            "No checks recorded. Restart agents and review hook trust.",
-            Style::default().fg(palette.muted),
-        ));
-    }
     lines
 }
 impl Screen {
@@ -205,7 +510,7 @@ impl Screen {
         Self {
             page,
             activity: (page == Page::Activity)
-                .then(|| crate::guard::dashboard(configuration.hook_home())),
+                .then(|| crate::guard::weekly_activity(configuration.hook_home())),
             selected: 0,
             height: 1,
             scroll: 0,
@@ -273,7 +578,7 @@ impl Screen {
         self.activity
             .iter()
             .flatten()
-            .flat_map(|data| &data.agents)
+            .flat_map(|data| &data.dashboard.agents)
             .filter(|row| matches!(row.health, crate::guard::Health::Stale))
             .map(|row| row.agent)
     }
@@ -461,8 +766,8 @@ impl Screen {
                         self.selected = self.selected.saturating_sub(1);
                         return ScreenAction::Continue;
                     }
-                    KeyCode::Enter => self.commands()[self.selected].1,
-                    KeyCode::Char(number @ '1'..='9') => {
+                    KeyCode::Enter | KeyCode::Char(' ') => self.commands()[self.selected].1,
+                    KeyCode::Char(number @ '1'..='9') if !self.has_overview() => {
                         let index = number as usize - '1' as usize;
                         let Some(&(_, command)) = self.commands().get(index) else {
                             return ScreenAction::Continue;
@@ -553,12 +858,12 @@ impl Screen {
             }
             Command::Modes => {
                 let installed = fix::native_agents();
-                self.activity = Some(crate::guard::dashboard(configuration.hook_home()));
+                self.activity = Some(crate::guard::weekly_activity(configuration.hook_home()));
                 let rows: Vec<_> = self
                     .activity
                     .iter()
                     .flatten()
-                    .flat_map(|data| &data.agents)
+                    .flat_map(|data| &data.dashboard.agents)
                     .filter_map(|row| {
                         let mode = row.health.mode()?;
                         (mode != ProtectionMode::Off
@@ -708,7 +1013,8 @@ impl Screen {
                     Some(Confirmation::Send(handoff)) => return ScreenAction::Launch(handoff),
                     Some(Confirmation::Repair(agent)) => {
                         let result = crate::guard::repair(agent, configuration.hook_home());
-                        self.activity = Some(crate::guard::dashboard(configuration.hook_home()));
+                        self.activity =
+                            Some(crate::guard::weekly_activity(configuration.hook_home()));
                         result.map(|()| {
                             format!(
                                 "Repaired {}. Restart it, review trust and verify protection.",
@@ -719,7 +1025,8 @@ impl Screen {
                     Some(Confirmation::ChangeMode(agent, mode)) => {
                         let result =
                             crate::guard::change_mode(agent, configuration.hook_home(), mode);
-                        self.activity = Some(crate::guard::dashboard(configuration.hook_home()));
+                        self.activity =
+                            Some(crate::guard::weekly_activity(configuration.hook_home()));
                         result.map(|()| {
                             format!(
                                 "{}. Restart the agent and review hook trust.",
@@ -830,11 +1137,19 @@ impl Screen {
         .into())
     }
 
-    pub(super) fn inline_height(&self) -> u16 {
-        if self.page != Page::Agent {
-            return 20;
+    pub(super) fn navigation_control(&self) -> Option<Control> {
+        if self.confirmation.is_some() || !matches!(self.task, TaskState::Idle) {
+            return None;
         }
-        14 + self.agents.len() as u16
+        match self.page {
+            Page::Activity => Some(Control::Activity),
+            Page::Hooks => Some(Control::Hooks),
+            _ => None,
+        }
+    }
+
+    pub(super) fn has_overview(&self) -> bool {
+        self.confirmation.is_none() && matches!(self.page, Page::Hooks | Page::Activity)
     }
 
     pub(super) fn title(&self) -> &'static str {
@@ -859,7 +1174,40 @@ impl Screen {
     ) {
         self.targets.clear();
         let commands = self.commands();
-        let (content, controls) = action_layout(area, commands.len() as u16);
+        let split = self.has_overview() && area.width >= 104 && area.height >= 12;
+        let (content, controls) = if split {
+            let [menu, details] =
+                Layout::horizontal([Constraint::Length(36), Constraint::Min(0)]).areas(area);
+            let panel = side_panel(palette);
+            let raw_content = panel.inner(details);
+            let content = Rect {
+                y: raw_content.y.saturating_add(1),
+                height: raw_content.height.saturating_sub(1),
+                ..raw_content
+            };
+            frame.render_widget(panel, details);
+            let [_, heading, _, controls] = Layout::vertical([
+                Constraint::Length(1),
+                Constraint::Length(1),
+                Constraint::Length(1),
+                Constraint::Min(0),
+            ])
+            .areas(menu);
+            frame.render_widget(
+                Span::styled(
+                    if self.page == Page::Hooks {
+                        "Rule hooks"
+                    } else {
+                        "Protection controls"
+                    },
+                    section_style(palette),
+                ),
+                heading,
+            );
+            (content, controls)
+        } else {
+            action_layout(area, commands.len() as u16)
+        };
         let mut lines = Vec::new();
         let bold = Style::default()
             .fg(palette.text)
@@ -900,6 +1248,12 @@ impl Screen {
             }
         }
         if self.page == Page::Hooks && self.confirmation.is_none() {
+            if split {
+                lines.push(Line::styled(
+                    "Rule hooks · Current configuration",
+                    section_style(palette),
+                ));
+            }
             let mut rows: Vec<Vec<(String, Color)>> = Vec::new();
             for agent in hooks::Agent::ALL {
                 let name = agent.label();
@@ -946,6 +1300,37 @@ impl Screen {
                     TableLayout::Labels,
                 ));
             }
+        }
+        if self.page == Page::Activity
+            && self.confirmation.is_none()
+            && split
+            && content.width >= 60
+            && content.height >= 16
+            && let Some(Ok(data)) = &self.activity
+        {
+            draw_activity_dashboard(data, palette, frame, content, &self.output);
+            self.height = content.height;
+            let stride = if usize::from(controls.height) >= commands.len() * 2 {
+                2
+            } else {
+                1
+            };
+            for (index, (label, command)) in commands.into_iter().enumerate() {
+                if matches!(command, Command::Back) {
+                    continue;
+                }
+                let line = palette.list_line(index == self.selected, None, label);
+                let target = Rect::new(
+                    controls.x,
+                    controls.y + index as u16 * stride,
+                    controls.width,
+                    1,
+                )
+                .intersection(controls);
+                frame.render_widget(line, target);
+                self.targets.push((target, index, command));
+            }
+            return;
         }
         if self.page == Page::Activity && self.confirmation.is_none() {
             if !self.output.is_empty() {
@@ -1016,6 +1401,32 @@ impl Screen {
                 details
             }
             Page::Activity => Vec::new(),
+            Page::Hooks if split => vec![
+                Line::raw(""),
+                Line::styled("Before you apply", section_style(palette)),
+                Line::raw(match commands[self.selected].1 {
+                    Command::Scope => {
+                        "Press Enter to switch between this directory, this repository and all projects. No hooks change until you apply them."
+                    }
+                    Command::Mode | Command::Install => match self.mode {
+                        Mode::Observe => {
+                            "Record only logs rule matches without blocking the agent."
+                        }
+                        Mode::Enforce => {
+                            "Enforce can block actions that violate a rule. Review the scope before applying."
+                        }
+                    },
+                    Command::Remove => {
+                        "Removing rule hooks leaves sensitive data protection unchanged."
+                    }
+                    Command::Modes => {
+                        "Sensitive data protection is separate from rule hooks. Its settings apply across projects."
+                    }
+                    _ => {
+                        "Installed means configured. Restart the agent and check that it trusts the hook."
+                    }
+                }),
+            ],
             Page::Hooks => Vec::new(),
             Page::Agent if self.agents.is_empty() => vec![Line::raw(
                 "No agent available. You can still review changes locally.",
@@ -1134,6 +1545,11 @@ impl Screen {
         };
         self.height = content.height;
         draw_scrolled(palette, frame, content, lines, &mut self.scroll);
+        let stride = if split && usize::from(controls.height) >= commands.len() * 2 {
+            2
+        } else {
+            1
+        };
         let first = (self.selected + 1).saturating_sub(usize::from(controls.height));
         for (index, (label, command)) in commands
             .into_iter()
@@ -1141,24 +1557,43 @@ impl Screen {
             .skip(first)
             .take(usize::from(controls.height))
         {
+            if split && matches!(command, Command::Back) {
+                continue;
+            }
             let label = match command {
                 Command::ChangeMode(agent, mode) => mode.agent_label(agent),
-                Command::Scope => format!("Scope: {}", self.scope.name()),
+                Command::Scope => format!(
+                    "Scope: {}",
+                    match self.scope {
+                        Scope::User => "All projects",
+                        Scope::Dir(_) => "This directory",
+                        Scope::Repo(_) => "This repository",
+                    }
+                ),
                 Command::Mode => format!("Mode: {}", mode_label(self.mode)),
                 _ => label.into(),
             };
-            let line = palette.action_line(
-                index == self.selected,
-                &if index < 9 {
-                    format!("{}. {label}", index + 1)
-                } else {
-                    format!("   {label}")
-                },
-            );
+            let (line, target_width) = if self.has_overview() {
+                (
+                    palette.list_line(index == self.selected, None, label),
+                    controls.width,
+                )
+            } else {
+                let line = palette.action_line(
+                    index == self.selected,
+                    &if index < 9 {
+                        format!("{}. {label}", index + 1)
+                    } else {
+                        format!("   {label}")
+                    },
+                );
+                let width = line.width() as u16;
+                (line, width)
+            };
             let target = Rect::new(
                 controls.x,
-                controls.y + (index - first) as u16,
-                line.width() as u16,
+                controls.y + (index - first) as u16 * stride,
+                target_width,
                 1,
             )
             .intersection(controls);

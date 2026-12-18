@@ -32,12 +32,13 @@ impl Session {
     pub(in crate::tui) fn draw(
         &mut self,
         frame: &mut Frame,
+        area: Rect,
         palette: &Palette,
         analysis: &Analysis,
         configuration: &Configuration,
     ) {
         self.controls = Controls::default();
-        let layout = PageLayout::new(frame.area(), 82);
+        let layout = PageLayout::new(area, if area.width >= 115 { area.width } else { 82 });
         if self.rule.is_some() {
             self.draw_rule(frame, palette, layout, analysis);
             return;
@@ -64,7 +65,11 @@ impl Session {
             } else if undo {
                 "gentrail / Remove instructions"
             } else {
-                "gentrail / Review suggested change"
+                if header.width >= 115 {
+                    "Review change"
+                } else {
+                    "gentrail / Review suggested change"
+                }
             },
         );
         let bold = Style::default()
@@ -112,7 +117,11 @@ impl Session {
                 } else if count == 1 {
                     "Suggested improvement"
                 } else {
-                    "Suggested improvements"
+                    if header.width >= 115 {
+                        "Queue"
+                    } else {
+                        "Suggested improvements"
+                    }
                 },
                 muted,
             ),
@@ -341,7 +350,11 @@ impl Session {
             if rule.stage == Stage::Remove {
                 "gentrail / Remove rule"
             } else {
-                "gentrail / Review suggested change"
+                if header.width >= 115 {
+                    "Review change"
+                } else {
+                    "gentrail / Review suggested change"
+                }
             },
         );
         let sample = analysis.diagnostics.replay[policy.tool as usize].for_trigger(policy.trigger);
@@ -900,9 +913,9 @@ impl Session {
                 "←→ Mode   ↑↓ Move   Enter Select   ^G Guidance   Esc Back"
             }
         } else if !chat || matches!(self.turn, Turn::Local(_) | Turn::Failed) {
-            "↑↓ Move   Enter Select   PgUp/Dn Scroll   Esc Back"
+            "↑↓ Move   Enter Select   Esc Back"
         } else {
-            "↑↓ Move   Enter Select   PgUp/Dn Scroll   Esc Minimize   ^C Stop"
+            "↑↓ Move   Enter Select   Esc Minimize   ^C Stop"
         };
         frame.render_widget(Line::styled(help, muted), keys);
     }

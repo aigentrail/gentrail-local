@@ -213,7 +213,6 @@ pub(crate) fn native_agents() -> Vec<InstalledAgent> {
 pub(crate) fn reviewers() -> Vec<InstalledAgent> {
     let mut agents = native_agents();
     agents.retain(|installed| match installed.agent {
-        Agent::Agy => false,
         Agent::Codex => std::env::var_os("CODEX_API_KEY").is_some_and(|key| !key.is_empty()),
         _ => true,
     });
@@ -264,6 +263,16 @@ fn review_command(handoff: &Handoff, workspace: &std::path::Path) -> std::io::Re
                 "--print",
             ]);
         }
+        Agent::Agy => {
+            command.args([
+                "--disable-slash-commands",
+                "--mode",
+                "plan",
+                "--print",
+                "--output-format",
+                "text",
+            ]);
+        }
         Agent::Codex => {
             // Ignoring config alone still loads global AGENTS.md. Keep the real
             // Codex home, login files and workspace out of this invocation.
@@ -310,7 +319,6 @@ fn review_command(handoff: &Handoff, workspace: &std::path::Path) -> std::io::Re
             }
             command.arg("-");
         }
-        Agent::Agy => return Err(std::io::Error::other("agy cannot disable all tools")),
     }
     command.current_dir(workspace);
     pipe_agent(&mut command);

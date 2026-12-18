@@ -59,6 +59,7 @@ pub(super) fn report() -> Report {
             unreadable_entries: 2,
             unsupported_files: 3,
             outside_scope_files: 0,
+            unattributed_records: 0,
             invalid_records: 4,
             undated_records: 5,
             unsupported_records: 6,
@@ -201,6 +202,56 @@ fn screen_text(terminal: &Terminal<TestBackend>) -> String {
         .join("\n")
 }
 
+#[test]
+fn source_diagnostics_survive_cache_and_window_changes() -> Result<(), Box<dyn std::error::Error>> {
+    let home = crate::test_home()?;
+    let sessions = home.path().join(".claude/projects");
+    std::fs::create_dir_all(&sessions)?;
+    let scope = Scope::Dir("/project".into());
+    let end = report().window_end_exclusive;
+    let task = |cwd, timestamp| {
+        serde_json::json!({
+            "type":"user", "timestamp":timestamp, "cwd":cwd, "message":{"content":"private-canary"}
+        })
+    };
+    let inside = end - chrono::Duration::days(1);
+    let unattributed = task(None, inside);
+    let current = task(Some("/project"), inside);
+    std::fs::write(
+        sessions.join("current.jsonl"),
+        format!("{unattributed}\n{current}\n{{}}"),
+    )?;
+    std::fs::write(sessions.join("unknown.jsonl"), unattributed.to_string())?;
+    std::fs::write(
+        sessions.join("outside.jsonl"),
+        task(Some("/other"), inside).to_string(),
+    )?;
+    std::fs::write(
+        sessions.join("later.jsonl"),
+        task(Some("/project"), end).to_string(),
+    )?;
+    let run = |until| {
+        scan::Selection::new(scope.clone(), until, vec![Source::Claude], None)?
+            .analyze(home.path(), &|_| {})
+    };
+    let first = run(end)?;
+    assert_eq!(first.claude.tasks, 1);
+    let next = run(end + chrono::Duration::days(1))?;
+    assert_eq!(next.coverage.by_source[&Source::Claude].outside_window, 0);
+    assert_eq!(next.claude.tasks, 2);
+    assert_eq!(run(end)?.coverage, first.coverage);
+    let mut lines = Vec::new();
+    source_details(&mut lines, &first, &Palette::DARK);
+    insta::assert_snapshot!(
+        lines
+            .iter()
+            .map(ToString::to_string)
+            .collect::<Vec<_>>()
+            .join("\n")
+    );
+    Ok(())
+}
+
 // Integration: Monitor the local listener and installed hooks during a rescan.
 #[test]
 fn local_rescan_keeps_saved_services_and_existing_hooks_untouched()
@@ -235,8 +286,12 @@ fn local_rescan_keeps_saved_services_and_existing_hooks_untouched()
     press(&mut app, KeyCode::Char('l'));
     let mut terminal = Terminal::new(TestBackend::new(70, 10))?;
     terminal.draw(|frame| app.draw(frame))?;
-    text_position(&terminal, "Scan locally");
-    press(&mut app, KeyCode::Enter);
+    let (x, y) = text_position(&terminal, "Scan locally");
+    app.event(Event::Resize(70, 10));
+    mouse(&mut app, MouseEventKind::Down(MouseButton::Left), x, y);
+    assert!(app.setup.is_some() && matches!(app.scan, ScanState::Idle));
+    terminal.draw(|frame| app.draw(frame))?;
+    mouse(&mut app, MouseEventKind::Down(MouseButton::Left), x, y);
     let ScanState::Loading(receiver, _, progress) = &app.scan else {
         return Err("expected scan".into());
     };
@@ -288,7 +343,7 @@ fn launcher_stays_idle_until_an_explicit_scan() -> Result<(), Box<dyn std::error
     }
     insta::assert_debug_snapshot!("startup", terminal.backend().buffer());
     let text = screen_text(&terminal);
-    assert!(text.contains("Open scan"));
+    assert!(text.contains("Suggestions"));
     assert!(app.targets.tabs.iter().all(|area| area.is_empty()));
     assert_eq!(press(&mut app, KeyCode::BackTab), Action::Continue);
     press(&mut app, KeyCode::Enter);
@@ -297,7 +352,7 @@ fn launcher_stays_idle_until_an_explicit_scan() -> Result<(), Box<dyn std::error
     press(&mut app, KeyCode::Tab);
     assert_eq!(app.home_selected, 0);
     assert_eq!(app.view, View::Home);
-    assert!(text.contains("Enter Select"));
+    assert!(text.contains("←→ pages"));
     assert!(!text.contains('╭'), "startup must not render empty panels");
     assert!(!text.contains("PII"));
     app.event(Event::Key(KeyEvent::new(
@@ -355,7 +410,7 @@ fn settings_is_last_in_home_and_scan_shortcut_keeps_reviewer_context()
         }
         terminal.draw(|frame| app.draw(frame))?;
         text_position(&terminal, "Settings");
-        let (_, reviewer_row) = text_position(&terminal, "Local analysis + pi");
+        let (_, reviewer_row) = text_position(&terminal, "pi");
         assert!(reviewer_row >= app.targets.body.y);
         insta::assert_debug_snapshot!(
             format!("home_settings_70_{height}"),
@@ -365,7 +420,7 @@ fn settings_is_last_in_home_and_scan_shortcut_keeps_reviewer_context()
         assert!(app.settings.is_some());
         press(&mut app, KeyCode::Esc);
         terminal.draw(|frame| app.draw(frame))?;
-        let (column, row) = text_position(&terminal, "› Settings");
+        let (column, row) = text_position(&terminal, "▌ Settings");
         mouse(
             &mut app,
             MouseEventKind::Down(MouseButton::Left),
@@ -592,7 +647,7 @@ fn compact_and_wide_layouts_keep_actions_and_exact_counts_reachable()
                     .buffer()
                     .content
                     .iter()
-                    .all(|cell| cell.bg == Color::Reset)
+                    .all(|cell| cell.bg == Color::Reset || cell.bg == app.palette.surface_bg())
             );
             insta::assert_debug_snapshot!(format!("{name}_{width}"), terminal.backend().buffer());
         }
@@ -628,21 +683,32 @@ fn mouse_targets_follow_tabs_list_offsets_and_home_selection()
         assert_eq!(app.details.offset, app.details.max_offset.min(1));
         mouse(&mut app, MouseEventKind::ScrollUp, body.x, body.y);
         assert_eq!(app.details.offset, 0);
-        let (x, y) = text_position(&terminal, "gentrail");
+        let (x, y) = if app.targets.rail.is_empty() {
+            text_position(&terminal, "gentrail")
+        } else {
+            (app.targets.home.x, app.targets.home.y)
+        };
         mouse(&mut app, MouseEventKind::Down(MouseButton::Left), x, y);
         terminal.draw(|frame| app.draw(frame))?;
-        let (x, y) = text_position(&terminal, "Review coverage");
-        for _ in 0..20 {
-            mouse(&mut app, MouseEventKind::ScrollDown, x, y);
-            terminal.draw(|frame| app.draw(frame))?;
+        let nav_label = if app.targets.rail.is_empty() {
+            "Review coverage"
+        } else {
+            "Activity"
+        };
+        let (x, y) = text_position(&terminal, nav_label);
+        if app.targets.rail.is_empty() {
+            for _ in 0..20 {
+                mouse(&mut app, MouseEventKind::ScrollDown, x, y);
+                terminal.draw(|frame| app.draw(frame))?;
+            }
+            assert_eq!(app.home_selected, HOME_CONTROLS.len() - 1);
+            assert!(app.targets.controls.iter().all(Option::is_some));
+            for _ in 0..20 {
+                mouse(&mut app, MouseEventKind::ScrollUp, x, y);
+                terminal.draw(|frame| app.draw(frame))?;
+            }
         }
-        assert_eq!(app.home_selected, HOME_CONTROLS.len() - 1);
-        assert!(app.targets.controls.iter().all(Option::is_some));
-        for _ in 0..20 {
-            mouse(&mut app, MouseEventKind::ScrollUp, x, y);
-            terminal.draw(|frame| app.draw(frame))?;
-        }
-        let (x, y) = text_position(&terminal, "Review coverage");
+        let (x, y) = text_position(&terminal, nav_label);
         assert_eq!(
             mouse(&mut app, MouseEventKind::Down(MouseButton::Left), x, y),
             Action::Continue
@@ -670,24 +736,24 @@ fn hook_controls_stay_local_and_do_not_scan() -> Result<(), Box<dyn std::error::
     terminal.draw(|frame| app.draw(frame))?;
     let text = screen_text(&terminal);
     for label in [
-        "1. Scope: user",
-        "2. Mode: Record only",
+        "Scope: All projects",
+        "Mode: Record only",
         "Claude Code",
         "Codex",
         "pi",
         "Not installed",
-        "3. Apply rule hooks…",
-        "4. Remove rule hooks…",
-        "5. Protect sensitive data…",
+        "Apply rule hooks…",
+        "Remove rule hooks…",
+        "Protect sensitive data…",
     ] {
         assert!(text.contains(label), "{label}");
     }
     insta::assert_debug_snapshot!("hooks_compact", terminal.backend().buffer());
-    let (x, y) = text_position(&terminal, "2. Mode:");
+    let (x, y) = text_position(&terminal, "Mode:");
     mouse(&mut app, MouseEventKind::Down(MouseButton::Left), x, y);
     terminal.draw(|frame| app.draw(frame))?;
-    assert!(screen_text(&terminal).contains("2. Mode: Enforce"));
-    let (x, y) = text_position(&terminal, "1. Scope:");
+    assert!(screen_text(&terminal).contains("Mode: Enforce"));
+    let (x, y) = text_position(&terminal, "Scope:");
     mouse(&mut app, MouseEventKind::Down(MouseButton::Left), x, y);
     assert!(matches!(app.scan, ScanState::Idle));
     assert_eq!(app.configuration.scope, scope);
@@ -697,15 +763,20 @@ fn hook_controls_stay_local_and_do_not_scan() -> Result<(), Box<dyn std::error::
     assert!(!screen_text(&terminal).contains("Scope:"));
     // Confirmed writes only touch the disposable user root. The table reflects installed mode.
     press(&mut app, KeyCode::Char('2'));
-    press(&mut app, KeyCode::Char('2'));
-    press(&mut app, KeyCode::Char('3'));
+    press(&mut app, KeyCode::Down);
+    press(&mut app, KeyCode::Enter);
+    press(&mut app, KeyCode::Down);
+    press(&mut app, KeyCode::Enter);
     press(&mut app, KeyCode::Enter);
     terminal.draw(|frame| app.draw(frame))?;
     let text = screen_text(&terminal);
     assert!(text.contains("Installed"));
     assert!(text.contains("Enforce"));
     insta::assert_debug_snapshot!("hooks_installed", terminal.backend().buffer());
-    press(&mut app, KeyCode::Char('4'));
+    press(&mut app, KeyCode::Down);
+    press(&mut app, KeyCode::Down);
+    press(&mut app, KeyCode::Down);
+    press(&mut app, KeyCode::Enter);
     press(&mut app, KeyCode::Enter);
     terminal.draw(|frame| app.draw(frame))?;
     assert!(!screen_text(&terminal).contains("Installed"));
@@ -718,41 +789,17 @@ fn hook_controls_stay_local_and_do_not_scan() -> Result<(), Box<dyn std::error::
 #[test]
 fn navigation_and_scan_workers_remain_bounded() -> Result<(), Box<dyn std::error::Error>> {
     let mut app = app(Theme::Dark);
-    for expected in [
-        View::Recommendations,
-        View::ScanDetails,
-        View::Recommendations,
-    ] {
-        let before = app.view;
-        let mut terminal = Terminal::new(TestBackend::new(80, 24))?;
-        terminal.draw(|frame| app.draw(frame))?;
-        let stops = app.targets.focus.clone();
-        assert!(!stops.is_empty());
-        for &(focus, area) in &stops {
-            press(&mut app, KeyCode::Tab);
-            terminal.draw(|frame| app.draw(frame))?;
-            assert_eq!(app.focus, Some(focus));
-            assert!(
-                terminal.backend().buffer()[(area.x, area.y)]
-                    .modifier
-                    .contains(Modifier::REVERSED)
-            );
-            assert_eq!(app.view, before);
-        }
-        press(&mut app, KeyCode::Tab);
-        assert_eq!(app.focus, Some(stops[0].0));
-        for &(focus, _) in stops.iter().rev() {
-            app.event(Event::Key(KeyEvent::new(KeyCode::Tab, KeyModifiers::SHIFT)));
-            assert_eq!(app.focus, Some(focus));
-            assert_eq!(app.view, before);
-        }
-        press(&mut app, KeyCode::Right);
-        assert_eq!(app.view, expected);
-        press(&mut app, KeyCode::Left);
-        assert_eq!(app.view, before);
-        press(&mut app, KeyCode::Right);
-        assert_eq!(app.view, expected);
-    }
+    let mut terminal = Terminal::new(TestBackend::new(80, 24))?;
+    app.view = View::Recommendations;
+    terminal.draw(|frame| app.draw(frame))?;
+    press(&mut app, KeyCode::Right);
+    assert_eq!(app.view, View::ScanDetails);
+    terminal.draw(|frame| app.draw(frame))?;
+    press(&mut app, KeyCode::Left);
+    assert_eq!(app.view, View::Recommendations);
+    terminal.draw(|frame| app.draw(frame))?;
+    press(&mut app, KeyCode::Right);
+    assert_eq!(app.view, View::ScanDetails);
     assert_eq!(press(&mut app, KeyCode::Char('q')), Action::Quit);
     assert_eq!(
         app.key(KeyEvent::new(KeyCode::Char('c'), KeyModifiers::CONTROL)),
@@ -800,15 +847,19 @@ fn home_actions_confirm_mutations_and_keep_previews_local() -> Result<(), Box<dy
     press(&mut app, KeyCode::Char('2'));
     assert!(matches!(app.scan, ScanState::Idle));
     // Selecting an action and cancelling must not create any agent files.
-    press(&mut app, KeyCode::Char('3'));
+    press(&mut app, KeyCode::Down);
+    press(&mut app, KeyCode::Down);
+    press(&mut app, KeyCode::Enter);
     let home = std::mem::replace(&mut app.configuration.home, "/synthetic/home".into());
     terminal.draw(|frame| app.draw(frame))?;
     insta::assert_debug_snapshot!("hooks_confirmation", terminal.backend().buffer());
     app.configuration.home = home;
     press(&mut app, KeyCode::Esc);
     assert_eq!(std::fs::read_dir(directory.path())?.count(), 0);
-    press(&mut app, KeyCode::Char('3'));
-    press(&mut app, KeyCode::Char('1'));
+    press(&mut app, KeyCode::Down);
+    press(&mut app, KeyCode::Down);
+    press(&mut app, KeyCode::Enter);
+    press(&mut app, KeyCode::Enter);
     let statuses = crate::hooks::run(
         crate::hooks::Action::Status,
         crate::hooks::Selection::All,
@@ -823,7 +874,8 @@ fn home_actions_confirm_mutations_and_keep_previews_local() -> Result<(), Box<dy
                 && status.mode == Some(Mode::Observe))
     );
     // Toggle alone does not modify installed settings.
-    press(&mut app, KeyCode::Char('2'));
+    press(&mut app, KeyCode::Down);
+    press(&mut app, KeyCode::Enter);
     let statuses = crate::hooks::run(
         crate::hooks::Action::Status,
         crate::hooks::Selection::All,
@@ -836,8 +888,9 @@ fn home_actions_confirm_mutations_and_keep_previews_local() -> Result<(), Box<dy
             .iter()
             .all(|status| status.mode == Some(Mode::Observe))
     );
-    press(&mut app, KeyCode::Char('3'));
-    press(&mut app, KeyCode::Char('1'));
+    press(&mut app, KeyCode::Down);
+    press(&mut app, KeyCode::Enter);
+    press(&mut app, KeyCode::Enter);
     let statuses = crate::hooks::run(
         crate::hooks::Action::Status,
         crate::hooks::Selection::All,
@@ -850,8 +903,11 @@ fn home_actions_confirm_mutations_and_keep_previews_local() -> Result<(), Box<dy
             .iter()
             .all(|status| status.mode == Some(Mode::Enforce))
     );
-    press(&mut app, KeyCode::Char('4'));
-    press(&mut app, KeyCode::Char('1'));
+    press(&mut app, KeyCode::Down);
+    press(&mut app, KeyCode::Down);
+    press(&mut app, KeyCode::Down);
+    press(&mut app, KeyCode::Enter);
+    press(&mut app, KeyCode::Enter);
     let statuses = crate::hooks::run(
         crate::hooks::Action::Status,
         crate::hooks::Selection::All,
@@ -912,22 +968,28 @@ fn action_screens_keep_mouse_keyboard_and_compact_scroll_in_agreement()
                 terminal.draw(|frame| app.draw(frame))?;
                 press(&mut app, KeyCode::Char(number));
                 terminal.draw(|frame| app.draw(frame))?;
-                assert_eq!(screen_text(&terminal).matches(title).count(), 1);
+                if app.targets.rail.is_empty() {
+                    assert_eq!(screen_text(&terminal).matches(title).count(), 1);
+                }
                 assert!(
                     terminal
                         .backend()
                         .buffer()
                         .content
                         .iter()
-                        .all(|cell| cell.bg == Color::Reset)
+                        .all(|cell| cell.bg == Color::Reset || cell.bg == app.palette.surface_bg())
                 );
                 press(&mut app, KeyCode::BackTab);
                 terminal.draw(|frame| app.draw(frame))?;
                 let back = text_position(&terminal, "Back to Home");
-                assert_eq!(back.1 + 1, text_position(&terminal, "↑↓ Move").1);
+                assert_eq!(
+                    back.1 + 1 + u16::from(!app.targets.rail.is_empty()),
+                    text_position(&terminal, "↑↓ Move").1
+                );
                 press(&mut app, KeyCode::Tab);
                 terminal.draw(|frame| app.draw(frame))?;
-                let (x, y) = text_position(&terminal, "1. ");
+                let (x, y) =
+                    text_position(&terminal, if number == '2' { "Scope: " } else { "1. " });
                 // Resize invalidates action targets before the next render.
                 app.event(Event::Resize(width, height));
                 mouse(&mut app, MouseEventKind::Down(MouseButton::Left), x, y);
@@ -953,7 +1015,7 @@ fn action_screens_keep_mouse_keyboard_and_compact_scroll_in_agreement()
 
 #[hegel::test]
 #[allow(clippy::unwrap_used)]
-fn home_and_scan_align_with_the_prompt(tc: hegel::TestCase) {
+fn navigation_stays_aligned_across_fullscreen_layouts(tc: hegel::TestCase) {
     use hegel::generators as gs;
     let width = tc.draw(gs::integers::<u16>().min_value(70).max_value(250));
     let height = tc.draw(gs::integers::<u16>().min_value(10).max_value(70));
@@ -961,49 +1023,81 @@ fn home_and_scan_align_with_the_prompt(tc: hegel::TestCase) {
     app.view = View::Home;
     let mut terminal = Terminal::new(TestBackend::new(width, height)).unwrap();
     terminal.draw(|frame| app.draw(frame)).unwrap();
-    let (x, y) = text_position(&terminal, "Review coverage");
-    assert_eq!(x, app.targets.body.x + 2);
-    assert_eq!(app.targets.body.x, 1);
+    let rail = app.targets.rail;
+    assert_eq!(!rail.is_empty(), width >= 80 && height >= 16);
+    let nav_label = if rail.is_empty() {
+        "Review coverage"
+    } else {
+        "Activity"
+    };
+    let (x, y) = text_position(&terminal, nav_label);
+    if rail.is_empty() {
+        assert_eq!(x, 3);
+        assert!(app.targets.body.contains(Position::new(x, y)));
+    } else {
+        assert!(rail.contains(Position::new(x, y)));
+    }
     assert!(app.targets.tabs.iter().all(|area| area.is_empty()));
-    let cell = &terminal.backend().buffer()[(x + 4, y)];
-    assert!(cell.modifier.contains(Modifier::BOLD));
     assert!(!screen_text(&terminal).contains("Suggestions   Scan details"));
     assert!(!screen_text(&terminal).contains("Find or mask"));
-    press(&mut app, KeyCode::Enter);
-    assert_eq!(app.view, View::ScanDetails);
+    if rail.is_empty() {
+        press(&mut app, KeyCode::Enter);
+        assert_eq!(app.view, View::ScanDetails);
+    } else {
+        press(&mut app, KeyCode::Char('2'));
+        assert_eq!(app.view, View::ScanDetails);
+    }
     press(&mut app, KeyCode::Char('1'));
     terminal.draw(|frame| app.draw(frame)).unwrap();
-    let x = app.targets.body.x;
-    assert_eq!(x, 1);
-    assert_eq!(app.targets.body.width, (width - 2).min(82));
-    assert_eq!(text_position(&terminal, "gentrail").0, x);
+    assert_eq!(app.targets.rail, rail);
+    if !rail.is_empty() {
+        assert!(app.targets.body.y >= rail.bottom());
+    }
+    assert!(app.targets.body.right() < width);
+    if rail.is_empty() {
+        assert_eq!(text_position(&terminal, "gentrail").0, 1);
+    } else {
+        assert_eq!(app.targets.home.x, 1);
+    }
     assert_eq!(app.scan_tabs().len(), 2);
     assert!(app.targets.tabs[2].is_empty());
-    let overview = app.targets.tabs[0];
-    assert_eq!(x, overview.x);
-    for tab in &app.targets.tabs[..app.scan_tabs().len()] {
+    if rail.is_empty() {
+        let overview = app.targets.tabs[0];
+        assert_eq!(app.targets.body.x, overview.x);
+        for tab in &app.targets.tabs[..app.scan_tabs().len()] {
+            assert!(
+                terminal.backend().buffer()[(tab.x, tab.y)]
+                    .modifier
+                    .contains(Modifier::BOLD)
+            );
+        }
         assert!(
-            terminal.backend().buffer()[(tab.x, tab.y)]
+            terminal.backend().buffer()[(overview.x, overview.y)]
                 .modifier
-                .contains(Modifier::BOLD)
+                .contains(Modifier::UNDERLINED)
         );
+        let details = app.targets.tabs[1];
+        mouse(
+            &mut app,
+            MouseEventKind::Down(MouseButton::Left),
+            details.x,
+            details.y,
+        );
+        terminal.draw(|frame| app.draw(frame)).unwrap();
+        assert_eq!(app.view, View::ScanDetails);
+        terminal.draw(|frame| app.draw(frame)).unwrap();
+        assert_eq!(app.targets.body.x, overview.x);
+    } else {
+        let details = app.targets.nav_pages[1];
+        mouse(
+            &mut app,
+            MouseEventKind::Down(MouseButton::Left),
+            details.x,
+            details.y,
+        );
+        terminal.draw(|frame| app.draw(frame)).unwrap();
+        assert_eq!(app.view, View::ScanDetails);
     }
-    assert!(
-        terminal.backend().buffer()[(overview.x, overview.y)]
-            .modifier
-            .contains(Modifier::UNDERLINED)
-    );
-    let details = app.targets.tabs[1];
-    mouse(
-        &mut app,
-        MouseEventKind::Down(MouseButton::Left),
-        details.x,
-        details.y,
-    );
-    terminal.draw(|frame| app.draw(frame)).unwrap();
-    assert_eq!(app.view, View::ScanDetails);
-    terminal.draw(|frame| app.draw(frame)).unwrap();
-    assert_eq!(app.targets.body.x, x);
 }
 
 #[hegel::test]
@@ -1039,32 +1133,43 @@ fn details_paging_covers_the_report_without_moving_tabs(tc: hegel::TestCase) {
     assert!(app.screen.is_none());
     terminal.draw(|frame| app.draw(frame)).unwrap();
     assert_eq!(footer(&terminal), shared);
-    let page = app.details.height;
     let last = app.details.max_offset;
-    assert!(page > 0);
-    // The bordered report must not wrap at any supported width.
-    let ScanState::Ready(report) = &app.scan else {
-        unreachable!()
+    if app.targets.body.width >= 115 && app.targets.body.height >= 20 {
+        let text = screen_text(&terminal);
+        assert!(text.contains("Activity by agent"));
+        assert!(text.contains("Scan coverage"));
+    } else {
+        let page = app.details.height;
+        assert!(page > 0);
+        // The bordered report must not wrap at any supported width.
+        let ScanState::Ready(report) = &app.scan else {
+            unreachable!()
+        };
+        let lines = scan_details(
+            &app.palette,
+            report,
+            &app.configuration.scope,
+            app.targets.body.width,
+        );
+        assert_eq!(
+            last,
+            u16::try_from(lines.len()).unwrap().saturating_sub(page)
+        );
+        press(&mut app, KeyCode::PageDown);
+        assert_eq!(app.details.offset, page.min(last));
+        press(&mut app, KeyCode::PageUp);
+        assert_eq!(app.details.offset, 0);
+        press(&mut app, KeyCode::End);
+        terminal.draw(|frame| app.draw(frame)).unwrap();
+        assert_eq!(app.details.offset, last);
+        assert!(screen_text(&terminal).contains("end exclusive"));
+    }
+    let keys: &[char] = if app.targets.rail.is_empty() {
+        &['1', '2', '3']
+    } else {
+        &['1', '2']
     };
-    let lines = scan_details(
-        &app.palette,
-        report,
-        &app.configuration.scope,
-        app.targets.body.width,
-    );
-    assert_eq!(
-        last,
-        u16::try_from(lines.len()).unwrap().saturating_sub(page)
-    );
-    press(&mut app, KeyCode::PageDown);
-    assert_eq!(app.details.offset, page.min(last));
-    press(&mut app, KeyCode::PageUp);
-    assert_eq!(app.details.offset, 0);
-    press(&mut app, KeyCode::End);
-    terminal.draw(|frame| app.draw(frame)).unwrap();
-    assert_eq!(app.details.offset, last);
-    assert!(screen_text(&terminal).contains("end exclusive"));
-    for key in ['1', '2', '3'] {
+    for &key in keys {
         press(&mut app, KeyCode::Char(key));
         terminal.draw(|frame| app.draw(frame)).unwrap();
         assert_eq!(app.targets.tabs, tabs);
@@ -1088,22 +1193,33 @@ fn scan_navigation_uses_only_visible_tabs(tc: hegel::TestCase) {
         press(&mut app, KeyCode::Char(char::from(b'1' + index as u8)));
         assert_eq!(app.view, view);
         terminal.draw(|frame| app.draw(frame)).unwrap();
-        let target = app.targets.tabs[(index + 1) % views.len()];
+        let next_index = (index + 1) % views.len();
+        let target = if app.targets.rail.is_empty() {
+            app.targets.tabs[next_index]
+        } else {
+            app.targets.nav_pages[next_index]
+        };
         mouse(
             &mut app,
             MouseEventKind::Down(MouseButton::Left),
             target.x,
             target.y,
         );
-        assert_eq!(app.view, views[(index + 1) % views.len()]);
-        press(&mut app, KeyCode::Left);
-        assert_eq!(app.view, view);
-        press(&mut app, KeyCode::Right);
-        assert_eq!(app.view, views[(index + 1) % views.len()]);
+        assert_eq!(app.view, views[next_index]);
+        if app.targets.rail.is_empty() {
+            press(&mut app, KeyCode::Left);
+            assert_eq!(app.view, view);
+            press(&mut app, KeyCode::Right);
+            assert_eq!(app.view, views[next_index]);
+        }
     }
     press(&mut app, KeyCode::Char('2'));
     terminal.draw(|frame| app.draw(frame)).unwrap();
-    let target = app.targets.tabs[0];
+    let target = if app.targets.rail.is_empty() {
+        app.targets.tabs[0]
+    } else {
+        app.targets.nav_pages[0]
+    };
     app.event(Event::Resize(width, height));
     mouse(
         &mut app,

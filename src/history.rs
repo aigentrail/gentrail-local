@@ -310,6 +310,16 @@ impl History {
         Ok(Some((coverage, events)))
     }
 
+    pub(crate) fn has_events(&self, key: &str) -> Result<bool, String> {
+        self.connection
+            .query_row(
+                "SELECT EXISTS(SELECT 1 FROM tool_events WHERE session_key=?)",
+                [key],
+                |row| row.get(0),
+            )
+            .map_err(|_| DATABASE_ERROR.into())
+    }
+
     // The scan owns this connection. Dropping it on error rolls back the batch.
     pub(crate) fn begin_scan(&self) -> Result<(), String> {
         self.connection
@@ -534,6 +544,7 @@ pub(crate) fn merge_coverage(target: &mut Coverage, value: &Coverage) {
     target.unreadable_entries += value.unreadable_entries;
     target.unsupported_files += value.unsupported_files;
     target.outside_scope_files += value.outside_scope_files;
+    target.unattributed_records += value.unattributed_records;
     target.invalid_records += value.invalid_records;
     target.unsupported_records += value.unsupported_records;
     target.undated_records += value.undated_records;

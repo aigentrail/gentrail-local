@@ -27,6 +27,7 @@ pub(super) struct Settings {
     focus: usize,
     reviewers: Vec<fix::Agent>,
     targets: Vec<(Rect, usize)>,
+    wide: bool,
     pub(super) error: Option<String>,
 }
 
@@ -43,8 +44,13 @@ impl Settings {
             focus: 0,
             reviewers,
             targets: Vec::new(),
+            wide: false,
             error: None,
         }
+    }
+
+    pub(super) fn can_navigate(&self) -> bool {
+        matches!(self.page, Page::Overview) && self.profile == self.original
     }
 
     pub(super) fn heading(&self) -> &'static str {
@@ -124,10 +130,16 @@ impl Settings {
                 KeyCode::Esc => return Outcome::Cancel,
                 KeyCode::Up | KeyCode::BackTab | KeyCode::Char('k') => {
                     *focus = (*focus + count - 1) % count;
+                    if self.wide && matches!(self.page, Page::Overview) && *focus == 3 {
+                        *focus = 2;
+                    }
                     false
                 }
                 KeyCode::Down | KeyCode::Tab | KeyCode::Char('j') => {
                     *focus = (*focus + 1) % count;
+                    if self.wide && matches!(self.page, Page::Overview) && *focus == 3 {
+                        *focus = 4;
+                    }
                     false
                 }
                 KeyCode::Enter | KeyCode::Char(' ') => true,
@@ -321,6 +333,53 @@ impl Settings {
             frame.render_widget(Span::styled(hint, muted), footer);
             return;
         }
+        let (title, help) = match self.focus {
+            0 => (
+                "Your work",
+                "Select the kinds of work you do. Gentrail uses them to rank suggestions, not to filter session history.",
+            ),
+            1 => (
+                "What comes first",
+                "Choose which kinds of suggestions appear first. Other findings stay available.",
+            ),
+            2 => (
+                "Who reviews a scan?",
+                "Local analysis runs on this computer. An AI reviewer sends scan summaries to its provider on subsequent scans.",
+            ),
+            3 => (
+                "Sensitive data in pi",
+                "This setting applies across projects. Restart pi after saving. Manage other agents under Agent hooks.",
+            ),
+            4 => (
+                "Personal data checks",
+                "Built-in checks run locally. Enabling Presidio sends the full text of the selected checks to its endpoint.",
+            ),
+            5 => (
+                "Save this draft",
+                "Save the choices shown here. Changing scan detection requires a new scan.",
+            ),
+            6 => (
+                "Discard this draft",
+                "Leave Settings without changing your saved preferences.",
+            ),
+            _ => unreachable!("settings focus"),
+        };
+        let split = body.width >= 104 && body.height >= 12;
+        self.wide = split;
+        let body = if split {
+            body
+        } else {
+            contextual_panel(
+                frame,
+                body,
+                palette,
+                vec![
+                    Line::styled(title, section_style(palette)),
+                    Line::raw(""),
+                    Line::raw(help),
+                ],
+            )
+        };
         let work = self
             .profile
             .work
@@ -345,6 +404,123 @@ impl Settings {
         } else {
             "Built-in"
         };
+        let split = body.width >= 104 && body.height >= 12;
+        self.wide = split;
+        if split {
+            let [menu, details] =
+                Layout::horizontal([Constraint::Length(36), Constraint::Min(0)]).areas(body);
+            let divider = side_panel(palette);
+            let raw_detail = divider.inner(details);
+            let detail_area = Rect {
+                y: raw_detail.y.saturating_add(1),
+                height: raw_detail.height.saturating_sub(1),
+                ..raw_detail
+            };
+            frame.render_widget(divider, details);
+            let [_, heading, _, controls] = Layout::vertical([
+                Constraint::Length(1),
+                Constraint::Length(1),
+                Constraint::Length(1),
+                Constraint::Min(0),
+            ])
+            .areas(menu);
+            frame.render_widget(Span::styled("Settings", section_style(palette)), heading);
+            let fields = [
+                (
+                    0,
+                    "Work",
+                    if work.is_empty() {
+                        "Not specified"
+                    } else {
+                        &work
+                    },
+                    "Describe your stack or workflow so suggestions match your project.",
+                ),
+                (
+                    1,
+                    "Priorities",
+                    if goals.is_empty() {
+                        "Default ranking"
+                    } else {
+                        &goals
+                    },
+                    "Order suggestions by the outcomes you care about most.",
+                ),
+                (
+                    2,
+                    "Analysis",
+                    analysis.as_str(),
+                    "Choose which local agent harness reviews scan evidence.",
+                ),
+                (
+                    4,
+                    "PII detection",
+                    label,
+                    "Use built-in detectors or connect a local Presidio endpoint.",
+                ),
+            ];
+            let stride: u16 = if controls.height >= 16 { 2 } else { 1 };
+            for (row_idx, (field_idx, name, _, _)) in fields.iter().enumerate() {
+                let target = Rect::new(
+                    controls.x,
+                    controls.y + row_idx as u16 * stride,
+                    controls.width,
+                    1,
+                )
+                .intersection(controls);
+                frame.render_widget(
+                    palette.list_line(self.focus == *field_idx, None, *name),
+                    target,
+                );
+                self.targets.push((target, *field_idx));
+            }
+            let actions_y = controls.y + fields.len() as u16 * stride + 1;
+            for (offset, (idx, title)) in [(5, "Save"), (6, "Cancel")].into_iter().enumerate() {
+                let target = Rect::new(
+                    controls.x,
+                    actions_y + offset as u16 * stride,
+                    controls.width,
+                    1,
+                )
+                .intersection(controls);
+                frame.render_widget(palette.list_line(self.focus == idx, None, title), target);
+                self.targets.push((target, idx));
+            }
+            let selected_field = fields
+                .iter()
+                .find(|(idx, _, _, _)| *idx == self.focus)
+                .copied()
+                .unwrap_or(fields[0]);
+            let card_rect = Rect {
+                width: detail_area.width.min(84),
+                height: 9_u16.min(detail_area.height),
+                ..detail_area
+            };
+            let card = panel(palette, selected_field.1);
+            let inner = card.inner(card_rect);
+            frame.render_widget(card, card_rect);
+            frame.render_widget(
+                Paragraph::new(vec![
+                    Line::styled(
+                        selected_field.2,
+                        Style::default()
+                            .fg(palette.text)
+                            .add_modifier(Modifier::BOLD),
+                    ),
+                    Line::raw(""),
+                    Line::styled(selected_field.3, muted),
+                    Line::raw(""),
+                    Line::styled("Press Enter to edit.", Style::default().fg(palette.accent)),
+                ])
+                .wrap(Wrap { trim: true }),
+                inner,
+            );
+            frame.render_widget(
+                Paragraph::new("↑↓ Move  Enter Edit  Esc Back").style(muted),
+                footer,
+            );
+            return;
+        }
         let (body, buttons) = action_layout(body, 2);
         let fields_height = body.height.saturating_sub(1);
         let gap = u16::from(fields_height >= 10);

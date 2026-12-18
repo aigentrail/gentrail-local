@@ -72,6 +72,50 @@ fn codex_counts_results_separately_from_calls() -> Result<(), Box<dyn std::error
     Ok(())
 }
 
+#[hegel::test]
+#[allow(clippy::unwrap_used)]
+fn project_attribution_never_replays_a_preamble(tc: hegel::TestCase) {
+    use hegel::generators as gs;
+    let preamble = tc.draw(gs::integers::<u8>().min_value(1).max_value(16));
+    let tasks = tc.draw(gs::integers::<u8>().min_value(1).max_value(16));
+    let scope = Scope::Dir("/selected".into());
+    let task = r#"{"type":"event_msg","timestamp":"2026-01-03T00:00:00Z","payload":{"type":"user_message"}}"#;
+    let leading = format!("{task}\n").repeat(usize::from(preamble));
+    let trailing = format!("{task}\n").repeat(usize::from(tasks));
+    let scan = |data: &str| {
+        let mut report = empty_report();
+        scan_file(
+            &mut Cursor::new(data.as_bytes()),
+            Source::Codex,
+            &mut report,
+            &mut 0,
+            &scope,
+            None,
+        )?;
+        Ok::<_, String>(report)
+    };
+    assert_eq!(scan(&leading).unwrap().coverage.unsupported_files, 1);
+    let header = |cwd| {
+        serde_json::json!({
+            "type": "session_meta", "timestamp":"2026-01-03T00:00:00Z", "payload":{"cwd":cwd}
+        })
+    };
+    let matching = header("/selected/project");
+    let outside = header("/selected-other");
+    let mut input = format!("{leading}{matching}\n{trailing}");
+    if tc.draw(gs::booleans()) {
+        input.pop();
+    }
+    let report = scan(&input).unwrap();
+    assert_eq!(report.codex.tasks, u64::from(tasks));
+    assert_eq!(report.coverage.unattributed_records, u64::from(preamble));
+    assert_eq!(report.coverage.unsupported_files, 0);
+    let excluded = scan(&format!("{leading}{outside}\n{trailing}")).unwrap();
+    assert_eq!(excluded.codex, Counts::default());
+    assert_eq!(excluded.coverage.outside_scope_files, 1);
+    assert!(scan(&format!("{input}\n{outside}")).is_err());
+}
+
 // Integration: Restrict filesystem discovery and verify the serialized report.
 #[test]
 fn fixed_roots_window_and_aggregate_privacy() -> Result<(), Box<dyn std::error::Error>> {
@@ -411,7 +455,7 @@ fn links_and_special_files_are_not_followed() -> Result<(), Box<dyn std::error::
     let report = scan(home.path(), end())?;
     assert_eq!(report.coverage.files, 0);
     assert_eq!(report.coverage.unreadable_entries, 5);
-    assert_eq!(report.coverage.missing_roots, 5);
+    assert_eq!(report.coverage.missing_roots, 10);
     // The open refuses a replacement symlink independently of metadata checks.
     let capability = Dir::open_ambient_dir(&directory, cap_std::ambient_authority())?;
     assert!(open_transcript(&capability, &OsString::from("linked.jsonl")).is_err());
@@ -426,7 +470,7 @@ fn links_and_special_files_are_not_followed() -> Result<(), Box<dyn std::error::
 fn missing_roots_and_graceful_filesystem_bounds() -> Result<(), Box<dyn std::error::Error>> {
     let home = TempDir::new()?;
     let report = scan(home.path(), end())?;
-    assert_eq!(report.coverage.missing_roots, 8);
+    assert_eq!(report.coverage.missing_roots, 13);
     transcript(home.path(), ".claude/projects/large.jsonl", b"")?;
     fs::OpenOptions::new()
         .write(true)

@@ -84,15 +84,34 @@ impl Panel {
         self.list
             .select(Some(self.list.selected().unwrap_or(0).min(count - 1)));
         let compact = area.height < 5 || (count > 1 && area.height < 10);
-        let height = if compact { 1 } else { 6 };
-        let [list, detail] = Layout::vertical([
-            Constraint::Min(1),
-            Constraint::Length(if compact { 2 } else { 0 }),
-        ])
-        .areas(area);
+        let split = !compact && area.width >= 88 && area.height >= 12;
+        let height = if compact {
+            1
+        } else if split {
+            4
+        } else {
+            6
+        };
+        let (list, right_pane, detail) = if split {
+            let [left, _, right] = Layout::horizontal([
+                Constraint::Percentage(46),
+                Constraint::Length(3),
+                Constraint::Fill(1),
+            ])
+            .areas(area);
+            (left, Some(right), Rect::default())
+        } else {
+            let [list, detail] = Layout::vertical([
+                Constraint::Min(1),
+                Constraint::Length(if compact { 2 } else { 0 }),
+            ])
+            .areas(area);
+            (list, None, detail)
+        };
         let muted = Style::default().fg(palette.muted);
         let mut history = None;
         let mut detail_text = None;
+        let mut selected_card: Option<(String, String, String, Color, Option<String>)> = None;
         let mut rows = Vec::new();
         let mut has_results = false;
         for id in &analysis.ranking.applied {
@@ -168,17 +187,21 @@ impl Panel {
                 (text, color)
             };
             let selected = self.list.selected() == Some(rows.len());
-            let style = if selected {
-                Style::default()
-                    .fg(palette.accent)
-                    .add_modifier(Modifier::BOLD)
-            } else {
-                Style::default().fg(palette.text)
-            };
-            let mut lines = vec![Line::styled(title, style)];
-            let meta = Line::styled(context, muted);
-            let outcome = Line::styled(text, Style::default().fg(color));
-            if !compact {
+            if selected {
+                selected_card = Some((
+                    title.clone(),
+                    context.clone(),
+                    text.clone(),
+                    color,
+                    item.map(|i| recommendations::display_text(i.proposed_change())),
+                ));
+            }
+            let mut lines = vec![palette.list_line(selected, None, title)];
+            let meta = Line::styled(format!("  {context}"), muted);
+            let outcome = Line::styled(format!("  {text}"), Style::default().fg(color));
+            if split {
+                lines.extend([meta, outcome, Line::default()]);
+            } else if !compact {
                 lines.extend([
                     meta,
                     Line::default(),
@@ -191,7 +214,136 @@ impl Panel {
             }
             rows.push(ListItem::new(lines));
         }
-        frame.render_stateful_widget(List::new(rows).highlight_symbol("› "), list, &mut self.list);
+        frame.render_stateful_widget(List::new(rows), list, &mut self.list);
+        if split {
+            let cta_y = list
+                .y
+                .saturating_add(count as u16 * height)
+                .saturating_add(1);
+            if cta_y.saturating_add(3) <= list.bottom() {
+                let cta_w = list.width.min(34);
+                let cta_rect = Rect::new(list.x, cta_y, cta_w, 3);
+                let cta_style = palette.primary_action(true);
+                frame.render_widget(
+                    Paragraph::new(vec![
+                        Line::styled(" ".repeat(usize::from(cta_w)), cta_style),
+                        Line::styled(
+                            format!(
+                                "{:<width$}",
+                                "  Set up rule hooks (3) →",
+                                width = usize::from(cta_w)
+                            ),
+                            cta_style,
+                        ),
+                        Line::styled(" ".repeat(usize::from(cta_w)), cta_style),
+                    ]),
+                    cta_rect,
+                );
+            }
+        }
+        if let (Some(right), Some((title, context, outcome_text, outcome_color, applied))) =
+            (right_pane, selected_card)
+        {
+            let bold = Style::default()
+                .fg(palette.text)
+                .add_modifier(Modifier::BOLD);
+            let card_w = right.width.min(84);
+            let mut card_lines = vec![Line::styled(title, bold), Line::styled(context, muted)];
+            if !outcome_text.is_empty() {
+                card_lines.push(Line::raw(""));
+                card_lines.push(Line::styled(
+                    outcome_text,
+                    Style::default().fg(outcome_color),
+                ));
+            }
+            if let Some(change) = applied {
+                card_lines.push(Line::raw(""));
+                card_lines.push(Line::styled(
+                    "APPLIED CHANGE",
+                    Style::default()
+                        .fg(palette.accent)
+                        .add_modifier(Modifier::BOLD),
+                ));
+                for line in change.lines() {
+                    card_lines.push(Line::styled(
+                        format!("+ {line}"),
+                        Style::default().fg(palette.success),
+                    ));
+                }
+            }
+            card_lines.push(Line::raw(""));
+            card_lines.push(Line::from(vec![
+                Span::styled("⏎", bold),
+                Span::styled(" View / Undo", muted),
+            ]));
+            let card_h = (card_lines.len() as u16 + 5).min(right.height);
+            let card_rect = Rect {
+                width: card_w,
+                height: card_h,
+                ..right
+            };
+            let card = Block::new()
+                .title(Line::styled(" Tracked change ", muted))
+                .borders(ratatui::widgets::Borders::ALL)
+                .border_type(BorderType::Rounded)
+                .border_style(Style::default().fg(palette.border))
+                .padding(Padding::new(2, 2, 1, 1));
+            let inner = card.inner(card_rect);
+            frame.render_widget(card, card_rect);
+            frame.render_widget(Paragraph::new(card_lines).wrap(Wrap { trim: true }), inner);
+            self.targets
+                .push((card_rect, self.list.selected().unwrap_or(0)));
+
+            let next_y = card_rect.bottom().saturating_add(1);
+            let next_avail = right.bottom().saturating_sub(next_y);
+            if next_avail >= 7 {
+                let next_lines = vec![
+                    Line::from(vec![
+                        Span::styled(
+                            "1. ",
+                            Style::default()
+                                .fg(palette.accent)
+                                .add_modifier(Modifier::BOLD),
+                        ),
+                        Span::styled("Press ", muted),
+                        Span::styled("3", bold),
+                        Span::styled(
+                            " to install rule hooks so agents catch these automatically.",
+                            muted,
+                        ),
+                    ]),
+                    Line::from(vec![
+                        Span::styled(
+                            "2. ",
+                            Style::default()
+                                .fg(palette.accent)
+                                .add_modifier(Modifier::BOLD),
+                        ),
+                        Span::styled("Run a few sessions, then press ", muted),
+                        Span::styled("r", bold),
+                        Span::styled(" to measure whether failures dropped.", muted),
+                    ]),
+                ];
+                let next_rect = Rect {
+                    y: next_y,
+                    width: card_w,
+                    height: 6_u16.min(next_avail),
+                    ..right
+                };
+                let next_card = Block::new()
+                    .title(Line::styled(" What happens next ", muted))
+                    .borders(ratatui::widgets::Borders::ALL)
+                    .border_type(BorderType::Rounded)
+                    .border_style(Style::default().fg(palette.border))
+                    .padding(Padding::new(2, 2, 1, 1));
+                let next_inner = next_card.inner(next_rect);
+                frame.render_widget(next_card, next_rect);
+                frame.render_widget(
+                    Paragraph::new(next_lines).wrap(Wrap { trim: true }),
+                    next_inner,
+                );
+            }
+        }
         for row in 0..list.height / height {
             let index = self.list.offset() + usize::from(row);
             if index < count {

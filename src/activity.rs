@@ -69,23 +69,31 @@ fn recent(bytes: Option<&[u8]>, today: NaiveDate) -> Result<Days, String> {
     debug_assert!(days.len() <= 7 && days.keys().all(|date| *date <= today));
     Ok(days)
 }
-pub(crate) fn read(home: &Path) -> Result<Summary, String> {
+pub(crate) fn read(home: &Path) -> Result<(Summary, [u64; 7]), String> {
     let home = home.canonicalize().map_err(|_| ERROR)?;
     let mut summary = Summary::default();
+    let mut checks = [0_u64; 7];
     if let Some(target) = Target::open(&home.join(FILE), false, false)? {
-        for day in recent(
-            target.read()?.as_deref(),
-            DateTime::<Utc>::from(SystemTime::now()).date_naive(),
-        )?
-        .into_values()
-        {
+        let today = DateTime::<Utc>::from(SystemTime::now()).date_naive();
+        for (date, day) in recent(target.read()?.as_deref(), today)? {
+            // Keep missing UTC days in their original positions. Today is last.
+            let index = 6 - (today - date).num_days() as usize;
             summary.rule_blocks = summary.rule_blocks.saturating_add(day.rule_blocks);
             for (agent, counts) in day.agents {
+                checks[index] = checks[index].saturating_add(counts.checks());
                 summary.agents.entry(agent).or_default().add(&counts);
             }
         }
     }
-    Ok(summary)
+    debug_assert_eq!(
+        checks.iter().copied().fold(0, u64::saturating_add),
+        summary
+            .agents
+            .values()
+            .map(Counts::checks)
+            .fold(0, u64::saturating_add)
+    );
+    Ok((summary, checks))
 }
 fn update(home: &Path, apply: impl FnOnce(&mut Summary, DateTime<Utc>)) -> Result<(), String> {
     let home = home.canonicalize().map_err(|_| ERROR)?;

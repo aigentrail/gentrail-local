@@ -1528,7 +1528,15 @@ fn agent_replies_cannot_approve_or_redirect_a_change(tc: hegel::TestCase) {
     let mut terminal = Terminal::new(TestBackend::new(width, height)).unwrap();
     let mut draw = |session: &mut Session| {
         terminal
-            .draw(|frame| session.draw(frame, &Palette::DARK, &analysis, &configuration))
+            .draw(|frame| {
+                session.draw(
+                    frame,
+                    frame.area(),
+                    &Palette::DARK,
+                    &analysis,
+                    &configuration,
+                )
+            })
             .unwrap();
     };
     draw(&mut session);
@@ -1747,7 +1755,15 @@ fn agent_rule_refinements_require_clean_replay_and_fresh_approval(tc: hegel::Tes
         let mut terminal =
             ratatui::Terminal::new(ratatui::backend::TestBackend::new(70, height)).unwrap();
         terminal
-            .draw(|frame| session.draw(frame, &Palette::DARK, &analysis, &configuration))
+            .draw(|frame| {
+                session.draw(
+                    frame,
+                    frame.area(),
+                    &Palette::DARK,
+                    &analysis,
+                    &configuration,
+                )
+            })
             .unwrap();
         let skip = session.controls.skip;
         assert!(session.diff.height > 0 && session.chat.height > 0);
@@ -1762,7 +1778,15 @@ fn agent_rule_refinements_require_clean_replay_and_fresh_approval(tc: hegel::Tes
             assert_eq!(rule.stage, stage);
             assert!(rule.activation() == hooks::Activation::Install(mode));
             terminal
-                .draw(|frame| session.draw(frame, &Palette::DARK, &analysis, &configuration))
+                .draw(|frame| {
+                    session.draw(
+                        frame,
+                        frame.area(),
+                        &Palette::DARK,
+                        &analysis,
+                        &configuration,
+                    )
+                })
                 .unwrap();
             assert_eq!(session.controls.skip, skip);
             assert!(session.diff.height > 0);

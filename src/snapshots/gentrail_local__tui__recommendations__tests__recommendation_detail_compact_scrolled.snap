@@ -26,7 +26,7 @@ Buffer {
         x: 69, y: 2, fg: Rgb(242, 243, 246), bg: Reset, modifier: NONE,
         x: 68, y: 3, fg: Rgb(200, 202, 210), bg: Reset, modifier: NONE,
         x: 69, y: 3, fg: Rgb(242, 243, 246), bg: Reset, modifier: NONE,
-        x: 1, y: 6, fg: Rgb(0, 161, 180), bg: Reset, modifier: BOLD,
+        x: 1, y: 6, fg: Rgb(96, 118, 255), bg: Reset, modifier: BOLD,
         x: 23, y: 6, fg: Rgb(242, 243, 246), bg: Reset, modifier: NONE,
         x: 1, y: 9, fg: Rgb(200, 202, 210), bg: Reset, modifier: NONE,
         x: 69, y: 9, fg: Rgb(242, 243, 246), bg: Reset, modifier: NONE,

@@ -109,11 +109,20 @@ pub(crate) fn change_mode(agent: Agent, home: Option<&Path>, mode: Mode) -> Resu
 }
 
 pub fn dashboard(home: Option<&Path>) -> Result<Dashboard, String> {
+    Ok(weekly_activity(home)?.dashboard)
+}
+
+pub(crate) struct WeeklyActivity {
+    pub dashboard: Dashboard,
+    pub checks: [u64; 7],
+}
+
+pub(crate) fn weekly_activity(home: Option<&Path>) -> Result<WeeklyActivity, String> {
     let root = home
         .map(Path::to_owned)
         .or_else(|| std::env::var_os("HOME").map(PathBuf::from))
         .ok_or("missing protection home")?;
-    let mut summary = activity::read(&root)?;
+    let (mut summary, checks) = activity::read(&root)?;
     let agents = Agent::ALL
         .into_iter()
         .map(|agent| AgentActivity {
@@ -122,10 +131,13 @@ pub fn dashboard(home: Option<&Path>) -> Result<Dashboard, String> {
             counts: summary.agents.remove(&agent).unwrap_or_default(),
         })
         .collect();
-    Ok(Dashboard {
-        days: 7,
-        agents,
-        rule_blocks: summary.rule_blocks,
+    Ok(WeeklyActivity {
+        dashboard: Dashboard {
+            days: 7,
+            agents,
+            rule_blocks: summary.rule_blocks,
+        },
+        checks,
     })
 }
 fn health(agent: Agent, home: Option<&Path>) -> Result<Health, String> {

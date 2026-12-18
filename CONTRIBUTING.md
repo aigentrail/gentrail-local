@@ -113,6 +113,15 @@ nix develop . -c check
 nix build .
 ```
 
+On x86-64 Linux with KVM, run the packaged TUI in a NixOS VM:
+
+```sh
+nix build --no-link -L .#checks.x86_64-linux.tui
+```
+
+The test runs as a regular user with synthetic Claude Code sessions. It checks
+consent, scans the fixtures, resizes the terminal and opens the evidence view.
+
 Without Nix, run these Cargo checks from the repository root:
 
 ```sh
@@ -124,7 +133,7 @@ cargo build --release --locked -j 8
 ```
 
 Pull requests run the full checks once per platform. Linux uses the Crane
-package for both smoke and upgrade checks. macOS uses the CLI built by Cargo’s
+package for smoke, VM and upgrade checks. macOS uses the CLI built by Cargo’s
 integration tests.
 
 On `main`, CI compares GitHub’s recorded PR checkouts with the merged Git tree.

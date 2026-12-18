@@ -1,0 +1,12 @@
+---
+source: src/tui_tests.rs
+expression: "lines.iter().map(ToString::to_string).collect::<Vec<_>>().join(\"\\n\")"
+---
+Claude Code · 1 session counted · 4 files checked
+  Outside your selection
+    1 file from another project
+    1 session outside the date range
+  Skipped
+    1 file with no project path
+    1 record without a date
+    1 record before the first project path

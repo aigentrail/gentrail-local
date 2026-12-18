@@ -112,14 +112,31 @@ pub(crate) fn discover(home: &Path) -> Vec<Source> {
 
 const ROOTS: &[(&[&str], Source)] = &[
     (&[".claude", "projects"], Source::Claude),
+    (&[".config", "claude", "projects"], Source::Claude),
+    (
+        &["Library", "Application Support", "Claude", "projects"],
+        Source::Claude,
+    ),
     (&[".codex", "sessions"], Source::Codex),
     (&[".codex", "archived_sessions"], Source::Codex),
     (&[".config", "codex", "sessions"], Source::Codex),
     (&[".config", "codex", "archived_sessions"], Source::Codex),
+    (
+        &["Library", "Application Support", "codex", "sessions"],
+        Source::Codex,
+    ),
     (&[".pi", "agent", "sessions"], Source::Pi),
     (&[".config", "pi", "sessions"], Source::Pi),
+    (
+        &["Library", "Application Support", "pi", "sessions"],
+        Source::Pi,
+    ),
     (&[".omp", "agent", "sessions"], Source::Omp),
     (&[".config", "omp", "sessions"], Source::Omp),
+    (
+        &["Library", "Application Support", "omp", "sessions"],
+        Source::Omp,
+    ),
     (
         &[".gemini", "antigravity-cli", "conversations"],
         Source::Agy,
@@ -182,6 +199,7 @@ fn scan_impl(
         },
         observations: matches!(mode, ScanMode::Analyze(..)).then(Observations::default),
         relative: std::path::PathBuf::new(),
+        outside_window: 0,
     };
     let selection = match mode {
         ScanMode::Analyze(plan, _) => plan,
@@ -236,6 +254,7 @@ fn scan_impl(
             continue;
         }
         let mut roots = 0;
+        cache.outside_window = 0;
         budget.prior_files = total.files;
         for &(components, _) in ROOTS.iter().filter(|(_, s)| *s == source) {
             budget.check()?;
@@ -276,7 +295,15 @@ fn scan_impl(
                     unsupported: c.unsupported_files,
                     outside_scope: c.outside_scope_files,
                     unreadable: c.unreadable_entries,
-                    skipped_records: c.invalid_records + c.unsupported_records + c.undated_records,
+                    skipped_records: c.invalid_records
+                        + c.unsupported_records
+                        + c.undated_records
+                        + c.unattributed_records,
+                    invalid_records: c.invalid_records,
+                    unsupported_records: c.unsupported_records,
+                    undated_records: c.undated_records,
+                    unattributed_records: c.unattributed_records,
+                    outside_window: cache.outside_window,
                     unknown: c.unknown_tool_outcomes,
                     unmatched: c.unmatched_tool_results,
                     unresolved: c.unresolved_tool_calls,
@@ -368,6 +395,7 @@ struct ScanCache {
     history: Option<crate::history::History>,
     relative: std::path::PathBuf,
     observations: Option<Observations>,
+    outside_window: u32,
 }
 
 impl ScanCache {
@@ -380,6 +408,14 @@ impl ScanCache {
         events: &[crate::history::Event],
     ) {
         if let Some(observations) = &mut self.observations {
+            // Fresh files contain all dates. Cache hits already filter events in SQL.
+            if !events.is_empty()
+                && !events.iter().any(|event| {
+                    (report.window_start..report.window_end_exclusive).contains(&event.timestamp)
+                })
+            {
+                self.outside_window += 1;
+            }
             observations.session(source, key, report, events);
         }
         crate::history::apply(report, source, coverage, events);
@@ -507,6 +543,9 @@ fn scan_directory(
                 && let Some((coverage, events)) =
                     history.load(&key, &cache_key, window_key.as_deref(), report)?
             {
+                if cache.observations.is_some() && events.is_empty() && history.has_events(&key)? {
+                    cache.outside_window += 1;
+                }
                 cache.apply(report, source, &key, &coverage, &events);
                 continue;
             }
@@ -699,8 +738,8 @@ fn fingerprint(
             elapsed.subsec_nanos()
         ))
     }
-    // Unknown Antigravity results now interrupt success and recovery sequences.
-    let mut result = format!("analysis-v13:{}", stamp(metadata)?);
+    // Project metadata may follow an unattributed preamble.
+    let mut result = format!("analysis-v14:{}", stamp(metadata)?);
     if sqlite {
         for suffix in ["-wal", "-journal"] {
             let mut sidecar = name.clone();
@@ -835,7 +874,11 @@ fn scan_file_records(
         report.coverage.bound().skipped_files += 1;
         return Ok(());
     }
-    let mut selected = matches!(scope, Scope::User);
+    let mut attribution = if matches!(scope, Scope::User) {
+        Attribution::Selected
+    } else {
+        Attribution::Awaiting { skipped: 0 }
+    };
     let mut state = crate::records::RecordState::default();
     state.history = history.take();
     state.detector = detector;
@@ -864,10 +907,14 @@ fn scan_file_records(
         }
         if consumed == 0 {
             if !record.is_empty() {
-                if !select_record(&record, source, scope, &mut selected, report)? {
-                    return Ok(());
+                match attribution.admit(&record, source, scope, &mut report.coverage)? {
+                    Admission::Read => record_line(&mut record, source, &mut state, report)?,
+                    Admission::Skip => {}
+                    Admission::Outside => return Ok(()),
                 }
-                record_line(&mut record, source, &mut state, report)?;
+            }
+            if matches!(attribution, Attribution::Awaiting { skipped: 1.. }) {
+                report.coverage.unsupported_files += 1;
             }
             *history = state.history.take();
             state.finish(report);
@@ -901,42 +948,58 @@ fn scan_file_records(
             }
             record.extend_from_slice(content);
             if newline {
-                if !select_record(&record, source, scope, &mut selected, report)? {
-                    return Ok(());
+                match attribution.admit(&record, source, scope, &mut report.coverage)? {
+                    Admission::Read => record_line(&mut record, source, &mut state, report)?,
+                    Admission::Skip => {}
+                    Admission::Outside => return Ok(()),
                 }
-                record_line(&mut record, source, &mut state, report)?;
                 record.clear();
             }
         }
     }
 }
 
-fn select_record(
-    record: &[u8],
-    source: Source,
-    scope: &Scope,
-    selected: &mut bool,
-    report: &mut Report,
-) -> Result<bool, String> {
-    if matches!(scope, Scope::User) || record.iter().all(u8::is_ascii_whitespace) {
-        return Ok(true);
-    }
-    match (scope.includes_session(record, source)?, *selected) {
-        (Some(true), _) => {
-            *selected = true;
-            Ok(true)
+enum Attribution {
+    Awaiting { skipped: u64 },
+    Selected,
+}
+
+enum Admission {
+    Read,
+    Skip,
+    Outside,
+}
+
+impl Attribution {
+    fn admit(
+        &mut self,
+        record: &[u8],
+        source: Source,
+        scope: &Scope,
+        coverage: &mut Coverage,
+    ) -> Result<Admission, String> {
+        if record.iter().all(u8::is_ascii_whitespace) {
+            return Ok(Admission::Skip);
         }
-        (Some(false), false) => {
-            report.coverage.outside_scope_files += 1;
-            Ok(false)
-        }
-        (Some(false), true) => {
-            Err("session working directory changed outside selected scope".into())
-        }
-        (None, true) => Ok(true),
-        (None, false) => {
-            report.coverage.unsupported_files += 1;
-            Ok(false)
+        match (scope.includes_session(record, source)?, &mut *self) {
+            (Some(true), Self::Awaiting { skipped }) => {
+                // Never replay preamble text into analysis or a detector.
+                coverage.unattributed_records += *skipped;
+                *self = Self::Selected;
+                Ok(Admission::Read)
+            }
+            (None, Self::Awaiting { skipped }) => {
+                *skipped += 1;
+                Ok(Admission::Skip)
+            }
+            (Some(false), Self::Awaiting { .. }) => {
+                coverage.outside_scope_files += 1;
+                Ok(Admission::Outside)
+            }
+            (Some(false), Self::Selected) => {
+                Err("session working directory changed outside selected scope".into())
+            }
+            (_, Self::Selected) => Ok(Admission::Read),
         }
     }
 }

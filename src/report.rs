@@ -46,6 +46,16 @@ pub struct SourceCoverage {
     pub outside_scope: u32,
     pub unreadable: u32,
     pub skipped_records: u64,
+    #[serde(default)]
+    pub invalid_records: u64,
+    #[serde(default)]
+    pub unsupported_records: u64,
+    #[serde(default)]
+    pub undated_records: u64,
+    #[serde(default)]
+    pub unattributed_records: u64,
+    #[serde(default)]
+    pub outside_window: u32,
     pub unknown: u64,
     pub unmatched: u64,
     pub unresolved: u64,
@@ -62,6 +72,8 @@ pub struct Coverage {
     pub unsupported_files: u32,
     #[serde(default, skip_serializing_if = "is_zero")]
     pub outside_scope_files: u32,
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub unattributed_records: u64,
     pub invalid_records: u64,
     pub unsupported_records: u64,
     pub undated_records: u64,
@@ -79,8 +91,8 @@ pub struct ScanBounds {
     pub traversal_limited: bool,
 }
 
-fn is_zero(value: &u32) -> bool {
-    *value == 0
+fn is_zero<T: Default + PartialEq>(value: &T) -> bool {
+    *value == T::default()
 }
 
 impl Coverage {
@@ -88,6 +100,7 @@ impl Coverage {
         self.bounded.is_some()
             || self.unreadable_entries > 0
             || self.unsupported_files > 0
+            || self.unattributed_records > 0
             || self.invalid_records > 0
             || self.unsupported_records > 0
             || self.undated_records > 0
@@ -263,6 +276,12 @@ impl Report {
             coverage.invalid_records, coverage.unsupported_records, coverage.undated_records,
             coverage.unmatched_tool_results, coverage.unknown_tool_outcomes, coverage.unresolved_tool_calls,
         ));
+        if coverage.unattributed_records > 0 {
+            output.push_str(&format!(
+                "Skipped before project metadata: {} records\n",
+                coverage.unattributed_records
+            ));
+        }
         if let Some(bounds) = &coverage.bounded {
             output.push_str(&format!(
                 "Limits: {} oversized records · {} skipped files · traversal limited: {}\n",

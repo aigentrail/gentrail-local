@@ -8,25 +8,43 @@
 
 ## Scan and review
 
+`gentrail tui` uses the full terminal and restores your shell when you quit.
+Other commands print their results inline. After a scan, press Esc to return
+home. At 140 columns by 20 rows or larger, click a destination in the sidebar or
+press F6, use ↑/↓ and press Enter. F6 returns focus to the page. The sidebar
+hides while you edit settings, confirm changes or review a fix.
+
 1. Choose one question with ↑/↓ and press Enter. Gentrail checks all patterns.
-   Your answer changes the order of the suggestions.
-2. Check the project, dates and session folders. Space toggles a source, `s`
-   switches between the project and all projects, and ←/→ moves the 30-day
-   window one day at a time. UTC start is inclusive and end is exclusive. Press
-   `?` for details, `t` for a sample or Esc to go back. Folder discovery checks
-   for accessible directories, not session contents.
+   Your answer changes the order of the suggestions. On wide terminals, an
+   example shows the kind of pattern each question highlights.
+2. Check the project, dates and session folders. Click a source or press Space
+   to toggle it. `s` switches between the project and all projects, and ←/→
+   moves the 30-day window one day at a time. UTC start is inclusive and end is
+   exclusive. Press `?` for details, `t` for a sample or Esc to go back. Folder
+   discovery checks for accessible directories, not session contents.
 3. Press Enter to scan locally. Gentrail opens logs in the selected folders to
    check dates and project metadata. Those logs can include conversations and
    tool activity from other projects. It saves summaries, not transcript text.
    Esc requests cancellation between files. No hooks are installed. If no source
    is selected, Enter shows a sample instead and saves no results.
 
-**Read the evidence.** Open a suggestion with Enter or press `e` to inspect the
-evidence. Suggestions need a pattern in at least two sessions. If there’s no
-open fix, Gentrail opens **Scan details** instead. Check for unsupported files,
-missing project metadata or unknown outcomes before interpreting a low count.
-Press `r` to change sources or dates. The preview shows any saved services.
-Press `l` for a local-only scan without changing those settings.
+**Read the evidence.** Use ↑ and ↓ to browse suggestions. When there's room, the
+pane on the right shows what happened, the proposed change and how often the
+pattern appeared. At any width, press Enter to review the change or `e` to
+inspect the evidence. Suggestions need a pattern in at least two sessions. If
+there’s no open fix, Gentrail opens **Scan details** instead. Check for
+unsupported files, missing project metadata or unknown outcomes before
+interpreting a low count. Press `r` to change sources or dates. The preview
+shows any saved services. Press `l` for a local-only scan without changing those
+settings.
+
+**Why a session can be missing.** In a project scan, Gentrail skips records
+until it finds a working directory for that session. It never adds those earlier
+records back. Files with no usable project metadata are separate from files
+known to belong to another project. A later change outside the approved project
+stops the scan. Sessions with activity only outside the selected dates are not
+counted in the activity table. Press `r` to review the scope and dates before
+scanning again.
 
 **Calls and results are different counts.** Calls count requests. An unknown
 outcome is a result without a recognized status, not a success. It can also be
@@ -51,7 +69,8 @@ together.
 
 - **Home:** Select an action with ↑/↓ and Enter. **View suggestions** or
   **Review coverage** reopens saved results without rescanning. Press `r` for a
-  fresh scan.
+  fresh scan. Press `h` for **Agent hooks**, `a` for **Protection activity** or
+  `s` for **Settings**.
 - **Scan tabs:** Use ←/→ or `1` for **Suggestions**, `2` for **Scan details**,
   and `3` for **Tracked changes** when changes are tracked. Tab and Shift+Tab
   move focus between controls. Scan details includes counts and coverage gaps.

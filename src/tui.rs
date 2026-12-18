@@ -4,6 +4,8 @@ mod actions;
 mod implementation;
 #[path = "tui_markdown.rs"]
 mod markdown;
+#[path = "tui_navigation.rs"]
+mod navigation;
 #[path = "tui_onboarding.rs"]
 mod onboarding;
 #[path = "tui_progress.rs"]
@@ -24,7 +26,7 @@ mod recommendations;
 mod tests;
 
 use crate::analysis::Analysis;
-use crate::report::{AGENT_COUNT, Counts, format_count};
+use crate::report::{Counts, Source, format_count};
 use crate::scope::{Mode, Scope};
 use crate::{fix, scan};
 use chrono::{DateTime, Utc};
@@ -37,7 +39,7 @@ use ratatui::layout::{Alignment, Constraint, Layout, Margin, Position, Rect};
 use ratatui::style::{Color, Modifier, Style};
 use ratatui::text::{Line, Span};
 use ratatui::widgets::{Block, BorderType, ListState, Padding, Paragraph, Tabs, Wrap};
-use ratatui::{DefaultTerminal, Frame, TerminalOptions, Viewport};
+use ratatui::{DefaultTerminal, Frame};
 use std::io::IsTerminal;
 use std::path::PathBuf;
 use std::sync::mpsc::{self, Receiver, TryRecvError};
@@ -109,6 +111,14 @@ enum ListMark {
 }
 
 impl Palette {
+    pub(super) fn surface_bg(&self) -> Color {
+        if self.text == Self::DARK.text {
+            Color::Rgb(31, 38, 51)
+        } else {
+            Color::Rgb(232, 236, 242)
+        }
+    }
+
     fn list_line<'a>(
         &self,
         focused: bool,
@@ -116,8 +126,13 @@ impl Palette {
         title: impl Into<std::borrow::Cow<'a, str>>,
     ) -> Line<'a> {
         let bold = Style::default().add_modifier(Modifier::BOLD);
+        let bg = if focused {
+            Style::default().bg(self.surface_bg())
+        } else {
+            Style::default()
+        };
         let mut spans = vec![if focused {
-            Span::styled("› ", bold.fg(self.accent))
+            Span::styled("▌ ", bold.fg(self.accent).patch(bg))
         } else {
             Span::raw("  ")
         }];
@@ -129,10 +144,10 @@ impl Palette {
                 ListMark::Radio(true) => ("(●) ", self.success),
                 ListMark::Radio(false) => ("( ) ", self.muted),
             };
-            spans.push(Span::styled(symbol, Style::default().fg(color)));
+            spans.push(Span::styled(symbol, Style::default().fg(color).patch(bg)));
         }
         let style = if focused { bold } else { Style::default() };
-        spans.push(Span::styled(title, style.fg(self.text)));
+        spans.push(Span::styled(title, style.fg(self.text).patch(bg)));
         Line::from(spans)
     }
 
@@ -166,7 +181,7 @@ impl Palette {
         border: Color::Rgb(104, 107, 118),
         text: Color::Rgb(25, 26, 32),
         muted: Color::Rgb(104, 107, 118),
-        accent: Color::Rgb(0, 110, 125),
+        accent: Color::Rgb(28, 42, 252),
         warning: Color::Rgb(143, 98, 0),
         danger: Color::Rgb(196, 42, 47),
         success: Color::Rgb(30, 122, 75),
@@ -177,7 +192,7 @@ impl Palette {
         border: Color::Rgb(132, 136, 145),
         text: Color::Rgb(242, 243, 246),
         muted: Color::Rgb(200, 202, 210),
-        accent: Color::Rgb(0, 161, 180),
+        accent: Color::Rgb(96, 118, 255),
         warning: Color::Rgb(255, 194, 0),
         danger: Color::Rgb(244, 110, 115),
         success: Color::Rgb(0, 174, 107),
@@ -218,76 +233,51 @@ pub fn run(configuration: Configuration) -> Result<(), String> {
     }));
     let mut app = App::new(configuration);
     app.onboarding();
-    let mut height = app.inline_height()?;
-    let mut terminal = start_inline(height)?;
+    let mut terminal = start_terminal()?;
     loop {
         let mut action = app.poll()?;
         if let Action::Review(handoff) = action {
             app.start_review(&handoff);
             action = Action::Continue;
         }
-        let next = app.inline_height()?;
-        if next != height {
-            clear_inline()?;
-            height = next;
-            terminal = inline_viewport(height)?;
-        }
-        // Keep the hidden cursor at the first row. It follows the shell output
-        // through reflow, unlike a saved absolute row number.
-        let origin = terminal
-            .draw(|frame| app.draw(frame))
-            .map_err(|_| "cannot draw terminal")?
-            .buffer
-            .area
-            .as_position();
         terminal
-            .set_cursor_position(origin)
-            .map_err(|_| "cannot position terminal cursor")?;
+            .draw(|frame| app.draw(frame))
+            .map_err(|_| "cannot draw terminal")?;
         if matches!(action, Action::Continue)
             && event::poll(Duration::from_millis(100)).map_err(|_| "cannot poll terminal")?
         {
             action = app.event(event::read().map_err(|_| "cannot read terminal event")?);
         }
         match action {
-            Action::Quit => return clear_inline(),
+            Action::Quit => return Ok(()),
             Action::Continue => {}
             Action::Review(handoff) => app.start_review(&handoff),
             Action::LaunchAgent(handoff) => {
-                clear_inline()?;
                 drop(terminal);
                 restore_terminal();
                 let result = fix::launch(&handoff);
-                height = app.inline_height()?;
-                terminal = start_inline(height)?;
+                terminal = start_terminal()?;
                 app.handoff_finished(result);
             }
         }
     }
 }
 
-fn clear_inline() -> Result<(), String> {
-    use crossterm::terminal::{Clear, ClearType};
-    crossterm::execute!(std::io::stdout(), Clear(ClearType::FromCursorDown))
-        .map_err(|_| "cannot clear inline view".into())
-}
-
-fn start_inline(height: u16) -> Result<DefaultTerminal, String> {
+fn start_terminal() -> Result<DefaultTerminal, String> {
     crossterm::terminal::enable_raw_mode().map_err(|_| "cannot enable terminal input")?;
-    crossterm::execute!(std::io::stdout(), EnableMouseCapture, EnableBracketedPaste)
-        .map_err(|_| "cannot enable terminal mouse input")?;
-    inline_viewport(height)
-}
-
-fn inline_viewport(height: u16) -> Result<DefaultTerminal, String> {
-    DefaultTerminal::with_options(
-        CrosstermBackend::new(std::io::stdout()),
-        TerminalOptions {
-            viewport: Viewport::Inline(height),
-        },
+    crossterm::execute!(
+        std::io::stdout(),
+        crossterm::terminal::EnterAlternateScreen,
+        EnableMouseCapture,
+        EnableBracketedPaste,
     )
-    .map_err(|_| {
-        "cannot open inline view. Check that the terminal supports cursor position reports.".into()
-    })
+    .map_err(|_| "cannot enter fullscreen mode")?;
+    let mut terminal = DefaultTerminal::new(CrosstermBackend::new(std::io::stdout()))
+        .map_err(|_| "cannot initialize terminal")?;
+    terminal
+        .clear()
+        .map_err(|_| "cannot clear application screen")?;
+    Ok(terminal)
 }
 
 struct RestoreTerminal;
@@ -304,6 +294,7 @@ fn restore_terminal() {
         std::io::stdout(),
         DisableMouseCapture,
         DisableBracketedPaste,
+        crossterm::terminal::LeaveAlternateScreen,
         crossterm::cursor::Show
     );
     let _ = crossterm::terminal::disable_raw_mode();
@@ -314,12 +305,12 @@ const SCAN_TABS: [(View, &str); 3] = [
     (View::ScanDetails, "Scan details"),
     (View::Progress, "Tracked changes"),
 ];
-const HOME_CONTROLS: [Control; 5] = [
-    Control::OpenScan,
-    Control::Rescan,
-    Control::Hooks,
-    Control::Activity,
-    Control::Settings,
+const HOME_CONTROLS: [(Control, char); 5] = [
+    (Control::OpenScan, '1'),
+    (Control::Rescan, 'r'),
+    (Control::Hooks, 'h'),
+    (Control::Activity, 'a'),
+    (Control::Settings, 's'),
 ];
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -356,6 +347,10 @@ const LIST_KEYS: &str = "↑↓ Move  Enter Open";
 
 #[derive(Default)]
 struct HitTargets {
+    rail: Rect,
+    nav_pages: [Rect; 4],
+    rescan: Rect,
+    highlights: Vec<(Rect, usize)>,
     home: Rect,
     help: Rect,
     tabs: [Rect; SCAN_TABS.len()],
@@ -436,6 +431,7 @@ struct App {
     progress: progress::Panel,
     commands: Option<Commands>,
     home_selected: usize,
+    rail_focus: Option<usize>,
     scan: ScanState,
     targets: HitTargets,
     focus: Option<Focus>,
@@ -449,8 +445,8 @@ struct App {
 
 fn analysis_label(agent: Option<fix::Agent>) -> String {
     agent.map_or_else(
-        || "Local analysis".to_owned(),
-        |a| format!("Local analysis + {}", a.reviewer_label()),
+        || "No harness selected".to_owned(),
+        |a| a.reviewer_label().to_owned(),
     )
 }
 
@@ -468,6 +464,7 @@ impl App {
             progress: progress::Panel::default(),
             commands: None,
             home_selected: 0,
+            rail_focus: None,
             scan: ScanState::Idle,
             targets: HitTargets::default(),
             focus: None,
@@ -771,6 +768,9 @@ impl App {
         {
             return Action::Quit;
         }
+        if let Some(action) = self.navigation_event(&event) {
+            return action;
+        }
         if let Some(settings) = &mut self.settings {
             if !settings.editing_endpoint()
                 && matches!(&event, Event::Key(key) if key.kind == KeyEventKind::Press && key.code == KeyCode::Char('q'))
@@ -882,6 +882,17 @@ impl App {
                         Action::LaunchAgent(handoff)
                     }
                 }
+            };
+        }
+        // The command menu accepts the same legacy shortcuts as Home.
+        if self.view == View::Home
+            && let Event::Key(key) = &mut event
+        {
+            key.code = match key.code {
+                KeyCode::Char('2') => KeyCode::Char('h'),
+                KeyCode::Char('5') => KeyCode::Char('s'),
+                KeyCode::Char('6') => KeyCode::Char('a'),
+                code => code,
             };
         }
         let toggle = match event {
@@ -1163,7 +1174,19 @@ impl App {
                         .open_tracked(index, analysis, &self.configuration);
                     return Action::Continue;
                 }
-                if self.view == View::Home {
+                if self.home_visible() {
+                    if let Some(&(_, index)) = self
+                        .targets
+                        .highlights
+                        .iter()
+                        .find(|(area, _)| area.contains(position))
+                        && let ScanState::Ready(report) = &self.scan
+                    {
+                        self.view = View::Recommendations;
+                        self.recommendations
+                            .open(index, report, &self.configuration);
+                        return Action::Continue;
+                    }
                     for (index, target) in self.targets.controls.into_iter().enumerate() {
                         if let Some((area, control)) = target
                             && area.contains(position)
@@ -1229,20 +1252,21 @@ impl App {
             return Action::Quit;
         }
         if self.view == View::Home
-            && let KeyCode::Char(number @ '1'..='6') = key.code
+            && let KeyCode::Char(shortcut) = key.code
         {
-            let control = [
-                Control::OpenScan,
-                Control::Hooks,
-                Control::Pii,
-                Control::Connect,
-                Control::Settings,
-                Control::Activity,
-            ][number as usize - '1' as usize];
-            if let Some(index) = HOME_CONTROLS.iter().position(|c| *c == control) {
-                self.home_selected = index;
+            match shortcut {
+                '3' => return self.control(Control::Pii),
+                '4' => return self.control(Control::Connect),
+                _ => {}
             }
-            return self.control(control);
+            if let Some(index) = HOME_CONTROLS.iter().position(|&(_, code)| code == shortcut) {
+                let control = HOME_CONTROLS[index].0;
+                // Settings and scan previews are overlays. Esc restores the original row.
+                if !matches!(control, Control::Settings | Control::Rescan) {
+                    self.home_selected = index;
+                }
+                return self.control(control);
+            }
         }
         match key.code {
             KeyCode::Char('q') => return Action::Quit,
@@ -1296,7 +1320,7 @@ impl App {
             }
             KeyCode::Char('g') if self.scan_tabs_visible() => self.review_scan(),
             KeyCode::Enter if self.view == View::Home => {
-                if let Some(&control) = HOME_CONTROLS.get(self.home_selected) {
+                if let Some(&(control, _)) = HOME_CONTROLS.get(self.home_selected) {
                     return self.control(control);
                 }
             }
@@ -1319,42 +1343,23 @@ impl App {
             && self.setup.is_none()
     }
 
-    fn inline_height(&self) -> Result<u16, String> {
-        let (_, rows) = crossterm::terminal::size().map_err(|_| "cannot measure terminal")?;
-        let wanted = if self.implementation.as_ref().is_some_and(|s| !s.minimized) {
-            2 * AGENT_COUNT as u16 + 42
-        } else if let Some(commands) = &self.commands {
-            (commands.choices.len() as u16 + 5).max(10)
-        } else if self.setup.is_some() {
-            22
-        } else if self.settings.is_some() {
-            28
-        } else if let Some(screen) = &self.screen {
-            screen.inline_height()
-        } else if self.view != View::Progress && self.recommendations.in_detail() {
-            self.recommendations.detail_height(rows)
-        } else if self.home_visible() {
-            14
-        } else {
-            // Keep all scan tabs at the height needed for Scan details.
-            2 * AGENT_COUNT as u16 + 42
-        };
-        // Leave the invoking command visible whenever the minimum layout fits.
-        Ok(wanted.min(rows.saturating_sub(2).max(10)).min(rows).max(1))
-    }
-
     fn draw(&mut self, frame: &mut Frame) {
         self.draw_at(frame, Instant::now());
     }
 
     fn draw_at(&mut self, frame: &mut Frame, now: Instant) {
-        if let Some(session) = &mut self.implementation
+        if let Some(session) = &self.implementation
             && !session.minimized
-            && let ScanState::Ready(analysis) = &self.scan
+            && matches!(self.scan, ScanState::Ready(_))
             && frame.area().width >= 70
             && frame.area().height >= 10
         {
-            session.draw(frame, &self.palette, analysis, &self.configuration);
+            let area = self.draw_navigation(frame, frame.area());
+            if let Some(session) = &mut self.implementation
+                && let ScanState::Ready(analysis) = &self.scan
+            {
+                session.draw(frame, area, &self.palette, analysis, &self.configuration);
+            }
             return;
         }
         if let Some(menu) = &mut self.commands
@@ -1377,25 +1382,55 @@ impl App {
 
     fn draw_page(&mut self, frame: &mut Frame, now: Instant) {
         self.targets = HitTargets::default();
-        let palette = &self.palette;
         let area = frame.area();
         frame.render_widget(
-            Block::new().style(Style::default().bg(Color::Reset).fg(palette.text)),
+            Block::new().style(Style::default().bg(Color::Reset).fg(self.palette.text)),
             area,
         );
         if area.width < 70 || area.height < 10 {
             frame.render_widget(
                 Paragraph::new("gentrail\n\nResize to 70 × 10 or larger.\nq quits.")
-                    .style(Style::default().fg(palette.muted)),
+                    .style(Style::default().fg(self.palette.muted)),
                 area,
             );
             return;
         }
+        let area = self.draw_navigation(frame, area);
+        let palette = &self.palette;
         let PageLayout {
             header,
             main,
             footer,
-        } = PageLayout::new(area, if self.home_visible() { 50 } else { 82 });
+        } = PageLayout::new(
+            area,
+            if !self.targets.rail.is_empty() || self.setup.is_some() {
+                area.width
+            } else if self.home_visible() {
+                50
+            } else {
+                82
+            },
+        );
+        let detail = self.recommendations.in_detail();
+        let main = if !self.targets.rail.is_empty() && !detail {
+            let top = area.y.saturating_add(1);
+            let divider_y = footer.y.saturating_sub(1);
+            if divider_y > top {
+                frame.render_widget(
+                    Block::new()
+                        .borders(ratatui::widgets::Borders::TOP)
+                        .border_style(Style::default().fg(palette.border)),
+                    Rect::new(area.x, divider_y, area.width, 1),
+                );
+            }
+            Rect {
+                y: top,
+                height: divider_y.saturating_sub(top),
+                ..main
+            }
+        } else {
+            main
+        };
         let scan_tabs = self.scan_tabs_visible();
         let [tabs, status, body, actions] = Layout::vertical([
             Constraint::Length(1),
@@ -1404,7 +1439,6 @@ impl App {
             Constraint::Length(u16::from(area.height >= 14 || scan_tabs)),
         ])
         .areas(main);
-        let detail = self.recommendations.in_detail();
         let scanning = match &self.scan {
             ScanState::Loading(_, _, progress)
                 if self.view == View::Recommendations && self.screen.is_none() =>
@@ -1414,6 +1448,7 @@ impl App {
             _ => None,
         };
         let show_tabs = scanning.is_some() || scan_tabs;
+        let show_inner_tabs = self.targets.rail.is_empty() && show_tabs;
         let detail_heading;
         let heading = if let Some(screen) = &self.screen {
             screen.title()
@@ -1427,7 +1462,18 @@ impl App {
         } else {
             "gentrail"
         };
-        draw_header(palette, frame, header, heading);
+        let heading = if self.setup.is_some() {
+            ""
+        } else if self.targets.rail.is_empty() {
+            heading
+        } else if detail {
+            heading.strip_prefix("gentrail / ").unwrap_or(heading)
+        } else {
+            ""
+        };
+        if !heading.is_empty() {
+            draw_header(palette, frame, header, heading);
+        }
         if let Some(session) = &self.implementation {
             frame.render_widget(
                 Paragraph::new(format!(
@@ -1440,11 +1486,24 @@ impl App {
                 header,
             );
         }
-        if self.view != View::Home && !detail && self.screen.is_none() {
+        if self.targets.rail.is_empty()
+            && self.view != View::Home
+            && !detail
+            && self.screen.is_none()
+        {
             self.targets.home = Rect::new(header.x, header.y, 8, 1);
         }
         if let Some(settings) = &mut self.settings {
-            settings.draw(palette, frame, main, footer);
+            let settings_area = if !self.targets.rail.is_empty() && main.width >= 104 {
+                Rect {
+                    y: area.y,
+                    height: main.bottom().saturating_sub(area.y),
+                    ..main
+                }
+            } else {
+                main
+            };
+            settings.draw(palette, frame, settings_area, footer);
             return;
         }
         if let Some(setup) = &mut self.setup {
@@ -1461,7 +1520,7 @@ impl App {
             } else {
                 main
             };
-            setup.draw(palette, frame, area, footer);
+            setup.draw(palette, frame, header.union(area), footer);
             return;
         }
         if let ScanState::Loading(_, _, progress) = &self.scan
@@ -1482,7 +1541,7 @@ impl App {
         {
             return;
         }
-        if self.screen.is_none() && show_tabs {
+        if self.screen.is_none() && show_inner_tabs {
             frame.render_widget(
                 Tabs::new(self.scan_tabs().iter().map(|&(_, label)| label))
                     .select(self.view.tab_index())
@@ -1522,8 +1581,65 @@ impl App {
                 self.targets.tabs[index] = Rect::new(column, tabs.y, width, 1).intersection(tabs);
                 column = column.saturating_add(width + 3);
             }
+        } else if let Some(progress) = scanning {
+            let card_w = body.width.min(56);
+            let card_h = 7_u16.min(body.height);
+            let card_rect = Rect::new(
+                body.x + body.width.saturating_sub(card_w) / 2,
+                body.y + body.height.saturating_sub(card_h) / 2,
+                card_w,
+                card_h,
+            );
+            let card = Block::new()
+                .title(Line::styled(
+                    " Running scan ",
+                    Style::default()
+                        .fg(palette.accent)
+                        .add_modifier(Modifier::BOLD),
+                ))
+                .borders(ratatui::widgets::Borders::ALL)
+                .border_type(BorderType::Rounded)
+                .border_style(Style::default().fg(palette.accent))
+                .padding(Padding::new(2, 2, 1, 1));
+            frame.render_widget(
+                Paragraph::new(vec![
+                    Line::styled(
+                        scan_indicator(progress, now),
+                        Style::default()
+                            .fg(palette.accent)
+                            .add_modifier(Modifier::BOLD),
+                    ),
+                    Line::raw(""),
+                    Line::styled(
+                        "Analyzing local session logs…",
+                        Style::default().fg(palette.muted),
+                    ),
+                ])
+                .block(card),
+                card_rect,
+            );
+            frame.render_widget(
+                Line::from(vec![
+                    Span::styled(
+                        "esc",
+                        Style::default()
+                            .fg(palette.text)
+                            .add_modifier(Modifier::BOLD),
+                    ),
+                    Span::styled(" cancel   ", Style::default().fg(palette.muted)),
+                    Span::styled(
+                        "q",
+                        Style::default()
+                            .fg(palette.text)
+                            .add_modifier(Modifier::BOLD),
+                    ),
+                    Span::styled(" quit", Style::default().fg(palette.muted)),
+                ]),
+                footer,
+            );
+            return;
         }
-        let body = if self.screen.is_none() && !scan_tabs {
+        let body = if self.screen.is_none() && !show_inner_tabs {
             tabs.union(body)
         } else {
             body
@@ -1561,14 +1677,38 @@ impl App {
         } else {
             body
         };
+        // Only expand the content. The navigation and keyboard hints stay put.
+        let body = match (&self.scan, self.view) {
+            (ScanState::Ready(report), View::Home)
+                if self.home_visible()
+                    && !report.sessions_by_agent.is_empty()
+                    && area.width >= 98 =>
+            {
+                Rect {
+                    width: (area.width - 2).min(104),
+                    ..body
+                }
+            }
+            (ScanState::Ready(report), View::Recommendations)
+                if scan_tabs && area.width >= 114 && report.open_suggestions() > 0 =>
+            {
+                Rect {
+                    width: area.width.saturating_sub(2),
+                    ..body
+                }
+            }
+            _ => body,
+        };
         self.targets.body = body;
-        if scan_tabs {
+        if show_inner_tabs {
             self.targets.focus.push((Focus::Home, self.targets.home));
             self.targets
                 .focus
                 .push((Focus::Tabs, self.targets.tabs[self.view.tab_index()]));
         }
-        let help = if scan_tabs && self.view == View::Progress {
+        let help = if !self.targets.rail.is_empty() && self.screen.is_none() && !detail {
+            "↑↓ Move  ←→ Pages  Enter Open  r Rescan  q Quit"
+        } else if scan_tabs && self.view == View::Progress {
             if matches!(&self.scan,ScanState::Ready(report) if self.progress.selected(report).is_some())
             {
                 "↑↓ Move  Enter Results  ←→ Tabs  r Rescan  ^K Commands"
@@ -1578,9 +1718,9 @@ impl App {
         } else if scan_tabs {
             "←→ Tabs  g Review scan  r Rescan  s Settings  Esc Home"
         } else if self.screen.is_some() {
-            "↑↓ Move  Enter Select  PgUp/Dn Scroll  Esc Back  ^C Quit"
+            "↑↓ Move  Enter Select  Esc Back  ^C Quit"
         } else if self.view == View::Home {
-            "Enter Select    Esc Exit    q Quit    ^K Commands"
+            "Enter Select  Esc Exit  q Quit  ^K Menu"
         } else if detail {
             ""
         } else {
@@ -1601,12 +1741,43 @@ impl App {
                 self.targets.focus.push((Focus::Ask, target));
             }
         }
-        frame.render_widget(
-            Paragraph::new(help).style(Style::default().fg(palette.muted)),
-            keys,
-        );
+        if !self.targets.rail.is_empty() && self.screen.is_none() && !detail {
+            let key_style = Style::default()
+                .fg(palette.text)
+                .add_modifier(Modifier::BOLD);
+            let desc_style = Style::default().fg(palette.muted);
+            let line = Line::from(vec![
+                Span::styled("↑↓", key_style),
+                Span::styled(" move  ", desc_style),
+                Span::styled("←→", key_style),
+                Span::styled(" pages  ", desc_style),
+                Span::styled("⏎", key_style),
+                Span::styled(" open  ", desc_style),
+                Span::styled("r", key_style),
+                Span::styled(" rescan  ", desc_style),
+                Span::styled("^K", key_style),
+                Span::styled(" commands  ", desc_style),
+                Span::styled("q", key_style),
+                Span::styled(" quit", desc_style),
+            ]);
+            frame.render_widget(Paragraph::new(line), keys);
+        } else {
+            frame.render_widget(
+                Paragraph::new(help).style(Style::default().fg(palette.muted)),
+                keys,
+            );
+        }
         if let Some(screen) = &mut self.screen {
-            screen.draw(palette, frame, main, &self.configuration);
+            let screen_area = if !self.targets.rail.is_empty() && screen.has_overview() {
+                Rect {
+                    y: area.y,
+                    height: main.bottom().saturating_sub(area.y),
+                    ..main
+                }
+            } else {
+                main
+            };
+            screen.draw(palette, frame, screen_area, &self.configuration);
             return;
         }
         frame.render_widget(
@@ -1616,6 +1787,11 @@ impl App {
             quiet,
         );
         if self.view == View::Home {
+            if !self.targets.rail.is_empty() {
+                self.targets.body = self.targets.rail;
+                self.draw_overview(frame, body);
+                return;
+            }
             self.draw_home(frame, body);
             return;
         }
@@ -1667,11 +1843,22 @@ impl App {
                         .focus_targets(&mut self.targets.focus, report);
                 }
                 View::ScanDetails => {
-                    let lines =
-                        scan_details(palette, report, &self.configuration.scope, body.width);
-                    self.details.draw(frame, body, lines);
-                    self.details
-                        .draw_hint(frame, actions, palette, &mut self.targets.focus);
+                    if body.width >= 115 && body.height >= 20 {
+                        draw_coverage_dashboard(
+                            palette,
+                            frame,
+                            body,
+                            report,
+                            &self.configuration.scope,
+                            self.configuration.hook_home(),
+                        );
+                    } else {
+                        let lines =
+                            scan_details(palette, report, &self.configuration.scope, body.width);
+                        self.details.draw(frame, body, lines);
+                        self.details
+                            .draw_hint(frame, actions, palette, &mut self.targets.focus);
+                    }
                 }
                 View::Home => unreachable!("launcher drawn above"),
             },
@@ -1808,6 +1995,558 @@ fn result_title(a: &Analysis) -> &'static str {
     }
 }
 
+fn coverage_group(
+    lines: &mut Vec<Line<'static>>,
+    title: &'static str,
+    style: Style,
+    rows: &[(u64, &str, &str)],
+) {
+    let mut visible = rows.iter().filter(|(count, _, _)| *count > 0).peekable();
+    if visible.peek().is_none() {
+        return;
+    }
+    lines.push(Line::styled(title, style));
+    for &(count, unit, reason) in visible {
+        let plural = if count == 1 { "" } else { "s" };
+        lines.push(Line::raw(format!(
+            "    {} {unit}{plural} {reason}",
+            format_count(count)
+        )));
+    }
+}
+
+fn source_details(lines: &mut Vec<Line<'static>>, analysis: &Analysis, palette: &Palette) {
+    let bold = Style::default()
+        .fg(palette.text)
+        .add_modifier(Modifier::BOLD);
+    let warning = Style::default().fg(palette.warning);
+    let muted = Style::default().fg(palette.muted);
+    for (source, c) in &analysis.coverage.by_source {
+        let sessions = analysis
+            .sessions_by_agent
+            .get(source)
+            .copied()
+            .unwrap_or_default();
+        lines.push(Line::styled(
+            format!(
+                "{} · {} session{} counted · {} file{} checked",
+                source.identity().1,
+                format_count(sessions.into()),
+                if sessions == 1 { "" } else { "s" },
+                format_count(c.files.into()),
+                if c.files == 1 { "" } else { "s" }
+            ),
+            bold,
+        ));
+        if c.roots == 0 && c.unreadable == 0 {
+            lines.push(Line::styled(
+                "  No history folder. Check the agent's storage location.",
+                warning,
+            ));
+        }
+        if c.limited {
+            lines.push(Line::styled(
+                "  Scan limit reached. Some history was skipped.",
+                warning,
+            ));
+        }
+        coverage_group(
+            lines,
+            "  Outside your selection",
+            muted,
+            &[
+                (c.outside_scope.into(), "file", "from another project"),
+                (c.outside_window.into(), "session", "outside the date range"),
+            ],
+        );
+        let file_reason = if *source == Source::Agy {
+            "with an unsupported database or journal"
+        } else {
+            "with no project path"
+        };
+        coverage_group(
+            lines,
+            "  Skipped",
+            warning,
+            &[
+                (c.unsupported.into(), "file", file_reason),
+                (c.invalid_records, "record", "with invalid data"),
+                (c.unsupported_records, "record", "in an unsupported format"),
+                (c.undated_records, "record", "without a date"),
+                (
+                    c.unattributed_records,
+                    "record",
+                    "before the first project path",
+                ),
+            ],
+        );
+        if c.unreadable > 0 {
+            lines.push(Line::styled(
+                format!(
+                    "  Unreadable entries: {}. Check folder permissions.",
+                    format_count(c.unreadable.into())
+                ),
+                warning,
+            ));
+        }
+        // Earlier saved reports only recorded the total.
+        if c.skipped_records > 0
+            && [
+                c.invalid_records,
+                c.unsupported_records,
+                c.undated_records,
+                c.unattributed_records,
+            ] == [0; 4]
+        {
+            lines.push(Line::styled(
+                format!(
+                    "  Skipped records: {}. Rescan for details.",
+                    format_count(c.skipped_records)
+                ),
+                warning,
+            ));
+        }
+        coverage_group(
+            lines,
+            "  Tool calls and results",
+            warning,
+            &[
+                (c.unknown, "result", "with unknown status"),
+                (c.unmatched, "result", "without a matching call"),
+                (c.unresolved, "call", "without a result"),
+            ],
+        );
+        if sessions == 0 && c.roots > 0 {
+            lines.push(Line::raw(
+                "  No activity counted. Press r to review scope and dates.",
+            ));
+        }
+    }
+}
+
+fn card_table<const N: usize>(
+    palette: &Palette,
+    width: u16,
+    headers: [&str; N],
+    colors: [Color; N],
+    rows: impl IntoIterator<Item = (&'static str, [u64; N])>,
+) -> Vec<Line<'static>> {
+    let rows: Vec<_> = rows.into_iter().collect();
+    let active: Vec<usize> = (0..N)
+        .filter(|&i| i < 5 || rows.iter().any(|(_, vals)| vals[i] > 0))
+        .collect();
+    let label_w = rows
+        .iter()
+        .map(|(name, _)| name.len())
+        .max()
+        .unwrap_or(5)
+        .max("Agent".len())
+        + 2;
+    let col_w: Vec<usize> = active
+        .iter()
+        .map(|&i| {
+            rows.iter()
+                .map(|(_, v)| format_count(v[i]).len())
+                .max()
+                .unwrap_or(1)
+                .max(headers[i].len())
+                + 2
+        })
+        .collect();
+    let muted = Style::default().fg(palette.muted);
+    let mut header_spans = vec![Span::styled(format!("{:<label_w$}", "Agent"), muted)];
+    for (&i, &w) in active.iter().zip(&col_w) {
+        header_spans.push(Span::styled(format!("{:>w$}", headers[i]), muted));
+    }
+    let rule_w = (label_w + col_w.iter().sum::<usize>()).min(usize::from(width));
+    let mut lines = vec![
+        Line::from(header_spans),
+        Line::styled("─".repeat(rule_w), Style::default().fg(palette.border)),
+    ];
+    for (name, vals) in rows {
+        let is_total = name == "Total";
+        let name_style = if is_total {
+            Style::default()
+                .fg(palette.text)
+                .add_modifier(Modifier::BOLD)
+        } else {
+            Style::default().fg(palette.text)
+        };
+        let mut spans = vec![Span::styled(format!("{name:<label_w$}"), name_style)];
+        for (&i, &w) in active.iter().zip(&col_w) {
+            let color = if vals[i] > 0 {
+                colors[i]
+            } else {
+                palette.muted
+            };
+            let style = if is_total {
+                Style::default().fg(color).add_modifier(Modifier::BOLD)
+            } else {
+                Style::default().fg(color)
+            };
+            spans.push(Span::styled(
+                format!("{:>w$}", format_count(vals[i])),
+                style,
+            ));
+        }
+        lines.push(Line::from(spans));
+    }
+    lines
+}
+
+fn draw_coverage_dashboard(
+    palette: &Palette,
+    frame: &mut Frame,
+    area: Rect,
+    analysis: &Analysis,
+    scope: &Scope,
+    hook_home: Option<&std::path::Path>,
+) {
+    let bold = Style::default()
+        .fg(palette.text)
+        .add_modifier(Modifier::BOLD);
+    let muted = Style::default().fg(palette.muted);
+    let accent = Style::default()
+        .fg(palette.accent)
+        .add_modifier(Modifier::BOLD);
+    let coverage = &analysis.coverage;
+    let total = analysis.totals();
+    let sessions: u64 = analysis
+        .sessions_by_agent
+        .values()
+        .copied()
+        .map(u64::from)
+        .sum();
+
+    let area = Rect {
+        width: area.width.min(140),
+        ..area
+    };
+    let [cards_row, _, main_row] = Layout::vertical([
+        Constraint::Length(5),
+        Constraint::Length(1),
+        Constraint::Min(0),
+    ])
+    .areas(area);
+
+    let [card_sessions, _, card_calls, _, card_friction, _, card_prot] = Layout::horizontal([
+        Constraint::Ratio(1, 4),
+        Constraint::Length(2),
+        Constraint::Ratio(1, 4),
+        Constraint::Length(2),
+        Constraint::Ratio(1, 4),
+        Constraint::Length(2),
+        Constraint::Ratio(1, 4),
+    ])
+    .areas(cards_row);
+
+    // Card 1: Sessions
+    let c1 = panel(palette, "Sessions");
+    let c1_inner = c1.inner(card_sessions);
+    frame.render_widget(c1, card_sessions);
+    frame.render_widget(
+        Paragraph::new(vec![
+            Line::from(vec![
+                Span::styled(format_count(sessions), accent),
+                Span::styled(
+                    if sessions == 1 {
+                        " session"
+                    } else {
+                        " sessions"
+                    },
+                    bold,
+                ),
+            ]),
+            Line::styled(
+                format!("Last 30 days · {} tasks", format_count(total.tasks)),
+                muted,
+            ),
+        ]),
+        c1_inner,
+    );
+
+    // Card 2: Tool failure rate
+    let fail_pct = total
+        .failed_tool_calls
+        .saturating_mul(100)
+        .checked_div(total.tool_calls)
+        .unwrap_or(0);
+    let c2 = panel(palette, "Failure rate");
+    let c2_inner = c2.inner(card_calls);
+    frame.render_widget(c2, card_calls);
+    frame.render_widget(
+        Paragraph::new(vec![
+            Line::from(vec![
+                Span::styled(
+                    format!("{fail_pct}%"),
+                    Style::default()
+                        .fg(if fail_pct >= 25 {
+                            palette.danger
+                        } else if fail_pct > 0 {
+                            palette.warning
+                        } else {
+                            palette.success
+                        })
+                        .add_modifier(Modifier::BOLD),
+                ),
+                Span::styled(
+                    format!(
+                        " ({} / {} calls)",
+                        format_count(total.failed_tool_calls),
+                        format_count(total.tool_calls)
+                    ),
+                    muted,
+                ),
+            ]),
+            Line::styled(
+                format!("{} retry loops", format_count(total.retry_loops)),
+                Style::default().fg(if total.retry_loops > 0 {
+                    palette.warning
+                } else {
+                    palette.muted
+                }),
+            ),
+        ]),
+        c2_inner,
+    );
+
+    // Card 3: Friction
+    let friction_total = total.frustration.total();
+    let c3 = panel(palette, "Friction");
+    let c3_inner = c3.inner(card_friction);
+    frame.render_widget(c3, card_friction);
+    frame.render_widget(
+        Paragraph::new(vec![
+            Line::from(vec![
+                Span::styled(
+                    format_count(friction_total),
+                    Style::default()
+                        .fg(if friction_total > 0 {
+                            palette.warning
+                        } else {
+                            palette.success
+                        })
+                        .add_modifier(Modifier::BOLD),
+                ),
+                Span::styled(
+                    if friction_total == 1 {
+                        " signal"
+                    } else {
+                        " signals"
+                    },
+                    bold,
+                ),
+            ]),
+            Line::styled(
+                format!(
+                    "{} corrections · {} streaks",
+                    format_count(total.frustration.correction_turns),
+                    format_count(total.frustration.tool_failure_streaks)
+                ),
+                muted,
+            ),
+        ]),
+        c3_inner,
+    );
+
+    // Card 4: Protection (7d)
+    let c4 = panel(palette, "Protection (7d)");
+    let c4_inner = c4.inner(card_prot);
+    frame.render_widget(c4, card_prot);
+    let prot_summary = match crate::guard::weekly_activity(hook_home) {
+        Ok(week) => {
+            let mut totals = crate::activity::Counts::default();
+            for row in &week.dashboard.agents {
+                totals.add(&row.counts);
+            }
+            let today = week.checks[6];
+            let peak = week.checks.iter().copied().max().unwrap_or_default();
+            if totals.checks() == 0 {
+                vec![
+                    Line::styled("Off", bold),
+                    Line::styled(
+                        "Press 3 to enable hooks",
+                        Style::default().fg(palette.accent),
+                    ),
+                ]
+            } else {
+                vec![
+                    Line::from(vec![
+                        Span::styled(format_count(totals.checks()), accent),
+                        Span::styled(" checks", bold),
+                        Span::styled(
+                            format!(" · {} blocked", format_count(totals.blocked)),
+                            Style::default().fg(if totals.blocked > 0 {
+                                palette.warning
+                            } else {
+                                palette.muted
+                            }),
+                        ),
+                    ]),
+                    Line::styled(
+                        format!(
+                            "Today {} · Peak {} · {} rule blocks",
+                            format_count(today),
+                            format_count(peak),
+                            format_count(week.dashboard.rule_blocks)
+                        ),
+                        muted,
+                    ),
+                ]
+            }
+        }
+        Err(_) => vec![
+            Line::styled("Off", bold),
+            Line::styled(
+                "Press 3 to enable hooks",
+                Style::default().fg(palette.accent),
+            ),
+        ],
+    };
+    frame.render_widget(Paragraph::new(prot_summary), c4_inner);
+
+    // Main 2-column split
+    let [left_col, _, right_col] = Layout::horizontal([
+        Constraint::Percentage(50),
+        Constraint::Length(2),
+        Constraint::Percentage(50),
+    ])
+    .areas(main_row);
+
+    let agents: Vec<_> = analysis
+        .sources()
+        .into_iter()
+        .filter_map(|(source, counts)| {
+            let n = u64::from(
+                analysis
+                    .sessions_by_agent
+                    .get(&source)
+                    .copied()
+                    .unwrap_or_default(),
+            );
+            (n > 0 || counts != &Counts::default()).then_some((source.identity().1, counts, n))
+        })
+        .collect();
+
+    // Left card: Activity by agent (sized to content)
+    let mut activity_lines = Vec::new();
+    if agents.is_empty() {
+        activity_lines.push(Line::styled("No session activity found.", muted));
+    } else {
+        let rows = agents.iter().copied().chain([("Total", &total, sessions)]);
+        activity_lines.extend(card_table(
+            palette,
+            left_col.width.saturating_sub(4),
+            [
+                "Sessions", "Tasks", "Calls", "Failed", "Retries", "Risk", "PII",
+            ],
+            [
+                palette.text,
+                palette.text,
+                palette.text,
+                palette.danger,
+                palette.warning,
+                palette.warning,
+                palette.danger,
+            ],
+            rows.map(|(name, c, n)| {
+                (
+                    name,
+                    [
+                        n,
+                        c.tasks,
+                        c.tool_calls,
+                        c.failed_tool_calls,
+                        c.retry_loops,
+                        c.potentially_risky_actions,
+                        c.potential_pii_outputs,
+                    ],
+                )
+            }),
+        ));
+    }
+    if !coverage.by_source.is_empty() {
+        activity_lines.push(Line::raw(""));
+        source_details(&mut activity_lines, analysis, palette);
+    }
+    let activity_height = (activity_lines.len() as u16 + 4).min(left_col.height);
+    let activity_rect = Rect {
+        height: activity_height,
+        ..left_col
+    };
+    let activity_card = panel(palette, "Activity by agent");
+    let activity_inner = activity_card.inner(activity_rect);
+    frame.render_widget(activity_card, activity_rect);
+    frame.render_widget(
+        Paragraph::new(activity_lines).wrap(Wrap { trim: false }),
+        activity_inner,
+    );
+
+    // Right column: Session friction (top, sized to content) + Scan coverage (bottom, remaining)
+    let mut friction_lines = Vec::new();
+    if total.frustration.total() == 0 {
+        friction_lines.push(Line::styled("No friction signals recorded.", muted));
+    } else {
+        let rows = agents.iter().copied().chain([("Total", &total, sessions)]);
+        friction_lines.extend(card_table(
+            palette,
+            right_col.width.saturating_sub(4),
+            ["Corrections", "Repeats", "Aborts", "Fail streaks"],
+            [
+                palette.warning,
+                palette.warning,
+                palette.warning,
+                palette.danger,
+            ],
+            rows.filter(|(_, c, _)| c.frustration.total() > 0)
+                .map(|(name, c, _)| {
+                    let f = c.frustration;
+                    (
+                        name,
+                        [
+                            f.correction_turns,
+                            f.repeated_prompts,
+                            f.rapid_aborts,
+                            f.tool_failure_streaks,
+                        ],
+                    )
+                }),
+        ));
+    }
+    let friction_height = (friction_lines.len() as u16 + 4).min(main_row.height / 2);
+    let [friction_area, _, notes_area] = Layout::vertical([
+        Constraint::Length(friction_height),
+        Constraint::Length(1),
+        Constraint::Min(0),
+    ])
+    .areas(right_col);
+
+    let friction_card = panel(palette, "Session friction");
+    let friction_inner = friction_card.inner(friction_area);
+    frame.render_widget(friction_card, friction_area);
+    frame.render_widget(
+        Paragraph::new(friction_lines).wrap(Wrap { trim: false }),
+        friction_inner,
+    );
+
+    let mut notes_lines = scan_coverage(palette, analysis, scope);
+    if notes_lines.first().is_some_and(|l| l.spans.is_empty()) {
+        notes_lines.remove(0);
+    }
+    let notes_height = (notes_lines.len() as u16 + 4).min(notes_area.height);
+    let notes_rect = Rect {
+        height: notes_height,
+        ..notes_area
+    };
+    let notes_card = panel(palette, "Scan coverage");
+    let notes_inner = notes_card.inner(notes_rect);
+    frame.render_widget(notes_card, notes_rect);
+    frame.render_widget(
+        Paragraph::new(notes_lines).wrap(Wrap { trim: false }),
+        notes_inner,
+    );
+}
+
 fn scan_details(
     palette: &Palette,
     analysis: &Analysis,
@@ -1837,70 +2576,26 @@ fn scan_details(
     if !coverage.by_source.is_empty() {
         lines.push(Line::styled(result_title(analysis), bold));
         if analysis.open_suggestions() == 0 && !coverage.uncertain() && sessions > 0 {
-            lines.push(Line::raw("Suggestions need a pattern in at least two sessions. Check tracked or dismissed items too."));
+            lines.push(Line::raw(
+                "Suggestions need a pattern in at least two sessions.",
+            ));
+            lines.push(Line::raw("Check tracked or dismissed suggestions too."));
         }
         lines.push(Line::raw(
             "r Review sources and dates · 1 Suggestions · h Agent hooks",
         ));
-        for (source, c) in &coverage.by_source {
-            let sessions = analysis
-                .sessions_by_agent
-                .get(source)
-                .copied()
-                .unwrap_or_default();
-            let note = if c.unreadable > 0 {
-                "Check folder access"
-            } else if c.roots == 0 {
-                "History folder not found"
-            } else if c.limited {
-                "Scan limit reached"
-            } else if c.unsupported > 0 || c.skipped_records > 0 {
-                "Check format or project metadata"
-            } else if sessions == 0 {
-                "No eligible sessions. Check dates and scope"
-            } else if c.unknown > 0 {
-                "Some results lack a known status"
-            } else {
-                ""
-            };
-            lines.push(Line::raw(format!(
-                "{}: {sessions} session{} · {} file{}  {note}",
-                source.identity().1,
-                if sessions == 1 { "" } else { "s" },
-                c.files,
-                if c.files == 1 { "" } else { "s" }
-            )));
-            if c.outside_scope > 0 {
-                lines.push(Line::styled(
-                    format!("  {} files outside this project", c.outside_scope),
-                    muted,
-                ));
-            }
-            if c.unsupported + c.unreadable > 0 || c.skipped_records > 0 {
-                lines.push(Line::styled(
-                    format!(
-                        "  {} unsupported files · {} unreadable · {} skipped records",
-                        c.unsupported, c.unreadable, c.skipped_records
-                    ),
-                    warning,
-                ));
-            }
-            if c.unknown + c.unmatched + c.unresolved > 0 {
-                lines.push(Line::styled(
-                    format!(
-                        "  {} unknown outcomes · {} unmatched results · {} unresolved calls",
-                        c.unknown, c.unmatched, c.unresolved
-                    ),
-                    warning,
-                ));
-            }
-        }
+        lines.push(Line::raw(""));
+        source_details(&mut lines, analysis, palette);
+        lines.push(Line::raw(""));
         lines.push(Line::raw(
-            "Coverage describes inspected files. Activity uses the date window.",
+            "We check whole files but count activity only within your dates.",
         ));
-        if coverage.unknown_tool_outcomes > 0 {
+        if coverage.unknown_tool_outcomes > 0 || coverage.unmatched_tool_results > 0 {
             lines.push(Line::raw(
-                "Unknown counts results, including unmatched ones. Failures may be missed.",
+                "One result can lack both a status and a matching call.",
+            ));
+            lines.push(Line::raw(
+                "Don’t add those counts. Unknown doesn’t mean success.",
             ));
         }
     }
@@ -2333,6 +3028,41 @@ fn mode_label(mode: Mode) -> &'static str {
     }
 }
 
+fn section_style(palette: &Palette) -> Style {
+    Style::default()
+        .fg(palette.accent)
+        .add_modifier(Modifier::BOLD)
+}
+
+// Keep full-width controls on short terminals. Never clip consent or help text.
+fn contextual_panel(
+    frame: &mut Frame,
+    area: Rect,
+    palette: &Palette,
+    lines: Vec<Line<'static>>,
+) -> Rect {
+    if area.width < 108 || area.height < 10 {
+        return area;
+    }
+    let [choices, panel] =
+        Layout::horizontal([Constraint::Length(68), Constraint::Min(0)]).areas(area);
+    let block = side_panel(palette);
+    let inner = block.inner(panel);
+    let text = Paragraph::new(lines).wrap(Wrap { trim: true });
+    if text.line_count(inner.width) > usize::from(inner.height) {
+        return area;
+    }
+    frame.render_widget(text.block(block), panel);
+    choices
+}
+
+fn side_panel(palette: &Palette) -> Block<'static> {
+    Block::new()
+        .borders(ratatui::widgets::Borders::LEFT)
+        .border_style(Style::default().fg(palette.muted))
+        .padding(Padding::left(2))
+}
+
 impl App {
     fn draw_home(&mut self, frame: &mut Frame, area: Rect) {
         let palette = &self.palette;
@@ -2364,35 +3094,39 @@ impl App {
             ScanState::Loading(..) => ("Scanning local sessions…".into(), None),
             ScanState::Failed(_) => ("Scan unavailable".into(), None),
         };
+        let mut area = area;
+        if let ScanState::Ready(report) = &self.scan
+            && area.width >= 96
+            && area.height >= 8
+        {
+            let [menu, overview] =
+                Layout::horizontal([Constraint::Length(43), Constraint::Min(0)]).areas(area);
+            if self.draw_activity(frame, overview, report) {
+                area = menu;
+            }
+        }
         let gap = u16::from(area.height >= 10);
         let row = |y| Rect::new(area.x, area.y + y, area.width, 1).intersection(area);
         frame.render_widget(Paragraph::new(summary), row(0));
-        for (i, control) in HOME_CONTROLS.into_iter().enumerate() {
-            let label = match control {
-                Control::OpenScan if matches!(&self.scan,ScanState::Ready(a) if a.open_suggestions()==0) => {
-                    "Review coverage"
-                }
-                Control::OpenScan if matches!(self.scan, ScanState::Ready(_)) => "View suggestions",
-                Control::OpenScan => "Open scan",
-                Control::Rescan if matches!(self.scan, ScanState::Ready(_)) => "Scan again",
-                Control::Rescan => "Run scan",
-                Control::Activity => "Protection activity",
-                Control::Hooks => "Agent hooks",
-                Control::Settings => "Settings",
-                _ => unreachable!("utility in Home list"),
-            };
-            let scan_label;
-            let label = if matches!(control, Control::Rescan)
-                && let Some(agent) = self.preferred
-            {
-                scan_label = format!("Scan with {}", agent.label());
-                scan_label.as_str()
-            } else {
-                label
-            };
+        for (i, (control, key)) in HOME_CONTROLS.into_iter().enumerate() {
+            let label = self.home_label(control);
             let selected = i == self.home_selected;
             let target = row(1 + gap + i as u16);
-            frame.render_widget(palette.list_line(selected, None, label), target);
+            frame.render_widget(palette.list_line(selected, None, label.as_str()), target);
+            if label.chars().count() + 6 <= usize::from(target.width) {
+                frame.render_widget(
+                    Paragraph::new(key.to_string()).style(if selected {
+                        section_style(palette)
+                    } else {
+                        muted
+                    }),
+                    Rect {
+                        x: target.right() - 4,
+                        width: 1,
+                        ..target
+                    },
+                );
+            }
             self.targets.controls[i] = Some((target, control));
         }
         let y = HOME_CONTROLS.len() as u16 + 1 + 2 * gap;
@@ -2412,6 +3146,12 @@ impl App {
             Paragraph::new(analysis_label(self.preferred)).style(muted),
             row(if y + 1 < area.height { y + 1 } else { y }),
         );
+        if area.height >= y + 9 {
+            self.draw_highlights(
+                frame,
+                Rect::new(area.x, area.y + y + 3, area.width, area.height - y - 3),
+            );
+        }
     }
 }
 #[derive(Default)]
@@ -2430,7 +3170,9 @@ impl App {
         let mut rows = Vec::new();
         if self.view == View::Home {
             rows.push((
-                if matches!(self.scan, ScanState::Ready(_)) {
+                if matches!(&self.scan,ScanState::Ready(a) if a.open_suggestions()==0) {
+                    "Review coverage"
+                } else if matches!(self.scan, ScanState::Ready(_)) {
                     "View suggestions"
                 } else {
                     "Open scan"
@@ -2460,8 +3202,8 @@ impl App {
         ]);
         if self.view == View::Home {
             rows.extend([
-                ("Agent hooks", Char('2')),
-                ("Protection activity", Char('6')),
+                ("Agent hooks", Char('h')),
+                ("Protection activity", Char('a')),
                 ("Check / redact PII", Char('3')),
                 ("Connect / Update", Char('4')),
             ]);
@@ -2477,7 +3219,7 @@ impl Commands {
         let mut area = frame.area();
         let width = 42;
         let height = area.height.min(choices.len() as u16 + 5);
-        area.x += 1;
+        area.x += (area.width - width) / 2;
         area.y += (area.height - height) / 2;
         area.width = width;
         area.height = height;

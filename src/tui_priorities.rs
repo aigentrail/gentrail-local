@@ -181,11 +181,11 @@ impl Picker {
                 "Choose all that apply. These suggestions appear first.",
             ),
             Selection::Analysis { choices, .. } => (
-                "How should Gentrail analyze your sessions?",
+                "Choose a model harness",
                 if choices.len() == 1 {
-                    "No eligible CLI on PATH. Codex needs CODEX_API_KEY. Antigravity supports discussion only."
+                    "No eligible CLI found on PATH. Install Claude Code, Codex, pi, omp, or agy."
                 } else {
-                    "AI review sends summaries to its provider on subsequent scans."
+                    "Select which installed agent reviews scan evidence."
                 },
             ),
             Selection::Protection(_) => (

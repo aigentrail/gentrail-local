@@ -33,7 +33,7 @@ Buffer {
         "   2. Check for updates…                                                                            ",
         "   3. Choose an agent…                                                                              ",
         "   4. Back to Home                                                                                  ",
-        " ↑↓ Move  Enter Select  PgUp/Dn Scroll  Esc Back  ^C Quit                                           ",
+        " ↑↓ Move  Enter Select  Esc Back  ^C Quit                                                           ",
         "                                                                                                    ",
     ],
     styles: [
@@ -82,7 +82,7 @@ Buffer {
         x: 83, y: 20, fg: Rgb(242, 243, 246), bg: Reset, modifier: NONE,
         x: 82, y: 21, fg: Rgb(132, 136, 145), bg: Reset, modifier: NONE,
         x: 83, y: 21, fg: Rgb(242, 243, 246), bg: Reset, modifier: NONE,
-        x: 1, y: 24, fg: Rgb(0, 161, 180), bg: Reset, modifier: BOLD,
+        x: 1, y: 24, fg: Rgb(96, 118, 255), bg: Reset, modifier: BOLD,
         x: 34, y: 24, fg: Rgb(242, 243, 246), bg: Reset, modifier: NONE,
         x: 1, y: 28, fg: Rgb(200, 202, 210), bg: Reset, modifier: NONE,
         x: 73, y: 28, fg: Rgb(242, 243, 246), bg: Reset, modifier: NONE,

@@ -37,7 +37,100 @@
         {
           formatter = pkgs.nixfmt;
           packages.default = package;
-          checks.default = package;
+          checks = {
+            default = package;
+          }
+          // pkgs.lib.optionalAttrs (system == "x86_64-linux") {
+            tui = pkgs.testers.runNixOSTest {
+              name = "gentrail-tui";
+              nodes.machine = {
+                users.users.tester.isNormalUser = true;
+                environment.systemPackages = [
+                  package
+                  pkgs.tmux
+                  pkgs.sqlite
+                ];
+              };
+              testScript = ''
+                import shlex
+
+                machine.wait_for_unit("multi-user.target")
+
+                def user(command: str) -> str:
+                    return machine.succeed("su - tester -c " + shlex.quote(command))
+
+                def screen(text: str) -> None:
+                    command = "tmux capture-pane -p | grep -F " + shlex.quote(text)
+                    machine.wait_until_succeeds("su - tester -c " + shlex.quote(command), timeout=30)
+
+                user("mkdir -p .claude/projects")
+                for name in ("first", "second"):
+                    user(
+                        "sed 's/private-canary task/No, run the tests/' "
+                        f"${./tests/fixtures/claude.jsonl} > .claude/projects/{name}.jsonl"
+                    )
+                session = (
+                    "set -e; echo shell-before; saved=$(stty -g); "
+                    "gentrail tui --scope user --as-of 2026-02-01T00:00:00Z --theme dark; "
+                    "test \"$saved\" = \"$(stty -g)\"; echo shell-restored; read -r answer"
+                )
+                user("tmux -u new-session -d -x 132 -y 32 bash -c " + shlex.quote(session))
+                screen("find out first")
+                screen("Example finding")
+                assert user("tmux display-message -p '#{alternate_on}'").strip() == "1"
+                user("tmux send-keys Enter")
+                screen("Scan locally")
+                screen("Local scan")
+                sessions = "sqlite3 -readonly .gentrail/history.db 'SELECT count(*) FROM sessions'"
+                assert user(sessions).strip() == "0"
+                user("tmux send-keys Enter")
+                screen("Avoid repeating failed commands")
+                screen("Suggested change")
+                screen("2 matches across 2 sessions")
+                assert user(sessions).strip() == "2"
+                assert "private-canary" not in user("tmux capture-pane -p")
+                user("tmux send-keys Down")
+                screen("Run focused tests before reporting completion")
+                user("tmux send-keys Up")
+                screen("After two identical failures")
+                user("tmux resize-window -x 80 -y 24")
+                screen("Identical tool inputs")
+                assert "Suggested change" not in user("tmux capture-pane -p")
+                user("tmux send-keys e")
+                screen("Full guidance")
+                user("tmux send-keys Escape")
+                screen("Identical tool inputs")
+                user("tmux resize-window -x 150 -y 32")
+                screen("Suggested change")
+                screen("F6  Navigation")
+                user("tmux send-keys F6 Enter")
+                screen("2 sessions · 8 calls")
+                screen("2 open suggestions")
+                user("tmux send-keys F6 Up Enter")
+                screen("Your work")
+                user("tmux send-keys Down Down")
+                screen("Who reviews a scan?")
+                user("tmux send-keys Escape")
+                screen("2 open suggestions")
+                user("tmux send-keys h")
+                screen("Rule hooks · Current configuration")
+                user("tmux send-keys Escape")
+                screen("2 open suggestions")
+                user("tmux send-keys a")
+                screen("Sensitive data protection is off")
+                user("printf 'sensitive-canary@example.com' | gentrail protect-text omp tokenize output $HOME")
+                user("tmux send-keys Enter")
+                screen("Daily checks")
+                screen("Token matches 1")
+                assert "sensitive-canary@example.com" not in user("tmux capture-pane -p")
+                user("tmux send-keys q")
+                screen("shell-restored")
+                screen("shell-before")
+                assert user("tmux display-message -p '#{alternate_on}'").strip() == "0"
+                assert "Daily checks" not in user("tmux capture-pane -p")
+              '';
+            };
+          };
           devShells = pkgs.lib.optionalAttrs pkgs.stdenv.hostPlatform.isLinux {
             darwin = pkgs.mkShell {
               packages = with pkgs; [

@@ -59,10 +59,6 @@ fn background_review_requires_isolation() -> std::io::Result<()> {
             executable: PathBuf::from("/test/bin").join(agent.name()),
         };
         let handoff = Handoff::with_prompt(installed, "review".into(), &Scope::User);
-        if agent == Agent::Agy {
-            assert!(review_command(&handoff, workspace.path()).is_err());
-            continue;
-        }
         let command = review_command(&handoff, workspace.path())?;
         assert_eq!(command.get_current_dir(), Some(workspace.path()));
         let args: Vec<_> = command.get_args().collect();
@@ -110,7 +106,14 @@ fn background_review_requires_isolation() -> std::io::Result<()> {
                 "--no-prompt-templates",
                 "--no-skills",
             ],
-            Agent::Agy => unreachable!(),
+            Agent::Agy => &[
+                "--disable-slash-commands",
+                "--mode",
+                "plan",
+                "--print",
+                "--output-format",
+                "text",
+            ],
         };
         for flag in required {
             assert!(args.iter().any(|arg| arg == flag), "{agent:?} {flag}");
