@@ -275,7 +275,11 @@ impl Setup {
                         Char(' ')
                     }
                     Some(Target::Activate) => {
-                        self.section = Section::Scan;
+                        if self.page == Page::Goal {
+                            self.goal = QUESTIONS.len();
+                        } else {
+                            self.section = Section::Scan;
+                        }
                         Enter
                     }
                     Some(Target::ToggleServices) => Char('l'),
@@ -291,11 +295,13 @@ impl Setup {
             (Page::Sample | Page::Details, Esc | Enter) => self.page = Page::Access,
             (Page::Details, Down | PageDown) => self.scroll = self.scroll.saturating_add(1),
             (Page::Details, Up | PageUp) => self.scroll = self.scroll.saturating_sub(1),
-            (Page::Goal, Down | Tab) => self.goal = (self.goal + 1) % QUESTIONS.len(),
-            (Page::Goal, Up | BackTab) => {
-                self.goal = (self.goal + QUESTIONS.len() - 1) % QUESTIONS.len()
+            (Page::Goal, Down | Tab | Char('j')) => {
+                self.goal = (self.goal + 1) % (QUESTIONS.len() + 1);
             }
-            (Page::Goal, Char(' ')) => {
+            (Page::Goal, Up | BackTab | Char('k')) => {
+                self.goal = (self.goal + QUESTIONS.len()) % (QUESTIONS.len() + 1);
+            }
+            (Page::Goal, Char(' ') | Enter) if self.goal < QUESTIONS.len() => {
                 if let Some(pos) = self.goals.iter().position(|&g| g == self.goal) {
                     self.goals.remove(pos);
                 } else {
@@ -422,7 +428,7 @@ impl Setup {
             (Page::Access, Enter) => {
                 if self.first {
                     self.profile.goals = if self.goals.is_empty() {
-                        vec![QUESTIONS[self.goal].0]
+                        vec![QUESTIONS[self.goal.min(QUESTIONS.len() - 1)].0]
                     } else {
                         self.goals.iter().map(|&i| QUESTIONS[i].0).collect()
                     };
@@ -519,10 +525,15 @@ impl Setup {
                         meta_area,
                     );
 
-                    // Detected sessions strip above goals (clear supported vs detected)
-                    let [detected_strip, goals_area] =
-                        Layout::vertical([Constraint::Length(5), Constraint::Min(10)])
-                            .areas(main_area.inner(Margin::new(2, 1)));
+                    // Detected sessions strip above goals + Continue CTA button below
+                    let [detected_strip, goals_area, _, cta_area, _] = Layout::vertical([
+                        Constraint::Length(5),
+                        Constraint::Length(15),
+                        Constraint::Length(1),
+                        Constraint::Length(3),
+                        Constraint::Min(0),
+                    ])
+                    .areas(main_area.inner(Margin::new(2, 1)));
 
                     let mut detected_spans = Vec::new();
                     for (idx, source) in Source::ALL.into_iter().enumerate() {
@@ -627,6 +638,37 @@ impl Setup {
                         goals_area,
                     );
 
+                    // Primary Continue button (a la Page 2 Scan button)
+                    let continue_focused = self.goal == QUESTIONS.len();
+                    let cta_text = "Continue";
+                    if continue_focused {
+                        let cta_style = Style::default()
+                            .fg(palette.accent)
+                            .add_modifier(Modifier::BOLD | Modifier::REVERSED);
+                        let full_blank = " ".repeat(usize::from(cta_area.width));
+                        let inner_pad = usize::from(cta_area.width)
+                            .saturating_sub(cta_text.chars().count() + 5);
+                        let cta_mid = format!("  {cta_text}{}⏎  ", " ".repeat(inner_pad));
+                        frame.render_widget(
+                            Paragraph::new(vec![
+                                Line::styled(full_blank.clone(), cta_style),
+                                Line::styled(cta_mid, cta_style),
+                                Line::styled(full_blank, cta_style),
+                            ]),
+                            cta_area,
+                        );
+                    } else {
+                        let cta_box = Block::new()
+                            .borders(ratatui::widgets::Borders::ALL)
+                            .border_type(BorderType::Rounded)
+                            .border_style(Style::default().fg(palette.border))
+                            .padding(Padding::new(2, 2, 0, 0));
+                        let inner = cta_box.inner(cta_area);
+                        frame.render_widget(cta_box, cta_area);
+                        frame.render_widget(Paragraph::new(Line::styled(cta_text, dim)), inner);
+                    }
+                    self.targets.push((cta_area, Target::Activate));
+
                     // Bottom status strip with top border
                     let status_block = Block::new()
                         .borders(ratatui::widgets::Borders::TOP)
@@ -654,7 +696,7 @@ impl Setup {
                     vec![
                         Line::styled("Example finding", section_style(palette)),
                         Line::raw(""),
-                        Line::raw(QUESTIONS[self.goal].2),
+                        Line::raw(QUESTIONS[self.goal.min(QUESTIONS.len() - 1)].2),
                         Line::raw(""),
                         Line::styled(
                             "Next, choose agents and dates. No session history has been read.",

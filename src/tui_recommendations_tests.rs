@@ -422,6 +422,10 @@ fn priorities_reorder_without_hiding_and_only_confirmed_changes_are_tracked(tc: 
     for _ in 0..choice {
         press(&mut app, KeyCode::Down);
     }
+    press(&mut app, KeyCode::Char(' '));
+    for _ in choice..4 {
+        press(&mut app, KeyCode::Down);
+    }
     press(&mut app, KeyCode::Enter);
     press(&mut app, KeyCode::Up);
     press(&mut app, KeyCode::Enter);
