@@ -839,7 +839,7 @@ impl Setup {
                         meta_area,
                     );
 
-                    let col = center_area.inner(Margin::new(GUTTER_X, GUTTER_Y));
+                    let col = center_area.inner(Margin::new(0, GUTTER_Y));
                     let [heading_area, columns_area] =
                         Layout::vertical([Constraint::Length(2), Constraint::Min(14)]).areas(col);
                     let [left_col, _, right_col] = Layout::horizontal([
@@ -875,53 +875,8 @@ impl Setup {
                     .areas(left_col);
 
                     let card = |title: &str, focused: bool| {
-                        if focused {
-                            Block::new()
-                                .title(Line::styled(
-                                    format!(" {title} "),
-                                    Style::default()
-                                        .fg(palette.accent)
-                                        .add_modifier(Modifier::BOLD),
-                                ))
-                                .borders(ratatui::widgets::Borders::ALL)
-                                .border_type(BorderType::Rounded)
-                                .border_style(Style::default().fg(palette.accent))
-                                .style(Style::default().bg(palette.surface_bg()))
-                                .padding(COMPACT_PADDING)
-                        } else {
-                            Block::new()
-                                .title(Line::styled(format!(" {title} "), dim))
-                                .borders(ratatui::widgets::Borders::ALL)
-                                .border_type(BorderType::Rounded)
-                                .border_style(Style::default().fg(palette.border))
-                                .padding(COMPACT_PADDING)
-                        }
+                        super::focus_card(palette, title, focused, COMPACT_PADDING)
                     };
-
-                    let draw_gutter = |frame: &mut Frame, rect: Rect, focused: bool| -> Rect {
-                        let [gutter, inner] =
-                            Layout::horizontal([Constraint::Length(2), Constraint::Min(0)])
-                                .areas(rect);
-                        if focused {
-                            let bar_style = Style::default()
-                                .fg(palette.accent)
-                                .add_modifier(Modifier::BOLD);
-                            let bar_lines: Vec<Line<'static>> = (0..gutter.height)
-                                .map(|_| Line::styled("▌ ", bar_style))
-                                .collect();
-                            frame.render_widget(Paragraph::new(bar_lines), gutter);
-                        }
-                        inner
-                    };
-
-                    let card_sources =
-                        draw_gutter(frame, card_sources, self.section == Section::Sources);
-                    let card_scope = draw_gutter(frame, card_scope, self.section == Section::Scope);
-                    let card_window =
-                        draw_gutter(frame, card_window, self.section == Section::Window);
-                    let card_harness =
-                        draw_gutter(frame, card_harness, self.section == Section::Harness);
-                    let cta_area = draw_gutter(frame, cta_area, false);
 
                     let active_style = Style::default()
                         .fg(palette.accent)
@@ -1069,37 +1024,21 @@ impl Setup {
                         card_harness,
                     );
 
-                    // 5. Compact primary CTA button (Column 1, sized to content)
+                    // 5. Compact primary CTA button (shared ActionButton)
                     let cta_text = if self.sources.is_empty() {
                         "Preview sample scan".to_owned()
                     } else {
                         format!("Scan with {}", active_agent.label())
                     };
-                    let cta_w = (cta_text.chars().count() as u16 + 10).min(cta_area.width);
-                    let cta_area = Rect::new(cta_area.x, cta_area.y, cta_w, cta_area.height);
                     let scan_focused = self.section == Section::Scan;
-                    let cta_box = if scan_focused {
-                        Block::new()
-                            .borders(ratatui::widgets::Borders::ALL)
-                            .border_type(BorderType::Rounded)
-                            .border_style(Style::default().fg(palette.accent))
-                            .style(Style::default().bg(palette.surface_bg()))
-                            .padding(COMPACT_PADDING)
-                    } else {
-                        Block::new()
-                            .borders(ratatui::widgets::Borders::ALL)
-                            .border_type(BorderType::Rounded)
-                            .border_style(Style::default().fg(palette.border))
-                            .padding(COMPACT_PADDING)
-                    };
-                    let inner = cta_box.inner(cta_area);
-                    frame.render_widget(cta_box, cta_area);
-                    let cta_line = Line::from(vec![
-                        Span::styled(cta_text, if scan_focused { bold } else { dim }),
-                        Span::styled("  ⏎", if scan_focused { accent } else { dim }),
-                    ]);
-                    frame.render_widget(Paragraph::new(cta_line), inner);
-                    self.targets.push((cta_area, Target::Activate));
+                    let cta_rect = super::draw_action_button(
+                        frame,
+                        cta_area,
+                        palette,
+                        &cta_text,
+                        scan_focused,
+                    );
+                    self.targets.push((cta_rect, Target::Activate));
                     if let Some(picker) = &self.scope_picker {
                         picker.draw(frame, frame.area(), palette, &self.home);
                     }

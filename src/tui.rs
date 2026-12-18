@@ -1659,15 +1659,6 @@ impl App {
                 .block(card),
                 card_rect,
             );
-            let divider_y = footer.y.saturating_sub(1);
-            if divider_y > area.y {
-                frame.render_widget(
-                    Block::new()
-                        .borders(ratatui::widgets::Borders::TOP)
-                        .border_style(Style::default().fg(palette.border)),
-                    Rect::new(area.x, divider_y, area.width, 1),
-                );
-            }
             draw_key_footer(frame, footer, palette, &[("esc", "cancel"), ("q", "quit")]);
             return;
         }
@@ -1923,7 +1914,21 @@ const NAV_FOOTER_ITEMS: &[(&str, &str)] = &[
     ("q", "quit"),
 ];
 
+fn draw_footer_divider(frame: &mut Frame, footer_y: u16, palette: &Palette) {
+    let divider_y = footer_y.saturating_sub(1);
+    let full = frame.area();
+    if divider_y > full.y {
+        frame.render_widget(
+            Block::new()
+                .borders(ratatui::widgets::Borders::TOP)
+                .border_style(Style::default().fg(palette.border)),
+            Rect::new(full.x, divider_y, full.width, 1),
+        );
+    }
+}
+
 fn draw_key_footer(frame: &mut Frame, area: Rect, palette: &Palette, items: &[(&str, &str)]) {
+    draw_footer_divider(frame, area.y, palette);
     let key_style = Style::default()
         .fg(palette.text)
         .add_modifier(Modifier::BOLD);
@@ -1939,6 +1944,78 @@ fn draw_key_footer(frame: &mut Frame, area: Rect, palette: &Palette, items: &[(&
         spans.push(Span::styled(suffix, desc_style));
     }
     frame.render_widget(Paragraph::new(Line::from(spans)), area);
+}
+
+fn focus_card(palette: &Palette, title: &str, focused: bool, padding: Padding) -> Block<'static> {
+    if focused {
+        Block::bordered()
+            .title(Line::styled(
+                format!(" {title} "),
+                Style::default()
+                    .fg(palette.accent)
+                    .add_modifier(Modifier::BOLD),
+            ))
+            .border_type(BorderType::Rounded)
+            .border_style(Style::default().fg(palette.accent))
+            .style(Style::default().bg(palette.surface_bg()))
+            .padding(padding)
+    } else {
+        Block::bordered()
+            .title(Line::styled(
+                format!(" {title} "),
+                Style::default().fg(palette.muted),
+            ))
+            .border_type(BorderType::Rounded)
+            .border_style(Style::default().fg(palette.border))
+            .padding(padding)
+    }
+}
+
+fn draw_action_button(
+    frame: &mut Frame,
+    area: Rect,
+    palette: &Palette,
+    label: &str,
+    focused: bool,
+) -> Rect {
+    let width = (label.chars().count() as u16 + 10).min(area.width);
+    let rect = Rect::new(area.x, area.y, width, area.height.min(3));
+    let box_widget = if focused {
+        Block::bordered()
+            .border_type(BorderType::Rounded)
+            .border_style(Style::default().fg(palette.accent))
+            .style(Style::default().bg(palette.surface_bg()))
+            .padding(COMPACT_PADDING)
+    } else {
+        Block::bordered()
+            .border_type(BorderType::Rounded)
+            .border_style(Style::default().fg(palette.border))
+            .padding(COMPACT_PADDING)
+    };
+    let inner = box_widget.inner(rect);
+    frame.render_widget(box_widget, rect);
+    let text_style = if focused {
+        Style::default()
+            .fg(palette.text)
+            .add_modifier(Modifier::BOLD)
+    } else {
+        Style::default().fg(palette.muted)
+    };
+    let enter_style = if focused {
+        Style::default()
+            .fg(palette.accent)
+            .add_modifier(Modifier::BOLD)
+    } else {
+        Style::default().fg(palette.muted)
+    };
+    frame.render_widget(
+        Paragraph::new(Line::from(vec![
+            Span::styled(label.to_owned(), text_style),
+            Span::styled("  ⏎", enter_style),
+        ])),
+        inner,
+    );
+    rect
 }
 
 fn panel(palette: &Palette, title: &str) -> Block<'static> {
