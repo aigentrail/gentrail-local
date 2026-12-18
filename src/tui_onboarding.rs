@@ -527,7 +527,7 @@ impl Setup {
 
                     // Detected sessions strip above goals + Continue CTA button below
                     let [detected_strip, goals_area, _, cta_area, _] = Layout::vertical([
-                        Constraint::Length(5),
+                        Constraint::Length(4),
                         Constraint::Length(15),
                         Constraint::Length(1),
                         Constraint::Length(3),
@@ -535,32 +535,46 @@ impl Setup {
                     ])
                     .areas(main_area.inner(Margin::new(2, 1)));
 
-                    let mut detected_spans = Vec::new();
-                    for (idx, source) in Source::ALL.into_iter().enumerate() {
-                        if idx > 0 {
-                            detected_spans.push(Span::styled("   ", dim));
-                        }
-                        if self.sources.contains(&source) {
-                            detected_spans
-                                .push(Span::styled("✓ ", Style::default().fg(palette.success)));
-                            detected_spans.push(Span::styled(source.identity().1, bold));
-                            detected_spans.push(Span::styled(" (logs found)", dim));
-                        } else {
-                            detected_spans.push(Span::styled("– ", dim));
-                            detected_spans.push(Span::styled(source.identity().1, dim));
-                            detected_spans.push(Span::styled(" (not found)", dim));
-                        }
-                    }
+                    let found: Vec<&str> = Source::ALL
+                        .into_iter()
+                        .filter(|s| self.sources.contains(s))
+                        .map(|s| s.identity().1)
+                        .collect();
+                    let missing: Vec<&str> = Source::ALL
+                        .into_iter()
+                        .filter(|s| !self.sources.contains(s))
+                        .map(|s| s.identity().1)
+                        .collect();
+                    let detected_lines = vec![
+                        Line::from(vec![
+                            Span::styled("Found      ", dim),
+                            if found.is_empty() {
+                                Span::styled("None yet", dim)
+                            } else {
+                                Span::styled("✓ ", Style::default().fg(palette.success))
+                            },
+                            Span::styled(found.join(" · "), bold),
+                        ]),
+                        Line::from(vec![
+                            Span::styled("Not found  ", dim),
+                            Span::styled(
+                                if missing.is_empty() {
+                                    "None".to_owned()
+                                } else {
+                                    missing.join(" · ")
+                                },
+                                dim,
+                            ),
+                        ]),
+                    ];
                     let detected_box = Block::new()
-                        .title(Line::styled(" Detected sessions on this machine ", bold))
+                        .title(Line::styled(" Supported agents ", bold))
                         .borders(ratatui::widgets::Borders::ALL)
                         .border_type(BorderType::Rounded)
                         .border_style(Style::default().fg(palette.border))
                         .padding(Padding::new(2, 2, 0, 0));
                     frame.render_widget(
-                        Paragraph::new(Line::from(detected_spans))
-                            .wrap(Wrap { trim: true })
-                            .block(detected_box),
+                        Paragraph::new(detected_lines).block(detected_box),
                         detected_strip,
                     );
 
