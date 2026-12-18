@@ -1457,32 +1457,54 @@ impl Panel {
         let muted = Style::default().fg(palette.muted);
         if open {
             if let Some(message) = self.agent_review.as_ref().and_then(review::Review::status) {
-                let line = if self.streaming() {
+                if self.streaming() {
                     const FRAMES: [&str; 10] = ["⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧", "⠇", "⠏"];
                     let tick = std::time::SystemTime::now()
                         .duration_since(std::time::UNIX_EPOCH)
                         .map_or(0, |d| (d.as_millis() / 100) as usize);
-                    Line::from(vec![
-                        Span::styled(
-                            format!("{} ", FRAMES[tick % FRAMES.len()]),
-                            Style::default()
-                                .fg(palette.accent)
-                                .add_modifier(Modifier::BOLD),
-                        ),
-                        Span::styled(
-                            message,
-                            Style::default()
-                                .fg(palette.accent)
-                                .add_modifier(Modifier::BOLD),
-                        ),
-                    ])
-                } else {
-                    Line::styled(message, muted)
-                };
-                frame.render_widget(line, status);
-                if count == 0 && self.streaming() {
+                    let card_w = area.width.min(62);
+                    let card_h = 7_u16.min(area.height);
+                    let card_rect = Rect::new(
+                        area.x + area.width.saturating_sub(card_w) / 2,
+                        area.y + area.height.saturating_sub(card_h) / 3,
+                        card_w,
+                        card_h,
+                    );
+                    let card = Block::new()
+                        .borders(ratatui::widgets::Borders::ALL)
+                        .border_type(BorderType::Rounded)
+                        .border_style(Style::default().fg(palette.accent))
+                        .padding(Padding::new(2, 2, 1, 1));
+                    let inner = card.inner(card_rect);
+                    frame.render_widget(card, card_rect);
+                    frame.render_widget(
+                        Paragraph::new(vec![
+                            Line::from(vec![
+                                Span::styled(
+                                    format!("{} ", FRAMES[tick % FRAMES.len()]),
+                                    Style::default()
+                                        .fg(palette.accent)
+                                        .add_modifier(Modifier::BOLD),
+                                ),
+                                Span::styled(
+                                    message,
+                                    Style::default()
+                                        .fg(palette.text)
+                                        .add_modifier(Modifier::BOLD),
+                                ),
+                            ]),
+                            Line::raw(""),
+                            Line::styled(
+                                "Generating tailored suggestions from your scan evidence.",
+                                muted,
+                            ),
+                        ])
+                        .wrap(Wrap { trim: true }),
+                        inner,
+                    );
                     return;
                 }
+                frame.render_widget(Line::styled(message, muted), status);
             }
         } else {
             frame.render_widget(Span::styled(state_label(self.filter), muted), status);
