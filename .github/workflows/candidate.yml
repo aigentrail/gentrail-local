@@ -124,16 +124,16 @@ jobs:
             pane capture-pane -p
             return 1
           }
-          screen 'find out first'
+          screen 'What could I automate?'
           pane send-keys Enter
-          screen 'Scan locally'
+          screen 'Scan with'
           pane send-keys t
           screen 'Sample only'
           # The sample must not import any local sessions before approval.
           sessions() { sqlite3 -readonly "$home/.gentrail/history.db" 'SELECT count(*) FROM sessions'; }
           test "$(sessions)" = 0
           pane send-keys Enter
-          screen 'Scan locally'
+          screen 'Scan with'
           pane send-keys Enter
           screen 'Partial coverage'
           screen 'Claude Code · 1 session counted · 1 file checked'

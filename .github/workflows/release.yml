@@ -11,7 +11,7 @@ jobs:
   qualify:
     if: github.event.created && !github.event.deleted
     runs-on: ubuntu-24.04
-    timeout-minutes: 5
+    timeout-minutes: 25
     permissions:
       contents: read
       actions: read
@@ -30,6 +30,10 @@ jobs:
           test "$(gh api "$repo/commits/main" --jq .sha)" = "$GITHUB_SHA"
           gh api "$repo/contents/Cargo.toml?ref=$GITHUB_SHA" --jq .content | base64 -d > Cargo.toml
           test "$(sed -nE 's/^version = "([0-9]+\.[0-9]+\.[0-9]+)"$/v\1/p' Cargo.toml)" = "$TAG"
+          ci_id=$(gh api "$repo/actions/workflows/ci.yml/runs?branch=main&event=push&head_sha=$GITHUB_SHA&per_page=1" \
+            --jq '.workflow_runs[0].id // empty')
+          test -n "$ci_id"
+          gh run watch "$ci_id" --exit-status
           gh api "$repo/actions/workflows/ci.yml/runs?branch=main&event=push&head_sha=$GITHUB_SHA&per_page=1" \
             --jq '.workflow_runs[0].conclusion' | grep -qx success
       - name: Select tested archives from the exact main push
@@ -39,6 +43,10 @@ jobs:
         run: |
           set -euo pipefail
           api="repos/$GITHUB_REPOSITORY/actions"
+          cand_id=$(gh api "$api/workflows/candidate.yml/runs?branch=main&event=push&head_sha=$GITHUB_SHA&per_page=1" \
+            --jq '.workflow_runs[0].id // empty')
+          test -n "$cand_id"
+          gh run watch "$cand_id" --exit-status
           run=$(gh api "$api/workflows/candidate.yml/runs?branch=main&event=push&head_sha=$GITHUB_SHA&per_page=1" |
             jq -er --arg sha "$GITHUB_SHA" --arg repo "$GITHUB_REPOSITORY" '
               .workflow_runs[0] | select(.event == "push" and .head_branch == "main" and
@@ -99,7 +107,7 @@ jobs:
   distribute:
     needs: publish
     runs-on: ubuntu-24.04
-    timeout-minutes: 5
+    timeout-minutes: 25
     permissions:
       contents: write
     concurrency: gentrail-distribution

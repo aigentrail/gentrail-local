@@ -95,15 +95,10 @@ impl App {
     }
 
     pub(super) fn home_label(&self, control: Control) -> String {
-        if control == Control::Rescan {
-            let installed = fix::reviewers();
-            if let Some(agent) = self
-                .preferred
-                .filter(|preferred| installed.iter().any(|a| a.agent == *preferred))
-                .or_else(|| installed.first().map(|a| a.agent))
-            {
-                return format!("Scan with {}", agent.label());
-            }
+        if control == Control::Rescan
+            && let Some(agent) = self.preferred
+        {
+            return format!("Scan with {}", agent.label());
         }
         match control {
             Control::OpenScan if matches!(&self.scan,ScanState::Ready(a) if a.open_suggestions()==0) => "Review coverage",
