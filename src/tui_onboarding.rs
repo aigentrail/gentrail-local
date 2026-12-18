@@ -526,8 +526,9 @@ impl Setup {
                     );
 
                     // Detected sessions strip above goals + Continue CTA button below
-                    let [detected_strip, goals_area, _, cta_area, _] = Layout::vertical([
-                        Constraint::Length(4),
+                    let [detected_strip, _, goals_area, _, cta_area, _] = Layout::vertical([
+                        Constraint::Length(2),
+                        Constraint::Length(1),
                         Constraint::Length(15),
                         Constraint::Length(1),
                         Constraint::Length(3),
@@ -547,7 +548,7 @@ impl Setup {
                         .collect();
                     let detected_lines = vec![
                         Line::from(vec![
-                            Span::styled("Found      ", dim),
+                            Span::styled("Detected    ", dim),
                             if found.is_empty() {
                                 Span::styled("None yet", dim)
                             } else {
@@ -556,10 +557,10 @@ impl Setup {
                             Span::styled(found.join(" · "), bold),
                         ]),
                         Line::from(vec![
-                            Span::styled("Not found  ", dim),
+                            Span::styled("Supported   ", dim),
                             Span::styled(
                                 if missing.is_empty() {
-                                    "None".to_owned()
+                                    "All detected".to_owned()
                                 } else {
                                     missing.join(" · ")
                                 },
@@ -567,16 +568,7 @@ impl Setup {
                             ),
                         ]),
                     ];
-                    let detected_box = Block::new()
-                        .title(Line::styled(" Supported agents ", bold))
-                        .borders(ratatui::widgets::Borders::ALL)
-                        .border_type(BorderType::Rounded)
-                        .border_style(Style::default().fg(palette.border))
-                        .padding(Padding::new(2, 2, 0, 0));
-                    frame.render_widget(
-                        Paragraph::new(detected_lines).block(detected_box),
-                        detected_strip,
-                    );
+                    frame.render_widget(Paragraph::new(detected_lines), detected_strip);
 
                     // Goals multi-select list below detected strip
                     let mut left_lines = vec![
