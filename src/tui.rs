@@ -2167,14 +2167,37 @@ fn draw_overview_dashboard(
         width: area.width.min(140),
         ..area
     };
-    let [stats_row, _, see_row, _, ctrl_row, _, cov_row] = Layout::vertical([
+    let factory_config = crate::factory::FactoryConfig::load(None, _hook_home);
+    let scored = crate::factory::score_analysis(analysis, &factory_config);
+    let mut by_tool: Vec<_> = total
+        .tool_stats
+        .iter()
+        .filter(|(_, s)| s.failures > 0)
+        .collect();
+    by_tool.sort_by(|a, b| {
+        b.1.failures
+            .cmp(&a.1.failures)
+            .then_with(|| b.1.calls.cmp(&a.1.calls))
+    });
+    let mut cats: Vec<_> = total.failure_categories.iter().collect();
+    cats.sort_by(|a, b| b.1.cmp(a.1));
+
+    let list_rows = by_tool.len().max(cats.len()).clamp(1, 8) as u16;
+    let see_height = 9 + list_rows;
+    let ctrl_height = if scored.is_empty() {
+        5
+    } else {
+        5 + scored.len().min(4) as u16
+    };
+    let [stats_row, _, see_row, _, ctrl_row, _, cov_row, _] = Layout::vertical([
         Constraint::Length(1),
         Constraint::Length(1),
-        Constraint::Min(11),
+        Constraint::Length(see_height),
         Constraint::Length(1),
-        Constraint::Length(8),
+        Constraint::Length(ctrl_height),
         Constraint::Length(1),
         Constraint::Length(2),
+        Constraint::Min(0),
     ])
     .areas(area);
 
@@ -2254,16 +2277,6 @@ fn draw_overview_dashboard(
 
     // Left: TOOL FAILURES horizontal bar chart
     let mut tool_lines = vec![Line::styled("TOOL FAILURES", muted), Line::raw("")];
-    let mut by_tool: Vec<_> = total
-        .tool_stats
-        .iter()
-        .filter(|(_, s)| s.failures > 0)
-        .collect();
-    by_tool.sort_by(|a, b| {
-        b.1.failures
-            .cmp(&a.1.failures)
-            .then_with(|| b.1.calls.cmp(&a.1.calls))
-    });
     let max_fail = by_tool.first().map(|(_, s)| s.failures).unwrap_or(1).max(1);
     let max_rows = tool_col.height.saturating_sub(2) as usize;
     if by_tool.is_empty() {
@@ -2293,8 +2306,6 @@ fn draw_overview_dashboard(
         Line::styled("WHERE YOUR AGENTS STRUGGLE", muted),
         Line::raw(""),
     ];
-    let mut cats: Vec<_> = total.failure_categories.iter().collect();
-    cats.sort_by(|a, b| b.1.cmp(a.1));
     if cats.is_empty() {
         struggle_lines.push(Line::styled("No recurring failure categories.", muted));
     } else {
@@ -2311,8 +2322,6 @@ fn draw_overview_dashboard(
     let ctrl_card = panel(palette, "CONTROL · Suggested rules based on your activity");
     let ctrl_inner = ctrl_card.inner(ctrl_row);
     frame.render_widget(ctrl_card, ctrl_row);
-    let factory_config = crate::factory::FactoryConfig::load(None, _hook_home);
-    let scored = crate::factory::score_analysis(analysis, &factory_config);
     let mut ctrl_lines = Vec::new();
     if scored.is_empty() {
         ctrl_lines.push(Line::styled(
