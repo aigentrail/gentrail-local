@@ -2201,10 +2201,6 @@ fn draw_overview_dashboard(
         0.0
     };
 
-    let area = Rect {
-        width: area.width.min(140),
-        ..area
-    };
     if sessions == 0 {
         let has_other_logs = analysis.report.coverage.files > 0;
         let cta_style = Style::default()
@@ -2377,17 +2373,21 @@ fn draw_overview_dashboard(
         };
         tool_lines.push(Line::styled(empty_msg, muted));
     } else {
+        let name_w = (usize::from(tool_col.width) / 3).clamp(12, 22);
+        let bar_w = usize::from(tool_col.width)
+            .saturating_sub(name_w + 15)
+            .clamp(10, 40);
         for (tool, stats) in by_tool.into_iter().take(max_rows) {
             let pct = if stats.calls > 0 {
                 (stats.failures as f64 / stats.calls as f64) * 100.0
             } else {
                 0.0
             };
-            let bar_len = ((stats.failures * 14) / max_fail).max(1) as usize;
+            let bar_len = ((stats.failures * bar_w as u64) / max_fail).max(1) as usize;
             let bar = "█".repeat(bar_len);
-            let pad = " ".repeat(14usize.saturating_sub(bar_len));
+            let pad = " ".repeat(bar_w.saturating_sub(bar_len));
             tool_lines.push(Line::from(vec![
-                Span::styled(format!("{:<10} ", truncate_chars(tool, 10)), bold),
+                Span::styled(format!("{:<name_w$} ", truncate_chars(tool, name_w)), bold),
                 Span::styled(bar, Style::default().fg(palette.accent)),
                 Span::raw(pad),
                 Span::styled(format!(" {:>5}  {:>5.1}%", stats.failures, pct), muted),
@@ -2404,9 +2404,10 @@ fn draw_overview_dashboard(
     if cats.is_empty() {
         struggle_lines.push(Line::styled("No recurring failure categories.", muted));
     } else {
+        let cat_w = usize::from(struggle_col.width).saturating_sub(8).max(20);
         for (cat, count) in cats.into_iter().take(max_rows) {
             struggle_lines.push(Line::from(vec![
-                Span::styled(format!("{:<28} ", truncate_chars(cat, 28)), bold),
+                Span::styled(format!("{:<cat_w$} ", truncate_chars(cat, cat_w)), bold),
                 Span::styled(format!("{:>6}", format_count(*count)), accent),
             ]));
         }
