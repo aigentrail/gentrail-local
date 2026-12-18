@@ -1,0 +1,263 @@
+#![allow(clippy::unwrap_used)]
+
+use gentrail_local::{
+    fix::Agent,
+    saas::{
+        Connection, DecideRequest, Decision, WhenUnreachable, decide, sync_sessions, verify_access,
+    },
+    scope::Scope,
+};
+use serde_json::{Value, json};
+use std::{
+    fs,
+    io::{Read, Write},
+    net::TcpListener,
+    sync::{Arc, Mutex},
+    thread,
+};
+
+struct MockServer {
+    addr: String,
+    received_otlp: Arc<Mutex<Vec<Value>>>,
+}
+
+impl MockServer {
+    fn start(expected_key: &'static str, decide_mode: &'static str) -> Self {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = format!("http://{}", listener.local_addr().unwrap());
+        let received_otlp = Arc::new(Mutex::new(Vec::new()));
+        let otlp_clone = Arc::clone(&received_otlp);
+        thread::spawn(move || {
+            for stream in listener.incoming().flatten() {
+                let mut stream = stream;
+                let mut reader = std::io::BufReader::new(stream.try_clone().unwrap());
+                let mut headers = Vec::new();
+                let mut content_length = 0usize;
+                let mut first = String::new();
+                loop {
+                    let mut line = String::new();
+                    if std::io::BufRead::read_line(&mut reader, &mut line).unwrap_or(0) == 0 {
+                        break;
+                    }
+                    if first.is_empty() {
+                        first = line.clone();
+                    }
+                    if let Some((k, v)) = line.split_once(':')
+                        && k.eq_ignore_ascii_case("content-length")
+                    {
+                        content_length = v.trim().parse().unwrap_or(0);
+                    }
+                    let is_end = line == "\r\n" || line == "\n";
+                    headers.push(line);
+                    if is_end {
+                        break;
+                    }
+                }
+                let mut body_bytes = vec![0u8; content_length];
+                if content_length > 0 {
+                    let _ = reader.read_exact(&mut body_bytes);
+                }
+                let raw = headers.concat();
+                let body = String::from_utf8_lossy(&body_bytes);
+                let mut parts = first.split_whitespace();
+                let method = parts.next().unwrap_or_default();
+                let path = parts.next().unwrap_or_default();
+                let auth_ok = raw.lines().any(|l| {
+                    l.eq_ignore_ascii_case(&format!("authorization: bearer {expected_key}"))
+                });
+
+                let (status, resp_body) = if !auth_ok {
+                    ("401 Unauthorized", r#"{"error":"unauthorized"}"#.to_owned())
+                } else if method == "GET" && path == "/api/v1/access" {
+                    ("200 OK", r#"{"ok":true}"#.to_owned())
+                } else if method == "POST" && path == "/api/v1/decide" {
+                    match decide_mode {
+                        "block" => (
+                            "200 OK",
+                            r#"{"decision":"BLOCK","rule":"no-rm-rf","message":"Blocked by org policy"}"#
+                                .to_owned(),
+                        ),
+                        "warn" => (
+                            "200 OK",
+                            r#"{"decision":"WARN","rule":"check-env","message":"Verify environment"}"#
+                                .to_owned(),
+                        ),
+                        "503" => ("503 Service Unavailable", r#"{"error":"down"}"#.to_owned()),
+                        _ => ("200 OK", r#"{"decision":"ALLOW"}"#.to_owned()),
+                    }
+                } else if method == "POST" && path == "/v1/traces" {
+                    if let Ok(parsed) = serde_json::from_str::<Value>(&body) {
+                        otlp_clone.lock().unwrap().push(parsed);
+                    }
+                    ("200 OK", r#"{"partialSuccess":{}}"#.to_owned())
+                } else {
+                    ("404 Not Found", r#"{"error":"not found"}"#.to_owned())
+                };
+
+                let response = format!(
+                    "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{resp_body}",
+                    resp_body.len()
+                );
+                let _ = stream.write_all(response.as_bytes());
+            }
+        });
+        Self {
+            addr,
+            received_otlp,
+        }
+    }
+}
+
+#[test]
+fn saas_connection_access_and_omp_otlp_export_work_end_to_end() {
+    let server = MockServer::start("test-saas-key", "allow");
+    let home = tempfile::tempdir().unwrap();
+
+    // Create a synthetic OMP session with tool call, model, usage, and cost.
+    let omp_dir = home.path().join(".omp/agent/sessions");
+    fs::create_dir_all(&omp_dir).unwrap();
+    let session = [
+        json!({
+            "type": "message",
+            "timestamp": "2026-01-10T00:00:00Z",
+            "cwd": "/tmp/demo-project",
+            "message": { "role": "user", "content": "Run tests secret-canary-text" }
+        })
+        .to_string(),
+        json!({
+            "type": "message",
+            "timestamp": "2026-01-10T00:01:00Z",
+            "cwd": "/tmp/demo-project",
+            "message": {
+                "role": "assistant",
+                "model": "gpt-6.3-astra",
+                "usage": { "input": 1000, "output": 250, "cacheRead": 500, "cost": { "total": 0.012 } },
+                "content": [{ "type": "toolCall", "id": "c1", "name": "bash", "arguments": { "command": "cargo test" } }]
+            }
+        })
+        .to_string(),
+        json!({
+            "type": "message",
+            "timestamp": "2026-01-10T00:01:30Z",
+            "cwd": "/tmp/demo-project",
+            "message": {
+                "role": "toolResult",
+                "toolCallId": "c1",
+                "isError": false,
+                "content": "ok"
+            }
+        })
+        .to_string(),
+    ]
+    .join("\n");
+    fs::write(omp_dir.join("omp-session.jsonl"), session + "\n").unwrap();
+
+    // 1. Bad key fails /api/v1/access.
+    let bad = Connection::new(
+        Agent::Omp,
+        &server.addr,
+        "wrong-key",
+        None,
+        WhenUnreachable::Allow,
+    )
+    .unwrap();
+    assert!(verify_access(&bad).is_err());
+
+    // 2. Valid key succeeds, saves with 0600, and reloads cleanly.
+    let conn = Connection::new(
+        Agent::Omp,
+        &server.addr,
+        "test-saas-key",
+        None,
+        WhenUnreachable::Allow,
+    )
+    .unwrap();
+    verify_access(&conn).unwrap();
+    let saved_path = conn.save(home.path()).unwrap();
+    assert!(saved_path.exists());
+    assert_eq!(
+        Connection::load(home.path(), Agent::Omp).unwrap(),
+        Some(conn)
+    );
+
+    // 3. Sync exports OTLP/HTTP JSON spans for OMP without leaking raw transcript text.
+    let end = "2026-02-01T00:00:00Z".parse().unwrap();
+    let spans = sync_sessions(home.path(), end, &Scope::User, Agent::Omp).unwrap();
+    assert!(
+        spans >= 2,
+        "expected source + project OTLP spans, got {spans}"
+    );
+
+    let received = server.received_otlp.lock().unwrap();
+    assert_eq!(received.len(), 1);
+    let serialized = serde_json::to_string(&received[0]).unwrap();
+    assert!(serialized.contains("gentrail.scan.omp"));
+    assert!(serialized.contains("gentrail.project.demo-project"));
+    assert!(serialized.contains("gpt-6.3-astra"));
+    assert!(!serialized.contains("secret-canary-text"));
+}
+
+#[test]
+fn saas_decide_enforces_block_warn_and_unreachable_policy() {
+    let req = DecideRequest {
+        event_type: "PreToolUse".into(),
+        tool_name: "bash".into(),
+        tool_id: "t1".into(),
+        tool_args: json!({ "command": "rm -rf /tmp/x" }),
+        agent_id: "gentrail-omp".into(),
+        invocation_id: "inv-1".into(),
+        request_id: "req-1".into(),
+    };
+
+    let block_server = MockServer::start("k", "block");
+    let conn = Connection::new(
+        Agent::Omp,
+        &block_server.addr,
+        "k",
+        None,
+        WhenUnreachable::Allow,
+    )
+    .unwrap();
+    let resp = decide(&conn, &req).unwrap();
+    assert_eq!(resp.parsed_decision(), Decision::Block);
+    assert_eq!(resp.rule, "no-rm-rf");
+
+    let warn_server = MockServer::start("k", "warn");
+    let conn = Connection::new(
+        Agent::Omp,
+        &warn_server.addr,
+        "k",
+        None,
+        WhenUnreachable::Allow,
+    )
+    .unwrap();
+    let resp = decide(&conn, &req).unwrap();
+    assert_eq!(resp.parsed_decision(), Decision::Warn);
+
+    let outage_server = MockServer::start("k", "503");
+    let allow_conn = Connection::new(
+        Agent::Omp,
+        &outage_server.addr,
+        "k",
+        None,
+        WhenUnreachable::Allow,
+    )
+    .unwrap();
+    assert_eq!(
+        decide(&allow_conn, &req).unwrap().parsed_decision(),
+        Decision::Allow
+    );
+
+    let block_conn = Connection::new(
+        Agent::Omp,
+        &outage_server.addr,
+        "k",
+        None,
+        WhenUnreachable::Block,
+    )
+    .unwrap();
+    assert_eq!(
+        decide(&block_conn, &req).unwrap().parsed_decision(),
+        Decision::Block
+    );
+}

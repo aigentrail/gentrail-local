@@ -31,6 +31,7 @@ mod protection;
 mod recommendation_state;
 mod records;
 pub mod report;
+pub mod saas;
 pub mod scan;
 pub mod scope;
 mod sqlite_snapshot;

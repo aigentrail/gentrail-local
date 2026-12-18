@@ -1,0 +1,526 @@
+//! Connected-agent SaaS parity: typed `Connection` persistence, `/api/v1/access`
+//! verification, `/api/v1/decide` policy enforcement, and OTLP/HTTP JSON trace
+//! export (`POST /v1/traces`) across all five harnesses (including OMP).
+
+use crate::{fix::Agent, report::Report, scope::Scope};
+use chrono::{DateTime, Utc};
+use serde::{Deserialize, Serialize};
+use serde_json::{Value, json};
+use sha2::{Digest, Sha256};
+use std::{
+    fs,
+    io::Write,
+    path::{Path, PathBuf},
+    time::Duration,
+};
+
+pub const CONNECTION_BYTES_MAX: usize = 64 * 1024;
+pub const DECIDE_RESPONSE_BYTES_MAX: usize = 2 * 1024 * 1024;
+pub const INSTALLED_APPROVAL_WAIT_SECONDS: u32 = 300;
+const HTTP_TIMEOUT: Duration = Duration::from_secs(10);
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum WhenUnreachable {
+    #[default]
+    Allow,
+    Block,
+}
+
+impl WhenUnreachable {
+    pub fn parse(value: &str) -> Result<Self, String> {
+        match value.trim().to_ascii_lowercase().as_str() {
+            "" | "allow" => Ok(Self::Allow),
+            "block" => Ok(Self::Block),
+            _ => Err("--when-unreachable must be allow or block".into()),
+        }
+    }
+
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Allow => "allow",
+            Self::Block => "block",
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Connection {
+    pub client: String,
+    pub agent_id: String,
+    pub endpoint: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ingest_endpoint: Option<String>,
+    pub api_key: String,
+    #[serde(default)]
+    pub when_unreachable: WhenUnreachable,
+    #[serde(default)]
+    pub approval_wait_seconds: u32,
+}
+
+impl Connection {
+    pub fn new(
+        agent: Agent,
+        server: &str,
+        api_key: &str,
+        ingest: Option<&str>,
+        when_unreachable: WhenUnreachable,
+    ) -> Result<Self, String> {
+        let mut conn = Self {
+            client: agent.name().to_owned(),
+            agent_id: format!("gentrail-{}", agent.name()),
+            endpoint: server.trim().to_owned(),
+            ingest_endpoint: ingest.map(|s| s.trim().to_owned()),
+            api_key: api_key.trim().to_owned(),
+            when_unreachable,
+            approval_wait_seconds: 0,
+        };
+        conn.normalize();
+        conn.validate()?;
+        Ok(conn)
+    }
+
+    pub fn normalize(&mut self) {
+        self.client = self.client.trim().to_ascii_lowercase();
+        self.agent_id = self.agent_id.trim().to_owned();
+        self.endpoint = normalize_endpoint(&self.endpoint, "/api/v1/decide");
+        self.ingest_endpoint = self
+            .ingest_endpoint
+            .as_deref()
+            .filter(|s| !s.trim().is_empty())
+            .map(|s| normalize_endpoint(s, "/v1/traces"));
+        self.api_key = self.api_key.trim().to_owned();
+    }
+
+    pub fn validate(&self) -> Result<(), String> {
+        Agent::parse(&self.client)?;
+        if self.agent_id.is_empty() || self.agent_id.len() > 200 {
+            return Err("agent_id must contain 1 to 200 characters".into());
+        }
+        validate_url(&self.endpoint)?;
+        if let Some(ingest) = &self.ingest_endpoint {
+            validate_url(ingest)?;
+        }
+        if self.api_key.is_empty()
+            || self.api_key.len() > 4096
+            || self
+                .api_key
+                .bytes()
+                .any(|b| matches!(b, b' ' | b'\t' | b'\r' | b'\n'))
+        {
+            return Err("API key must be non-empty without whitespace".into());
+        }
+        if self.approval_wait_seconds > INSTALLED_APPROVAL_WAIT_SECONDS {
+            return Err(format!(
+                "approval_wait_seconds must be <= {INSTALLED_APPROVAL_WAIT_SECONDS}"
+            ));
+        }
+        let encoded = serde_json::to_vec(self).map_err(|e| format!("encode connection: {e}"))?;
+        if encoded.len() > CONNECTION_BYTES_MAX {
+            return Err("connection config exceeds 64 KiB limit".into());
+        }
+        Ok(())
+    }
+
+    pub fn access_url(&self) -> String {
+        let base = self
+            .endpoint
+            .strip_suffix("/api/v1/decide")
+            .unwrap_or(&self.endpoint)
+            .trim_end_matches('/');
+        format!("{base}/api/v1/access")
+    }
+
+    pub fn trace_url(&self) -> String {
+        if let Some(ingest) = &self.ingest_endpoint {
+            return ingest.clone();
+        }
+        let base = self
+            .endpoint
+            .strip_suffix("/api/v1/decide")
+            .unwrap_or(&self.endpoint)
+            .trim_end_matches('/');
+        format!("{base}/v1/traces")
+    }
+
+    pub fn save(&self, home: &Path) -> Result<PathBuf, String> {
+        self.validate()?;
+        let gentrail_dir = home.join(".gentrail");
+        let dir = connections_dir(home);
+        fs::create_dir_all(&dir).map_err(|e| format!("create connections dir: {e}"))?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            fs::set_permissions(&gentrail_dir, fs::Permissions::from_mode(0o700))
+                .map_err(|e| format!("chmod .gentrail dir: {e}"))?;
+            fs::set_permissions(&dir, fs::Permissions::from_mode(0o700))
+                .map_err(|e| format!("chmod connections dir: {e}"))?;
+        }
+        let path = dir.join(format!("{}.json", self.client));
+        if path.exists() && path.is_symlink() {
+            return Err("refusing to write connection through symlink".into());
+        }
+        let payload =
+            serde_json::to_vec_pretty(self).map_err(|e| format!("serialize connection: {e}"))?;
+        let tmp = dir.join(format!(".{}.json.tmp", self.client));
+        let mut file = fs::File::create(&tmp).map_err(|e| format!("create temp file: {e}"))?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            file.set_permissions(fs::Permissions::from_mode(0o600))
+                .map_err(|e| format!("chmod connection file: {e}"))?;
+        }
+        file.write_all(&payload)
+            .map_err(|e| format!("write connection: {e}"))?;
+        file.sync_all()
+            .map_err(|e| format!("sync connection: {e}"))?;
+        fs::rename(&tmp, &path).map_err(|e| format!("commit connection: {e}"))?;
+        Ok(path)
+    }
+
+    pub fn load(home: &Path, agent: Agent) -> Result<Option<Self>, String> {
+        let path = connections_dir(home).join(format!("{}.json", agent.name()));
+        if !path.exists() {
+            return Ok(None);
+        }
+        if path.is_symlink() {
+            return Err("refusing to read connection through symlink".into());
+        }
+        let raw = fs::read(&path).map_err(|e| format!("read connection: {e}"))?;
+        if raw.len() > CONNECTION_BYTES_MAX {
+            return Err("connection file exceeds 64 KiB limit".into());
+        }
+        let mut conn: Self =
+            serde_json::from_slice(&raw).map_err(|e| format!("parse connection: {e}"))?;
+        conn.normalize();
+        conn.validate()?;
+        Ok(Some(conn))
+    }
+
+    pub fn list(home: &Path) -> Result<Vec<Self>, String> {
+        let mut out = Vec::new();
+        for agent in Agent::ALL {
+            if let Some(conn) = Self::load(home, agent)? {
+                out.push(conn);
+            }
+        }
+        Ok(out)
+    }
+
+    pub fn remove(home: &Path, agent: Agent) -> Result<bool, String> {
+        let path = connections_dir(home).join(format!("{}.json", agent.name()));
+        if !path.exists() {
+            return Ok(false);
+        }
+        fs::remove_file(&path).map_err(|e| format!("remove connection: {e}"))?;
+        Ok(true)
+    }
+}
+
+fn connections_dir(home: &Path) -> PathBuf {
+    home.join(".gentrail").join("connections")
+}
+
+fn normalize_endpoint(raw: &str, suffix: &str) -> String {
+    let trimmed = raw.trim().trim_end_matches('/');
+    if trimmed.ends_with(suffix) {
+        trimmed.to_owned()
+    } else {
+        format!("{trimmed}{suffix}")
+    }
+}
+
+fn validate_url(url: &str) -> Result<(), String> {
+    if url.starts_with("https://") {
+        return Ok(());
+    }
+    if url.starts_with("http://127.0.0.1:")
+        || url.starts_with("http://localhost:")
+        || url.starts_with("http://[::1]:")
+    {
+        return Ok(());
+    }
+    Err(format!(
+        "endpoint must use https:// (or loopback http:// for local testing): {url}"
+    ))
+}
+
+fn http_agent() -> ureq::Agent {
+    ureq::Agent::config_builder()
+        .timeout_global(Some(HTTP_TIMEOUT))
+        .http_status_as_error(false)
+        .build()
+        .into()
+}
+
+/// Verifies credentials against `GET <server>/api/v1/access`.
+pub fn verify_access(conn: &Connection) -> Result<(), String> {
+    conn.validate()?;
+    let url = conn.access_url();
+    let resp = http_agent()
+        .get(&url)
+        .header("Authorization", &format!("Bearer {}", conn.api_key))
+        .call()
+        .map_err(|e| format!("access check failed: {e}"))?;
+    let status = resp.status().as_u16();
+    if (200..300).contains(&status) {
+        Ok(())
+    } else {
+        Err(format!("access check rejected with HTTP {status}"))
+    }
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct DecideRequest {
+    pub event_type: String,
+    pub tool_name: String,
+    pub tool_id: String,
+    pub tool_args: Value,
+    pub agent_id: String,
+    pub invocation_id: String,
+    pub request_id: String,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Decision {
+    Allow,
+    Block,
+    Warn,
+    Ask,
+}
+
+impl Decision {
+    pub fn parse(raw: &str) -> Self {
+        match raw.trim().to_ascii_uppercase().as_str() {
+            "BLOCK" | "DENY" => Self::Block,
+            "WARN" => Self::Warn,
+            "ASK" | "APPROVAL" => Self::Ask,
+            _ => Self::Allow,
+        }
+    }
+}
+
+#[derive(Clone, Debug, Deserialize)]
+pub struct DecideResponse {
+    #[serde(default)]
+    pub rule_id: String,
+    #[serde(default)]
+    pub revision_id: String,
+    #[serde(default)]
+    pub decision: String,
+    #[serde(default)]
+    pub rule: String,
+    #[serde(default)]
+    pub message: String,
+}
+
+impl DecideResponse {
+    pub fn parsed_decision(&self) -> Decision {
+        Decision::parse(&self.decision)
+    }
+}
+
+/// Calls `POST /api/v1/decide` and applies the connection's `WhenUnreachable` policy on outage/5xx.
+pub fn decide(conn: &Connection, req: &DecideRequest) -> Result<DecideResponse, String> {
+    conn.validate()?;
+    let body = serde_json::to_vec(req).map_err(|e| format!("encode decide request: {e}"))?;
+    let result = http_agent()
+        .post(&conn.endpoint)
+        .header("Content-Type", "application/json")
+        .header("Authorization", &format!("Bearer {}", conn.api_key))
+        .send(body);
+    let mut resp = match result {
+        Ok(resp) => resp,
+        Err(err) => {
+            return Ok(unreachable_response(
+                conn.when_unreachable,
+                &err.to_string(),
+            ));
+        }
+    };
+    let status = resp.status().as_u16();
+    if status >= 500 {
+        return Ok(unreachable_response(
+            conn.when_unreachable,
+            &format!("HTTP {status}"),
+        ));
+    }
+    if status != 200 {
+        return Err(format!("decide endpoint returned HTTP {status}"));
+    }
+    let bytes = resp
+        .body_mut()
+        .with_config()
+        .limit(DECIDE_RESPONSE_BYTES_MAX as u64)
+        .read_to_vec()
+        .map_err(|e| format!("read decide response: {e}"))?;
+    serde_json::from_slice(&bytes).map_err(|e| format!("decode decide response: {e}"))
+}
+
+fn unreachable_response(policy: WhenUnreachable, detail: &str) -> DecideResponse {
+    match policy {
+        WhenUnreachable::Allow => DecideResponse {
+            rule_id: String::new(),
+            revision_id: String::new(),
+            decision: "ALLOW".into(),
+            rule: "unreachable-allow".into(),
+            message: format!("Gentrail SaaS unreachable ({detail}); allowed by policy."),
+        },
+        WhenUnreachable::Block => DecideResponse {
+            rule_id: String::new(),
+            revision_id: String::new(),
+            decision: "BLOCK".into(),
+            rule: "unreachable-block".into(),
+            message: format!("Gentrail SaaS unreachable ({detail}); blocked by policy."),
+        },
+    }
+}
+
+/// Builds a standard OTLP/HTTP JSON `ExportTraceServiceRequest` from a scanned `Report`.
+/// Contains only aggregate & per-project metrics (zero raw transcript strings).
+pub fn build_otlp_payload(report: &Report, conn: &Connection) -> Value {
+    let start_ns = report
+        .window_start
+        .timestamp_nanos_opt()
+        .unwrap_or(0)
+        .max(0) as u64;
+    let end_ns = report
+        .window_end_exclusive
+        .timestamp_nanos_opt()
+        .unwrap_or(0)
+        .max(0) as u64;
+    let trace_id = hex_id(
+        &format!(
+            "{}:{}:{}",
+            conn.agent_id,
+            report.window_start.to_rfc3339(),
+            report.window_end_exclusive.to_rfc3339()
+        ),
+        16,
+    );
+
+    let mut spans = Vec::new();
+    for (source, counts) in report.sources() {
+        if counts.tool_calls == 0 && counts.tasks == 0 {
+            continue;
+        }
+        let span_id = hex_id(&format!("{trace_id}:source:{}", source.identity().0), 8);
+        spans.push(json!({
+            "traceId": trace_id,
+            "spanId": span_id,
+            "name": format!("gentrail.scan.{}", source.identity().0),
+            "kind": 1,
+            "startTimeUnixNano": start_ns.to_string(),
+            "endTimeUnixNano": end_ns.to_string(),
+            "attributes": [
+                attr_str("gentrail.source", source.identity().0),
+                attr_int("gentrail.tasks", counts.tasks as i64),
+                attr_int("gentrail.tool_calls", counts.tool_calls as i64),
+                attr_int("gentrail.failed_tool_calls", counts.failed_tool_calls as i64),
+                attr_int("gentrail.retry_loops", counts.retry_loops as i64),
+                attr_int("gentrail.risky_actions", counts.potentially_risky_actions as i64),
+                attr_int("gentrail.pii_outputs", counts.potential_pii_outputs as i64),
+                attr_int("gentrail.pii_tool_call_inputs", counts.tool_call_pii_inputs as i64),
+            ],
+            "status": { "code": 1 }
+        }));
+    }
+
+    for (project, m) in &report.projects {
+        let span_id = hex_id(&format!("{trace_id}:project:{project}"), 8);
+        let models = m.models.iter().cloned().collect::<Vec<_>>().join(",");
+        spans.push(json!({
+            "traceId": trace_id,
+            "spanId": span_id,
+            "name": format!("gentrail.project.{project}"),
+            "kind": 1,
+            "startTimeUnixNano": start_ns.to_string(),
+            "endTimeUnixNano": end_ns.to_string(),
+            "attributes": [
+                attr_str("gentrail.project", project),
+                attr_int("gentrail.sessions", i64::from(m.sessions)),
+                attr_int("gentrail.tool_calls", m.tool_calls as i64),
+                attr_int("gentrail.failed_tool_calls", m.failed_tool_calls as i64),
+                attr_int("gen_ai.usage.input_tokens", m.input_tokens as i64),
+                attr_int("gen_ai.usage.output_tokens", m.output_tokens as i64),
+                attr_int("gen_ai.usage.cache_read_tokens", m.cache_read_tokens as i64),
+                attr_int("gentrail.estimated_cost_micros", m.estimated_cost_micros as i64),
+                attr_int("gentrail.duration_ms", m.duration_ms as i64),
+                attr_int("gentrail.sub_agents", i64::from(m.sub_agents)),
+                attr_str("gen_ai.request.model", &models),
+            ],
+            "status": { "code": 1 }
+        }));
+    }
+
+    json!({
+        "resourceSpans": [{
+            "resource": {
+                "attributes": [
+                    attr_str("service.name", "gentrail-local"),
+                    attr_str("gentrail.agent_id", &conn.agent_id),
+                    attr_str("gentrail.client", &conn.client),
+                ]
+            },
+            "scopeSpans": [{
+                "scope": {
+                    "name": "gentrail.local.otlp",
+                    "version": env!("CARGO_PKG_VERSION"),
+                },
+                "spans": spans
+            }]
+        }]
+    })
+}
+
+fn attr_str(key: &str, value: &str) -> Value {
+    json!({ "key": key, "value": { "stringValue": value } })
+}
+
+fn attr_int(key: &str, value: i64) -> Value {
+    json!({ "key": key, "value": { "intValue": value.to_string() } })
+}
+
+fn hex_id(seed: &str, bytes: usize) -> String {
+    let digest = Sha256::digest(seed.as_bytes());
+    digest[..bytes].iter().map(|b| format!("{b:02x}")).collect()
+}
+
+/// Exports OTLP/HTTP JSON traces to `POST <ingest>/v1/traces`.
+pub fn export_otlp_traces(conn: &Connection, report: &Report) -> Result<usize, String> {
+    conn.validate()?;
+    let payload = build_otlp_payload(report, conn);
+    let span_count = payload["resourceSpans"][0]["scopeSpans"][0]["spans"]
+        .as_array()
+        .map_or(0, Vec::len);
+    if span_count == 0 {
+        return Ok(0);
+    }
+    let body = serde_json::to_vec(&payload).map_err(|e| format!("encode OTLP payload: {e}"))?;
+    let resp = http_agent()
+        .post(&conn.trace_url())
+        .header("Content-Type", "application/json")
+        .header("Authorization", &format!("Bearer {}", conn.api_key))
+        .send(body)
+        .map_err(|e| format!("OTLP export failed: {e}"))?;
+    let status = resp.status().as_u16();
+    if (200..300).contains(&status) {
+        Ok(span_count)
+    } else {
+        Err(format!("OTLP ingest rejected with HTTP {status}"))
+    }
+}
+
+/// Scans sessions in `scope` and idempotently exports OTLP traces for `agent` to SaaS.
+pub fn sync_sessions(
+    home: &Path,
+    end: DateTime<Utc>,
+    scope: &Scope,
+    agent: Agent,
+) -> Result<usize, String> {
+    let conn = Connection::load(home, agent)?
+        .ok_or_else(|| format!("no SaaS connection configured for {}", agent.name()))?;
+    let report = crate::scan::scan_scoped(home, end, scope)?;
+    let span_count = export_otlp_traces(&conn, &report)?;
+    Ok(span_count)
+}

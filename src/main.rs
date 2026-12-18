@@ -204,6 +204,31 @@ enum Command {
         mode: Mode,
         theme: tui::Theme,
     },
+    Saas(SaasAction),
+}
+
+enum SaasAction {
+    Connect {
+        agent: fix::Agent,
+        server: String,
+        api_key: String,
+        ingest: Option<String>,
+        when_unreachable: gentrail_local::saas::WhenUnreachable,
+        home: Option<PathBuf>,
+    },
+    Sync {
+        agent: fix::Agent,
+        scope: Scope,
+        home: Option<PathBuf>,
+        end: Option<String>,
+    },
+    Status {
+        home: Option<PathBuf>,
+    },
+    Disconnect {
+        agent: fix::Agent,
+        home: Option<PathBuf>,
+    },
 }
 
 enum PiiAction {
@@ -335,6 +360,79 @@ fn run(arguments: impl Iterator<Item = OsString>) -> Result<ExitCode, String> {
             let result = update::run(check_only)?;
             write_output(format!("{result}\n").as_bytes())?;
         }
+        Command::Saas(action) => match action {
+            SaasAction::Connect {
+                agent,
+                server,
+                api_key,
+                ingest,
+                when_unreachable,
+                home,
+            } => {
+                let (home, _) = scan_inputs(home, None)?;
+                let conn = gentrail_local::saas::Connection::new(
+                    agent,
+                    &server,
+                    &api_key,
+                    ingest.as_deref(),
+                    when_unreachable,
+                )?;
+                gentrail_local::saas::verify_access(&conn)?;
+                let path = conn.save(&home)?;
+                write_output(
+                    format!(
+                        "Connected {} to {} (saved {})\n",
+                        agent.name(),
+                        conn.endpoint,
+                        path.display()
+                    )
+                    .as_bytes(),
+                )?;
+            }
+            SaasAction::Sync {
+                agent,
+                scope,
+                home,
+                end,
+            } => {
+                let (home, end) = scan_inputs(home, end)?;
+                let end = scan::window_end(end)?;
+                let spans = gentrail_local::saas::sync_sessions(&home, end, &scope, agent)?;
+                write_output(
+                    format!("Exported {spans} OTLP span(s) for {}.\n", agent.name()).as_bytes(),
+                )?;
+            }
+            SaasAction::Status { home } => {
+                let (home, _) = scan_inputs(home, None)?;
+                let connections = gentrail_local::saas::Connection::list(&home)?;
+                if connections.is_empty() {
+                    write_output(b"No SaaS connections configured.\n")?;
+                } else {
+                    for conn in connections {
+                        write_output(
+                            format!(
+                                "{}  {}  (ingest: {}, when_unreachable: {})\n",
+                                conn.client,
+                                conn.endpoint,
+                                conn.trace_url(),
+                                conn.when_unreachable.as_str()
+                            )
+                            .as_bytes(),
+                        )?;
+                    }
+                }
+            }
+            SaasAction::Disconnect { agent, home } => {
+                let (home, _) = scan_inputs(home, None)?;
+                if gentrail_local::saas::Connection::remove(&home, agent)? {
+                    write_output(format!("Disconnected {}.\n", agent.name()).as_bytes())?;
+                } else {
+                    write_output(
+                        format!("No SaaS connection found for {}.\n", agent.name()).as_bytes(),
+                    )?;
+                }
+            }
+        },
         Command::Tui {
             home,
             end,
@@ -699,6 +797,9 @@ fn parse(arguments: impl Iterator<Item = OsString>) -> Result<Command, String> {
             [argument] if argument == "--help" || argument == "-h" => Ok(Command::Help),
             _ => Err("update accepts only --check or --help".into()),
         };
+    }
+    if command == "saas" {
+        return parse_saas(&arguments[1..]);
     }
     if !matches!(
         command,
@@ -1115,4 +1216,95 @@ fn write_output(bytes: &[u8]) -> Result<(), String> {
         .lock()
         .write_all(bytes)
         .map_err(|_| "cannot write result".into())
+}
+
+fn parse_saas(raw_args: &[OsString]) -> Result<Command, String> {
+    let args: Vec<String> = raw_args
+        .iter()
+        .map(|a| {
+            a.to_str()
+                .map(str::to_owned)
+                .ok_or_else(|| "invalid UTF-8 argument".to_owned())
+        })
+        .collect::<Result<_, _>>()?;
+    let Some((sub, rest)) = args.split_first() else {
+        return Err("saas requires connect, sync, status, or disconnect".into());
+    };
+    let mut agent: Option<fix::Agent> = None;
+    let mut server: Option<String> = None;
+    let mut api_key: Option<String> = None;
+    let mut ingest: Option<String> = None;
+    let mut when_unreachable = gentrail_local::saas::WhenUnreachable::Allow;
+    let mut scope = Scope::User;
+    let mut home: Option<PathBuf> = None;
+    let mut end: Option<String> = None;
+
+    let mut i = 0;
+    while i < rest.len() {
+        match rest[i].as_str() {
+            "--help" | "-h" => return Ok(Command::Help),
+            "--agent" => {
+                i += 1;
+                let value = rest.get(i).ok_or("--agent requires a value")?;
+                agent = Some(fix::Agent::parse(value)?);
+            }
+            "--server" => {
+                i += 1;
+                server = Some(rest.get(i).ok_or("--server requires a value")?.clone());
+            }
+            "--api-key" => {
+                i += 1;
+                api_key = Some(rest.get(i).ok_or("--api-key requires a value")?.clone());
+            }
+            "--ingest" => {
+                i += 1;
+                ingest = Some(rest.get(i).ok_or("--ingest requires a value")?.clone());
+            }
+            "--when-unreachable" => {
+                i += 1;
+                let value = rest.get(i).ok_or("--when-unreachable requires a value")?;
+                when_unreachable = gentrail_local::saas::WhenUnreachable::parse(value)?;
+            }
+            "--scope" => {
+                i += 1;
+                let value = rest.get(i).ok_or("--scope requires a value")?;
+                scope = Scope::resolve(value)?;
+            }
+            "--home" => {
+                i += 1;
+                home = Some(PathBuf::from(rest.get(i).ok_or("--home requires a value")?));
+            }
+            "--as-of" => {
+                i += 1;
+                end = Some(rest.get(i).ok_or("--as-of requires a value")?.clone());
+            }
+            other => return Err(format!("unknown saas option: {other}")),
+        }
+        i += 1;
+    }
+
+    match sub.as_str() {
+        "connect" => Ok(Command::Saas(SaasAction::Connect {
+            agent: agent.ok_or("saas connect requires --agent")?,
+            server: server.ok_or("saas connect requires --server")?,
+            api_key: api_key
+                .or_else(|| std::env::var("GENTRAIL_API_KEY").ok())
+                .ok_or("saas connect requires --api-key or GENTRAIL_API_KEY")?,
+            ingest,
+            when_unreachable,
+            home,
+        })),
+        "sync" => Ok(Command::Saas(SaasAction::Sync {
+            agent: agent.ok_or("saas sync requires --agent")?,
+            scope,
+            home,
+            end,
+        })),
+        "status" => Ok(Command::Saas(SaasAction::Status { home })),
+        "disconnect" => Ok(Command::Saas(SaasAction::Disconnect {
+            agent: agent.ok_or("saas disconnect requires --agent")?,
+            home,
+        })),
+        _ => Err("saas requires connect, sync, status, or disconnect".into()),
+    }
 }
