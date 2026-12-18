@@ -156,7 +156,25 @@ jobs:
           cli hooks install --agent pi --protection --ask | jq -e '.mode == "ask"'
           extension="$home/.pi/agent/extensions/gentrail-protection.js"
           test -s "$extension"
-          cli verify --agent pi | jq -e '.passed == true'
+          cli verify --agent pi | jq -e '.passed and .checks[0].mode == "ask"'
+
+          # Two refused writes must leave the user's edit intact across processes.
+          cp "$extension" "$home/original"
+          echo '// user edit' >> "$extension"
+          cp "$extension" "$home/edited"
+          for operation in install remove; do
+            status=0
+            cli hooks "$operation" --agent pi --protection 2> "$home/error" || status=$?
+            test "$status" = 2
+            grep -Fq 'modified file' "$home/error"
+            cmp "$home/edited" "$extension"
+          done
+          cp "$home/original" "$extension"
+          cli verify --agent pi | jq -e '.passed and .checks[0].mode == "ask"'
+          cli hooks remove --agent pi --protection | jq -e '.protection == "absent"'
+          test ! -e "$extension"
+          cli hooks install --agent pi --protection | jq -e '.protection == "configured"'
+          cli verify --agent pi | jq -e '.passed and .checks[0].mode == "block"'
           cli hooks remove --agent pi --protection | jq -e '.protection == "absent"'
           test ! -e "$extension"
 
