@@ -125,8 +125,7 @@ jobs:
             return 1
           }
           screen 'Where are my agents wasting time?'
-          pane send-keys Down
-          pane send-keys Down
+          pane send-keys Up
           pane send-keys Enter
           screen 'Scan with'
           pane send-keys t
