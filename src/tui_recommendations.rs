@@ -47,7 +47,7 @@ fn draw_section(
     let above = text(&lines[..section.start]);
     let content = text(&lines[section.start + 1..section.end]);
     let below = text(&lines[section.end..]);
-    let border = panel(palette, &lines[section.start].to_string()).padding(Padding::horizontal(1));
+    let border = panel(palette, &lines[section.start].to_string()).padding(COMPACT_PADDING);
     let inner = border.inner(area);
     let top = above.line_count(area.width);
     let height = content.line_count(inner.width) + usize::from(area.height - inner.height);
@@ -1474,7 +1474,7 @@ impl Panel {
                         .borders(ratatui::widgets::Borders::ALL)
                         .border_type(BorderType::Rounded)
                         .border_style(Style::default().fg(palette.accent))
-                        .padding(Padding::new(2, 2, 1, 1));
+                        .padding(PANEL_PADDING);
                     let inner = card.inner(card_rect);
                     frame.render_widget(card, card_rect);
                     frame.render_widget(
@@ -1603,7 +1603,7 @@ impl Panel {
                 } else {
                     palette.border
                 }))
-                .padding(ratatui::widgets::Padding::new(2, 2, 1, 1));
+                .padding(PANEL_PADDING);
             let inner = panel.inner(right);
             frame.render_widget(panel, right);
 
@@ -1746,7 +1746,7 @@ impl Panel {
                     .borders(ratatui::widgets::Borders::ALL)
                     .border_type(ratatui::widgets::BorderType::Rounded)
                     .border_style(Style::default().fg(palette.border))
-                    .padding(ratatui::widgets::Padding::new(1, 1, 0, 0));
+                    .padding(COMPACT_PADDING);
                 let diff_lines: Vec<Line<'static>> = display_text(proposal)
                     .lines()
                     .map(|line| {
@@ -1766,7 +1766,7 @@ impl Panel {
                         .borders(ratatui::widgets::Borders::ALL)
                         .border_type(ratatui::widgets::BorderType::Rounded)
                         .border_style(Style::default().fg(palette.border))
-                        .padding(ratatui::widgets::Padding::new(1, 1, 0, 0));
+                        .padding(COMPACT_PADDING);
                     let mut ev_lines = Vec::new();
                     for &i in &members {
                         let entry = &analysis.recommendations[i];

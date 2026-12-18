@@ -93,6 +93,11 @@ fn terminal_background(value: &str) -> Option<Theme> {
     })
 }
 
+const GUTTER_X: u16 = 2;
+const GUTTER_Y: u16 = 1;
+const PANEL_PADDING: Padding = Padding::new(GUTTER_X, GUTTER_X, GUTTER_Y, GUTTER_Y);
+const COMPACT_PADDING: Padding = Padding::new(GUTTER_X, GUTTER_X, 0, 0);
+
 #[derive(Clone, Copy)]
 struct Palette {
     border: Color,
@@ -1600,7 +1605,7 @@ impl App {
                 .borders(ratatui::widgets::Borders::ALL)
                 .border_type(BorderType::Rounded)
                 .border_style(Style::default().fg(palette.accent))
-                .padding(Padding::new(2, 2, 1, 1));
+                .padding(PANEL_PADDING);
             frame.render_widget(
                 Paragraph::new(vec![
                     Line::styled(
@@ -1894,7 +1899,7 @@ fn panel(palette: &Palette, title: &str) -> Block<'static> {
         .border_type(BorderType::Rounded)
         .border_style(Style::default().fg(palette.border))
         .style(Style::default().bg(Color::Reset).fg(palette.text))
-        .padding(Padding::new(2, 2, 1, 1));
+        .padding(PANEL_PADDING);
     if title.is_empty() {
         block
     } else {
@@ -2875,7 +2880,7 @@ fn side_panel(palette: &Palette) -> Block<'static> {
     Block::new()
         .borders(ratatui::widgets::Borders::LEFT)
         .border_style(Style::default().fg(palette.muted))
-        .padding(Padding::left(2))
+        .padding(Padding::left(GUTTER_X))
 }
 
 impl App {

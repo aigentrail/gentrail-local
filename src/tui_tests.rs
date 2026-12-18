@@ -1064,7 +1064,7 @@ fn navigation_stays_aligned_across_fullscreen_layouts(tc: hegel::TestCase) {
     if rail.is_empty() {
         assert_eq!(text_position(&terminal, "gentrail").0, 1);
     } else {
-        assert_eq!(app.targets.home.x, 1);
+        assert_eq!(app.targets.home.x, GUTTER_X);
     }
     assert_eq!(app.scan_tabs().len(), 2);
     assert!(app.targets.tabs[2].is_empty());

@@ -4,13 +4,6 @@ use crate::{analysis::Goal, history::History, preferences};
 use rusqlite::OptionalExtension;
 
 const ERROR: &str = "Could not load or save local settings.";
-const GENTRAIL_LOGO: [&str; 5] = [
-    r"   ______           __             _ __",
-    r"  / ____/__  ____  / /__________ _(_) /",
-    r" / / __/ _ \/ __ \/ __/ ___/ __ `/ / / ",
-    r"/ /_/ /  __/ / / / /_/ /  / /_/ / / /  ",
-    r"\____/\___/_/ /_/\__/_/   \__,_/_/_/   ",
-];
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub(super) struct Profile {
@@ -493,16 +486,12 @@ impl Setup {
 
                     // Top bar: slant logo left, project/scope metadata right
                     let [logo_area, meta_area] =
-                        Layout::horizontal([Constraint::Length(42), Constraint::Min(0)])
+                        Layout::horizontal([Constraint::Length(64), Constraint::Min(0)])
                             .areas(top_inner);
-                    let logo_style = Style::default()
-                        .fg(palette.accent)
-                        .add_modifier(Modifier::BOLD);
-                    let logo_lines: Vec<Line<'static>> = GENTRAIL_LOGO
-                        .iter()
-                        .map(|line| Line::styled(*line, logo_style))
-                        .collect();
-                    frame.render_widget(Paragraph::new(logo_lines), logo_area);
+                    frame.render_widget(
+                        Paragraph::new(navigation::gentrail_logo_lines(palette)),
+                        logo_area,
+                    );
                     let scope_raw = self.scope_label();
                     let project_name = std::path::Path::new(&scope_raw)
                         .file_name()
@@ -534,7 +523,7 @@ impl Setup {
                         Constraint::Length(3),
                         Constraint::Min(0),
                     ])
-                    .areas(main_area.inner(Margin::new(1, 1)));
+                    .areas(main_area.inner(Margin::new(GUTTER_X, GUTTER_Y)));
 
                     let found: Vec<&str> = Source::ALL
                         .into_iter()
@@ -644,37 +633,36 @@ impl Setup {
                         goals_area,
                     );
 
-                    // Compact primary Continue button (sized to content, not full-width)
+                    // Compact primary Continue button (rounded border, cobalt accent + surface_bg when focused)
                     let continue_focused = self.goal == QUESTIONS.len();
                     let cta_text = "Continue";
                     let cta_w = (cta_text.chars().count() as u16 + 10).min(cta_row.width);
                     let cta_area = Rect::new(cta_row.x, cta_row.y, cta_w, cta_row.height);
-                    if continue_focused {
-                        let cta_style = Style::default()
-                            .fg(palette.accent)
-                            .add_modifier(Modifier::BOLD | Modifier::REVERSED);
-                        let full_blank = " ".repeat(usize::from(cta_area.width));
-                        let inner_pad = usize::from(cta_area.width)
-                            .saturating_sub(cta_text.chars().count() + 6);
-                        let cta_mid = format!("  {cta_text}{}⏎   ", " ".repeat(inner_pad));
-                        frame.render_widget(
-                            Paragraph::new(vec![
-                                Line::styled(full_blank.clone(), cta_style),
-                                Line::styled(cta_mid, cta_style),
-                                Line::styled(full_blank, cta_style),
-                            ]),
-                            cta_area,
-                        );
+                    let cta_box = if continue_focused {
+                        Block::new()
+                            .borders(ratatui::widgets::Borders::ALL)
+                            .border_type(BorderType::Rounded)
+                            .border_style(Style::default().fg(palette.accent))
+                            .style(Style::default().bg(palette.surface_bg()))
+                            .padding(COMPACT_PADDING)
                     } else {
-                        let cta_box = Block::new()
+                        Block::new()
                             .borders(ratatui::widgets::Borders::ALL)
                             .border_type(BorderType::Rounded)
                             .border_style(Style::default().fg(palette.border))
-                            .padding(Padding::new(2, 2, 0, 0));
-                        let inner = cta_box.inner(cta_area);
-                        frame.render_widget(cta_box, cta_area);
-                        frame.render_widget(Paragraph::new(Line::styled(cta_text, dim)), inner);
-                    }
+                            .padding(COMPACT_PADDING)
+                    };
+                    let inner = cta_box.inner(cta_area);
+                    frame.render_widget(cta_box, cta_area);
+                    let cta_line = if continue_focused {
+                        Line::from(vec![
+                            Span::styled(cta_text, bold),
+                            Span::styled("  ⏎", accent),
+                        ])
+                    } else {
+                        Line::styled(cta_text, dim)
+                    };
+                    frame.render_widget(Paragraph::new(cta_line), inner);
                     self.targets.push((cta_area, Target::Activate));
 
                     // Bottom status strip with top border
@@ -784,16 +772,12 @@ impl Setup {
                     let top_inner = top_block.inner(top_bar);
                     frame.render_widget(top_block, top_bar);
                     let [logo_area, meta_area] =
-                        Layout::horizontal([Constraint::Length(42), Constraint::Min(0)])
+                        Layout::horizontal([Constraint::Length(64), Constraint::Min(0)])
                             .areas(top_inner);
-                    let logo_style = Style::default()
-                        .fg(palette.accent)
-                        .add_modifier(Modifier::BOLD);
-                    let logo_lines: Vec<Line<'static>> = GENTRAIL_LOGO
-                        .iter()
-                        .map(|line| Line::styled(*line, logo_style))
-                        .collect();
-                    frame.render_widget(Paragraph::new(logo_lines), logo_area);
+                    frame.render_widget(
+                        Paragraph::new(navigation::gentrail_logo_lines(palette)),
+                        logo_area,
+                    );
                     let scope_raw = self.scope_label();
                     let project_name = std::path::Path::new(&scope_raw)
                         .file_name()
@@ -816,7 +800,7 @@ impl Setup {
                         meta_area,
                     );
 
-                    let col = center_area.inner(Margin::new(2, 1));
+                    let col = center_area.inner(Margin::new(GUTTER_X, GUTTER_Y));
                     let [heading_area, columns_area] =
                         Layout::vertical([Constraint::Length(2), Constraint::Min(14)]).areas(col);
                     let [left_col, _, right_col] = Layout::horizontal([
@@ -864,14 +848,14 @@ impl Setup {
                                 .border_type(BorderType::Rounded)
                                 .border_style(Style::default().fg(palette.accent))
                                 .style(Style::default().bg(palette.surface_bg()))
-                                .padding(Padding::new(2, 2, 0, 0))
+                                .padding(COMPACT_PADDING)
                         } else {
                             Block::new()
                                 .title(Line::styled(format!(" {title} "), dim))
                                 .borders(ratatui::widgets::Borders::ALL)
                                 .border_type(BorderType::Rounded)
                                 .border_style(Style::default().fg(palette.border))
-                                .padding(Padding::new(2, 2, 0, 0))
+                                .padding(COMPACT_PADDING)
                         }
                     };
 
@@ -1022,32 +1006,31 @@ impl Setup {
                     let cta_w = (cta_text.chars().count() as u16 + 10).min(cta_area.width);
                     let cta_area = Rect::new(cta_area.x, cta_area.y, cta_w, cta_area.height);
                     let scan_focused = self.section == Section::Scan;
-                    if scan_focused {
-                        let cta_style = Style::default()
-                            .fg(palette.accent)
-                            .add_modifier(Modifier::BOLD | Modifier::REVERSED);
-                        let full_blank = " ".repeat(usize::from(cta_area.width));
-                        let inner_pad = usize::from(cta_area.width)
-                            .saturating_sub(cta_text.chars().count() + 5);
-                        let cta_mid = format!("  {cta_text}{}⏎  ", " ".repeat(inner_pad));
-                        frame.render_widget(
-                            Paragraph::new(vec![
-                                Line::styled(full_blank.clone(), cta_style),
-                                Line::styled(cta_mid, cta_style),
-                                Line::styled(full_blank, cta_style),
-                            ]),
-                            cta_area,
-                        );
+                    let cta_box = if scan_focused {
+                        Block::new()
+                            .borders(ratatui::widgets::Borders::ALL)
+                            .border_type(BorderType::Rounded)
+                            .border_style(Style::default().fg(palette.accent))
+                            .style(Style::default().bg(palette.surface_bg()))
+                            .padding(COMPACT_PADDING)
                     } else {
-                        let cta_box = Block::new()
+                        Block::new()
                             .borders(ratatui::widgets::Borders::ALL)
                             .border_type(BorderType::Rounded)
                             .border_style(Style::default().fg(palette.border))
-                            .padding(Padding::new(2, 2, 0, 0));
-                        let inner = cta_box.inner(cta_area);
-                        frame.render_widget(cta_box, cta_area);
-                        frame.render_widget(Paragraph::new(Line::styled(cta_text, dim)), inner);
-                    }
+                            .padding(COMPACT_PADDING)
+                    };
+                    let inner = cta_box.inner(cta_area);
+                    frame.render_widget(cta_box, cta_area);
+                    let cta_line = if scan_focused {
+                        Line::from(vec![
+                            Span::styled(cta_text, bold),
+                            Span::styled("  ⏎", accent),
+                        ])
+                    } else {
+                        Line::styled(cta_text, dim)
+                    };
+                    frame.render_widget(Paragraph::new(cta_line), inner);
                     self.targets.push((cta_area, Target::Activate));
 
                     // Column 2: quiet secondary context
@@ -1159,7 +1142,7 @@ impl Setup {
                             .borders(ratatui::widgets::Borders::ALL)
                             .border_type(BorderType::Rounded)
                             .border_style(Style::default().fg(palette.border))
-                            .padding(Padding::new(1, 1, 0, 0))
+                            .padding(COMPACT_PADDING)
                     };
                     frame.render_widget(
                         Paragraph::new(vec![

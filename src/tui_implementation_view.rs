@@ -4,7 +4,7 @@ use recommendations::display_text;
 fn review_panel(palette: &Palette, label: &str, style: Style, pad: u16) -> Block<'static> {
     panel(palette, "")
         .title(Line::styled(format!(" {label} "), style))
-        .padding(Padding::new(2, 2, pad, pad))
+        .padding(Padding::new(GUTTER_X, GUTTER_X, pad, pad))
 }
 
 fn review_field(

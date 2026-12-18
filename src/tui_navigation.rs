@@ -1,15 +1,44 @@
 use super::*;
-use ratatui::widgets::{BorderType, Borders, Padding};
+use ratatui::widgets::{BorderType, Borders};
 
 const NAV_BAR_HEIGHT: u16 = 2;
-const NAV_LOGO_BAR_HEIGHT: u16 = 7;
+const NAV_LOGO_BAR_HEIGHT: u16 = 8;
 const GENTRAIL_LOGO: [&str; 5] = [
-    r"   ______           __             _ __",
-    r"  / ____/__  ____  / /__________ _(_) /",
-    r" / / __/ _ \/ __ \/ __/ ___/ __ `/ / / ",
-    r"/ /_/ /  __/ / / / /_/ /  / /_/ / / /  ",
-    r"\____/\___/_/ /_/\__/_/   \__,_/_/_/   ",
+    " ══════  ███████ ███    ██ ████████ ██████   █████  ██ ██      ",
+    "══       ██      ████   ██    ██    ██   ██ ██   ██ ██ ██      ",
+    "══   ═══ █████   ██ ██  ██    ██    ██████  ███████ ██ ██      ",
+    "══    ══ ██      ██  ██ ██    ██    ██   ██ ██   ██ ██ ██      ",
+    " ══════  ███████ ██   ████    ██    ██   ██ ██   ██ ██ ███████ ",
 ];
+
+pub(super) fn gentrail_logo_lines(palette: &Palette) -> Vec<Line<'static>> {
+    let block_style = Style::default()
+        .fg(palette.accent)
+        .add_modifier(Modifier::BOLD);
+    let bar_style = block_style.add_modifier(Modifier::REVERSED);
+    GENTRAIL_LOGO
+        .iter()
+        .map(|row| {
+            let mut spans = Vec::new();
+            let mut start = 0;
+            let mut in_bar = false;
+            for (idx, ch) in row.char_indices() {
+                let is_bar = ch == '═';
+                if idx > start && is_bar != in_bar {
+                    let style = if in_bar { bar_style } else { block_style };
+                    spans.push(Span::styled(&row[start..idx], style));
+                    start = idx;
+                }
+                in_bar = is_bar;
+            }
+            if start < row.len() {
+                let style = if in_bar { bar_style } else { block_style };
+                spans.push(Span::styled(&row[start..], style));
+            }
+            Line::from(spans)
+        })
+        .collect()
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum NavPage {
@@ -215,15 +244,8 @@ impl App {
                 .borders(Borders::BOTTOM)
                 .border_style(Style::default().fg(palette.border));
             frame.render_widget(divider, bar);
-            let logo_style = Style::default()
-                .fg(palette.accent)
-                .add_modifier(Modifier::BOLD);
-            let logo_rect = Rect::new(bar.x + 1, bar.y, 40, 5).intersection(bar);
-            let logo_lines: Vec<Line<'static>> = GENTRAIL_LOGO
-                .iter()
-                .map(|line| Line::styled(*line, logo_style))
-                .collect();
-            frame.render_widget(Paragraph::new(logo_lines), logo_rect);
+            let logo_rect = Rect::new(bar.x + GUTTER_X, bar.y + GUTTER_Y, 64, 5).intersection(bar);
+            frame.render_widget(Paragraph::new(gentrail_logo_lines(palette)), logo_rect);
             let label = if self.implementation.is_some() {
                 "Suggestions › Implement"
             } else if self.recommendations.in_detail() {
@@ -236,7 +258,7 @@ impl App {
             if !label.is_empty() {
                 let x = logo_rect.right().saturating_add(3);
                 let rect =
-                    Rect::new(x, bar.y + 4, bar.right().saturating_sub(x), 1).intersection(bar);
+                    Rect::new(x, bar.y + 5, bar.right().saturating_sub(x), 1).intersection(bar);
                 frame.render_widget(
                     Span::styled(label, Style::default().fg(palette.muted)),
                     rect,
@@ -268,22 +290,15 @@ impl App {
 
         let active = self.active_nav_page();
         let gap: u16 = if bar.width >= 100 { 3 } else { 2 };
-        let y = if tall { bar.y + 4 } else { bar.y };
+        let y = if tall { bar.y + 5 } else { bar.y };
         let mut x = if tall {
-            let logo_style = Style::default()
-                .fg(palette.accent)
-                .add_modifier(Modifier::BOLD);
-            let logo_rect = Rect::new(bar.x + 1, bar.y, 40, 5).intersection(bar);
-            let logo_lines: Vec<Line<'static>> = GENTRAIL_LOGO
-                .iter()
-                .map(|line| Line::styled(*line, logo_style))
-                .collect();
-            frame.render_widget(Paragraph::new(logo_lines), logo_rect);
+            let logo_rect = Rect::new(bar.x + GUTTER_X, bar.y + GUTTER_Y, 64, 5).intersection(bar);
+            frame.render_widget(Paragraph::new(gentrail_logo_lines(palette)), logo_rect);
             self.targets.home = logo_rect;
             logo_rect.right().saturating_add(gap)
         } else {
             let brand = "◆";
-            let brand_rect = Rect::new(bar.x + 1, y, 1, 1).intersection(bar);
+            let brand_rect = Rect::new(bar.x + GUTTER_X, y, 1, 1).intersection(bar);
             frame.render_widget(
                 Span::styled(
                     brand,
@@ -440,7 +455,7 @@ impl App {
                 .borders(Borders::ALL)
                 .border_type(BorderType::Rounded)
                 .border_style(Style::default().fg(palette.border))
-                .padding(Padding::new(2, 2, 1, 1));
+                .padding(PANEL_PADDING);
             let right_inner = right_block.inner(right);
             frame.render_widget(right_block, right);
             self.draw_activity_inner(frame, right_inner, report);
@@ -450,7 +465,7 @@ impl App {
                 .borders(Borders::ALL)
                 .border_type(BorderType::Rounded)
                 .border_style(Style::default().fg(palette.border))
-                .padding(Padding::new(2, 2, 1, 1));
+                .padding(PANEL_PADDING);
             let left_inner = left_block.inner(left);
             frame.render_widget(left_block, left);
             self.draw_highlights(frame, left_inner);

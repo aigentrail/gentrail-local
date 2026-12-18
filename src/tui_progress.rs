@@ -287,7 +287,7 @@ impl Panel {
                 .borders(ratatui::widgets::Borders::ALL)
                 .border_type(BorderType::Rounded)
                 .border_style(Style::default().fg(palette.border))
-                .padding(Padding::new(2, 2, 1, 1));
+                .padding(PANEL_PADDING);
             let inner = card.inner(card_rect);
             frame.render_widget(card, card_rect);
             frame.render_widget(Paragraph::new(card_lines).wrap(Wrap { trim: true }), inner);
@@ -335,7 +335,7 @@ impl Panel {
                     .borders(ratatui::widgets::Borders::ALL)
                     .border_type(BorderType::Rounded)
                     .border_style(Style::default().fg(palette.border))
-                    .padding(Padding::new(2, 2, 1, 1));
+                    .padding(PANEL_PADDING);
                 let next_inner = next_card.inner(next_rect);
                 frame.render_widget(next_card, next_rect);
                 frame.render_widget(
