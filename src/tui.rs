@@ -1649,24 +1649,6 @@ impl App {
         } else {
             body
         };
-        let body = if self.view != View::Home
-            && self.screen.is_none()
-            && self.view != View::ScanDetails
-            && matches!(&self.scan, ScanState::Ready(report) if report.coverage.bounded.is_some())
-        {
-            let [note, remaining] =
-                Layout::vertical([Constraint::Length(1), Constraint::Min(0)]).areas(body);
-            frame.render_widget(
-                Paragraph::new(
-                    "Some large or older session logs were skipped to keep the scan fast.",
-                )
-                    .style(Style::default().fg(palette.warning)),
-                note,
-            );
-            remaining
-        } else {
-            body
-        };
         let body = if self.screen.is_none() {
             if let Some(notice) = &self.notice {
                 let [note, remaining] =

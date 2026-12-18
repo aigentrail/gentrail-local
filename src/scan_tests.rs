@@ -276,31 +276,30 @@ fn bounded_scope_files_are_excluded_atomically() -> Result<(), Box<dyn std::erro
         Scope::Repo("/selected".into()),
         Scope::Dir("/selected".into()),
     ] {
-        for mut total_bytes in [0, TOTAL_BYTES_MAX - admitted.len() as u64] {
-            let mut report = empty_report();
-            report.claude.tasks = 7;
-            report.coverage.bound().traversal_limited = true;
-            scan_file(
-                &mut Cursor::new(&bytes),
-                Source::Claude,
-                &mut report,
-                &mut total_bytes,
-                &scope,
-                None,
-            )?;
-            assert_eq!(
-                report.claude.tasks, 7,
-                "bounded metadata must not admit a file prefix"
-            );
-            assert_eq!(
-                report
-                    .coverage
-                    .bounded
-                    .as_ref()
-                    .map(|bounds| bounds.skipped_files),
-                Some(1)
-            );
-        }
+        let mut total_bytes = 0;
+        let mut report = empty_report();
+        report.claude.tasks = 7;
+        report.coverage.bound().traversal_limited = true;
+        scan_file(
+            &mut Cursor::new(&bytes),
+            Source::Claude,
+            &mut report,
+            &mut total_bytes,
+            &scope,
+            None,
+        )?;
+        assert_eq!(
+            report.claude.tasks, 7,
+            "bounded metadata must not admit a file prefix"
+        );
+        assert_eq!(
+            report
+                .coverage
+                .bounded
+                .as_ref()
+                .map(|bounds| bounds.skipped_files),
+            Some(1)
+        );
     }
     Ok(())
 }
@@ -327,111 +326,6 @@ fn many_records_and_other_agents_survive_oversized_local_data()
     let json = serde_json::to_value(&report)?;
     assert_eq!(json["coverage"]["bounded"]["oversized_records"], 1);
     Ok(())
-}
-
-// Regression: Readers may probe one byte past the limit but must then stop.
-#[test]
-fn byte_budget_enforced_while_reading() -> Result<(), Box<dyn std::error::Error>> {
-    let mut total = TOTAL_BYTES_MAX - 5;
-    let mut input = Cursor::new(b"null\nmore data".as_slice());
-    let mut report = empty_report();
-    scan_file(
-        &mut input,
-        Source::Claude,
-        &mut report,
-        &mut total,
-        &Scope::User,
-        None,
-    )?;
-    assert_eq!(
-        report
-            .coverage
-            .bounded
-            .as_ref()
-            .map(|bounds| bounds.skipped_files),
-        Some(1)
-    );
-    assert_eq!(input.position(), 6);
-    assert_eq!(total, TOTAL_BYTES_MAX + 1);
-    let mut total = TOTAL_BYTES_MAX - 5;
-    scan_file(
-        &mut Cursor::new(b"null\n"),
-        Source::Claude,
-        &mut empty_report(),
-        &mut total,
-        &Scope::User,
-        None,
-    )?;
-    assert_eq!(total, TOTAL_BYTES_MAX);
-
-    struct RepeatedLines(u64);
-    impl Read for RepeatedLines {
-        fn read(&mut self, output: &mut [u8]) -> io::Result<usize> {
-            let count = output.len().min(self.0 as usize);
-            // Long invalid lines exercise the file budget without millions of
-            // JSON parses or a transcript-sized fixture allocation.
-            output[..count].fill(b' ');
-            if count > 0 {
-                output[count - 1] = b'\n';
-            }
-            self.0 -= count as u64;
-            Ok(count)
-        }
-    }
-    let mut total = 0;
-    scan_file(
-        &mut RepeatedLines(FILE_BYTES_MAX),
-        Source::Claude,
-        &mut empty_report(),
-        &mut total,
-        &Scope::User,
-        None,
-    )?;
-    assert_eq!(total, FILE_BYTES_MAX);
-    let mut total = 0;
-    let mut report = empty_report();
-    scan_file(
-        &mut RepeatedLines(FILE_BYTES_MAX + 100),
-        Source::Claude,
-        &mut report,
-        &mut total,
-        &Scope::User,
-        None,
-    )?;
-    assert_eq!(
-        report
-            .coverage
-            .bounded
-            .as_ref()
-            .map(|bounds| bounds.skipped_files),
-        Some(1)
-    );
-    assert_eq!(total, FILE_BYTES_MAX + 1);
-
-    Ok(())
-}
-
-#[hegel::test]
-#[allow(clippy::unwrap_used)]
-fn blob_reads_stop_after_the_first_excess_byte(tc: hegel::TestCase) {
-    use hegel::generators as gs;
-    let bytes = tc.draw(gs::vecs(gs::integers::<u8>()).max_size(128));
-    let remaining = tc.draw(gs::integers::<u64>().max_value(128));
-    let initial = TOTAL_BYTES_MAX - remaining;
-    let mut total = initial;
-    let mut reader = Cursor::new(&bytes);
-    let data = read_blob(&mut reader, &mut total).unwrap();
-    let consumed = (bytes.len() as u64).min(remaining + 1);
-    assert_eq!(reader.position(), consumed);
-    assert_eq!(total, initial + consumed);
-    if consumed <= remaining {
-        assert_eq!(data.as_ref(), Some(&bytes));
-    } else {
-        assert!(data.is_none());
-        assert!(read_blob(&mut reader, &mut total).unwrap().is_none());
-        assert_eq!(reader.position(), consumed);
-        assert_eq!(total, TOTAL_BYTES_MAX + 1);
-    }
 }
 
 #[cfg(unix)]
@@ -465,68 +359,15 @@ fn links_and_special_files_are_not_followed() -> Result<(), Box<dyn std::error::
     Ok(())
 }
 
-// Integration: Exercise traversal limits against real directories.
+// Integration: Exercise traversal depth limit against real directories.
 #[test]
 fn missing_roots_and_graceful_filesystem_bounds() -> Result<(), Box<dyn std::error::Error>> {
     let home = TempDir::new()?;
     let report = scan(home.path(), end())?;
     assert_eq!(report.coverage.missing_roots, 14);
-    transcript(home.path(), ".claude/projects/large.jsonl", b"")?;
-    fs::OpenOptions::new()
-        .write(true)
-        .open(home.path().join(".claude/projects/large.jsonl"))?
-        .set_len(FILE_BYTES_MAX + 1)?;
-    let report = scan(home.path(), end())?;
-    assert_eq!(
-        report
-            .coverage
-            .bounded
-            .as_ref()
-            .map(|bounds| bounds.skipped_files),
-        Some(1)
-    );
-    fs::remove_file(home.path().join(".claude/projects/large.jsonl"))?;
+    transcript(home.path(), ".claude/projects/one.jsonl", b"")?;
     let root = home.path().join(".claude/projects");
     let directory = Dir::open_ambient_dir(&root, cap_std::ambient_authority())?;
-    transcript(home.path(), ".claude/projects/one.jsonl", b"")?;
-    let mut report = empty_report();
-    report.coverage.files = FILES_MAX;
-    scan_directory(
-        &directory,
-        1,
-        Source::Claude,
-        &mut report,
-        &mut Budget::default(),
-        &Scope::User,
-        &mut ScanCache::default(),
-    )?;
-    assert!(
-        report
-            .coverage
-            .bounded
-            .as_ref()
-            .is_some_and(|bounds| bounds.traversal_limited)
-    );
-    let mut report = empty_report();
-    scan_directory(
-        &directory,
-        1,
-        Source::Claude,
-        &mut report,
-        &mut Budget {
-            entries: ENTRIES_MAX,
-            ..Default::default()
-        },
-        &Scope::User,
-        &mut ScanCache::default(),
-    )?;
-    assert!(
-        report
-            .coverage
-            .bounded
-            .as_ref()
-            .is_some_and(|bounds| bounds.traversal_limited)
-    );
     fs::create_dir(root.join("child"))?;
     let mut report = empty_report();
     scan_directory(

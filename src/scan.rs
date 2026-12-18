@@ -13,12 +13,8 @@ use std::io::{self, Read};
 use std::path::{Component, Path};
 use std::time::SystemTime;
 
-// Large screenshots and long-lived sessions are common, but scans stay bounded.
 pub(crate) const RECORD_BYTES_MAX: usize = 16 << 20;
 pub(crate) const FILE_BYTES_MAX: u64 = 512 << 20;
-const TOTAL_BYTES_MAX: u64 = 4 << 30;
-const ENTRIES_MAX: u32 = 100_000;
-const FILES_MAX: u32 = 10_000;
 const DEPTH_MAX: u32 = 32;
 
 /// A fixed end remains reproducible. Live rescans advance the exclusive window.
@@ -440,12 +436,7 @@ fn scan_directory(
         }
     };
     let mut names: Vec<OsString> = Vec::new();
-    // Bound the listing before sorting, including entries whose metadata fails.
     for entry in entries {
-        if budget.entries == ENTRIES_MAX {
-            report.coverage.bound().traversal_limited = true;
-            break;
-        }
         budget.entries += 1;
         match entry {
             Ok(entry) => names.push(entry.file_name()),
@@ -455,12 +446,6 @@ fn scan_directory(
     names.sort_unstable();
     for name in names {
         budget.check()?;
-        if budget.prior_files + report.coverage.files >= FILES_MAX
-            || budget.bytes >= TOTAL_BYTES_MAX
-        {
-            report.coverage.bound().traversal_limited = true;
-            break;
-        }
         if excluded_entry(&name) {
             continue;
         }
@@ -498,10 +483,6 @@ fn scan_directory(
                 report.coverage.unreadable_entries += 1;
                 continue;
             }
-            if metadata.len() > FILE_BYTES_MAX {
-                report.coverage.bound().skipped_files += 1;
-                continue;
-            }
             let mut transcript = match open_transcript(directory, &name) {
                 Ok(file) => file,
                 Err(_) => {
@@ -516,10 +497,6 @@ fn scan_directory(
                     continue;
                 }
             };
-            if opened.len() > FILE_BYTES_MAX {
-                report.coverage.bound().skipped_files += 1;
-                continue;
-            }
             report.coverage.files += 1;
             if source == Source::Agy && !matches!(scope, Scope::User) {
                 report.coverage.unsupported_files += 1;
@@ -618,12 +595,6 @@ fn scan_directory(
                             if !metadata.is_file() || metadata.file_type().is_symlink() {
                                 return Err("conversation journal must be a regular file".into());
                             }
-                            if metadata.len() > FILE_BYTES_MAX
-                                || budget.prior_files + report.coverage.files >= FILES_MAX
-                            {
-                                report.coverage.bound().skipped_files += 1;
-                                continue;
-                            }
                             let mut file = open_transcript(directory, &wal_name)
                                 .map_err(|_| "cannot open conversation journal")?;
                             let opened = file
@@ -631,10 +602,6 @@ fn scan_directory(
                                 .map_err(|_| "cannot inspect conversation journal")?;
                             if !opened.is_file() {
                                 return Err("invalid conversation journal file".into());
-                            }
-                            if opened.len() > FILE_BYTES_MAX {
-                                report.coverage.bound().skipped_files += 1;
-                                continue;
                             }
                             target.coverage.files += 1;
                             let Some(wal) = read_blob(&mut file, &mut budget.bytes)? else {
@@ -797,18 +764,11 @@ fn excluded_entry(name: &OsString) -> bool {
 }
 
 fn read_blob(reader: &mut impl Read, total_bytes: &mut u64) -> Result<Option<Vec<u8>>, String> {
-    if *total_bytes > TOTAL_BYTES_MAX {
-        return Ok(None);
-    }
     let mut data = Vec::new();
     reader
-        .take((FILE_BYTES_MAX + 1).min(TOTAL_BYTES_MAX - *total_bytes + 1))
         .read_to_end(&mut data)
         .map_err(|_| "local scan database read failed")?;
     *total_bytes += data.len() as u64;
-    if data.len() as u64 > FILE_BYTES_MAX || *total_bytes > TOTAL_BYTES_MAX {
-        return Ok(None);
-    }
     Ok(Some(data))
 }
 
@@ -871,10 +831,6 @@ fn scan_file_records(
     history: &mut Option<Vec<crate::history::Event>>,
     detector: Option<crate::records::ScanDetector>,
 ) -> Result<(), String> {
-    if *total_bytes > TOTAL_BYTES_MAX {
-        report.coverage.bound().skipped_files += 1;
-        return Ok(());
-    }
     let mut attribution = if matches!(scope, Scope::User) {
         Attribution::Selected
     } else {
@@ -883,29 +839,16 @@ fn scan_file_records(
     let mut state = crate::records::RecordState::default();
     state.history = history.take();
     state.detector = detector;
-    let mut file_bytes = 0_u64;
     let mut buffer = [0_u8; 8192];
     let mut record = Vec::new();
     let mut skipping_record = false;
     loop {
-        // Read at most one byte beyond either budget, to distinguish EOF from
-        // overflow without consuming another transcript-sized chunk.
-        let read_max = (buffer.len() as u64)
-            .min(FILE_BYTES_MAX - file_bytes + 1)
-            .min(TOTAL_BYTES_MAX - *total_bytes + 1) as usize;
-        let consumed = match reader.read(&mut buffer[..read_max]) {
+        let consumed = match reader.read(&mut buffer) {
             Ok(consumed) => consumed,
             Err(error) if error.kind() == io::ErrorKind::Interrupted => continue,
             Err(_) => return Err("local scan transcript read failed".into()),
         };
-        file_bytes += consumed as u64;
         *total_bytes += consumed as u64;
-        if file_bytes > FILE_BYTES_MAX || *total_bytes > TOTAL_BYTES_MAX {
-            report.coverage.bound().skipped_files += 1;
-            *history = state.history.take();
-            state.finish(report);
-            return Ok(());
-        }
         if consumed == 0 {
             if !record.is_empty() {
                 match attribution.admit(&record, source, scope, &mut report.coverage)? {
