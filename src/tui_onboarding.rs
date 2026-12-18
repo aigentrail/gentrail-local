@@ -525,8 +525,8 @@ impl Setup {
                         meta_area,
                     );
 
-                    // Detected sessions strip above goals + Continue CTA button below
-                    let [detected_strip, _, goals_area, _, cta_area, _] = Layout::vertical([
+                    // Detected sessions strip above goals + compact Continue button below
+                    let [detected_strip, _, goals_area, _, cta_row, _] = Layout::vertical([
                         Constraint::Length(2),
                         Constraint::Length(1),
                         Constraint::Length(15),
@@ -534,7 +534,7 @@ impl Setup {
                         Constraint::Length(3),
                         Constraint::Min(0),
                     ])
-                    .areas(main_area.inner(Margin::new(2, 1)));
+                    .areas(main_area.inner(Margin::new(1, 1)));
 
                     let found: Vec<&str> = Source::ALL
                         .into_iter()
@@ -644,17 +644,19 @@ impl Setup {
                         goals_area,
                     );
 
-                    // Primary Continue button (a la Page 2 Scan button)
+                    // Compact primary Continue button (sized to content, not full-width)
                     let continue_focused = self.goal == QUESTIONS.len();
                     let cta_text = "Continue";
+                    let cta_w = (cta_text.chars().count() as u16 + 10).min(cta_row.width);
+                    let cta_area = Rect::new(cta_row.x, cta_row.y, cta_w, cta_row.height);
                     if continue_focused {
                         let cta_style = Style::default()
                             .fg(palette.accent)
                             .add_modifier(Modifier::BOLD | Modifier::REVERSED);
                         let full_blank = " ".repeat(usize::from(cta_area.width));
                         let inner_pad = usize::from(cta_area.width)
-                            .saturating_sub(cta_text.chars().count() + 5);
-                        let cta_mid = format!("  {cta_text}{}⏎  ", " ".repeat(inner_pad));
+                            .saturating_sub(cta_text.chars().count() + 6);
+                        let cta_mid = format!("  {cta_text}{}⏎   ", " ".repeat(inner_pad));
                         frame.render_widget(
                             Paragraph::new(vec![
                                 Line::styled(full_blank.clone(), cta_style),
@@ -1011,12 +1013,14 @@ impl Setup {
                         card_harness,
                     );
 
-                    // 5. Primary CTA button (Column 1)
+                    // 5. Compact primary CTA button (Column 1, sized to content)
                     let cta_text = if self.sources.is_empty() {
                         "Preview sample scan".to_owned()
                     } else {
                         format!("Scan with {}", active_agent.label())
                     };
+                    let cta_w = (cta_text.chars().count() as u16 + 10).min(cta_area.width);
+                    let cta_area = Rect::new(cta_area.x, cta_area.y, cta_w, cta_area.height);
                     let scan_focused = self.section == Section::Scan;
                     if scan_focused {
                         let cta_style = Style::default()
