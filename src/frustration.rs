@@ -217,10 +217,25 @@ pub(crate) fn classify_failure(output: &str) -> &'static str {
         || lower.contains("etimedout")
     {
         "Timeout-related errors"
+    } else if lower.contains("script error:")
+        || lower.contains("no tool calls were made")
+        || lower.contains("syntaxerror:")
+        || lower.contains("variable name expected")
+    {
+        "Codemode script errors"
+    } else if lower.contains("oldtext")
+        || lower.contains("old_text")
+        || lower.contains("target content not found")
+        || lower.contains("not found in the file")
+        || lower.contains("matches multiple")
+        || (lower.contains("match") && lower.contains("locations"))
+    {
+        "Ambiguous or nonmatching edits"
     } else if lower.contains("command not found")
         || lower.contains("not recognized as an internal")
         || lower.contains("no such program")
         || lower.contains("executable file not found")
+        || lower.contains(": not found")
     {
         "Commands unavailable"
     } else if lower.contains("permission denied")
