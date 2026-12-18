@@ -943,9 +943,10 @@ impl Setup {
                         "Sources"
                     };
                     frame.render_widget(
-                        Paragraph::new(src_lines)
-                            .wrap(Wrap { trim: true })
-                            .block(card(src_title, sources_focused)),
+                        Paragraph::new(src_lines).wrap(Wrap { trim: true }).block(
+                            card(src_title, sources_focused)
+                                .padding(Padding::new(0, GUTTER_X, 0, 0)),
+                        ),
                         card_sources,
                     );
 
