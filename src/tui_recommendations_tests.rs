@@ -423,6 +423,7 @@ fn priorities_reorder_without_hiding_and_only_confirmed_changes_are_tracked(tc: 
         press(&mut app, KeyCode::Down);
     }
     press(&mut app, KeyCode::Enter);
+    press(&mut app, KeyCode::Up);
     press(&mut app, KeyCode::Enter);
     let ScanState::Loading(receiver, _, _) = &app.scan else {
         panic!("first-run choices must start a scan")

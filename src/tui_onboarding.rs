@@ -138,10 +138,17 @@ enum Section {
     Scope,
     Window,
     Harness,
+    Scan,
 }
 
 impl Section {
-    const ALL: [Self; 4] = [Self::Sources, Self::Scope, Self::Window, Self::Harness];
+    const ALL: [Self; 5] = [
+        Self::Sources,
+        Self::Scope,
+        Self::Window,
+        Self::Harness,
+        Self::Scan,
+    ];
     fn step(self, delta: isize) -> Self {
         let i = Self::ALL.iter().position(|&s| s == self).unwrap_or(0) as isize;
         let len = Self::ALL.len() as isize;
@@ -265,7 +272,10 @@ impl Setup {
                         self.focus = index;
                         Char(' ')
                     }
-                    Some(Target::Activate) => Enter,
+                    Some(Target::Activate) => {
+                        self.section = Section::Scan;
+                        Enter
+                    }
                     Some(Target::ToggleServices) => Char('l'),
                     None => return Ok(Outcome::Stay),
                 }
@@ -362,40 +372,43 @@ impl Setup {
                     _ => {}
                 }
             }
-            (Page::Access, Char(' ')) => match self.section {
-                Section::Sources => {
-                    let Some(source) = self.selectable().nth(self.focus) else {
-                        return Ok(Outcome::Stay);
-                    };
-                    if self.sources.contains(&source) {
-                        self.sources.retain(|&s| s != source);
-                    } else {
-                        self.sources.push(source);
+            (Page::Access, Char(' ') | Enter) if self.section != Section::Scan => {
+                match self.section {
+                    Section::Sources => {
+                        let Some(source) = self.selectable().nth(self.focus) else {
+                            return Ok(Outcome::Stay);
+                        };
+                        if self.sources.contains(&source) {
+                            self.sources.retain(|&s| s != source);
+                        } else {
+                            self.sources.push(source);
+                        }
                     }
+                    Section::Scope => {
+                        self.scope = if self.scope == Scope::User {
+                            self.project.clone()
+                        } else {
+                            Scope::User
+                        };
+                        self.sources.retain(|s| *s != Source::Agy);
+                        self.focus = 0;
+                    }
+                    Section::Harness => {
+                        let choices = [
+                            fix::Agent::Claude,
+                            fix::Agent::Codex,
+                            fix::Agent::Omp,
+                            fix::Agent::Pi,
+                            fix::Agent::Agy,
+                        ];
+                        let current = self.profile.agent.unwrap_or(fix::Agent::Claude);
+                        let index = choices.iter().position(|&c| c == current).unwrap_or(0);
+                        self.profile.agent = Some(choices[(index + 1) % choices.len()]);
+                        self.local_only = false;
+                    }
+                    Section::Window | Section::Scan => {}
                 }
-                Section::Scope => {
-                    self.scope = if self.scope == Scope::User {
-                        self.project.clone()
-                    } else {
-                        Scope::User
-                    };
-                    self.sources.retain(|s| *s != Source::Agy);
-                    self.focus = 0;
-                }
-                Section::Harness => {
-                    let choices = [
-                        fix::Agent::Claude,
-                        fix::Agent::Codex,
-                        fix::Agent::Omp,
-                        fix::Agent::Pi,
-                    ];
-                    let current = self.profile.agent.unwrap_or(fix::Agent::Claude);
-                    let index = choices.iter().position(|&c| c == current).unwrap_or(0);
-                    self.profile.agent = Some(choices[(index + 1) % choices.len()]);
-                    self.local_only = false;
-                }
-                Section::Window => {}
-            },
+            }
             (Page::Access, Enter) if self.sources.is_empty() => self.page = Page::Sample,
             (Page::Access, Enter) => {
                 if self.first {
@@ -789,6 +802,31 @@ impl Setup {
                         }
                     };
 
+                    let draw_gutter = |frame: &mut Frame, rect: Rect, focused: bool| -> Rect {
+                        let [gutter, inner] =
+                            Layout::horizontal([Constraint::Length(2), Constraint::Min(0)])
+                                .areas(rect);
+                        if focused {
+                            let bar_style = Style::default()
+                                .fg(palette.accent)
+                                .add_modifier(Modifier::BOLD);
+                            let bar_lines: Vec<Line<'static>> = (0..gutter.height)
+                                .map(|_| Line::styled("▌", bar_style))
+                                .collect();
+                            frame.render_widget(Paragraph::new(bar_lines), gutter);
+                        }
+                        inner
+                    };
+
+                    let card_sources =
+                        draw_gutter(frame, card_sources, self.section == Section::Sources);
+                    let card_scope = draw_gutter(frame, card_scope, self.section == Section::Scope);
+                    let card_window =
+                        draw_gutter(frame, card_window, self.section == Section::Window);
+                    let card_harness =
+                        draw_gutter(frame, card_harness, self.section == Section::Harness);
+                    let cta_area = draw_gutter(frame, cta_area, self.section == Section::Scan);
+
                     let active_style = Style::default()
                         .fg(palette.accent)
                         .add_modifier(Modifier::BOLD);
@@ -921,21 +959,33 @@ impl Setup {
                     } else {
                         format!("Scan with {}", active_agent.label())
                     };
-                    let cta_style = Style::default()
-                        .fg(palette.accent)
-                        .add_modifier(Modifier::BOLD | Modifier::REVERSED);
-                    let full_blank = " ".repeat(usize::from(cta_area.width));
-                    let inner_pad =
-                        usize::from(cta_area.width).saturating_sub(cta_text.chars().count() + 5);
-                    let cta_mid = format!("  {cta_text}{}⏎  ", " ".repeat(inner_pad));
-                    frame.render_widget(
-                        Paragraph::new(vec![
-                            Line::styled(full_blank.clone(), cta_style),
-                            Line::styled(cta_mid, cta_style),
-                            Line::styled(full_blank, cta_style),
-                        ]),
-                        cta_area,
-                    );
+                    let scan_focused = self.section == Section::Scan;
+                    if scan_focused {
+                        let cta_style = Style::default()
+                            .fg(palette.accent)
+                            .add_modifier(Modifier::BOLD | Modifier::REVERSED);
+                        let full_blank = " ".repeat(usize::from(cta_area.width));
+                        let inner_pad = usize::from(cta_area.width)
+                            .saturating_sub(cta_text.chars().count() + 5);
+                        let cta_mid = format!("  {cta_text}{}⏎  ", " ".repeat(inner_pad));
+                        frame.render_widget(
+                            Paragraph::new(vec![
+                                Line::styled(full_blank.clone(), cta_style),
+                                Line::styled(cta_mid, cta_style),
+                                Line::styled(full_blank, cta_style),
+                            ]),
+                            cta_area,
+                        );
+                    } else {
+                        let cta_box = Block::new()
+                            .borders(ratatui::widgets::Borders::ALL)
+                            .border_type(BorderType::Rounded)
+                            .border_style(Style::default().fg(palette.border))
+                            .padding(Padding::new(2, 2, 0, 0));
+                        let inner = cta_box.inner(cta_area);
+                        frame.render_widget(cta_box, cta_area);
+                        frame.render_widget(Paragraph::new(Line::styled(cta_text, dim)), inner);
+                    }
                     self.targets.push((cta_area, Target::Activate));
 
                     // Column 2: quiet secondary context

@@ -134,6 +134,7 @@ jobs:
           test "$(sessions)" = 0
           pane send-keys Enter
           screen 'Scan with'
+          pane send-keys Up
           pane send-keys Enter
           screen 'Partial coverage'
           screen 'Claude Code · 1 session counted · 1 file checked'
