@@ -179,6 +179,7 @@ fn scan_impl(
         agy: Counts::default(),
         coverage: Coverage::default(),
         diagnostics: crate::fix::Diagnostics::default(),
+        projects: Default::default(),
     };
     // The explicitly selected home is the authority root, as with Go OpenRoot.
     // Resolve user-selected home aliases once, then deny symlinks while opening
@@ -450,6 +451,7 @@ fn empty_file_report(template: &Report, cached: bool) -> Report {
         agy: Counts::default(),
         coverage: Coverage::default(),
         diagnostics: crate::fix::Diagnostics::default(),
+        projects: Default::default(),
     }
 }
 

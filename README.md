@@ -31,18 +31,42 @@ curl -fsSL https://raw.githubusercontent.com/aigentrail/gentrail-local/main/inst
 ~/.local/bin/gentrail
 ```
 
-Pick what you want to improve, review your detected agents and scope, then scan.
-The first scan runs offline with no account, telemetry or hook installation.
-Press `p` anytime to switch folders or scan all projects, or `t` during setup to
-try a sample without reading your sessions.
+Pick your scope and detected agents, then scan. The first scan runs offline with
+no account, telemetry or hook installation. Press `p` anytime to switch folders
+or scan all projects, or `t` during setup to try a sample without reading your
+sessions.
+
+## Agent-led CLI workflow
+
+Any coding agent (`claude`, `codex`, `pi`, `omp`, `agy`) can install and run
+Gentrail directly without opening the TUI:
+
+```sh
+# 1. Install
+curl -fsSL https://raw.githubusercontent.com/aigentrail/gentrail-local/main/install.sh | sh
+
+# 2. Scan last 30 days and print PII-redacted evidence, project token/cost breakdown,
+#    tool failure signatures, and recurring cross-session user prompts
+~/.local/bin/gentrail fix --dry-run --scope user
+
+# 3. Install optional protection hooks after reviewing findings
+~/.local/bin/gentrail hooks install --protection --agent pi
+```
+
+When an agent runs `gentrail fix --dry-run --scope user`, it receives objective
+telemetry (per-project tokens, estimated cost, models, duration, sub-agents,
+tool-call vs provider PII counts, and normalized error signatures) without
+reading raw transcripts. Lead with the top 3 concrete findings, their evidence,
+and the exact destination (`AGENTS.md`, `Skill`, or `Gentrail rule`) before
+proposing edits.
 
 ## What it does
 
 - [**See**](docs/guide.md#scan-and-review) — Scan local transcripts in parallel
   across Claude Code, Codex, pi, omp and Antigravity for tool failure rates,
-  failure streaks, rapid aborts, corrections and potential PII or risky
-  commands.
-- [**Optimise**](docs/guide.md#approve-changes-individually) — Turn recurring
+  failure streaks, rapid aborts, corrections, project token/cost/duration
+  breakdowns, and tool-call vs provider PII exposure.
+- [**Optimize**](docs/guide.md#approve-changes-individually) — Turn recurring
   patterns into reviewed edits to instructions, skills and rules. Preview each
   diff before applying it.
 - [**Control**](docs/protection.md) — Simulate and install optional local hooks

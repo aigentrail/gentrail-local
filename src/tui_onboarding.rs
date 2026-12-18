@@ -976,13 +976,8 @@ impl Setup {
                             ),
                         ]));
                     }
-                    let missing: Vec<&str> = Source::ALL
-                        .into_iter()
-                        .filter(|s| !selectable.contains(s))
-                        .map(|s| s.identity().1)
-                        .collect();
-                    if !missing.is_empty() {
-                        src_lines.push(Line::styled(format!("  [–] {}", missing.join(" · ")), dim));
+                    if selectable.is_empty() {
+                        src_lines.push(Line::styled("  No local agent logs detected.", dim));
                     }
                     let src_title = if sources_focused {
                         "Sources · ←→ pick · Space toggle"

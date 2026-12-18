@@ -55,6 +55,9 @@ Turn & behavioral signals:
 - Turns with errors: 1, Turns with 3+ errors: 1, Turns with 50+ calls: 0
 - Failure streaks: 1, Rapid aborts: 0, Repeated prompts: 0, Post-failure turns: 0, Repeated tool approaches: 0
 
+Project breakdown (tokens, estimated cost, duration, sub-agents):
+- other: 1 sessions · 8 calls (7 failed) · 0 tokens (~$0.00) · 0.0m · 0 sub-agents · models: unknown
+
 Only PII-redacted aggregates, normalized error signatures, and recurring cross-session prompt patterns are included, not raw transcripts or session IDs. Counts do not establish causes. Missing roots, unknown outcomes and scan bounds limit coverage.
 
 Review instructions:

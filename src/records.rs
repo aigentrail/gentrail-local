@@ -54,6 +54,11 @@ pub(crate) struct RecordState {
     frustration: crate::frustration::SessionSignals,
     sequence: crate::analysis::Sequence,
     seen_prompts: std::collections::BTreeSet<String>,
+    project_name: Option<String>,
+    first_ts: Option<DateTime<Utc>>,
+    last_ts: Option<DateTime<Utc>>,
+    saw_sidechain: bool,
+    session_metrics: crate::report::ProjectMetrics,
 }
 
 #[derive(Default, Deserialize)]
@@ -74,9 +79,30 @@ struct Block {
 
 #[derive(Default, Deserialize)]
 #[serde(default)]
+struct UsageCost {
+    total: Option<f64>,
+}
+
+#[derive(Default, Deserialize)]
+#[serde(default)]
+struct Usage {
+    input: Option<u64>,
+    input_tokens: Option<u64>,
+    output: Option<u64>,
+    output_tokens: Option<u64>,
+    #[serde(rename = "cacheRead")]
+    cache_read: Option<u64>,
+    cache_read_input_tokens: Option<u64>,
+    cost: Option<UsageCost>,
+}
+
+#[derive(Default, Deserialize)]
+#[serde(default)]
 struct Message {
     content: Option<Value>,
     role: Option<String>,
+    model: Option<String>,
+    usage: Option<Usage>,
     #[serde(rename = "toolCallId")]
     tool_call_id: Option<String>,
     #[serde(rename = "isError")]
@@ -110,6 +136,7 @@ struct Entry {
     #[serde(rename = "type")]
     kind: Option<String>,
     timestamp: Option<DateTime<Utc>>,
+    cwd: Option<String>,
     #[serde(rename = "isMeta")]
     is_meta: Option<bool>,
     #[serde(rename = "isSidechain")]
@@ -143,9 +170,29 @@ impl RecordState {
         Ok(())
     }
 
-    pub(crate) fn finish(self, report: &mut Report) {
+    pub(crate) fn finish(mut self, report: &mut Report) {
         report.coverage.unresolved_tool_calls += self.unresolved_calls();
         report.diagnostics.merge(self.diagnostics);
+        if self.session_metrics.tool_calls > 0
+            || self.session_metrics.input_tokens > 0
+            || self.session_metrics.output_tokens > 0
+        {
+            self.session_metrics.sessions = 1;
+            if self.saw_sidechain {
+                self.session_metrics.sub_agents = self.session_metrics.sub_agents.max(1);
+            }
+            if let (Some(first), Some(last)) = (self.first_ts, self.last_ts) {
+                let elapsed = (last - first).num_milliseconds().max(0) as u64;
+                // Cap single-session wall span at 24h so resumed week-old logs don't skew totals.
+                self.session_metrics.duration_ms = elapsed.min(86_400_000);
+            }
+            let name = self.project_name.unwrap_or_else(|| "other".to_owned());
+            report
+                .projects
+                .entry(name)
+                .or_default()
+                .merge(&self.session_metrics);
+        }
     }
 
     pub(crate) fn unresolved_calls(&self) -> u64 {
@@ -225,6 +272,67 @@ impl RecordState {
             self.frustration = Default::default();
             self.sequence.break_chain();
             return Ok(());
+        }
+        if self.first_ts.is_none_or(|t| timestamp < t) {
+            self.first_ts = Some(timestamp);
+        }
+        if self.last_ts.is_none_or(|t| timestamp > t) {
+            self.last_ts = Some(timestamp);
+        }
+        if self.project_name.is_none()
+            && let Some(cwd) = entry.cwd.as_deref()
+            && let Some(base) = std::path::Path::new(cwd)
+                .file_name()
+                .and_then(|n| n.to_str())
+                .filter(|n| !n.is_empty() && !is_opaque_token(n))
+        {
+            self.project_name = Some(base.chars().take(40).collect());
+        }
+        if entry.is_sidechain == Some(true) {
+            self.saw_sidechain = true;
+        }
+        if let Some(msg) = &entry.message {
+            if let Some(model) = msg
+                .model
+                .as_deref()
+                .map(str::trim)
+                .filter(|m| !m.is_empty())
+                && self.session_metrics.models.len() < 8
+            {
+                self.session_metrics
+                    .models
+                    .insert(model.chars().take(48).collect());
+            }
+            if let Some(usage) = &msg.usage {
+                let input = usage.input.or(usage.input_tokens).unwrap_or(0);
+                let output = usage.output.or(usage.output_tokens).unwrap_or(0);
+                let cache = usage
+                    .cache_read
+                    .or(usage.cache_read_input_tokens)
+                    .unwrap_or(0);
+                self.session_metrics.input_tokens =
+                    self.session_metrics.input_tokens.saturating_add(input);
+                self.session_metrics.output_tokens =
+                    self.session_metrics.output_tokens.saturating_add(output);
+                self.session_metrics.cache_read_tokens =
+                    self.session_metrics.cache_read_tokens.saturating_add(cache);
+                let micros = usage
+                    .cost
+                    .as_ref()
+                    .and_then(|c| c.total)
+                    .filter(|v| v.is_finite() && *v >= 0.0)
+                    .map(|usd| (usd * 1_000_000.0).round() as u64)
+                    .unwrap_or_else(|| {
+                        // Conservative blended estimate: $3/1M in, $15/1M out, $0.30/1M cache read.
+                        (input.saturating_mul(3))
+                            .saturating_add(output.saturating_mul(15))
+                            .saturating_add(cache / 3)
+                    });
+                self.session_metrics.estimated_cost_micros = self
+                    .session_metrics
+                    .estimated_cost_micros
+                    .saturating_add(micros);
+            }
         }
         let counts = match source {
             Source::Claude => &mut report.claude,
@@ -584,6 +692,19 @@ impl RecordState {
                 row.exact[test as usize].matches += 1;
             }
         }
+        if let Some(val) = input
+            && let Ok(serialized) = serde_json::to_string(val)
+            && crate::pii::contains_pii(&serialized).unwrap_or(false)
+        {
+            counts.tool_call_pii_inputs += 1;
+        }
+        self.session_metrics.tool_calls = self.session_metrics.tool_calls.saturating_add(1);
+        if matches!(
+            name.trim().to_ascii_lowercase().as_str(),
+            "task" | "invoke_subagent" | "subagent" | "agent"
+        ) {
+            self.session_metrics.sub_agents = self.session_metrics.sub_agents.saturating_add(1);
+        }
         let raw_tool: String = name.trim().chars().take(32).collect();
         let tool_name = sanitize_tool_name(&raw_tool, crate::fix::ToolClass::from_name(name));
         if !tool_name.is_empty() {
@@ -700,6 +821,8 @@ impl RecordState {
             return;
         }
         counts.failed_tool_calls += 1;
+        self.session_metrics.failed_tool_calls =
+            self.session_metrics.failed_tool_calls.saturating_add(1);
         debug_assert!(counts.failed_tool_calls <= counts.tool_calls);
         if !pending.tool_name.is_empty() {
             let safe_tool = sanitize_tool_name(&pending.tool_name, pending.tool);
@@ -957,6 +1080,7 @@ mod tests {
             agy: Counts::default(),
             coverage: Coverage::default(),
             diagnostics: crate::fix::Diagnostics::default(),
+            projects: Default::default(),
         }
     }
 

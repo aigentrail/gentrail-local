@@ -21,6 +21,7 @@ fn empty_report() -> Report {
         agy: Counts::default(),
         coverage: Coverage::default(),
         diagnostics: crate::fix::Diagnostics::default(),
+        projects: Default::default(),
     }
 }
 

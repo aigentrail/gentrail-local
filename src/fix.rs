@@ -496,7 +496,7 @@ Prioritize the user's goals. Merge the same problem across harnesses into one su
         ));
     }
     let totals = analysis.totals();
-    append_evidence_sections(&mut output, &totals);
+    append_evidence_sections(&mut output, &totals, &analysis.report.projects);
     let scored =
         crate::factory::score_analysis(analysis, &crate::factory::FactoryConfig::default());
     if !scored.is_empty() {
@@ -516,7 +516,11 @@ Prioritize the user's goals. Merge the same problem across harnesses into one su
     output
 }
 
-fn append_evidence_sections(output: &mut String, totals: &crate::report::Counts) {
+fn append_evidence_sections(
+    output: &mut String,
+    totals: &crate::report::Counts,
+    projects: &std::collections::BTreeMap<String, crate::report::ProjectMetrics>,
+) {
     if !totals.tool_stats.is_empty() {
         let mut by_tool: Vec<_> = totals.tool_stats.iter().collect();
         by_tool.sort_by(|a, b| {
@@ -574,6 +578,41 @@ fn append_evidence_sections(output: &mut String, totals: &crate::report::Counts)
         totals.frustration.correction_turns,
         totals.repeated_tool_approaches,
     ));
+    let mut by_project: Vec<_> = projects
+        .iter()
+        .filter(|(_, m)| m.input_tokens > 0 || m.output_tokens > 0 || m.duration_ms > 0)
+        .collect();
+    if !by_project.is_empty() {
+        by_project.sort_by(|a, b| {
+            b.1.estimated_cost_micros
+                .cmp(&a.1.estimated_cost_micros)
+                .then_with(|| b.1.tool_calls.cmp(&a.1.tool_calls))
+        });
+        output.push_str("\nProject breakdown (tokens, estimated cost, duration, sub-agents):\n");
+        for (name, m) in by_project.into_iter().take(10) {
+            let cost_usd = m.estimated_cost_micros as f64 / 1_000_000.0;
+            let mins = m.duration_ms as f64 / 60_000.0;
+            let total_tokens = m.input_tokens + m.output_tokens + m.cache_read_tokens;
+            let models = if m.models.is_empty() {
+                "unknown".to_owned()
+            } else {
+                m.models
+                    .iter()
+                    .take(3)
+                    .cloned()
+                    .collect::<Vec<_>>()
+                    .join(", ")
+            };
+            output.push_str(&format!(
+                "- {name}: {} sessions · {} calls ({} failed) · {} tokens (~${cost_usd:.2}) · {mins:.1}m · {} sub-agents · models: {models}\n",
+                m.sessions,
+                m.tool_calls,
+                m.failed_tool_calls,
+                total_tokens,
+                m.sub_agents,
+            ));
+        }
+    }
 }
 
 pub(crate) fn implementation_prompt(
@@ -842,7 +881,7 @@ pub fn prompt(report: &Report, scope: &Scope) -> String {
         output.push_str(&format!("- {name}: {count}\n"));
     }
     let totals = report.totals();
-    append_evidence_sections(&mut output, &totals);
+    append_evidence_sections(&mut output, &totals, &report.projects);
     output.push_str("\nOnly PII-redacted aggregates, normalized error signatures, and recurring cross-session prompt patterns are included, not raw transcripts or session IDs. Counts do not establish causes. Missing roots, unknown outcomes and scan bounds limit coverage.\n\n");
     output.push_str("Review instructions:\n");
     output.push_str(RESPONSE_STYLE);

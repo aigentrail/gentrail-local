@@ -39,6 +39,41 @@ pub struct EvidenceSample {
     pub snippet: String,
 }
 
+#[derive(Clone, Default, Debug, PartialEq, Eq)]
+pub struct ProjectMetrics {
+    pub sessions: u32,
+    pub tool_calls: u64,
+    pub failed_tool_calls: u64,
+    pub input_tokens: u64,
+    pub output_tokens: u64,
+    pub cache_read_tokens: u64,
+    pub estimated_cost_micros: u64,
+    pub duration_ms: u64,
+    pub sub_agents: u32,
+    pub models: std::collections::BTreeSet<String>,
+}
+
+impl ProjectMetrics {
+    pub(crate) fn merge(&mut self, other: &Self) {
+        self.sessions = self.sessions.saturating_add(other.sessions);
+        self.tool_calls = self.tool_calls.saturating_add(other.tool_calls);
+        self.failed_tool_calls = self
+            .failed_tool_calls
+            .saturating_add(other.failed_tool_calls);
+        self.input_tokens = self.input_tokens.saturating_add(other.input_tokens);
+        self.output_tokens = self.output_tokens.saturating_add(other.output_tokens);
+        self.cache_read_tokens = self
+            .cache_read_tokens
+            .saturating_add(other.cache_read_tokens);
+        self.estimated_cost_micros = self
+            .estimated_cost_micros
+            .saturating_add(other.estimated_cost_micros);
+        self.duration_ms = self.duration_ms.saturating_add(other.duration_ms);
+        self.sub_agents = self.sub_agents.saturating_add(other.sub_agents);
+        self.models.extend(other.models.iter().cloned());
+    }
+}
+
 pub(crate) const SAMPLED_EVIDENCE_MAX: usize = 12;
 pub(crate) const ERROR_SIGNATURE_MAX: usize = 256;
 pub(crate) const RECURRING_PROMPTS_MAX: usize = 256;
@@ -68,6 +103,8 @@ pub struct Counts {
     pub repeated_tool_approaches: u64,
     #[serde(skip)]
     pub sampled_evidence: Vec<EvidenceSample>,
+    #[serde(skip)]
+    pub tool_call_pii_inputs: u64,
     #[serde(skip)]
     pub error_signatures: std::collections::BTreeMap<(String, String), u64>,
     #[serde(skip)]
@@ -168,7 +205,7 @@ impl Coverage {
     }
 }
 
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Debug, Eq, Serialize, Deserialize)]
 pub struct Report {
     pub schema_version: u32,
     #[serde(serialize_with = "serialize_timestamp")]
@@ -183,6 +220,23 @@ pub struct Report {
     pub coverage: Coverage,
     #[serde(skip)]
     pub diagnostics: crate::fix::Diagnostics,
+    #[serde(skip)]
+    pub projects: std::collections::BTreeMap<String, ProjectMetrics>,
+}
+
+impl PartialEq for Report {
+    fn eq(&self, other: &Self) -> bool {
+        self.schema_version == other.schema_version
+            && self.window_start == other.window_start
+            && self.window_end_exclusive == other.window_end_exclusive
+            && self.claude == other.claude
+            && self.codex == other.codex
+            && self.pi == other.pi
+            && self.omp == other.omp
+            && self.agy == other.agy
+            && self.coverage == other.coverage
+            && self.diagnostics == other.diagnostics
+    }
 }
 
 pub(crate) const AGENT_COUNT: usize = 5;
@@ -208,6 +262,7 @@ impl Counts {
             }
             self.sampled_evidence.push(sample.clone());
         }
+        self.tool_call_pii_inputs += other.tool_call_pii_inputs;
         for (key, count) in &other.error_signatures {
             *self.error_signatures.entry(key.clone()).or_default() += count;
         }
@@ -259,6 +314,12 @@ impl Report {
         self.agy.merge(&other.agy);
         crate::history::merge_coverage(&mut self.coverage, &other.coverage);
         self.diagnostics.merge(other.diagnostics.clone());
+        for (project, metrics) in &other.projects {
+            self.projects
+                .entry(project.clone())
+                .or_default()
+                .merge(metrics);
+        }
     }
 
     pub(crate) fn hydrate_evidence(&mut self, fresh: &Self) {

@@ -368,6 +368,7 @@ mod tests {
                 agy: Counts::default(),
                 coverage: Coverage::default(),
                 diagnostics: Default::default(),
+                projects: Default::default(),
             })
         };
 
@@ -437,6 +438,7 @@ mod tests {
             agy: Counts::default(),
             coverage: Coverage::default(),
             diagnostics: Default::default(),
+            projects: Default::default(),
         });
         assert!(analysis.recommendations.is_empty());
         let prompt = crate::fix::workflow_prompt(&analysis, &crate::scope::Scope::User);
@@ -513,6 +515,7 @@ mod tests {
             agy: Counts::default(),
             coverage: Coverage::default(),
             diagnostics: Default::default(),
+            projects: Default::default(),
         });
         let findings = score_analysis(&analysis, &config);
         let expected = (failures * 100 / calls) >= u64::from(min_rate_pct) && failures >= threshold;
