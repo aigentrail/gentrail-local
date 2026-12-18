@@ -2,7 +2,7 @@ use super::*;
 use ratatui::widgets::{BorderType, Borders};
 
 const NAV_BAR_HEIGHT: u16 = 2;
-const NAV_LOGO_BAR_HEIGHT: u16 = 8;
+const NAV_LOGO_BAR_HEIGHT: u16 = 9;
 const GENTRAIL_LOGO: [&str; 5] = [
     " ══════  ███████ ███    ██ ████████ ██████   █████  ██ ██      ",
     "══       ██      ████   ██    ██    ██   ██ ██   ██ ██ ██      ",
@@ -256,9 +256,9 @@ impl App {
                 ""
             };
             if !label.is_empty() {
-                let x = logo_rect.right().saturating_add(3);
+                let x = bar.x + GUTTER_X;
                 let rect =
-                    Rect::new(x, bar.y + 5, bar.right().saturating_sub(x), 1).intersection(bar);
+                    Rect::new(x, bar.y + 7, bar.right().saturating_sub(x), 1).intersection(bar);
                 frame.render_widget(
                     Span::styled(label, Style::default().fg(palette.muted)),
                     rect,
@@ -290,12 +290,12 @@ impl App {
 
         let active = self.active_nav_page();
         let gap: u16 = if bar.width >= 100 { 3 } else { 2 };
-        let y = if tall { bar.y + 5 } else { bar.y };
+        let y = if tall { bar.y + 7 } else { bar.y };
         let mut x = if tall {
             let logo_rect = Rect::new(bar.x + GUTTER_X, bar.y + GUTTER_Y, 64, 5).intersection(bar);
             frame.render_widget(Paragraph::new(gentrail_logo_lines(palette)), logo_rect);
             self.targets.home = logo_rect;
-            logo_rect.right().saturating_add(gap)
+            bar.x + GUTTER_X
         } else {
             let brand = "◆";
             let brand_rect = Rect::new(bar.x + GUTTER_X, y, 1, 1).intersection(bar);
