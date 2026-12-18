@@ -75,11 +75,11 @@
                     "test \"$saved\" = \"$(stty -g)\"; echo shell-restored; read -r answer"
                 )
                 user("tmux -u new-session -d -x 132 -y 32 bash -c " + shlex.quote(session))
-                screen("find out first")
+                screen("What could I automate?")
                 screen("Example finding")
                 assert user("tmux display-message -p '#{alternate_on}'").strip() == "1"
                 user("tmux send-keys Enter")
-                screen("Scan locally")
+                screen("Scan with")
                 screen("Local scan")
                 sessions = "sqlite3 -readonly .gentrail/history.db 'SELECT count(*) FROM sessions'"
                 assert user(sessions).strip() == "0"
