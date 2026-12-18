@@ -257,6 +257,29 @@ pub(crate) fn classify_failure(output: &str) -> &'static str {
         || lower.contains("typeerror")
     {
         "Syntax or build errors"
+    } else if lower.contains("test result: failed")
+        || lower.contains("assertion ")
+        || lower.contains("panicked at")
+        || lower.contains("pytest")
+        || lower.contains("failed (")
+    {
+        "Test or assertion failures"
+    } else if lower.contains("fatal:")
+        || lower.contains("merge conflict")
+        || lower.contains("not a git repository")
+        || lower.contains("non-fast-forward")
+        || lower.contains("cannot lock ref")
+    {
+        "Git or VCS errors"
+    } else if lower.contains("connection refused")
+        || lower.contains("econnrefused")
+        || lower.contains("rate limit")
+        || lower.contains("429")
+        || lower.contains("502")
+        || lower.contains("503")
+        || lower.contains("dns")
+    {
+        "Network or API errors"
     } else {
         "Other tool errors"
     }

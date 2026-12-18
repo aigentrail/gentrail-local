@@ -50,19 +50,19 @@ pub struct Counts {
     pub retry_loops: u64,
     pub potentially_risky_actions: u64,
     pub potential_pii_outputs: u64,
-    #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
+    #[serde(skip)]
     pub tool_stats: std::collections::BTreeMap<String, ToolStats>,
-    #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
+    #[serde(skip)]
     pub failure_categories: std::collections::BTreeMap<String, u64>,
-    #[serde(default, skip_serializing_if = "is_zero")]
+    #[serde(skip)]
     pub internal_advisor_messages: u64,
-    #[serde(default, skip_serializing_if = "is_zero")]
+    #[serde(skip)]
     pub turns_with_errors: u64,
-    #[serde(default, skip_serializing_if = "is_zero")]
+    #[serde(skip)]
     pub turns_with_three_plus_errors: u64,
-    #[serde(default, skip_serializing_if = "is_zero")]
+    #[serde(skip)]
     pub turns_with_fifty_plus_calls: u64,
-    #[serde(default, skip_serializing_if = "is_zero")]
+    #[serde(skip)]
     pub repeated_tool_approaches: u64,
     #[serde(skip)]
     pub sampled_evidence: Vec<EvidenceSample>,

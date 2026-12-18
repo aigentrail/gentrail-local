@@ -824,6 +824,14 @@ fn scan_directory(
                     matches!(scope, Scope::User),
                     events.as_deref().unwrap_or_default(),
                 )?;
+                let source_counts = match source {
+                    Source::Claude => &file_report.claude,
+                    Source::Codex => &file_report.codex,
+                    Source::Pi => &file_report.pi,
+                    Source::Omp => &file_report.omp,
+                    Source::Agy => &file_report.agy,
+                };
+                history.save_enrichments(&key, source_counts)?;
                 cache.apply(
                     report,
                     source,
