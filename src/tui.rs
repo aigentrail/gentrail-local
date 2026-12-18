@@ -12,6 +12,8 @@ mod onboarding;
 mod progress;
 #[path = "tui_review.rs"]
 mod review;
+#[path = "tui_scope.rs"]
+mod scope_picker;
 #[path = "tui_settings.rs"]
 mod settings;
 
@@ -435,6 +437,7 @@ struct App {
     recommendations: recommendations::Panel,
     progress: progress::Panel,
     commands: Option<Commands>,
+    scope_picker: Option<scope_picker::ScopePicker>,
     home_selected: usize,
     rail_focus: Option<usize>,
     scan: ScanState,
@@ -468,6 +471,7 @@ impl App {
             recommendations: recommendations::Panel::default(),
             progress: progress::Panel::default(),
             commands: None,
+            scope_picker: None,
             home_selected: 0,
             rail_focus: None,
             scan: ScanState::Idle,
@@ -927,6 +931,24 @@ impl App {
             self.progress.invalidate();
             return Action::Continue;
         }
+        if let Some(picker) = &mut self.scope_picker {
+            if let Event::Key(key) = event
+                && key.kind != KeyEventKind::Release
+            {
+                match picker.key(&self.configuration.home, key.code) {
+                    scope_picker::ScopeAction::Continue => {}
+                    scope_picker::ScopeAction::Cancel => {
+                        self.scope_picker = None;
+                    }
+                    scope_picker::ScopeAction::Select(scope) => {
+                        self.scope_picker = None;
+                        self.configuration.scope = scope;
+                        return self.control(Control::Rescan);
+                    }
+                }
+            }
+            return Action::Continue;
+        }
         if let Some(menu) = &mut self.commands {
             let choices = &menu.choices;
             let choice = match event {
@@ -1286,6 +1308,12 @@ impl App {
                 return self.control(Control::Rescan);
             }
             KeyCode::Char('s') if !self.recommendations.in_detail() => self.open_settings(),
+            KeyCode::Char('p') if !self.recommendations.in_detail() => {
+                self.scope_picker = Some(scope_picker::ScopePicker::open(
+                    &self.configuration.home,
+                    &self.configuration.scope,
+                ));
+            }
             KeyCode::Char('r') => return self.control(Control::Rescan),
             KeyCode::Tab | KeyCode::BackTab if self.view == View::Home => {
                 self.home_selected = next_focus(self.home_selected, HOME_CONTROLS.len(), key.code);
@@ -1382,6 +1410,10 @@ impl App {
             return;
         }
         self.draw_page(frame, now);
+        if let Some(picker) = &self.scope_picker {
+            picker.draw(frame, frame.area(), &self.palette, &self.configuration.home);
+            return;
+        }
         let stops = &self.targets.focus;
         if let Some((_, area)) = stops.iter().find(|(target, _)| Some(*target) == self.focus) {
             frame
@@ -2183,7 +2215,7 @@ fn draw_overview_dashboard(
                 Line::raw(""),
                 Line::from(vec![
                     Span::styled(" ↵ Scan all projects ", cta_style),
-                    Span::styled("   r Rescan", muted),
+                    Span::styled("   p Pick folder   r Rescan", muted),
                 ]),
             ]
         } else {
