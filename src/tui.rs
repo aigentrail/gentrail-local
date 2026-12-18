@@ -1623,10 +1623,10 @@ impl App {
             return;
         }
         if let Some(progress) = scanning {
-            let card_w = main.width.min(56);
+            let card_w = area.width.min(56);
             let card_h = 7_u16.min(main.height);
             let card_rect = Rect::new(
-                main.x + main.width.saturating_sub(card_w) / 2,
+                area.x + area.width.saturating_sub(card_w) / 2,
                 main.y + main.height.saturating_sub(card_h) / 2,
                 card_w,
                 card_h,
