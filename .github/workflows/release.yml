@@ -33,7 +33,7 @@ jobs:
           ci_id=$(gh api "$repo/actions/workflows/ci.yml/runs?branch=main&event=push&head_sha=$GITHUB_SHA&per_page=1" \
             --jq '.workflow_runs[0].id // empty')
           test -n "$ci_id"
-          gh run watch "$ci_id" --exit-status
+          gh run watch "$ci_id" -R "$GITHUB_REPOSITORY" --exit-status
           gh api "$repo/actions/workflows/ci.yml/runs?branch=main&event=push&head_sha=$GITHUB_SHA&per_page=1" \
             --jq '.workflow_runs[0].conclusion' | grep -qx success
       - name: Select tested archives from the exact main push
@@ -46,7 +46,7 @@ jobs:
           cand_id=$(gh api "$api/workflows/candidate.yml/runs?branch=main&event=push&head_sha=$GITHUB_SHA&per_page=1" \
             --jq '.workflow_runs[0].id // empty')
           test -n "$cand_id"
-          gh run watch "$cand_id" --exit-status
+          gh run watch "$cand_id" -R "$GITHUB_REPOSITORY" --exit-status
           run=$(gh api "$api/workflows/candidate.yml/runs?branch=main&event=push&head_sha=$GITHUB_SHA&per_page=1" |
             jq -er --arg sha "$GITHUB_SHA" --arg repo "$GITHUB_REPOSITORY" '
               .workflow_runs[0] | select(.event == "push" and .head_branch == "main" and
