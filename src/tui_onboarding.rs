@@ -911,7 +911,7 @@ impl Setup {
                     ])
                     .areas(columns_area);
 
-                    let scope_h = if self.scope_picker.is_some() { 14 } else { 5 };
+                    let scope_h = if self.scope_picker.is_some() { 12 } else { 5 };
                     let [
                         card_scope,
                         _,
@@ -1035,13 +1035,23 @@ impl Setup {
                     } else {
                         "Scope"
                     };
+                    let third_line = if let Some(picker) = &self.scope_picker {
+                        let (q, is_placeholder) = picker.query_display();
+                        Line::from(vec![
+                            Span::styled("(●) ", Style::default().fg(palette.success)),
+                            Span::styled("> ", active_style),
+                            Span::styled(q, if is_placeholder { dim } else { bold }),
+                        ])
+                    } else {
+                        radio_line(self.scope_choice == 2, custom_label)
+                    };
                     let mut scope_lines = vec![
                         radio_line(self.scope_choice == 0, "All projects".to_owned()),
                         radio_line(
                             self.scope_choice == 1,
                             format!("This directory ({project_name})"),
                         ),
-                        radio_line(self.scope_choice == 2, custom_label),
+                        third_line,
                     ];
                     if let Some(picker) = &self.scope_picker {
                         scope_lines.extend(picker.inline_lines(palette, &self.home, 6));

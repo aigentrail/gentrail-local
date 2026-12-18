@@ -191,6 +191,14 @@ impl ScopePicker {
         }
     }
 
+    pub(super) fn query_display(&self) -> (String, bool) {
+        if self.query.is_empty() {
+            ("Type folder name or path…".to_owned(), true)
+        } else {
+            (format!("{}▎", self.query), false)
+        }
+    }
+
     pub(super) fn inline_lines(
         &self,
         palette: &Palette,
@@ -204,21 +212,7 @@ impl ScopePicker {
             .fg(palette.text)
             .add_modifier(Modifier::BOLD);
         let muted = Style::default().fg(palette.muted);
-        let mut lines = vec![
-            Line::raw(""),
-            Line::from(vec![
-                Span::styled("  > ", accent),
-                Span::styled(
-                    if self.query.is_empty() {
-                        "Type folder name or path…".to_owned()
-                    } else {
-                        format!("{}▎", self.query)
-                    },
-                    if self.query.is_empty() { muted } else { bold },
-                ),
-            ]),
-            Line::raw(""),
-        ];
+        let mut lines = vec![Line::raw("")];
         let items = self.filtered(home);
         if items.is_empty() {
             lines.push(Line::styled("    No matching directories", muted));
