@@ -2427,21 +2427,19 @@ fn draw_overview_dashboard(
     cats.sort_by(|a, b| b.1.cmp(a.1));
 
     let list_rows = by_tool.len().max(cats.len()).clamp(1, 8) as u16;
-    let see_height = 10 + list_rows;
+    let see_height = 11 + list_rows;
     let ctrl_height = if scored.is_empty() {
         7
     } else {
         7 + scored.len().min(4) as u16
     };
     let single_stats_row = area.width >= 150;
-    let [stats_row, _, see_row, _, ctrl_row, _, cov_row, _] = Layout::vertical([
+    let [stats_row, _, see_row, _, ctrl_row, _] = Layout::vertical([
         Constraint::Length(if single_stats_row { 1 } else { 2 }),
         Constraint::Length(1),
         Constraint::Length(see_height),
         Constraint::Length(1),
         Constraint::Length(ctrl_height),
-        Constraint::Length(1),
-        Constraint::Length(2),
         Constraint::Min(0),
     ])
     .areas(area);
@@ -2571,12 +2569,12 @@ fn draw_overview_dashboard(
         m4,
     );
 
-    let [work_col, _, struggle_col] = Layout::horizontal([
-        Constraint::Percentage(48),
-        Constraint::Length(3),
-        Constraint::Fill(1),
-    ])
-    .areas(see_lists);
+    let [work_col, struggle_col] =
+        Layout::horizontal([Constraint::Ratio(1, 2), Constraint::Ratio(1, 2)]).areas(see_lists);
+    let work_col = Rect {
+        width: work_col.width.saturating_sub(4),
+        ..work_col
+    };
 
     // Left: WHERE YOUR AGENTS WORK (top tools by total calls)
     let mut by_calls: Vec<_> = total
@@ -2585,16 +2583,23 @@ fn draw_overview_dashboard(
         .filter(|(_, s)| s.calls > 0)
         .collect();
     by_calls.sort_by(|a, b| b.1.calls.cmp(&a.1.calls).then_with(|| a.0.cmp(b.0)));
-    let mut work_lines = vec![Line::styled("WHERE YOUR AGENTS WORK", muted), Line::raw("")];
     let max_calls = by_calls.first().map(|(_, s)| s.calls).unwrap_or(1).max(1);
-    let max_rows = work_col.height.saturating_sub(2) as usize;
+    let max_rows = work_col.height.saturating_sub(3) as usize;
+    let name_w = (usize::from(work_col.width) / 4).clamp(12, 20);
+    let bar_w = usize::from(work_col.width)
+        .saturating_sub(name_w + 10)
+        .clamp(10, 40);
+    let mut work_lines = vec![
+        Line::styled("WHERE YOUR AGENTS WORK", bold),
+        Line::styled(
+            format!("{:<name_w$} {:<bar_w$} {:>7}", "TOOL", "VOLUME", "CALLS"),
+            muted,
+        ),
+        Line::raw(""),
+    ];
     if by_calls.is_empty() {
         work_lines.push(Line::styled("No tool calls recorded.", muted));
     } else {
-        let name_w = (usize::from(work_col.width) / 3).clamp(12, 22);
-        let bar_w = usize::from(work_col.width)
-            .saturating_sub(name_w + 10)
-            .clamp(10, 40);
         for (tool, stats) in by_calls.into_iter().take(max_rows) {
             let bar_len = ((stats.calls * bar_w as u64) / max_calls).max(1) as usize;
             let bar = "█".repeat(bar_len);
@@ -2610,15 +2615,25 @@ fn draw_overview_dashboard(
     frame.render_widget(Paragraph::new(work_lines), work_col);
 
     // Right: WHERE THEY STRUGGLE (top tools by failures with semantic heat colors)
-    let mut struggle_lines = vec![Line::styled("WHERE THEY STRUGGLE", muted), Line::raw("")];
+    let s_name_w = (usize::from(struggle_col.width) / 4).clamp(12, 20);
+    let s_bar_w = usize::from(struggle_col.width)
+        .saturating_sub(s_name_w + 16)
+        .clamp(10, 40);
+    let mut struggle_lines = vec![
+        Line::styled("WHERE THEY STRUGGLE", bold),
+        Line::styled(
+            format!(
+                "{:<s_name_w$} {:<s_bar_w$} {:>5}  {:>5}",
+                "TOOL", "FAILURES", "COUNT", "RATE"
+            ),
+            muted,
+        ),
+        Line::raw(""),
+    ];
     let max_fail = by_tool.first().map(|(_, s)| s.failures).unwrap_or(1).max(1);
     if by_tool.is_empty() {
         struggle_lines.push(Line::styled("No tool failures recorded.", muted));
     } else {
-        let name_w = (usize::from(struggle_col.width) / 3).clamp(12, 22);
-        let bar_w = usize::from(struggle_col.width)
-            .saturating_sub(name_w + 16)
-            .clamp(10, 40);
         for (tool, stats) in by_tool.into_iter().take(max_rows) {
             let pct = if stats.calls > 0 {
                 (stats.failures as f64 / stats.calls as f64) * 100.0
@@ -2632,11 +2647,14 @@ fn draw_overview_dashboard(
             } else {
                 palette.accent
             };
-            let bar_len = ((stats.failures * bar_w as u64) / max_fail).max(1) as usize;
+            let bar_len = ((stats.failures * s_bar_w as u64) / max_fail).max(1) as usize;
             let bar = "█".repeat(bar_len);
-            let pad = " ".repeat(bar_w.saturating_sub(bar_len));
+            let pad = " ".repeat(s_bar_w.saturating_sub(bar_len));
             struggle_lines.push(Line::from(vec![
-                Span::styled(format!("{:<name_w$} ", truncate_chars(tool, name_w)), bold),
+                Span::styled(
+                    format!("{:<s_name_w$} ", truncate_chars(tool, s_name_w)),
+                    bold,
+                ),
                 Span::styled(bar, Style::default().fg(bar_color)),
                 Span::raw(pad),
                 Span::styled(
@@ -2700,31 +2718,6 @@ fn draw_overview_dashboard(
         }
     }
     frame.render_widget(Paragraph::new(ctrl_lines), ctrl_inner);
-
-    // COVERAGE footer
-    frame.render_widget(
-        Paragraph::new(vec![
-            Line::from(vec![
-                Span::styled("COVERAGE  ", muted),
-                Span::styled(
-                    format!(
-                        "{} internal advisor messages excluded from main user messages",
-                        format_count(total.internal_advisor_messages)
-                    ),
-                    muted,
-                ),
-            ]),
-            Line::styled(
-                format!(
-                    "          {} identical-call loops · {} consecutive failure streaks · c enable guards · 2 Optimize",
-                    format_count(total.retry_loops),
-                    format_count(total.frustration.tool_failure_streaks)
-                ),
-                muted,
-            ),
-        ]),
-        cov_row,
-    );
 }
 
 fn scan_details(
