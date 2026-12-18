@@ -1521,7 +1521,8 @@ impl App {
         .areas(main);
         let scanning = match &self.scan {
             ScanState::Loading(_, _, progress)
-                if self.view == View::Recommendations && self.screen.is_none() =>
+                if matches!(self.view, View::Home | View::Recommendations)
+                    && self.screen.is_none() =>
             {
                 Some(progress)
             }
@@ -1542,7 +1543,7 @@ impl App {
         } else {
             "gentrail"
         };
-        let heading = if self.setup.is_some() {
+        let heading = if self.setup.is_some() || scanning.is_some() {
             ""
         } else if self.targets.rail.is_empty() {
             heading
@@ -1604,7 +1605,7 @@ impl App {
             return;
         }
         if let ScanState::Loading(_, _, progress) = &self.scan
-            && (self.view != View::Recommendations || self.screen.is_some())
+            && (!matches!(self.view, View::Home | View::Recommendations) || self.screen.is_some())
         {
             frame.render_widget(
                 Paragraph::new(scan_indicator(progress, now))

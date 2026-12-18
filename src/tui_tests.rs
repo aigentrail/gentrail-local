@@ -556,7 +556,7 @@ fn views_and_states_render_with_semantic_color_and_default_backgrounds()
         press(&mut app, KeyCode::Esc);
         terminal.draw(|frame| app.draw_at(frame, start + Duration::from_millis(2200)))?;
         let home = screen_text(&terminal);
-        assert!(home.contains("gentrail") && home.contains("⠹ Scanning pi  2s"));
+        assert!(home.contains("Running scan") && home.contains("⠹ Scanning pi  2s"));
         press(&mut app, KeyCode::Char('1'));
         sender.send(Err("local scan transcript read failed".into()))?;
         app.poll()?;

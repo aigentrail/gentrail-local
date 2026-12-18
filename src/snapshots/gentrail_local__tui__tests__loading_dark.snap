@@ -6,7 +6,7 @@ Buffer {
     area: Rect { x: 0, y: 0, width: 100, height: 24 },
     content: [
         "                                                                                                    ",
-        " gentrail / Scan results                                                                            ",
+        "                                                                                                    ",
         "                                                                                                    ",
         "                                                                                                    ",
         "                                                                                                    ",
@@ -32,8 +32,6 @@ Buffer {
     ],
     styles: [
         x: 0, y: 0, fg: Rgb(242, 243, 246), bg: Reset, modifier: NONE,
-        x: 1, y: 1, fg: Rgb(242, 243, 246), bg: Reset, modifier: BOLD,
-        x: 83, y: 1, fg: Rgb(242, 243, 246), bg: Reset, modifier: NONE,
         x: 14, y: 9, fg: Rgb(96, 118, 255), bg: Reset, modifier: NONE,
         x: 15, y: 9, fg: Rgb(96, 118, 255), bg: Reset, modifier: BOLD,
         x: 29, y: 9, fg: Rgb(96, 118, 255), bg: Reset, modifier: NONE,
