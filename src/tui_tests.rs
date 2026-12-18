@@ -319,14 +319,10 @@ fn launcher_stays_idle_until_an_explicit_scan() -> Result<(), Box<dyn std::error
     app.onboarding();
     let mut terminal = Terminal::new(TestBackend::new(100, 24))?;
     terminal.draw(|frame| app.draw(frame))?;
-    insta::assert_debug_snapshot!("first_run_goal", terminal.backend().buffer());
-    press(&mut app, KeyCode::Enter);
-    terminal.draw(|frame| app.draw(frame))?;
     insta::assert_debug_snapshot!("first_run_access", terminal.backend().buffer());
     press(&mut app, KeyCode::Char('t'));
     terminal.draw(|frame| app.draw(frame))?;
     insta::assert_debug_snapshot!("first_run_sample", terminal.backend().buffer());
-    press(&mut app, KeyCode::Esc);
     press(&mut app, KeyCode::Esc);
     assert_eq!(press(&mut app, KeyCode::Esc), Action::Quit);
     assert!(matches!(app.scan, ScanState::Idle));

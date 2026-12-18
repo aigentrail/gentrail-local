@@ -214,7 +214,7 @@ impl Setup {
             .unwrap_or_default();
         Ok(Self {
             targets: Vec::new(),
-            page: if first { Page::Goal } else { Page::Access },
+            page: Page::Access,
             first,
             profile,
             goal,
@@ -302,7 +302,7 @@ impl Setup {
                 }
             }
             (Page::Goal, Enter) => self.page = Page::Access,
-            (Page::Access, Esc) if self.first => self.page = Page::Goal,
+            (Page::Access, Esc) if self.first => return Ok(Outcome::Exit),
             (Page::Access, Esc) => return Ok(Outcome::Back),
             (Page::Access, Down | Tab | Char('j')) => {
                 self.section = self.section.step(1);
@@ -792,8 +792,6 @@ impl Setup {
                             Line::from(vec![
                                 Span::styled("project ", dim),
                                 Span::styled(project_name.to_owned(), bold),
-                                Span::styled("   step ", dim),
-                                Span::styled("2 of 2", bold),
                             ]),
                         ])
                         .alignment(Alignment::Right),

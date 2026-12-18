@@ -418,15 +418,6 @@ fn priorities_reorder_without_hiding_and_only_confirmed_changes_are_tracked(tc: 
     app.scan = ScanState::Idle;
     std::fs::create_dir_all(home.path().join(".pi/agent/sessions")).unwrap();
     app.onboarding();
-    let choice = tc.draw(gs::integers::<u8>().max_value(3));
-    for _ in 0..choice {
-        press(&mut app, KeyCode::Down);
-    }
-    press(&mut app, KeyCode::Char(' '));
-    for _ in choice..4 {
-        press(&mut app, KeyCode::Down);
-    }
-    press(&mut app, KeyCode::Enter);
     press(&mut app, KeyCode::Up);
     press(&mut app, KeyCode::Enter);
     let ScanState::Loading(receiver, _, _) = &app.scan else {
@@ -440,18 +431,9 @@ fn priorities_reorder_without_hiding_and_only_confirmed_changes_are_tracked(tc: 
     report.ranking.work = scanned.ranking.work;
     report.ranking.priorities = scanned.ranking.priorities;
     app.scan = ScanState::Ready(Box::new(report));
-    let goals = crate::preferences::load(&History::open(home.path()).unwrap())
-        .unwrap()
-        .unwrap();
-    use crate::analysis::Goal;
     assert_eq!(
-        goals,
-        [[
-            Goal::Reliability,
-            Goal::Corrections,
-            Goal::Automation,
-            Goal::Safety
-        ][choice as usize]]
+        crate::preferences::load(&History::open(home.path()).unwrap()).unwrap(),
+        Some(vec![crate::analysis::Goal::Reliability])
     );
     let mut returning = App::new(app.configuration.clone());
     returning.onboarding();
@@ -465,7 +447,7 @@ fn priorities_reorder_without_hiding_and_only_confirmed_changes_are_tracked(tc: 
     let ScanState::Ready(result) = &app.scan else {
         panic!("missing results")
     };
-    assert_eq!(result.ranking.priorities.as_ref(), Some(&goals));
+    let goals = result.ranking.priorities.clone().unwrap_or_default();
     let indices = app.recommendations.indices(result);
     let entries = &result.recommendations;
     let rank = |item: &Recommendation| (goals.contains(&item.goal()), item.sessions, item.count);
