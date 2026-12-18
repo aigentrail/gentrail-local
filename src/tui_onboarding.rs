@@ -136,8 +136,8 @@ enum Section {
 
 impl Section {
     const ALL: [Self; 5] = [
-        Self::Sources,
         Self::Scope,
+        Self::Sources,
         Self::Window,
         Self::Harness,
         Self::Scan,
@@ -172,6 +172,9 @@ pub(super) struct Setup {
     sources: Vec<Source>,
     focus: usize,
     section: Section,
+    scope_choice: usize,
+    scope_picker: Option<super::scope_picker::ScopePicker>,
+    home: std::path::PathBuf,
     local_only: bool,
     scroll: u16,
 }
@@ -226,7 +229,10 @@ impl Setup {
             available,
             sources,
             focus: 0,
-            section: Section::Sources,
+            section: Section::Scope,
+            scope_choice: usize::from(config.scope != Scope::User),
+            scope_picker: None,
+            home: config.home.clone(),
             local_only: first,
             scroll: 0,
         })
@@ -283,6 +289,27 @@ impl Setup {
             _ => return Ok(Outcome::Stay),
         };
         self.targets.clear();
+        if let Some(picker) = &mut self.scope_picker {
+            match picker.key(home, code) {
+                super::scope_picker::ScopeAction::Continue => {}
+                super::scope_picker::ScopeAction::Cancel => self.scope_picker = None,
+                super::scope_picker::ScopeAction::Select(scope) => {
+                    self.scope_choice = if scope == Scope::User {
+                        0
+                    } else if scope == self.project {
+                        1
+                    } else {
+                        2
+                    };
+                    self.scope = scope;
+                    self.sources
+                        .retain(|s| *s != Source::Agy || self.scope == Scope::User);
+                    self.focus = 0;
+                    self.scope_picker = None;
+                }
+            }
+            return Ok(Outcome::Stay);
+        }
         match (self.page, code) {
             (_, Char('q')) | (Page::Goal, Esc) => return Ok(Outcome::Exit),
             (Page::Sample | Page::Details, Esc | Enter) => self.page = Page::Access,
@@ -346,12 +373,15 @@ impl Setup {
                         self.focus = ((i + delta).rem_euclid(count as isize)) as usize;
                     }
                     Section::Scope => {
-                        self.scope = if self.scope == Scope::User {
-                            self.project.clone()
-                        } else {
-                            Scope::User
-                        };
-                        self.sources.retain(|s| *s != Source::Agy);
+                        let i = self.scope_choice as isize;
+                        self.scope_choice = ((i + delta).rem_euclid(3)) as usize;
+                        match self.scope_choice {
+                            0 => self.scope = Scope::User,
+                            1 => self.scope = self.project.clone(),
+                            _ => {}
+                        }
+                        self.sources
+                            .retain(|s| *s != Source::Agy || self.scope == Scope::User);
                         self.focus = 0;
                     }
                     Section::Window => {
@@ -393,13 +423,24 @@ impl Setup {
                         }
                     }
                     Section::Scope => {
-                        self.scope = if self.scope == Scope::User {
-                            self.project.clone()
+                        if self.scope_choice == 2 {
+                            self.scope_picker =
+                                Some(super::scope_picker::ScopePicker::open(home, &self.scope));
                         } else {
-                            Scope::User
-                        };
-                        self.sources.retain(|s| *s != Source::Agy);
-                        self.focus = 0;
+                            self.scope_choice = (self.scope_choice + 1) % 3;
+                            match self.scope_choice {
+                                0 => self.scope = Scope::User,
+                                1 => self.scope = self.project.clone(),
+                                _ => {
+                                    self.scope_picker = Some(
+                                        super::scope_picker::ScopePicker::open(home, &self.scope),
+                                    );
+                                }
+                            }
+                            self.sources
+                                .retain(|s| *s != Source::Agy || self.scope == Scope::User);
+                            self.focus = 0;
+                        }
                     }
                     Section::Harness => {
                         let choices = [
@@ -809,9 +850,9 @@ impl Setup {
                     .areas(columns_area);
 
                     let [
-                        card_sources,
-                        _,
                         card_scope,
+                        _,
+                        card_sources,
                         _,
                         card_window,
                         _,
@@ -822,9 +863,9 @@ impl Setup {
                     ] = Layout::vertical([
                         Constraint::Length(5),
                         Constraint::Length(1),
-                        Constraint::Length(4),
+                        Constraint::Length(5),
                         Constraint::Length(1),
-                        Constraint::Length(4),
+                        Constraint::Length(3),
                         Constraint::Length(1),
                         Constraint::Length(7),
                         Constraint::Length(1),
@@ -948,8 +989,7 @@ impl Setup {
                         card_sources,
                     );
 
-                    // 2. Scope card (vertical list)
-                    let is_all = matches!(self.scope, Scope::User);
+                    // 1. Scope card (first: All projects | This directory | Select directory...)
                     let scope_focused = self.section == Section::Scope;
                     let radio_line = |active: bool, label: String| {
                         Line::from(vec![
@@ -964,12 +1004,29 @@ impl Setup {
                             Span::styled(label, if active { bold } else { Style::default() }),
                         ])
                     };
+                    let custom_label = if self.scope_choice == 2
+                        && self.scope != Scope::User
+                        && self.scope != self.project
+                    {
+                        format!("Select directory ({project_name})")
+                    } else {
+                        "Select directory…".to_owned()
+                    };
+                    let scope_title = if scope_focused {
+                        "Scope · ←→ pick · Enter browse"
+                    } else {
+                        "Scope"
+                    };
                     frame.render_widget(
                         Paragraph::new(vec![
-                            radio_line(!is_all, format!("This project ({project_name})")),
-                            radio_line(is_all, "All projects".to_owned()),
+                            radio_line(self.scope_choice == 0, "All projects".to_owned()),
+                            radio_line(
+                                self.scope_choice == 1,
+                                format!("This directory ({project_name})"),
+                            ),
+                            radio_line(self.scope_choice == 2, custom_label),
                         ])
-                        .block(card("Scope", scope_focused)),
+                        .block(card(scope_title, scope_focused)),
                         card_scope,
                     );
 
@@ -1037,16 +1094,15 @@ impl Setup {
                     };
                     let inner = cta_box.inner(cta_area);
                     frame.render_widget(cta_box, cta_area);
-                    let cta_line = if scan_focused {
-                        Line::from(vec![
-                            Span::styled(cta_text, bold),
-                            Span::styled("  ⏎", accent),
-                        ])
-                    } else {
-                        Line::styled(cta_text, dim)
-                    };
+                    let cta_line = Line::from(vec![
+                        Span::styled(cta_text, if scan_focused { bold } else { dim }),
+                        Span::styled("  ⏎", if scan_focused { accent } else { dim }),
+                    ]);
                     frame.render_widget(Paragraph::new(cta_line), inner);
                     self.targets.push((cta_area, Target::Activate));
+                    if let Some(picker) = &self.scope_picker {
+                        picker.draw(frame, frame.area(), palette, &self.home);
+                    }
 
                     // Column 2: quiet secondary context
                     let [info_card, _] =
