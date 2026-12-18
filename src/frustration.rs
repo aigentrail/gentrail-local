@@ -78,6 +78,8 @@ pub(crate) struct SessionSignals {
     previous_prompt: Option<[u8; 32]>,
     prompt_time: Option<DateTime<Utc>>,
     failures: u32,
+    turn_tool_calls: u32,
+    turn_tool_failures: u32,
 }
 
 impl SessionSignals {
@@ -103,62 +105,15 @@ impl SessionSignals {
         }
         self.previous_prompt = Some(signature);
         self.prompt_time = Some(timestamp);
-        let trimmed = text.trim();
-        let lower: String = trimmed
-            .chars()
-            .take(512)
-            .collect::<String>()
-            .to_ascii_lowercase();
-        let prefix_match = [
-            "no,",
-            "no.",
-            "no!",
-            "that's wrong",
-            "that is wrong",
-            "not what i",
-            "i asked",
-            "i said",
-            "you misunderstood",
-            "please stop",
-            "stop doing",
-            "don't do",
-            "do not do",
-            "actually,",
-            "wait,",
-            "wrong ",
-        ]
-        .iter()
-        .any(|phrase| lower.starts_with(phrase));
-        let cue_match = trimmed.chars().count() <= 500
-            && [
-                "instead of",
-                "revert",
-                "undo that",
-                "wrong file",
-                "still failing",
-                "still broken",
-                "already told you",
-                "stop opening",
-                "stuck in a loop",
-                "why did you",
-                "don't touch",
-                "do not touch",
-                "keep the existing",
-                "you broke",
-                "not what i",
-                "that's not",
-                "thats not",
-                "why paused",
-                "stop stopping",
-                "keep going",
-                "don't stop",
-                "dont stop",
-            ]
-            .iter()
-            .any(|cue| lower.contains(cue));
-        if prefix_match || cue_match {
+        // Behavioral intervention: user follows up immediately after a turn with
+        // failed tool calls, or sends a brief steering reply after a heavy tool turn.
+        let post_failure = self.turn_tool_failures > 0;
+        let short_steering = self.turn_tool_calls >= 8 && text.trim().chars().count() <= 120;
+        if post_failure || short_steering {
             signals.correction_turns += 1;
         }
+        self.turn_tool_calls = 0;
+        self.turn_tool_failures = 0;
     }
 
     pub(crate) fn abort(&mut self, timestamp: DateTime<Utc>, signals: &mut FrustrationSignals) {
@@ -172,6 +127,10 @@ impl SessionSignals {
     }
 
     pub(crate) fn outcome(&mut self, failed: bool, signals: &mut FrustrationSignals) {
+        self.turn_tool_calls = self.turn_tool_calls.saturating_add(1);
+        if failed {
+            self.turn_tool_failures = self.turn_tool_failures.saturating_add(1);
+        }
         self.failures = if failed {
             self.failures.saturating_add(1)
         } else {
