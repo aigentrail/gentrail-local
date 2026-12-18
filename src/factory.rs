@@ -77,7 +77,7 @@ fn default_true() -> bool {
     true
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum ScorerMetric {
     ToolFailureStreaks,
@@ -87,6 +87,10 @@ pub enum ScorerMetric {
     CorrectionTurns,
     RepeatedPrompts,
     TurnsWithThreePlusErrors,
+    RiskyActions,
+    SensitiveDataExposure,
+    ToolFailureRate { tool: String, min_rate_pct: u8 },
+    FailureCategory { category: String },
 }
 
 /// Local factory definition (loaded from `.gentrail/factory.toml` or `~/.gentrail/factory.toml`).
@@ -154,6 +158,22 @@ pub fn default_scorers() -> Vec<ScorerRule> {
             gate: GateAction::AskFirst,
             enabled: true,
         },
+        ScorerRule {
+            id: "risky-actions".into(),
+            name: "Risky shell & destructive actions".into(),
+            metric: ScorerMetric::RiskyActions,
+            threshold: 1,
+            gate: GateAction::Block,
+            enabled: true,
+        },
+        ScorerRule {
+            id: "sensitive-data-exposure".into(),
+            name: "Personal data & credential exposure".into(),
+            metric: ScorerMetric::SensitiveDataExposure,
+            threshold: 1,
+            gate: GateAction::Block,
+            enabled: true,
+        },
     ]
 }
 
@@ -192,7 +212,7 @@ pub fn score_analysis(analysis: &Analysis, config: &FactoryConfig) -> Vec<Scored
         if !rule.enabled {
             continue;
         }
-        let (count, summary) = match rule.metric {
+        let (count, summary) = match &rule.metric {
             ScorerMetric::ToolFailureStreaks => (
                 total.frustration.tool_failure_streaks,
                 format!(
@@ -240,6 +260,48 @@ pub fn score_analysis(analysis: &Analysis, config: &FactoryConfig) -> Vec<Scored
                     format_count(total.turns_with_three_plus_errors)
                 ),
             ),
+            ScorerMetric::RiskyActions => (
+                total.potentially_risky_actions,
+                format!(
+                    "{} risky commands",
+                    format_count(total.potentially_risky_actions)
+                ),
+            ),
+            ScorerMetric::SensitiveDataExposure => (
+                total.potential_pii_outputs,
+                format!(
+                    "{} potential leaks",
+                    format_count(total.potential_pii_outputs)
+                ),
+            ),
+            ScorerMetric::ToolFailureRate { tool, min_rate_pct } => {
+                let stats = total.tool_stats.get(tool).cloned().unwrap_or_default();
+                let pct = stats
+                    .failures
+                    .saturating_mul(100)
+                    .checked_div(stats.calls)
+                    .unwrap_or(0);
+                if pct >= u64::from(*min_rate_pct) {
+                    (
+                        stats.failures,
+                        format!(
+                            "{} failures / {} calls ({pct}%)",
+                            format_count(stats.failures),
+                            format_count(stats.calls)
+                        ),
+                    )
+                } else {
+                    (0, String::new())
+                }
+            }
+            ScorerMetric::FailureCategory { category } => {
+                let n = total
+                    .failure_categories
+                    .get(category)
+                    .copied()
+                    .unwrap_or_default();
+                (n, format!("{} occurrences", format_count(n)))
+            }
         };
         if count >= rule.threshold {
             let severity = if count >= rule.threshold.saturating_mul(5).max(5) {
@@ -339,5 +401,50 @@ mod tests {
         let encoded = serde_json::to_string(&config).unwrap();
         let decoded: FactoryConfig = serde_json::from_str(&encoded).unwrap();
         assert_eq!(decoded, config);
+    }
+
+    #[hegel::test]
+    fn workflow_prompt_synthesizes_from_scored_telemetry_without_hardcoded_patterns(
+        tc: hegel::TestCase,
+    ) {
+        use hegel::generators as gs;
+        let failures = tc.draw(gs::integers::<u64>().min_value(1).max_value(50));
+        let leaks = tc.draw(gs::integers::<u64>().min_value(1).max_value(50));
+        let mut claude = Counts {
+            tool_calls: failures + 10,
+            failed_tool_calls: failures,
+            potential_pii_outputs: leaks,
+            ..Counts::default()
+        };
+        claude.tool_stats.insert(
+            "Bash".into(),
+            crate::report::ToolStats {
+                calls: failures + 10,
+                failures,
+            },
+        );
+        claude.sampled_evidence.push(crate::report::EvidenceSample {
+            category: "Missing files or paths".into(),
+            tool: "Bash".into(),
+            snippet: "No such file or directory".into(),
+        });
+        let analysis = Analysis::from(Report {
+            schema_version: 1,
+            window_start: DateTime::UNIX_EPOCH,
+            window_end_exclusive: DateTime::UNIX_EPOCH,
+            claude,
+            codex: Counts::default(),
+            pi: Counts::default(),
+            omp: Counts::default(),
+            agy: Counts::default(),
+            coverage: Coverage::default(),
+            diagnostics: Default::default(),
+        });
+        assert!(analysis.recommendations.is_empty());
+        let prompt = crate::fix::workflow_prompt(&analysis, &crate::scope::Scope::User);
+        assert!(prompt.contains("Tool failure breakdown:"));
+        assert!(prompt.contains("Scored factory findings"));
+        assert!(prompt.contains("Sampled failure excerpts (showing 1 of"));
+        assert!(prompt.contains("Personal data & credential exposure"));
     }
 }

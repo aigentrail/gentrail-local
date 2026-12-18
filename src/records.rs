@@ -705,6 +705,22 @@ impl RecordState {
             .failure_categories
             .entry(category.to_owned())
             .or_default() += 1;
+        if counts.sampled_evidence.len() < crate::report::SAMPLED_EVIDENCE_MAX {
+            let snippet: String = output
+                .split_whitespace()
+                .collect::<Vec<_>>()
+                .join(" ")
+                .chars()
+                .take(160)
+                .collect();
+            if !snippet.is_empty() {
+                counts.sampled_evidence.push(crate::report::EvidenceSample {
+                    category: category.to_owned(),
+                    tool: pending.tool_name.clone(),
+                    snippet,
+                });
+            }
+        }
         self.turn_errors = self.turn_errors.saturating_add(1);
         if self.turn_errors == 1 {
             counts.turns_with_errors += 1;

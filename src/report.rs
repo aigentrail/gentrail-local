@@ -32,6 +32,15 @@ pub struct ToolStats {
     pub failures: u64,
 }
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct EvidenceSample {
+    pub category: String,
+    pub tool: String,
+    pub snippet: String,
+}
+
+pub(crate) const SAMPLED_EVIDENCE_MAX: usize = 12;
+
 #[derive(Clone, Default, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Counts {
     pub frustration: FrustrationSignals,
@@ -55,6 +64,8 @@ pub struct Counts {
     pub turns_with_fifty_plus_calls: u64,
     #[serde(default, skip_serializing_if = "is_zero")]
     pub repeated_tool_approaches: u64,
+    #[serde(skip)]
+    pub sampled_evidence: Vec<EvidenceSample>,
 }
 
 #[derive(Clone, Default, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -180,6 +191,12 @@ impl Counts {
         self.turns_with_three_plus_errors += other.turns_with_three_plus_errors;
         self.turns_with_fifty_plus_calls += other.turns_with_fifty_plus_calls;
         self.repeated_tool_approaches += other.repeated_tool_approaches;
+        for sample in &other.sampled_evidence {
+            if self.sampled_evidence.len() >= SAMPLED_EVIDENCE_MAX {
+                break;
+            }
+            self.sampled_evidence.push(sample.clone());
+        }
     }
 }
 

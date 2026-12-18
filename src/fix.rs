@@ -550,6 +550,19 @@ Prioritize the user's goals. Merge the same problem across harnesses into one su
             ));
         }
     }
+    if !totals.sampled_evidence.is_empty() {
+        output.push_str(&format!(
+            "\nSampled failure excerpts (showing {} of {} total failed tool calls):\n",
+            totals.sampled_evidence.len(),
+            totals.failed_tool_calls
+        ));
+        for sample in &totals.sampled_evidence {
+            output.push_str(&format!(
+                "- [{} · {}] {}\n",
+                sample.category, sample.tool, sample.snippet
+            ));
+        }
+    }
     output.push_str("\nCounts do not establish causes. Tracking does not prove improvement.\n");
     output.push_str(&analysis.report.plain_text(scope));
     output
