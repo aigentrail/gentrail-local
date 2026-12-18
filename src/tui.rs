@@ -2426,19 +2426,61 @@ fn draw_overview_dashboard(
     let mut cats: Vec<_> = total.failure_categories.iter().collect();
     cats.sort_by(|a, b| b.1.cmp(a.1));
 
-    let list_rows = by_tool.len().max(cats.len()).clamp(1, 8) as u16;
+    let top_findings: Vec<&crate::analysis::Recommendation> = analysis
+        .recommendations
+        .iter()
+        .filter(|item| analysis.actionable(item))
+        .take(3)
+        .collect();
+    let mut top_projects: Vec<_> = analysis
+        .report
+        .projects
+        .iter()
+        .filter(|(_, m)| m.input_tokens > 0 || m.output_tokens > 0 || m.duration_ms > 0)
+        .collect();
+    top_projects.sort_by(|a, b| {
+        b.1.estimated_cost_micros
+            .cmp(&a.1.estimated_cost_micros)
+            .then_with(|| b.1.tool_calls.cmp(&a.1.tool_calls))
+    });
+    let list_rows = by_tool.len().max(cats.len()).clamp(1, 6) as u16;
     let see_height = 11 + list_rows;
+    let findings_height = if top_findings.is_empty() {
+        0
+    } else {
+        4 + top_findings.len() as u16
+    };
+    let projects_height = if top_projects.is_empty() {
+        0
+    } else {
+        5 + top_projects.len().min(4) as u16
+    };
     let ctrl_height = if scored.is_empty() {
         7
     } else {
         7 + scored.len().min(4) as u16
     };
     let single_stats_row = area.width >= 150;
-    let [stats_row, _, see_row, _, ctrl_row, _] = Layout::vertical([
+    let [
+        stats_row,
+        _,
+        findings_row,
+        _,
+        see_row,
+        _,
+        projects_row,
+        _,
+        ctrl_row,
+        _,
+    ] = Layout::vertical([
         Constraint::Length(if single_stats_row { 1 } else { 2 }),
         Constraint::Length(1),
+        Constraint::Length(findings_height),
+        Constraint::Length(u16::from(findings_height > 0)),
         Constraint::Length(see_height),
         Constraint::Length(1),
+        Constraint::Length(projects_height),
+        Constraint::Length(u16::from(projects_height > 0)),
         Constraint::Length(ctrl_height),
         Constraint::Min(0),
     ])
@@ -2511,6 +2553,51 @@ fn draw_overview_dashboard(
         vec![Line::from(core_spans), Line::from(friction_spans)]
     };
     frame.render_widget(Paragraph::new(stats_lines), stats_row);
+
+    // TOP FINDINGS card (top 3 actionable recommendations right on See)
+    if !top_findings.is_empty() && findings_row.height >= 4 {
+        let f_card = panel(palette, "TOP FINDINGS · Press 2 Optimize to review & apply");
+        let f_inner = f_card.inner(findings_row);
+        frame.render_widget(f_card, findings_row);
+        let mut f_lines = Vec::new();
+        for item in &top_findings {
+            let (prio, prio_style) = if item.count >= 20 || item.sessions >= 5 {
+                ("HIGH  ", danger)
+            } else if item.count >= 5 || item.sessions >= 3 {
+                ("MEDIUM", warning)
+            } else {
+                ("LOW   ", muted)
+            };
+            let dest = if item.skill().is_some() {
+                "Skill        "
+            } else if item.id.contains("nix-recovery")
+                || item.id.contains("missing-command")
+                || item.id.contains("rule")
+                || item.id.contains("guard")
+            {
+                "Gentrail rule"
+            } else {
+                "AGENTS.md    "
+            };
+            f_lines.push(Line::from(vec![
+                Span::styled(prio, prio_style),
+                Span::styled(format!("  {dest}  "), accent),
+                Span::styled(
+                    format!("{:<44} ", truncate_chars(item.suggestion(), 44)),
+                    bold,
+                ),
+                Span::styled(
+                    format!(
+                        "{} matches across {} sessions",
+                        format_count(item.count),
+                        format_count(u64::from(item.sessions))
+                    ),
+                    muted,
+                ),
+            ]));
+        }
+        frame.render_widget(Paragraph::new(f_lines), f_inner);
+    }
 
     // SEE card: top 4 turn metrics + bottom 2-col (TOOL FAILURES bar chart | WHERE YOUR AGENTS STRUGGLE)
     let see_card = panel(palette, "SEE");
@@ -2666,6 +2753,53 @@ fn draw_overview_dashboard(
     }
     frame.render_widget(Paragraph::new(struggle_lines), struggle_col);
 
+    // PROJECTS card (per-project tokens, estimated cost, duration, sub-agents, models)
+    if !top_projects.is_empty() && projects_row.height >= 5 {
+        let p_card = panel(palette, "PROJECTS · Tokens, estimated cost & duration");
+        let p_inner = p_card.inner(projects_row);
+        frame.render_widget(p_card, projects_row);
+        let mut p_lines = vec![Line::from(vec![
+            Span::styled(format!("{:<22} ", "PROJECT"), muted),
+            Span::styled(format!("{:>8} ", "SESSIONS"), muted),
+            Span::styled(format!("{:>10} ", "TOKENS"), muted),
+            Span::styled(format!("{:>9} ", "EST COST"), muted),
+            Span::styled(format!("{:>8} ", "DURATION"), muted),
+            Span::styled(format!("{:>10} ", "SUB-AGENTS"), muted),
+            Span::styled("MODELS", muted),
+        ])];
+        for (name, m) in top_projects.iter().take(4) {
+            let total_tokens = m.input_tokens + m.output_tokens + m.cache_read_tokens;
+            let cost_usd = m.estimated_cost_micros as f64 / 1_000_000.0;
+            let mins = m.duration_ms as f64 / 60_000.0;
+            let models = if m.models.is_empty() {
+                "—".to_owned()
+            } else {
+                m.models
+                    .iter()
+                    .take(2)
+                    .cloned()
+                    .collect::<Vec<_>>()
+                    .join(", ")
+            };
+            p_lines.push(Line::from(vec![
+                Span::styled(format!("{:<22} ", truncate_chars(name, 22)), bold),
+                Span::styled(
+                    format!("{:>8} ", format_count(u64::from(m.sessions))),
+                    muted,
+                ),
+                Span::styled(format!("{:>10} ", format_count(total_tokens)), accent),
+                Span::styled(format!("{:>8.2}$ ", cost_usd), warning),
+                Span::styled(format!("{:>7.1}m ", mins), muted),
+                Span::styled(
+                    format!("{:>10} ", format_count(u64::from(m.sub_agents))),
+                    muted,
+                ),
+                Span::styled(models, muted),
+            ]));
+        }
+        frame.render_widget(Paragraph::new(p_lines), p_inner);
+    }
+
     // CONTROL · Suggested rules based on your activity (factory scorer simulation)
     let ctrl_card = panel(palette, "CONTROL · Suggested rules based on your activity");
     let ctrl_inner = ctrl_card.inner(ctrl_row);
@@ -2673,16 +2807,20 @@ fn draw_overview_dashboard(
     let mut ctrl_lines = vec![
         Line::from(vec![
             Span::styled(
-                format_count(total.potential_pii_outputs),
-                count_style(total.potential_pii_outputs, danger),
+                format_count(total.tool_call_pii_inputs),
+                count_style(total.tool_call_pii_inputs, danger),
             ),
-            Span::styled(" potential PII outputs  ·  ", muted),
+            Span::styled(" tool-call PII inputs  ·  ", muted),
+            Span::styled(
+                format_count(total.potential_pii_outputs),
+                count_style(total.potential_pii_outputs, warning),
+            ),
+            Span::styled(" provider PII outputs  ·  ", muted),
             Span::styled(
                 format_count(total.potentially_risky_actions),
                 count_style(total.potentially_risky_actions, warning),
             ),
-            Span::styled(" risky command matches  ·  ", muted),
-            Span::styled("External disclosure: not established", muted),
+            Span::styled(" risky command matches", muted),
         ]),
         Line::raw(""),
     ];

@@ -938,9 +938,9 @@ impl Setup {
                     frame.render_widget(
                         Line::styled(
                             if self.sources.is_empty() {
-                                "Ready to explore."
+                                "Welcome to Gentrail. No local logs detected yet — preview a sample scan."
                             } else {
-                                "Ready to scan."
+                                "Welcome to Gentrail. Pick your scope and detected logs to run a local, read-only scan."
                             },
                             bold,
                         ),
