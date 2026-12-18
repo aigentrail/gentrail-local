@@ -1270,7 +1270,7 @@ impl App {
         }
         match key.code {
             KeyCode::Char('q') => return Action::Quit,
-            KeyCode::Char('h') if self.view == View::ScanDetails => {
+            KeyCode::Char('h' | 'c') if self.view == View::ScanDetails => {
                 return self.control(Control::Hooks);
             }
             KeyCode::Char('s') if !self.recommendations.in_detail() => self.open_settings(),
@@ -2351,7 +2351,7 @@ fn draw_overview_dashboard(
             ]),
             Line::styled(
                 format!(
-                    "          {} identical-call loops · {} consecutive failure streaks · 2 Optimise · 3 Control",
+                    "          {} identical-call loops · {} consecutive failure streaks · c enable guards · 2 Optimise",
                     format_count(total.retry_loops),
                     format_count(total.frustration.tool_failure_streaks)
                 ),

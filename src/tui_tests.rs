@@ -749,9 +749,9 @@ fn hook_controls_stay_local_and_do_not_scan() -> Result<(), Box<dyn std::error::
         "Codex",
         "pi",
         "Not installed",
-        "Apply rule hooks…",
-        "Remove rule hooks…",
-        "Protect sensitive data…",
+        "Enable runtime guards…",
+        "Remove runtime guards…",
+        "Mask personal information…",
     ] {
         assert!(text.contains(label), "{label}");
     }
@@ -965,7 +965,7 @@ fn action_screens_keep_mouse_keyboard_and_compact_scroll_in_agreement()
     for theme in [Theme::Dark, Theme::Light] {
         for (width, height) in [(70, 10), (100, 24)] {
             for (number, title) in [
-                ('2', "Agent hooks"),
+                ('2', "Control"),
                 ('3', "Check or redact PII"),
                 ('4', "Connect and update"),
             ] {

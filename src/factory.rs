@@ -447,4 +447,77 @@ mod tests {
         assert!(prompt.contains("Sampled failure excerpts (showing 1 of"));
         assert!(prompt.contains("Personal data & credential exposure"));
     }
+
+    #[hegel::test]
+    fn sampled_evidence_merge_never_exceeds_cap(tc: hegel::TestCase) {
+        use hegel::generators as gs;
+        let a_count = tc.draw(gs::integers::<usize>().min_value(0).max_value(20));
+        let b_count = tc.draw(gs::integers::<usize>().min_value(0).max_value(20));
+        let mut a = Counts::default();
+        let mut b = Counts::default();
+        for i in 0..a_count {
+            a.sampled_evidence.push(crate::report::EvidenceSample {
+                category: "Other tool errors".into(),
+                tool: "Bash".into(),
+                snippet: format!("err-a-{i}"),
+            });
+        }
+        for i in 0..b_count {
+            b.sampled_evidence.push(crate::report::EvidenceSample {
+                category: "Other tool errors".into(),
+                tool: "Edit".into(),
+                snippet: format!("err-b-{i}"),
+            });
+        }
+        a.merge(&b);
+        assert!(a.sampled_evidence.len() <= crate::report::SAMPLED_EVIDENCE_MAX.max(a_count));
+        if a_count <= crate::report::SAMPLED_EVIDENCE_MAX {
+            assert_eq!(
+                a.sampled_evidence.len(),
+                (a_count + b_count).min(crate::report::SAMPLED_EVIDENCE_MAX)
+            );
+        }
+    }
+
+    #[hegel::test]
+    fn custom_tool_failure_rate_scorer_triggers_iff_rate_and_threshold_met(tc: hegel::TestCase) {
+        use hegel::generators as gs;
+        let calls = tc.draw(gs::integers::<u64>().min_value(1).max_value(100));
+        let failures = tc.draw(gs::integers::<u64>().min_value(0).max_value(calls));
+        let min_rate_pct = tc.draw(gs::integers::<u8>().min_value(1).max_value(100));
+        let threshold = tc.draw(gs::integers::<u64>().min_value(1).max_value(20));
+
+        let config = FactoryConfig {
+            scorers: vec![ScorerRule {
+                id: "bash-rate".into(),
+                name: "High Bash failure rate".into(),
+                metric: ScorerMetric::ToolFailureRate {
+                    tool: "Bash".into(),
+                    min_rate_pct,
+                },
+                threshold,
+                gate: GateAction::Reassess,
+                enabled: true,
+            }],
+        };
+        let mut claude = Counts::default();
+        claude
+            .tool_stats
+            .insert("Bash".into(), crate::report::ToolStats { calls, failures });
+        let analysis = Analysis::from(Report {
+            schema_version: 1,
+            window_start: DateTime::UNIX_EPOCH,
+            window_end_exclusive: DateTime::UNIX_EPOCH,
+            claude,
+            codex: Counts::default(),
+            pi: Counts::default(),
+            omp: Counts::default(),
+            agy: Counts::default(),
+            coverage: Coverage::default(),
+            diagnostics: Default::default(),
+        });
+        let findings = score_analysis(&analysis, &config);
+        let expected = (failures * 100 / calls) >= u64::from(min_rate_pct) && failures >= threshold;
+        assert_eq!(!findings.is_empty(), expected);
+    }
 }

@@ -509,7 +509,7 @@ impl Screen {
     pub(super) fn new(page: Page, configuration: &Configuration) -> Self {
         Self {
             page,
-            activity: (page == Page::Activity)
+            activity: matches!(page, Page::Activity | Page::Hooks)
                 .then(|| crate::guard::weekly_activity(configuration.hook_home())),
             selected: 0,
             height: 1,
@@ -619,9 +619,9 @@ impl Screen {
             Page::Hooks => vec![
                 ("Scope", Command::Scope),
                 ("Mode", Command::Mode),
-                ("Apply rule hooks…", Command::Install),
-                ("Remove rule hooks…", Command::Remove),
-                ("Protect sensitive data…", Command::Modes),
+                ("Enable runtime guards…", Command::Install),
+                ("Remove runtime guards…", Command::Remove),
+                ("Mask personal information…", Command::Modes),
             ],
             Page::Pii => vec![
                 ("Enter or paste text", Command::Edit),
@@ -1155,7 +1155,7 @@ impl Screen {
     pub(super) fn title(&self) -> &'static str {
         match self.page {
             Page::Activity => "gentrail / Protection activity",
-            Page::Hooks => "gentrail / Agent hooks",
+            Page::Hooks => "gentrail / Control",
             Page::Pii => "gentrail / Check or redact PII",
             Page::Connect => "gentrail / Connect and update",
             Page::Agent if self.implementation.is_some() => "gentrail / Implement suggestions",
@@ -1196,7 +1196,7 @@ impl Screen {
             frame.render_widget(
                 Span::styled(
                     if self.page == Page::Hooks {
-                        "Rule hooks"
+                        "Control · Runtime guards"
                     } else {
                         "Protection controls"
                     },
@@ -1250,7 +1250,7 @@ impl Screen {
         if self.page == Page::Hooks && self.confirmation.is_none() {
             if split {
                 lines.push(Line::styled(
-                    "Rule hooks · Current configuration",
+                    "Active guards & 7-day activity",
                     section_style(palette),
                 ));
             }
@@ -1295,10 +1295,35 @@ impl Screen {
             } else {
                 lines.extend(table_lines(
                     palette,
-                    &["AGENT", "RULE HOOKS", "MODE"],
+                    &["AGENT", "GUARDS", "MODE"],
                     &rows,
                     TableLayout::Labels,
                 ));
+            }
+            if content.height >= 12
+                && let Some(Ok(week)) = &self.activity
+            {
+                let mut totals = crate::activity::Counts::default();
+                for row in &week.dashboard.agents {
+                    totals.add(&row.counts);
+                }
+                lines.push(Line::default());
+                if totals.checks() == 0 {
+                    lines.push(Line::styled(
+                        "Last 7 days: no guard triggers recorded yet.",
+                        muted,
+                    ));
+                } else {
+                    lines.push(Line::from(vec![
+                        Span::styled("Last 7 days: ", muted),
+                        Span::styled(format_count(totals.checks()), bold),
+                        Span::styled(" checks · ", muted),
+                        Span::styled(format_count(totals.blocked), bold),
+                        Span::styled(" blocked · ", muted),
+                        Span::styled(format_count(week.dashboard.rule_blocks), bold),
+                        Span::styled(" rule triggers", muted),
+                    ]));
+                }
             }
         }
         if self.page == Page::Activity
