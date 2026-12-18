@@ -124,7 +124,7 @@ jobs:
             pane capture-pane -p
             return 1
           }
-          screen 'What could I automate?'
+          screen 'Where are my agents wasting time?'
           pane send-keys Enter
           screen 'Scan with'
           pane send-keys t
