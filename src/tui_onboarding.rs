@@ -186,6 +186,65 @@ pub(super) enum Outcome {
     Scan(scan::Selection, Option<fix::Agent>),
 }
 
+fn default_harness(home: &std::path::Path) -> fix::Agent {
+    let candidates = [
+        (fix::Agent::Agy, Source::Agy),
+        (fix::Agent::Claude, Source::Claude),
+        (fix::Agent::Codex, Source::Codex),
+        (fix::Agent::Omp, Source::Omp),
+        (fix::Agent::Pi, Source::Pi),
+    ];
+    let mut best: Option<(std::time::SystemTime, fix::Agent)> = None;
+    for (agent, source) in candidates {
+        if let Some(mtime) = latest_source_mtime(home, source)
+            && best.is_none_or(|(prev, _)| mtime > prev)
+        {
+            best = Some((mtime, agent));
+        }
+    }
+    if let Some((_, agent)) = best {
+        return agent;
+    }
+    // Alphabetical fallback by label: Antigravity, Claude Code, Codex, omp, pi.
+    candidates
+        .into_iter()
+        .map(|(agent, _)| agent)
+        .min_by_key(|agent| agent.label().to_ascii_lowercase())
+        .unwrap_or(fix::Agent::Agy)
+}
+
+fn latest_source_mtime(home: &std::path::Path, source: Source) -> Option<std::time::SystemTime> {
+    let roots: &[&str] = match source {
+        Source::Claude => &[".claude/projects"],
+        Source::Codex => &[".codex/sessions"],
+        Source::Pi => &[".pi/agent/sessions", ".config/pi/sessions"],
+        Source::Omp => &[".omp/agent/sessions"],
+        Source::Agy => &[
+            ".gemini/antigravity-cli/brain",
+            ".gemini/antigravity/conversations",
+        ],
+    };
+    let mut latest: Option<std::time::SystemTime> = None;
+    for rel in roots {
+        let dir = home.join(rel);
+        let Ok(entries) = std::fs::read_dir(&dir) else {
+            continue;
+        };
+        for entry in entries.flatten().take(64) {
+            let Ok(meta) = entry.metadata() else {
+                continue;
+            };
+            let Ok(mtime) = meta.modified() else {
+                continue;
+            };
+            if latest.is_none_or(|prev| mtime > prev) {
+                latest = Some(mtime);
+            }
+        }
+    }
+    latest
+}
+
 impl Setup {
     pub fn new(
         config: &Configuration,
@@ -193,7 +252,10 @@ impl Setup {
         previous: Option<&Analysis>,
     ) -> Result<Self, String> {
         let first = saved.is_none();
-        let profile = saved.unwrap_or_default();
+        let mut profile = saved.unwrap_or_default();
+        if profile.agent.is_none() {
+            profile.agent = Some(default_harness(&config.home));
+        }
         let end = scan::window_end(config.end)?;
         let project = if config.scope == Scope::User {
             Scope::tui_default()?
