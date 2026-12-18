@@ -941,6 +941,11 @@ fn scan_directory(
                     &file_report.coverage,
                     events.as_deref().unwrap_or_default(),
                 );
+                report.claude.merge_enrichments(&file_report.claude);
+                report.codex.merge_enrichments(&file_report.codex);
+                report.pi.merge_enrichments(&file_report.pi);
+                report.omp.merge_enrichments(&file_report.omp);
+                report.agy.merge_enrichments(&file_report.agy);
             } else {
                 report.merge(&file_report);
             }

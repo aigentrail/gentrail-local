@@ -182,6 +182,28 @@ pub struct Report {
 pub(crate) const AGENT_COUNT: usize = 5;
 
 impl Counts {
+    pub(crate) fn merge_enrichments(&mut self, other: &Self) {
+        for (tool, stats) in &other.tool_stats {
+            let entry = self.tool_stats.entry(tool.clone()).or_default();
+            entry.calls += stats.calls;
+            entry.failures += stats.failures;
+        }
+        for (category, count) in &other.failure_categories {
+            *self.failure_categories.entry(category.clone()).or_default() += count;
+        }
+        self.internal_advisor_messages += other.internal_advisor_messages;
+        self.turns_with_errors += other.turns_with_errors;
+        self.turns_with_three_plus_errors += other.turns_with_three_plus_errors;
+        self.turns_with_fifty_plus_calls += other.turns_with_fifty_plus_calls;
+        self.repeated_tool_approaches += other.repeated_tool_approaches;
+        for sample in &other.sampled_evidence {
+            if self.sampled_evidence.len() >= SAMPLED_EVIDENCE_MAX {
+                break;
+            }
+            self.sampled_evidence.push(sample.clone());
+        }
+    }
+
     pub(crate) fn merge(&mut self, other: &Self) {
         self.frustration.merge(&other.frustration);
         self.tasks += other.tasks;
