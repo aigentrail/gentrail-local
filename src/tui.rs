@@ -1659,6 +1659,15 @@ impl App {
                 .block(card),
                 card_rect,
             );
+            let divider_y = footer.y.saturating_sub(1);
+            if divider_y > area.y {
+                frame.render_widget(
+                    Block::new()
+                        .borders(ratatui::widgets::Borders::TOP)
+                        .border_style(Style::default().fg(palette.border)),
+                    Rect::new(area.x, divider_y, area.width, 1),
+                );
+            }
             draw_key_footer(frame, footer, palette, &[("esc", "cancel"), ("q", "quit")]);
             return;
         }
@@ -2259,8 +2268,9 @@ fn draw_overview_dashboard(
     } else {
         7 + scored.len().min(4) as u16
     };
+    let single_stats_row = area.width >= 150;
     let [stats_row, _, see_row, _, ctrl_row, _, cov_row, _] = Layout::vertical([
-        Constraint::Length(2),
+        Constraint::Length(if single_stats_row { 1 } else { 2 }),
         Constraint::Length(1),
         Constraint::Length(see_height),
         Constraint::Length(1),
@@ -2271,35 +2281,38 @@ fn draw_overview_dashboard(
     ])
     .areas(area);
 
-    // Top summary strip (2 rows: core counts + friction signals)
-    frame.render_widget(
-        Paragraph::new(vec![
-            Line::from(vec![
-                Span::styled(format_count(total.tool_calls), bold),
-                Span::styled(" calls  ·  ", muted),
-                Span::styled(format_count(sessions), bold),
-                Span::styled(" sessions  ·  ", muted),
-                Span::styled(format_count(total.failed_tool_calls), bold),
-                Span::styled(" failures  ·  ", muted),
-                Span::styled(format!("{fail_pct:.2}%"), bold),
-                Span::styled(" failure rate  ·  ", muted),
-                Span::styled("30 days", muted),
-            ]),
-            Line::from(vec![
-                Span::styled(format_count(total.frustration.tool_failure_streaks), bold),
-                Span::styled(" failure streaks  ·  ", muted),
-                Span::styled(format_count(total.retry_loops), bold),
-                Span::styled(" identical loops  ·  ", muted),
-                Span::styled(format_count(total.frustration.rapid_aborts), bold),
-                Span::styled(" rapid aborts  ·  ", muted),
-                Span::styled(format_count(total.frustration.repeated_prompts), bold),
-                Span::styled(" repeated prompts  ·  ", muted),
-                Span::styled(format_count(total.frustration.correction_turns), bold),
-                Span::styled(" corrections", muted),
-            ]),
-        ]),
-        stats_row,
-    );
+    let core_spans = vec![
+        Span::styled(format_count(total.tool_calls), bold),
+        Span::styled(" calls  ·  ", muted),
+        Span::styled(format_count(sessions), bold),
+        Span::styled(" sessions  ·  ", muted),
+        Span::styled(format_count(total.failed_tool_calls), bold),
+        Span::styled(" failures  ·  ", muted),
+        Span::styled(format!("{fail_pct:.2}%"), bold),
+        Span::styled(" failure rate  ·  ", muted),
+        Span::styled("30 days", muted),
+    ];
+    let friction_spans = vec![
+        Span::styled(format_count(total.frustration.tool_failure_streaks), bold),
+        Span::styled(" failure streaks  ·  ", muted),
+        Span::styled(format_count(total.retry_loops), bold),
+        Span::styled(" identical loops  ·  ", muted),
+        Span::styled(format_count(total.frustration.rapid_aborts), bold),
+        Span::styled(" rapid aborts  ·  ", muted),
+        Span::styled(format_count(total.frustration.repeated_prompts), bold),
+        Span::styled(" repeated prompts  ·  ", muted),
+        Span::styled(format_count(total.frustration.correction_turns), bold),
+        Span::styled(" corrections", muted),
+    ];
+    let stats_lines = if single_stats_row {
+        let mut combined = core_spans;
+        combined.push(Span::styled("  ·  ", muted));
+        combined.extend(friction_spans);
+        vec![Line::from(combined)]
+    } else {
+        vec![Line::from(core_spans), Line::from(friction_spans)]
+    };
+    frame.render_widget(Paragraph::new(stats_lines), stats_row);
 
     // SEE card: top 4 turn metrics + bottom 2-col (TOOL FAILURES bar chart | WHERE YOUR AGENTS STRUGGLE)
     let see_card = panel(palette, "SEE");
