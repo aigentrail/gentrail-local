@@ -27,7 +27,7 @@ Buffer {
         "   4. omp                                                                                           ",
         "   5. Antigravity                                                                                   ",
         "   6. Back                                                                                          ",
-        " ↑↓ Move  Enter Select  Esc Back  ^C Quit                                                           ",
+        " ↑↓ move  ⏎ select  esc back  ^C quit                                        ? Help                 ",
         "                                                                                                    ",
     ],
     styles: [
@@ -41,6 +41,6 @@ Buffer {
         x: 1, y: 17, fg: Rgb(96, 118, 255), bg: Reset, modifier: BOLD,
         x: 11, y: 17, fg: Rgb(242, 243, 246), bg: Reset, modifier: NONE,
         x: 1, y: 22, fg: Rgb(200, 202, 210), bg: Reset, modifier: NONE,
-        x: 73, y: 22, fg: Rgb(242, 243, 246), bg: Reset, modifier: NONE,
+        x: 83, y: 22, fg: Rgb(242, 243, 246), bg: Reset, modifier: NONE,
     ]
 }

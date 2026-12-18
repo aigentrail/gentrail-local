@@ -14,7 +14,7 @@ Buffer {
         "                                                                      ",
         "   Save changes                                                       ",
         "   Cancel                                                             ",
-        " ↑↓ Move  Enter Edit or select  Esc Cancel                            ",
+        " ↑↓ move  ⏎ edit or select  esc cancel                                ",
     ],
     styles: [
         x: 0, y: 0, fg: Rgb(242, 243, 246), bg: Reset, modifier: NONE,
@@ -24,7 +24,12 @@ Buffer {
         x: 69, y: 2, fg: Rgb(242, 243, 246), bg: Reset, modifier: NONE,
         x: 1, y: 5, fg: Rgb(200, 202, 210), bg: Reset, modifier: NONE,
         x: 69, y: 5, fg: Rgb(242, 243, 246), bg: Reset, modifier: NONE,
-        x: 1, y: 9, fg: Rgb(200, 202, 210), bg: Reset, modifier: NONE,
-        x: 42, y: 9, fg: Rgb(242, 243, 246), bg: Reset, modifier: NONE,
+        x: 1, y: 9, fg: Rgb(242, 243, 246), bg: Reset, modifier: BOLD,
+        x: 3, y: 9, fg: Rgb(200, 202, 210), bg: Reset, modifier: NONE,
+        x: 10, y: 9, fg: Rgb(242, 243, 246), bg: Reset, modifier: BOLD,
+        x: 11, y: 9, fg: Rgb(200, 202, 210), bg: Reset, modifier: NONE,
+        x: 28, y: 9, fg: Rgb(242, 243, 246), bg: Reset, modifier: BOLD,
+        x: 31, y: 9, fg: Rgb(200, 202, 210), bg: Reset, modifier: NONE,
+        x: 38, y: 9, fg: Rgb(242, 243, 246), bg: Reset, modifier: NONE,
     ]
 }

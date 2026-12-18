@@ -33,7 +33,7 @@ Buffer {
         "   2. Check for updates…                                                                            ",
         "   3. Choose an agent…                                                                              ",
         "   4. Back to Home                                                                                  ",
-        " ↑↓ Move  Enter Select  Esc Back  ^C Quit                                                           ",
+        " ↑↓ move  ⏎ select  esc back  ^C quit                                        ? Help                 ",
         "                                                                                                    ",
     ],
     styles: [
@@ -85,6 +85,6 @@ Buffer {
         x: 1, y: 24, fg: Rgb(96, 118, 255), bg: Reset, modifier: BOLD,
         x: 34, y: 24, fg: Rgb(242, 243, 246), bg: Reset, modifier: NONE,
         x: 1, y: 28, fg: Rgb(200, 202, 210), bg: Reset, modifier: NONE,
-        x: 73, y: 28, fg: Rgb(242, 243, 246), bg: Reset, modifier: NONE,
+        x: 83, y: 28, fg: Rgb(242, 243, 246), bg: Reset, modifier: NONE,
     ]
 }

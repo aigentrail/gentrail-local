@@ -515,9 +515,16 @@ impl Settings {
                 .wrap(Wrap { trim: true }),
                 inner,
             );
-            frame.render_widget(
-                Paragraph::new("↑↓ Move  Enter Edit  Esc Back").style(muted),
+            draw_key_footer(
+                frame,
                 footer,
+                palette,
+                &[
+                    ("↑↓", "move"),
+                    ("←→", "pages"),
+                    ("⏎", "edit"),
+                    ("esc", "back"),
+                ],
             );
             return;
         }
@@ -578,9 +585,11 @@ impl Settings {
             y = area.bottom() + gap;
         }
         let status = Rect::new(body.x, body.bottom() - 1, body.width, 1);
-        frame.render_widget(
-            Span::styled("↑↓ Move  Enter Edit or select  Esc Cancel", muted),
+        draw_key_footer(
+            frame,
             footer,
+            palette,
+            &[("↑↓", "move"), ("⏎", "edit or select"), ("esc", "cancel")],
         );
         let message = self
             .error

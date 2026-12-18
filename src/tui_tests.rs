@@ -993,7 +993,7 @@ fn action_screens_keep_mouse_keyboard_and_compact_scroll_in_agreement()
                 let back = text_position(&terminal, "Back to Home");
                 assert_eq!(
                     back.1 + 1 + u16::from(!app.targets.rail.is_empty()),
-                    text_position(&terminal, "↑↓ Move").1
+                    text_position(&terminal, "↑↓ move").1
                 );
                 press(&mut app, KeyCode::Tab);
                 terminal.draw(|frame| app.draw(frame))?;

@@ -1770,7 +1770,7 @@ impl App {
         } else if scan_tabs {
             "←→ Tabs  g Review scan  r Rescan  s Settings  Esc Home"
         } else if self.screen.is_some() {
-            "↑↓ Move  Enter Select  Esc Back  ^C Quit"
+            "↑↓ move  ⏎ select  esc back  ^C quit"
         } else if self.view == View::Home {
             "Enter Select  Esc Exit  q Quit  ^K Menu"
         } else if detail {
@@ -1793,32 +1793,40 @@ impl App {
                 self.targets.focus.push((Focus::Ask, target));
             }
         }
-        if !self.targets.rail.is_empty() && self.screen.is_none() && !detail {
-            let key_style = Style::default()
-                .fg(palette.text)
-                .add_modifier(Modifier::BOLD);
-            let desc_style = Style::default().fg(palette.muted);
-            let line = Line::from(vec![
-                Span::styled("↑↓", key_style),
-                Span::styled(" move  ", desc_style),
-                Span::styled("←→", key_style),
-                Span::styled(" pages  ", desc_style),
-                Span::styled("⏎", key_style),
-                Span::styled(" open  ", desc_style),
-                Span::styled("r", key_style),
-                Span::styled(" rescan  ", desc_style),
-                Span::styled("^K", key_style),
-                Span::styled(" commands  ", desc_style),
-                Span::styled("q", key_style),
-                Span::styled(" quit", desc_style),
-            ]);
-            frame.render_widget(Paragraph::new(line), keys);
+        if !self.targets.rail.is_empty() && !detail {
+            let items: &[(&str, &str)] = if self.screen.is_some() {
+                &[
+                    ("↑↓", "move"),
+                    ("←→", "pages"),
+                    ("⏎", "select"),
+                    ("p", "scope"),
+                    ("^K", "commands"),
+                    ("q", "quit"),
+                ]
+            } else {
+                &[
+                    ("↑↓", "move"),
+                    ("←→", "pages"),
+                    ("⏎", "open"),
+                    ("p", "scope"),
+                    ("r", "rescan"),
+                    ("^K", "commands"),
+                    ("q", "quit"),
+                ]
+            };
+            draw_key_footer(frame, keys, palette, items);
         } else {
             frame.render_widget(
                 Paragraph::new(help).style(Style::default().fg(palette.muted)),
                 keys,
             );
         }
+        frame.render_widget(
+            Paragraph::new("? Help")
+                .alignment(Alignment::Right)
+                .style(Style::default().fg(palette.muted)),
+            quiet,
+        );
         if let Some(screen) = &mut self.screen {
             let screen_area = if !self.targets.rail.is_empty() && screen.has_overview() {
                 Rect {
@@ -1832,12 +1840,6 @@ impl App {
             screen.draw(palette, frame, screen_area, &self.configuration);
             return;
         }
-        frame.render_widget(
-            Paragraph::new("? Help")
-                .alignment(Alignment::Right)
-                .style(Style::default().fg(palette.muted)),
-            quiet,
-        );
         if self.view == View::Home {
             if !self.targets.rail.is_empty() {
                 self.targets.body = self.targets.rail;
@@ -1939,6 +1941,29 @@ impl App {
             ),
         }
     }
+}
+
+fn draw_key_footer(
+    frame: &mut Frame,
+    area: Rect,
+    palette: &Palette,
+    items: &[(&str, &str)],
+) {
+    let key_style = Style::default()
+        .fg(palette.text)
+        .add_modifier(Modifier::BOLD);
+    let desc_style = Style::default().fg(palette.muted);
+    let mut spans = Vec::with_capacity(items.len() * 2);
+    for (idx, (key, desc)) in items.iter().enumerate() {
+        spans.push(Span::styled(*key, key_style));
+        let suffix = if idx + 1 < items.len() {
+            format!(" {desc}  ")
+        } else {
+            format!(" {desc}")
+        };
+        spans.push(Span::styled(suffix, desc_style));
+    }
+    frame.render_widget(Paragraph::new(Line::from(spans)), area);
 }
 
 fn panel(palette: &Palette, title: &str) -> Block<'static> {
