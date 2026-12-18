@@ -347,7 +347,7 @@ fn launcher_stays_idle_until_an_explicit_scan() -> Result<(), Box<dyn std::error
     }
     insta::assert_debug_snapshot!("startup", terminal.backend().buffer());
     let text = screen_text(&terminal);
-    assert!(text.contains("Optimise"));
+    assert!(text.contains("Optimize"));
     assert!(app.targets.tabs.iter().all(|area| area.is_empty()));
     assert_eq!(press(&mut app, KeyCode::BackTab), Action::Continue);
     press(&mut app, KeyCode::Enter);
@@ -771,7 +771,7 @@ fn hook_controls_stay_local_and_do_not_scan() -> Result<(), Box<dyn std::error::
     terminal.draw(|frame| app.draw(frame))?;
     assert!(!screen_text(&terminal).contains("Scope:"));
     // Confirmed writes only touch the disposable user root. The table reflects installed mode.
-    press(&mut app, KeyCode::Char('2'));
+    press(&mut app, KeyCode::Char('3'));
     press(&mut app, KeyCode::Down);
     press(&mut app, KeyCode::Enter);
     press(&mut app, KeyCode::Down);

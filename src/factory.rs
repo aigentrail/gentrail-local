@@ -1,5 +1,5 @@
 //! Warp-Factory-inspired local workflow engine:
-//! Definition-as-code (`factory.toml`), Scorers (`See`), Self-improvement (`Optimise`),
+//! Definition-as-code (`factory.toml`), Scorers (`See`), Self-improvement (`Optimize`),
 //! and Human Gates (`Control`).
 
 use crate::analysis::Analysis;

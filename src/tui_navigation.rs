@@ -43,29 +43,21 @@ pub(super) fn gentrail_logo_lines(palette: &Palette) -> Vec<Line<'static>> {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum NavPage {
     See,
-    Optimise,
+    Optimize,
     Control,
     Settings,
 }
 
 const NAV_PAGES: [(NavPage, char, &str); 4] = [
     (NavPage::See, '1', "See"),
-    (NavPage::Optimise, '2', "Optimise"),
+    (NavPage::Optimize, '2', "Optimize"),
     (NavPage::Control, '3', "Control"),
     (NavPage::Settings, '4', "Settings"),
 ];
 
 impl App {
     fn visible_nav_pages(&self) -> Vec<(NavPage, char, &'static str)> {
-        if matches!(self.scan, ScanState::Ready(_)) {
-            NAV_PAGES.to_vec()
-        } else {
-            vec![
-                (NavPage::Optimise, '1', "Optimise"),
-                (NavPage::Control, '2', "Control"),
-                (NavPage::Settings, '3', "Settings"),
-            ]
-        }
+        NAV_PAGES.to_vec()
     }
 
     // Do not offer a route around confirmation, editing or scan cancellation.
@@ -93,12 +85,12 @@ impl App {
             match screen.navigation_control() {
                 Some(Control::Hooks) => NavPage::Control,
                 Some(Control::Activity) => NavPage::See,
-                _ => NavPage::Optimise,
+                _ => NavPage::Optimize,
             }
-        } else if self.view == View::ScanDetails {
+        } else if matches!(self.view, View::Home | View::ScanDetails) {
             NavPage::See
         } else {
-            NavPage::Optimise
+            NavPage::Optimize
         }
     }
 
@@ -114,7 +106,7 @@ impl App {
                 self.view = View::ScanDetails;
                 Action::Continue
             }
-            NavPage::Optimise => {
+            NavPage::Optimize => {
                 self.view = View::Recommendations;
                 Action::Continue
             }
@@ -167,7 +159,7 @@ impl App {
                     return Some(self.control(Control::Rescan));
                 }
                 if self.targets.home.contains(point) {
-                    return Some(self.open_nav_page(NavPage::Optimise));
+                    return Some(self.open_nav_page(NavPage::Optimize));
                 }
                 let pages = self.visible_nav_pages();
                 let Some(index) = self
@@ -341,7 +333,7 @@ impl App {
                 Style::default().fg(palette.muted)
             };
             let key_prefix = format!("{key} ");
-            let badge = if nav_page == NavPage::Optimise && open_count > 0 {
+            let badge = if nav_page == NavPage::Optimize && open_count > 0 {
                 format!(" ({open_count})")
             } else {
                 String::new()

@@ -2469,7 +2469,7 @@ fn draw_overview_dashboard(
             ]),
             Line::styled(
                 format!(
-                    "          {} identical-call loops · {} consecutive failure streaks · c enable guards · 2 Optimise",
+                    "          {} identical-call loops · {} consecutive failure streaks · c enable guards · 2 Optimize",
                     format_count(total.retry_loops),
                     format_count(total.frustration.tool_failure_streaks)
                 ),
