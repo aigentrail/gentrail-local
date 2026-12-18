@@ -71,7 +71,7 @@ impl App {
     // Do not offer a route around confirmation, editing or scan cancellation.
     fn can_navigate(&self) -> bool {
         self.setup.is_none()
-            && self.commands.is_none()
+            && self.modal.is_none()
             && self.implementation.is_none()
             && !matches!(self.scan, ScanState::Loading(..))
             && !self.recommendations.in_detail()

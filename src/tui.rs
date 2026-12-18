@@ -429,6 +429,22 @@ enum Notice {
     Info(&'static str),
 }
 
+enum Modal {
+    None,
+    Commands(Commands),
+    ScopePicker(scope_picker::ScopePicker),
+}
+
+impl Modal {
+    fn is_none(&self) -> bool {
+        matches!(self, Self::None)
+    }
+
+    fn is_commands(&self) -> bool {
+        matches!(self, Self::Commands(_))
+    }
+}
+
 struct App {
     configuration: Configuration,
     palette: Palette,
@@ -436,8 +452,7 @@ struct App {
     details: Pager,
     recommendations: recommendations::Panel,
     progress: progress::Panel,
-    commands: Option<Commands>,
-    scope_picker: Option<scope_picker::ScopePicker>,
+    modal: Modal,
     scored_findings: Vec<crate::factory::ScoredFinding>,
     home_selected: usize,
     rail_focus: Option<usize>,
@@ -471,8 +486,7 @@ impl App {
             details: Pager::default(),
             recommendations: recommendations::Panel::default(),
             progress: progress::Panel::default(),
-            commands: None,
-            scope_picker: None,
+            modal: Modal::None,
             scored_findings: Vec::new(),
             home_selected: 0,
             rail_focus: None,
@@ -709,7 +723,7 @@ impl App {
                 if self.view == View::Recommendations
                     && self.screen.is_none()
                     && self.settings.is_none()
-                    && self.commands.is_none()
+                    && self.modal.is_none()
                 {
                     match progress.reviewer.take() {
                         Some(Ok(installed))
@@ -844,7 +858,7 @@ impl App {
         }
         if let ScanState::Loading(_, _, progress) = &self.scan
             && self.screen.is_none()
-            && self.commands.is_none()
+            && self.modal.is_none()
             && matches!(&event,Event::Key(k) if k.kind==KeyEventKind::Press && k.code==KeyCode::Esc)
         {
             progress
@@ -927,10 +941,10 @@ impl App {
             _ => false,
         };
         if toggle && !self.recommendations.picking() {
-            self.commands = if self.commands.is_some() {
-                None
+            self.modal = if self.modal.is_commands() {
+                Modal::None
             } else {
-                Some(Commands {
+                Modal::Commands(Commands {
                     choices: self.command_rows(),
                     ..Commands::default()
                 })
@@ -941,17 +955,17 @@ impl App {
             self.progress.invalidate();
             return Action::Continue;
         }
-        if let Some(picker) = &mut self.scope_picker {
+        if let Modal::ScopePicker(picker) = &mut self.modal {
             if let Event::Key(key) = event
                 && key.kind != KeyEventKind::Release
             {
                 match picker.key(&self.configuration.home, key.code) {
                     scope_picker::ScopeAction::Continue => {}
                     scope_picker::ScopeAction::Cancel => {
-                        self.scope_picker = None;
+                        self.modal = Modal::None;
                     }
                     scope_picker::ScopeAction::Select(scope) => {
-                        self.scope_picker = None;
+                        self.modal = Modal::None;
                         self.configuration.scope = scope;
                         return self.control(Control::Rescan);
                     }
@@ -959,12 +973,12 @@ impl App {
             }
             return Action::Continue;
         }
-        if let Some(menu) = &mut self.commands {
+        if let Modal::Commands(menu) = &mut self.modal {
             let choices = &menu.choices;
             let choice = match event {
                 Event::Key(key) if key.kind != KeyEventKind::Release => match key.code {
                     KeyCode::Esc => {
-                        self.commands = None;
+                        self.modal = Modal::None;
                         return Action::Continue;
                     }
                     KeyCode::Up | KeyCode::BackTab | KeyCode::Char('k') => {
@@ -997,7 +1011,7 @@ impl App {
             let Some(code) = choice else {
                 return Action::Continue;
             };
-            self.commands = None;
+            self.modal = Modal::None;
             event = Event::Key(KeyEvent::new(code, KeyModifiers::NONE));
         }
         match event {
@@ -1319,7 +1333,7 @@ impl App {
             }
             KeyCode::Char('s') if !self.recommendations.in_detail() => self.open_settings(),
             KeyCode::Char('p') if !self.recommendations.in_detail() => {
-                self.scope_picker = Some(scope_picker::ScopePicker::open(
+                self.modal = Modal::ScopePicker(scope_picker::ScopePicker::open(
                     &self.configuration.home,
                     &self.configuration.scope,
                 ));
@@ -1412,7 +1426,7 @@ impl App {
             }
             return;
         }
-        if let Some(menu) = &mut self.commands
+        if let Modal::Commands(menu) = &mut self.modal
             && frame.area().width >= 70
             && frame.area().height >= 10
         {
@@ -1420,7 +1434,7 @@ impl App {
             return;
         }
         self.draw_page(frame, now);
-        if let Some(picker) = &self.scope_picker {
+        if let Modal::ScopePicker(picker) = &self.modal {
             picker.draw(frame, frame.area(), &self.palette, &self.configuration.home);
             return;
         }

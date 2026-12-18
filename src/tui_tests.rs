@@ -367,7 +367,7 @@ fn launcher_stays_idle_until_an_explicit_scan() -> Result<(), Box<dyn std::error
     insta::assert_debug_snapshot!("home_commands", terminal.backend().buffer());
     text_position(&terminal, "Check / redact PII");
     press(&mut app, KeyCode::Esc);
-    assert!(app.commands.is_none());
+    assert!(app.modal.is_none());
     assert!(!text.contains("Scope:"));
     assert!(!text.contains("Mode:"));
     // Settings follows the other launcher actions.
@@ -1507,8 +1507,7 @@ fn deterministic_tui_event_simulation_preserves_invariants(tc: hegel::TestCase) 
             _ => KeyCode::Esc,
         };
         let _ = app.event(Event::Key(KeyEvent::new(code, KeyModifiers::NONE)));
-        // Invariant: scope_picker and commands palette are never open simultaneously.
-        assert!(!(app.scope_picker.is_some() && app.commands.is_some()));
+        // Mutual exclusion between Commands and ScopePicker is enforced by `enum Modal`.
         // Invariant: drawing never panics for any reachable UI state.
         terminal.draw(|frame| app.draw(frame)).unwrap();
     }

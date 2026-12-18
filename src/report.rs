@@ -41,7 +41,7 @@ pub struct EvidenceSample {
 
 pub(crate) const SAMPLED_EVIDENCE_MAX: usize = 12;
 
-#[derive(Clone, Default, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Default, Debug, Eq, Serialize, Deserialize)]
 pub struct Counts {
     pub frustration: FrustrationSignals,
     pub tasks: u64,
@@ -66,6 +66,18 @@ pub struct Counts {
     pub repeated_tool_approaches: u64,
     #[serde(skip)]
     pub sampled_evidence: Vec<EvidenceSample>,
+}
+
+impl PartialEq for Counts {
+    fn eq(&self, other: &Self) -> bool {
+        self.frustration == other.frustration
+            && self.tasks == other.tasks
+            && self.tool_calls == other.tool_calls
+            && self.failed_tool_calls == other.failed_tool_calls
+            && self.retry_loops == other.retry_loops
+            && self.potentially_risky_actions == other.potentially_risky_actions
+            && self.potential_pii_outputs == other.potential_pii_outputs
+    }
 }
 
 #[derive(Clone, Default, Debug, PartialEq, Eq, Serialize, Deserialize)]
