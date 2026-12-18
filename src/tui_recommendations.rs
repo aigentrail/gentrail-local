@@ -1744,10 +1744,23 @@ impl Panel {
                 ])
                 .areas(inner);
 
+                let (prio_label, prio_color) =
+                    priority_badge(total_events, total_sessions as u32, palette);
+                let kind_label = change_kind_label(item);
                 frame.render_widget(
                     Paragraph::new(vec![
                         Line::styled(display_text(&item.title), bold),
-                        Line::styled(summary(item), muted),
+                        Line::from(vec![
+                            Span::styled(
+                                prio_label,
+                                Style::default().fg(prio_color).add_modifier(Modifier::BOLD),
+                            ),
+                            Span::styled(
+                                format!(" · {kind_label} · "),
+                                Style::default().fg(palette.accent),
+                            ),
+                            Span::styled(summary(item), muted),
+                        ]),
                         Line::raw(""),
                         Line::raw(display_text(reason)),
                     ])
@@ -2022,11 +2035,52 @@ impl Panel {
                 } else {
                     ""
                 };
-                lines.push(sub_line(format!(
-                    "{} · {} matches{tracked}",
+                let (prio_label, prio_color) = priority_badge(matches, item.sessions, palette);
+                let kind_label = change_kind_label(item);
+                let meta_rest = format!(
+                    " · {} · {} matches{tracked}",
                     display_text(&agents.join(" · ")),
                     format_count(matches)
-                )));
+                );
+                let meta_line = if focused {
+                    let bg = palette.surface_bg();
+                    Line::from(vec![
+                        Span::styled(
+                            "▌",
+                            Style::default()
+                                .fg(palette.accent)
+                                .bg(bg)
+                                .add_modifier(Modifier::BOLD),
+                        ),
+                        Span::styled(indent, muted.bg(bg)),
+                        Span::styled(
+                            prio_label,
+                            Style::default()
+                                .fg(prio_color)
+                                .bg(bg)
+                                .add_modifier(Modifier::BOLD),
+                        ),
+                        Span::styled(
+                            format!(" · {kind_label}"),
+                            Style::default().fg(palette.accent).bg(bg),
+                        ),
+                        Span::styled(meta_rest, muted.bg(bg)),
+                    ])
+                } else {
+                    Line::from(vec![
+                        Span::styled(format!(" {indent}"), muted),
+                        Span::styled(
+                            prio_label,
+                            Style::default().fg(prio_color).add_modifier(Modifier::BOLD),
+                        ),
+                        Span::styled(
+                            format!(" · {kind_label}"),
+                            Style::default().fg(palette.accent),
+                        ),
+                        Span::styled(meta_rest, muted),
+                    ])
+                };
+                lines.push(meta_line);
             }
             let width = if split && matches!(command, Command::Open(_)) {
                 list.width - 1
@@ -2291,6 +2345,30 @@ pub(super) fn display_text(value: &str) -> String {
         .chars()
         .filter(|character| !character.is_control())
         .collect()
+}
+
+fn change_kind_label(item: &Recommendation) -> &'static str {
+    if item.skill().is_some() {
+        "Skill"
+    } else if item.id.contains("nix-recovery")
+        || item.id.contains("missing-command")
+        || item.id.contains("rule")
+        || item.id.contains("guard")
+    {
+        "Gentrail rule"
+    } else {
+        "AGENTS.md"
+    }
+}
+
+fn priority_badge(matches: u64, sessions: u32, palette: &Palette) -> (&'static str, Color) {
+    if matches >= 20 || sessions >= 5 {
+        ("HIGH", palette.danger)
+    } else if matches >= 5 || sessions >= 3 {
+        ("MEDIUM", palette.warning)
+    } else {
+        ("LOW", palette.muted)
+    }
 }
 
 fn summary(item: &Recommendation) -> String {
