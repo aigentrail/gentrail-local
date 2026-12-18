@@ -455,7 +455,7 @@ fn links_and_special_files_are_not_followed() -> Result<(), Box<dyn std::error::
     let report = scan(home.path(), end())?;
     assert_eq!(report.coverage.files, 0);
     assert_eq!(report.coverage.unreadable_entries, 5);
-    assert_eq!(report.coverage.missing_roots, 10);
+    assert_eq!(report.coverage.missing_roots, 11);
     // The open refuses a replacement symlink independently of metadata checks.
     let capability = Dir::open_ambient_dir(&directory, cap_std::ambient_authority())?;
     assert!(open_transcript(&capability, &OsString::from("linked.jsonl")).is_err());
@@ -470,7 +470,7 @@ fn links_and_special_files_are_not_followed() -> Result<(), Box<dyn std::error::
 fn missing_roots_and_graceful_filesystem_bounds() -> Result<(), Box<dyn std::error::Error>> {
     let home = TempDir::new()?;
     let report = scan(home.path(), end())?;
-    assert_eq!(report.coverage.missing_roots, 13);
+    assert_eq!(report.coverage.missing_roots, 14);
     transcript(home.path(), ".claude/projects/large.jsonl", b"")?;
     fs::OpenOptions::new()
         .write(true)

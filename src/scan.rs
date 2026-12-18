@@ -141,6 +141,7 @@ const ROOTS: &[(&[&str], Source)] = &[
         &[".gemini", "antigravity-cli", "conversations"],
         Source::Agy,
     ),
+    (&[".gemini", "antigravity", "conversations"], Source::Agy),
 ];
 
 fn open_root(home: &Dir, components: &[&str]) -> io::Result<Dir> {
