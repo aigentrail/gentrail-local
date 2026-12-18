@@ -1700,6 +1700,27 @@ impl Panel {
                     .map(|&i| analysis.recommendations[i].evidence.len())
                     .sum();
 
+                let diff_lines: Vec<Line<'static>> = display_text(proposal)
+                    .lines()
+                    .map(|line| {
+                        Line::styled(format!("+ {line}"), Style::default().fg(palette.success))
+                    })
+                    .collect();
+                let diff_para = Paragraph::new(diff_lines).wrap(Wrap { trim: false });
+                let diff_w = inner.width.saturating_sub(4).max(1);
+                let diff_h = (diff_para.line_count(diff_w) as u16)
+                    .saturating_add(2)
+                    .clamp(4, inner.height.saturating_sub(14).clamp(4, 16));
+                let ev_count: u16 = members
+                    .iter()
+                    .map(|&i| analysis.recommendations[i].evidence.len() as u16)
+                    .sum();
+                let ev_h = if show_inline_evidence {
+                    ev_count.saturating_add(2).clamp(3, 8)
+                } else {
+                    0
+                };
+
                 let [
                     head,
                     metrics_area,
@@ -1714,9 +1735,9 @@ impl Panel {
                     Constraint::Length(5),
                     Constraint::Length(4),
                     Constraint::Length(1),
-                    Constraint::Length(7),
+                    Constraint::Length(diff_h),
                     Constraint::Length(u16::from(show_inline_evidence)),
-                    Constraint::Length(if show_inline_evidence { 7 } else { 0 }),
+                    Constraint::Length(ev_h),
                     Constraint::Length(1),
                     Constraint::Length(1),
                     Constraint::Min(0),
@@ -1782,18 +1803,7 @@ impl Panel {
                     .border_type(ratatui::widgets::BorderType::Rounded)
                     .border_style(Style::default().fg(palette.border))
                     .padding(COMPACT_PADDING);
-                let diff_lines: Vec<Line<'static>> = display_text(proposal)
-                    .lines()
-                    .map(|line| {
-                        Line::styled(format!("+ {line}"), Style::default().fg(palette.success))
-                    })
-                    .collect();
-                frame.render_widget(
-                    Paragraph::new(diff_lines)
-                        .wrap(Wrap { trim: false })
-                        .block(diff_block),
-                    diff_area,
-                );
+                frame.render_widget(diff_para.block(diff_block), diff_area);
 
                 if show_inline_evidence {
                     let ev_block = Block::new()
