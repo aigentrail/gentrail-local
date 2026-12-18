@@ -1406,6 +1406,11 @@ impl App {
             KeyCode::Up | KeyCode::Char('k') if self.view == View::Home => {
                 self.home_selected = self.home_selected.saturating_sub(1);
             }
+            KeyCode::Enter if self.view == View::ScanDetails => {
+                if matches!(&self.scan, ScanState::Ready(report) if report.open_suggestions() > 0) {
+                    self.view = View::Recommendations;
+                }
+            }
             code if self.view == View::ScanDetails => self.details.key(code),
             _ => {}
         }
@@ -2464,9 +2469,9 @@ fn draw_overview_dashboard(
     let [
         stats_row,
         _,
-        findings_row,
-        _,
         see_row,
+        _,
+        findings_row,
         _,
         projects_row,
         _,
@@ -2475,10 +2480,10 @@ fn draw_overview_dashboard(
     ] = Layout::vertical([
         Constraint::Length(if single_stats_row { 1 } else { 2 }),
         Constraint::Length(1),
-        Constraint::Length(findings_height),
-        Constraint::Length(u16::from(findings_height > 0)),
         Constraint::Length(see_height),
         Constraint::Length(1),
+        Constraint::Length(findings_height),
+        Constraint::Length(u16::from(findings_height > 0)),
         Constraint::Length(projects_height),
         Constraint::Length(u16::from(projects_height > 0)),
         Constraint::Length(ctrl_height),
@@ -2556,7 +2561,10 @@ fn draw_overview_dashboard(
 
     // TOP FINDINGS card (top 3 actionable recommendations right on See)
     if !top_findings.is_empty() && findings_row.height >= 4 {
-        let f_card = panel(palette, "TOP FINDINGS · Press 2 Optimize to review & apply");
+        let f_card = panel(
+            palette,
+            "TOP FINDINGS · Press Enter or 2 Optimize to review & apply",
+        );
         let f_inner = f_card.inner(findings_row);
         frame.render_widget(f_card, findings_row);
         let mut f_lines = Vec::new();
