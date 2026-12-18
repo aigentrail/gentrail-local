@@ -148,6 +148,11 @@ impl SessionSignals {
                 "not what i",
                 "that's not",
                 "thats not",
+                "why paused",
+                "stop stopping",
+                "keep going",
+                "don't stop",
+                "dont stop",
             ]
             .iter()
             .any(|cue| lower.contains(cue));

@@ -174,6 +174,36 @@ pub fn default_scorers() -> Vec<ScorerRule> {
             gate: GateAction::Block,
             enabled: true,
         },
+        ScorerRule {
+            id: "codemode-script-errors".into(),
+            name: "Codemode script syntax & runtime errors".into(),
+            metric: ScorerMetric::FailureCategory {
+                category: "Codemode script errors".into(),
+            },
+            threshold: 3,
+            gate: GateAction::Reassess,
+            enabled: true,
+        },
+        ScorerRule {
+            id: "ambiguous-edits".into(),
+            name: "Ambiguous or nonmatching file edits".into(),
+            metric: ScorerMetric::FailureCategory {
+                category: "Ambiguous or nonmatching edits".into(),
+            },
+            threshold: 3,
+            gate: GateAction::Reassess,
+            enabled: true,
+        },
+        ScorerRule {
+            id: "missing-paths".into(),
+            name: "Reads targeting guessed or missing paths".into(),
+            metric: ScorerMetric::FailureCategory {
+                category: "Missing files or paths".into(),
+            },
+            threshold: 3,
+            gate: GateAction::Notify,
+            enabled: true,
+        },
     ]
 }
 
