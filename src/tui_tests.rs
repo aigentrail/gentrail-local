@@ -91,6 +91,8 @@ fn app(theme: Theme) -> App {
         (Source::Agy, 1),
     ]
     .into();
+    let config = crate::factory::FactoryConfig::load(None, app.configuration.hook_home());
+    app.scored_findings = crate::factory::score_analysis(&analysis, &config);
     app.scan = ScanState::Ready(Box::new(analysis));
     app.view = View::ScanDetails;
     app
@@ -1476,4 +1478,38 @@ fn progress_keeps_tracked_changes_visible_without_comparisons()
     terminal.draw(|frame| app.draw(frame))?;
     insta::assert_debug_snapshot!("progress_tracking_unavailable", terminal.backend().buffer());
     Ok(())
+}
+
+#[hegel::test]
+#[allow(clippy::unwrap_used)]
+fn deterministic_tui_event_simulation_preserves_invariants(tc: hegel::TestCase) {
+    use hegel::generators as gs;
+    let width = tc.draw(gs::integers::<u16>().min_value(80).max_value(160));
+    let height = tc.draw(gs::integers::<u16>().min_value(20).max_value(50));
+    let keys = tc.draw(gs::vecs(gs::integers::<u8>().max_value(11)).max_size(32));
+    let mut app = app(Theme::Dark);
+    let mut terminal = Terminal::new(TestBackend::new(width, height)).unwrap();
+    terminal.draw(|frame| app.draw(frame)).unwrap();
+
+    for key_id in keys {
+        let code = match key_id {
+            0 => KeyCode::Char('p'),
+            1 => KeyCode::Char('1'),
+            2 => KeyCode::Char('2'),
+            3 => KeyCode::Char('3'),
+            4 => KeyCode::Char('4'),
+            5 => KeyCode::Up,
+            6 => KeyCode::Down,
+            7 => KeyCode::Left,
+            8 => KeyCode::Right,
+            9 => KeyCode::Backspace,
+            10 => KeyCode::Char('a'),
+            _ => KeyCode::Esc,
+        };
+        let _ = app.event(Event::Key(KeyEvent::new(code, KeyModifiers::NONE)));
+        // Invariant: scope_picker and commands palette are never open simultaneously.
+        assert!(!(app.scope_picker.is_some() && app.commands.is_some()));
+        // Invariant: drawing never panics for any reachable UI state.
+        terminal.draw(|frame| app.draw(frame)).unwrap();
+    }
 }

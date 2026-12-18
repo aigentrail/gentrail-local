@@ -438,6 +438,7 @@ struct App {
     progress: progress::Panel,
     commands: Option<Commands>,
     scope_picker: Option<scope_picker::ScopePicker>,
+    scored_findings: Vec<crate::factory::ScoredFinding>,
     home_selected: usize,
     rail_focus: Option<usize>,
     scan: ScanState,
@@ -472,6 +473,7 @@ impl App {
             progress: progress::Panel::default(),
             commands: None,
             scope_picker: None,
+            scored_findings: Vec::new(),
             home_selected: 0,
             rail_focus: None,
             scan: ScanState::Idle,
@@ -494,7 +496,12 @@ impl App {
                 &self.configuration.scope,
                 self.configuration.end,
             ) {
-                Ok(Some(saved)) => self.scan = ScanState::Ready(Box::new(saved)),
+                Ok(Some(saved)) => {
+                    let config =
+                        crate::factory::FactoryConfig::load(None, self.configuration.hook_home());
+                    self.scored_findings = crate::factory::score_analysis(&saved, &config);
+                    self.scan = ScanState::Ready(Box::new(saved));
+                }
                 Ok(None) => {}
                 Err(error) => self.notice = Some(Notice::Error(error)),
             }
@@ -726,6 +733,9 @@ impl App {
                         _ => {}
                     }
                 }
+                let config =
+                    crate::factory::FactoryConfig::load(None, self.configuration.hook_home());
+                self.scored_findings = crate::factory::score_analysis(&report, &config);
                 self.scan = ScanState::Ready(Box::new(report));
                 self.recommendations.reviewer = self.preferred;
                 self.focus = None;
@@ -1877,7 +1887,7 @@ impl App {
                             frame,
                             body,
                             report,
-                            self.configuration.hook_home(),
+                            &self.scored_findings,
                         );
                     } else {
                         let lines =
@@ -2164,7 +2174,7 @@ fn draw_overview_dashboard(
     frame: &mut Frame,
     area: Rect,
     analysis: &Analysis,
-    _hook_home: Option<&std::path::Path>,
+    scored: &[crate::factory::ScoredFinding],
 ) {
     let bold = Style::default()
         .fg(palette.text)
@@ -2228,8 +2238,6 @@ fn draw_overview_dashboard(
         frame.render_widget(Paragraph::new(body), inner);
         return;
     }
-    let factory_config = crate::factory::FactoryConfig::load(None, _hook_home);
-    let scored = crate::factory::score_analysis(analysis, &factory_config);
     let mut by_tool: Vec<_> = total
         .tool_stats
         .iter()
@@ -2425,7 +2433,7 @@ fn draw_overview_dashboard(
             Span::styled(format!("{:<34} ", "HISTORICAL SIGNAL"), muted),
             Span::styled("PROPOSED ACTION", muted),
         ]));
-        for finding in scored.into_iter().take(4) {
+        for finding in scored.iter().take(4) {
             ctrl_lines.push(Line::from(vec![
                 Span::styled(
                     format!("{:<40} ", truncate_chars(&finding.rule_name, 40)),
