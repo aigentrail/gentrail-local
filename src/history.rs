@@ -261,6 +261,10 @@ impl History {
                 FOREIGN KEY(session_key,event_index) REFERENCES tool_events ON DELETE CASCADE
             );
             CREATE TABLE IF NOT EXISTS sync_cursors (target_key TEXT PRIMARY KEY, revision INTEGER NOT NULL);
+            CREATE TABLE IF NOT EXISTS session_enrichments (
+                session_key TEXT PRIMARY KEY REFERENCES sessions ON DELETE CASCADE,
+                payload TEXT NOT NULL
+            );
             CREATE INDEX IF NOT EXISTS sessions_revision ON sessions(revision);
             CREATE INDEX IF NOT EXISTS events_timestamp ON tool_events(session_key,timestamp);
         ")?;
@@ -282,6 +286,75 @@ impl History {
             hash.update(path.as_os_str().as_encoded_bytes());
         }
         format!("{:x}", hash.finalize())
+    }
+
+    pub(crate) fn save_enrichments(&self, key: &str, counts: &Counts) -> Result<(), String> {
+        #[derive(Serialize)]
+        struct Enrichments<'a> {
+            tool_stats: &'a std::collections::BTreeMap<String, crate::report::ToolStats>,
+            failure_categories: &'a std::collections::BTreeMap<String, u64>,
+            internal_advisor_messages: u64,
+            turns_with_errors: u64,
+            turns_with_three_plus_errors: u64,
+            turns_with_fifty_plus_calls: u64,
+            repeated_tool_approaches: u64,
+        }
+        let payload = serde_json::to_string(&Enrichments {
+            tool_stats: &counts.tool_stats,
+            failure_categories: &counts.failure_categories,
+            internal_advisor_messages: counts.internal_advisor_messages,
+            turns_with_errors: counts.turns_with_errors,
+            turns_with_three_plus_errors: counts.turns_with_three_plus_errors,
+            turns_with_fifty_plus_calls: counts.turns_with_fifty_plus_calls,
+            repeated_tool_approaches: counts.repeated_tool_approaches,
+        })
+        .map_err(|_| DATABASE_ERROR)?;
+        self.connection
+            .execute(
+                "INSERT OR REPLACE INTO session_enrichments(session_key, payload) VALUES(?, ?)",
+                params![key, payload],
+            )
+            .map_err(|_| DATABASE_ERROR)?;
+        Ok(())
+    }
+
+    pub(crate) fn load_enrichments(&self, key: &str) -> Option<Counts> {
+        #[derive(serde::Deserialize)]
+        struct Enrichments {
+            #[serde(default)]
+            tool_stats: std::collections::BTreeMap<String, crate::report::ToolStats>,
+            #[serde(default)]
+            failure_categories: std::collections::BTreeMap<String, u64>,
+            #[serde(default)]
+            internal_advisor_messages: u64,
+            #[serde(default)]
+            turns_with_errors: u64,
+            #[serde(default)]
+            turns_with_three_plus_errors: u64,
+            #[serde(default)]
+            turns_with_fifty_plus_calls: u64,
+            #[serde(default)]
+            repeated_tool_approaches: u64,
+        }
+        let payload: String = self
+            .connection
+            .query_row(
+                "SELECT payload FROM session_enrichments WHERE session_key = ?",
+                [key],
+                |row| row.get(0),
+            )
+            .ok()?;
+        let parsed: Enrichments = serde_json::from_str(&payload).ok()?;
+        Some(Counts {
+            tool_stats: parsed.tool_stats,
+            failure_categories: parsed.failure_categories,
+            internal_advisor_messages: parsed.internal_advisor_messages,
+            turns_with_errors: parsed.turns_with_errors,
+            turns_with_three_plus_errors: parsed.turns_with_three_plus_errors,
+            turns_with_fifty_plus_calls: parsed.turns_with_fifty_plus_calls,
+            repeated_tool_approaches: parsed.repeated_tool_approaches,
+            ..Counts::default()
+        })
     }
 
     pub(crate) fn load(

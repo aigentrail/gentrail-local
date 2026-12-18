@@ -620,10 +620,20 @@ fn scan_directory(
                 && let Some((coverage, events)) =
                     history.load(&key, &cache_key, window_key.as_deref(), report)?
             {
+                let enriched = history.load_enrichments(&key);
                 if cache.observations.is_some() && events.is_empty() && history.has_events(&key)? {
                     cache.outside_window += 1;
                 }
                 cache.apply(report, source, &key, &coverage, &events);
+                if let Some(enriched) = enriched {
+                    match source {
+                        Source::Claude => report.claude.merge_enrichments(&enriched),
+                        Source::Codex => report.codex.merge_enrichments(&enriched),
+                        Source::Pi => report.pi.merge_enrichments(&enriched),
+                        Source::Omp => report.omp.merge_enrichments(&enriched),
+                        Source::Agy => report.agy.merge_enrichments(&enriched),
+                    }
+                }
                 continue;
             }
             if cache.presidio.is_none() {
@@ -934,6 +944,14 @@ fn scan_directory(
                     matches!(scope, Scope::User),
                     events.as_deref().unwrap_or_default(),
                 )?;
+                let source_counts = match source {
+                    Source::Claude => &file_report.claude,
+                    Source::Codex => &file_report.codex,
+                    Source::Pi => &file_report.pi,
+                    Source::Omp => &file_report.omp,
+                    Source::Agy => &file_report.agy,
+                };
+                history.save_enrichments(&item.key, source_counts)?;
                 cache.apply(
                     report,
                     source,
