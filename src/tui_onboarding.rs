@@ -901,12 +901,20 @@ impl Setup {
                     );
 
                     // 1. Sources card
+                    let sources_focused = self.section == Section::Sources;
                     let selectable: Vec<Source> = self.selectable().collect();
                     let mut src_lines = Vec::new();
-                    for source in &selectable {
+                    for (idx, source) in selectable.iter().enumerate() {
                         let checked = self.sources.contains(source);
+                        let focused = sources_focused && idx == self.focus;
+                        let cursor = if focused {
+                            Span::styled("› ", active_style)
+                        } else {
+                            Span::raw("  ")
+                        };
                         let mark = if checked { "[✓] " } else { "[ ] " };
                         src_lines.push(Line::from(vec![
+                            cursor,
                             Span::styled(
                                 mark,
                                 Style::default().fg(if checked {
@@ -915,7 +923,10 @@ impl Setup {
                                     palette.muted
                                 }),
                             ),
-                            Span::styled(source.identity().1, bold),
+                            Span::styled(
+                                source.identity().1,
+                                if focused { active_style } else { bold },
+                            ),
                         ]));
                     }
                     let missing: Vec<&str> = Source::ALL
@@ -924,12 +935,17 @@ impl Setup {
                         .map(|s| s.identity().1)
                         .collect();
                     if !missing.is_empty() {
-                        src_lines.push(Line::styled(format!("[–] {}", missing.join(" · ")), dim));
+                        src_lines.push(Line::styled(format!("  [–] {}", missing.join(" · ")), dim));
                     }
+                    let src_title = if sources_focused {
+                        "Sources · ←→ pick · Space toggle"
+                    } else {
+                        "Sources"
+                    };
                     frame.render_widget(
                         Paragraph::new(src_lines)
                             .wrap(Wrap { trim: true })
-                            .block(card("Sources", self.section == Section::Sources)),
+                            .block(card(src_title, sources_focused)),
                         card_sources,
                     );
 
