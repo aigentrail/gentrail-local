@@ -252,6 +252,8 @@ impl App {
                 "Suggestions › Review"
             } else if self.settings.is_some() {
                 "Settings › Edit"
+            } else if matches!(self.scan, ScanState::Loading(..)) {
+                "Scanning"
             } else {
                 ""
             };
