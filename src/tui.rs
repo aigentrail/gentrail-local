@@ -1657,7 +1657,9 @@ impl App {
             let [note, remaining] =
                 Layout::vertical([Constraint::Length(1), Constraint::Min(0)]).areas(body);
             frame.render_widget(
-                Paragraph::new("Partial scan: some history was not read. See Scan details")
+                Paragraph::new(
+                    "Some large or older session logs were skipped to keep the scan fast.",
+                )
                     .style(Style::default().fg(palette.warning)),
                 note,
             );

@@ -1546,7 +1546,7 @@ impl Panel {
             let hint = if !open {
                 "Use [ or ] to change the filter."
             } else if analysis.sessions_by_agent.is_empty() {
-                "No sessions found. Check Scan details for missing files."
+                "No agent sessions found for this project in the last 30 days. Press r to rescan or 4 Settings to widen scope."
             } else if analysis.ranking.applied.is_empty() {
                 "No open suggestions. Patterns must appear in at least two sessions."
             } else {
