@@ -850,17 +850,31 @@ fn exit_code(raw: Option<&Value>) -> Option<i64> {
 }
 
 fn normalize_error_signature(output: &str) -> Option<String> {
-    let first_line = output
+    let lines: Vec<&str> = output
         .lines()
         .map(str::trim)
-        .find(|line| !line.is_empty())?;
-    let truncated: String = first_line.chars().take(240).collect();
+        .filter(|line| !line.is_empty())
+        .collect();
+    let selected = lines
+        .iter()
+        .copied()
+        .find(|line| !is_noise_error_header(line))
+        .or_else(|| lines.first().copied())?;
+    let truncated: String = selected.chars().take(240).collect();
     let redacted = crate::pii::redact(&truncated).ok()?;
     let mut tokens = Vec::new();
     for token in redacted.split_whitespace() {
-        if token.starts_with('/') && token.len() > 2 {
+        let stripped = token.trim_matches(|c: char| {
+            matches!(
+                c,
+                '\'' | '"' | '`' | '(' | ')' | '[' | ']' | ',' | ':' | ';'
+            )
+        });
+        if (stripped.starts_with('/') || stripped.starts_with("~/")) && stripped.len() > 2 {
             tokens.push("<path>");
-        } else if token.len() >= 6 && token.bytes().all(|b| b.is_ascii_hexdigit() || b == b'-') {
+        } else if stripped.len() >= 6
+            && stripped.bytes().all(|b| b.is_ascii_hexdigit() || b == b'-')
+        {
             tokens.push("<id>");
         } else if is_opaque_token(token) {
             tokens.push("<token>");
@@ -874,6 +888,15 @@ fn normalize_error_signature(output: &str) -> Option<String> {
     } else {
         Some(normalized)
     }
+}
+
+fn is_noise_error_header(line: &str) -> bool {
+    let lower = line.to_ascii_lowercase();
+    lower.starts_with("warning:")
+        || lower == "script failed"
+        || lower == "script failed:"
+        || lower == "error:"
+        || lower == "error"
 }
 
 fn sanitize_tool_name(name: &str, class: crate::fix::ToolClass) -> String {
