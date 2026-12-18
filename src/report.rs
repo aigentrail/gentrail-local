@@ -27,6 +27,12 @@ impl Source {
 }
 
 #[derive(Clone, Default, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ToolStats {
+    pub calls: u64,
+    pub failures: u64,
+}
+
+#[derive(Clone, Default, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Counts {
     pub frustration: FrustrationSignals,
     pub tasks: u64,
@@ -35,6 +41,20 @@ pub struct Counts {
     pub retry_loops: u64,
     pub potentially_risky_actions: u64,
     pub potential_pii_outputs: u64,
+    #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
+    pub tool_stats: std::collections::BTreeMap<String, ToolStats>,
+    #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
+    pub failure_categories: std::collections::BTreeMap<String, u64>,
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub internal_advisor_messages: u64,
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub turns_with_errors: u64,
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub turns_with_three_plus_errors: u64,
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub turns_with_fifty_plus_calls: u64,
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub repeated_tool_approaches: u64,
 }
 
 #[derive(Clone, Default, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -147,6 +167,19 @@ impl Counts {
         self.retry_loops += other.retry_loops;
         self.potentially_risky_actions += other.potentially_risky_actions;
         self.potential_pii_outputs += other.potential_pii_outputs;
+        for (tool, stats) in &other.tool_stats {
+            let entry = self.tool_stats.entry(tool.clone()).or_default();
+            entry.calls += stats.calls;
+            entry.failures += stats.failures;
+        }
+        for (category, count) in &other.failure_categories {
+            *self.failure_categories.entry(category.clone()).or_default() += count;
+        }
+        self.internal_advisor_messages += other.internal_advisor_messages;
+        self.turns_with_errors += other.turns_with_errors;
+        self.turns_with_three_plus_errors += other.turns_with_three_plus_errors;
+        self.turns_with_fifty_plus_calls += other.turns_with_fifty_plus_calls;
+        self.repeated_tool_approaches += other.repeated_tool_approaches;
     }
 }
 

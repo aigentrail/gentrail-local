@@ -46,6 +46,7 @@ impl Event {
                     tool_failure_streaks: after.frustration.tool_failure_streaks
                         - before.frustration.tool_failure_streaks,
                 },
+                ..Counts::default()
             },
         }
     }
@@ -435,6 +436,7 @@ impl History {
                             },
                             potentially_risky_actions: read_count(row, 9)?,
                             potential_pii_outputs: read_count(row, 10)?,
+                            ..Counts::default()
                         },
                         row.get::<_, Option<String>>(11)?,
                     ))

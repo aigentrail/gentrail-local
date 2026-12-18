@@ -2204,12 +2204,20 @@ fn card_table<const N: usize>(
     lines
 }
 
+fn truncate_chars(text: &str, max: usize) -> String {
+    if text.chars().count() <= max {
+        text.to_owned()
+    } else {
+        text.chars().take(max.saturating_sub(1)).collect::<String>() + "…"
+    }
+}
+
 fn draw_overview_dashboard(
     palette: &Palette,
     frame: &mut Frame,
     area: Rect,
     analysis: &Analysis,
-    hook_home: Option<&std::path::Path>,
+    _hook_home: Option<&std::path::Path>,
 ) {
     let bold = Style::default()
         .fg(palette.text)
@@ -2235,14 +2243,14 @@ fn draw_overview_dashboard(
         width: area.width.min(140),
         ..area
     };
-    let [stats_row, _, see_row, _, opt_row, _, ctrl_row] = Layout::vertical([
+    let [stats_row, _, see_row, _, ctrl_row, _, cov_row] = Layout::vertical([
         Constraint::Length(1),
         Constraint::Length(1),
-        Constraint::Length(7),
+        Constraint::Min(11),
         Constraint::Length(1),
-        Constraint::Min(6),
+        Constraint::Length(8),
         Constraint::Length(1),
-        Constraint::Length(6),
+        Constraint::Length(2),
     ])
     .areas(area);
 
@@ -2263,17 +2271,24 @@ fn draw_overview_dashboard(
         stats_row,
     );
 
-    // SEE card
+    // SEE card: top 4 turn metrics + bottom 2-col (TOOL FAILURES bar chart | WHERE YOUR AGENTS STRUGGLE)
     let see_card = panel(palette, "SEE");
     let see_inner = see_card.inner(see_row);
     frame.render_widget(see_card, see_row);
+    let [see_metrics, _, see_lists] = Layout::vertical([
+        Constraint::Length(2),
+        Constraint::Length(1),
+        Constraint::Min(4),
+    ])
+    .areas(see_inner);
+
     let [m1, m2, m3, m4] = Layout::horizontal([
         Constraint::Ratio(1, 4),
         Constraint::Ratio(1, 4),
         Constraint::Ratio(1, 4),
         Constraint::Ratio(1, 4),
     ])
-    .areas(see_inner);
+    .areas(see_metrics);
     let metric = |value: String, label: &str| {
         vec![
             Line::styled(value, accent),
@@ -2281,110 +2296,193 @@ fn draw_overview_dashboard(
         ]
     };
     frame.render_widget(
-        Paragraph::new(metric(format_count(total.tasks), "Tasks")),
+        Paragraph::new(metric(format_count(total.tasks), "Main user messages")),
         m1,
     );
     frame.render_widget(
         Paragraph::new(metric(
-            format_count(total.failed_tool_calls),
-            "Failed tool calls",
+            format_count(total.turns_with_errors),
+            "Turns with errors",
         )),
         m2,
     );
     frame.render_widget(
         Paragraph::new(metric(
-            format_count(total.frustration.correction_turns),
-            "User corrections",
+            format_count(total.turns_with_three_plus_errors),
+            "Turns with 3+ errors",
         )),
         m3,
     );
     frame.render_widget(
-        Paragraph::new(metric(format_count(total.retry_loops), "Retry loops")),
+        Paragraph::new(metric(
+            format_count(total.turns_with_fifty_plus_calls),
+            "Turns with 50+ calls",
+        )),
         m4,
     );
 
-    // OPTIMISE card
-    let open: Vec<_> = analysis
-        .recommendations
+    let [tool_col, _, struggle_col] = Layout::horizontal([
+        Constraint::Percentage(48),
+        Constraint::Length(3),
+        Constraint::Fill(1),
+    ])
+    .areas(see_lists);
+
+    // Left: TOOL FAILURES horizontal bar chart
+    let mut tool_lines = vec![Line::styled("TOOL FAILURES", muted), Line::raw("")];
+    let mut by_tool: Vec<_> = total
+        .tool_stats
         .iter()
-        .filter(|item| analysis.actionable(item))
+        .filter(|(_, s)| s.failures > 0)
         .collect();
-    let opt_title = if open.is_empty() {
-        "OPTIMISE".to_owned()
+    by_tool.sort_by(|a, b| {
+        b.1.failures
+            .cmp(&a.1.failures)
+            .then_with(|| b.1.calls.cmp(&a.1.calls))
+    });
+    let max_fail = by_tool.first().map(|(_, s)| s.failures).unwrap_or(1).max(1);
+    let max_rows = tool_col.height.saturating_sub(2) as usize;
+    if by_tool.is_empty() {
+        tool_lines.push(Line::styled("No tool failures recorded.", muted));
     } else {
-        format!("OPTIMISE · {} open", open.len())
-    };
-    let opt_card = panel(palette, &opt_title);
-    let opt_inner = opt_card.inner(opt_row);
-    frame.render_widget(opt_card, opt_row);
-    let mut opt_lines = Vec::new();
-    if open.is_empty() {
-        opt_lines.push(Line::styled(
-            "No open suggestions. Press 3 Optimise to view tracked changes.",
+        for (tool, stats) in by_tool.into_iter().take(max_rows) {
+            let pct = if stats.calls > 0 {
+                (stats.failures as f64 / stats.calls as f64) * 100.0
+            } else {
+                0.0
+            };
+            let bar_len = ((stats.failures * 14) / max_fail).max(1) as usize;
+            let bar = "█".repeat(bar_len);
+            let pad = " ".repeat(14usize.saturating_sub(bar_len));
+            tool_lines.push(Line::from(vec![
+                Span::styled(format!("{:<10} ", truncate_chars(tool, 10)), bold),
+                Span::styled(bar, Style::default().fg(palette.accent)),
+                Span::raw(pad),
+                Span::styled(format!(" {:>5}  {:>5.1}%", stats.failures, pct), muted),
+            ]));
+        }
+    }
+    frame.render_widget(Paragraph::new(tool_lines), tool_col);
+
+    // Right: WHERE YOUR AGENTS STRUGGLE
+    let mut struggle_lines = vec![
+        Line::styled("WHERE YOUR AGENTS STRUGGLE", muted),
+        Line::raw(""),
+    ];
+    let mut cats: Vec<_> = total.failure_categories.iter().collect();
+    cats.sort_by(|a, b| b.1.cmp(a.1));
+    if cats.is_empty() {
+        struggle_lines.push(Line::styled("No recurring failure categories.", muted));
+    } else {
+        for (cat, count) in cats.into_iter().take(max_rows) {
+            struggle_lines.push(Line::from(vec![
+                Span::styled(format!("{:<28} ", truncate_chars(cat, 28)), bold),
+                Span::styled(format!("{:>6}", format_count(*count)), accent),
+            ]));
+        }
+    }
+    frame.render_widget(Paragraph::new(struggle_lines), struggle_col);
+
+    // CONTROL · Suggested rules based on your activity (historical simulation)
+    let ctrl_card = panel(palette, "CONTROL · Suggested rules based on your activity");
+    let ctrl_inner = ctrl_card.inner(ctrl_row);
+    frame.render_widget(ctrl_card, ctrl_row);
+    let mut sim_rows: Vec<(&str, String, &str)> = Vec::new();
+    if total.frustration.tool_failure_streaks > 0 {
+        sim_rows.push((
+            "Three consecutive same-tool failures",
+            format!(
+                "{} sequences · {} failed calls",
+                format_count(total.frustration.tool_failure_streaks),
+                format_count(total.failed_tool_calls)
+            ),
+            "REASSESS",
+        ));
+    }
+    if total.frustration.rapid_aborts > 0 {
+        sim_rows.push((
+            "Rapid user aborts",
+            format!(
+                "{} occurrences",
+                format_count(total.frustration.rapid_aborts)
+            ),
+            "PAUSE",
+        ));
+    }
+    if total.turns_with_fifty_plus_calls > 0 {
+        sim_rows.push((
+            "Excessive tool activity",
+            format!(
+                "{} turns exceeding 49 calls",
+                format_count(total.turns_with_fifty_plus_calls)
+            ),
+            "NOTIFY",
+        ));
+    }
+    if total.repeated_tool_approaches > 0 {
+        sim_rows.push((
+            "Repeated tool approach with changing args",
+            format!("{} sequences", format_count(total.repeated_tool_approaches)),
+            "PAUSE",
+        ));
+    }
+    if total.frustration.correction_turns > 0 || total.frustration.repeated_prompts > 0 {
+        sim_rows.push((
+            "User corrections & repeated prompts",
+            format!(
+                "{} corrections · {} repeats",
+                format_count(total.frustration.correction_turns),
+                format_count(total.frustration.repeated_prompts)
+            ),
+            "ASK FIRST",
+        ));
+    }
+    let mut ctrl_lines = Vec::new();
+    if sim_rows.is_empty() {
+        ctrl_lines.push(Line::styled(
+            "No historical rule triggers detected. Press 4 Control to configure hooks.",
             muted,
         ));
     } else {
-        for item in open
-            .iter()
-            .take(opt_inner.height.saturating_sub(2) as usize)
-        {
-            opt_lines.push(Line::from(vec![
-                Span::styled("[ ] ", Style::default().fg(palette.accent)),
-                Span::styled(item.title.clone(), bold),
+        ctrl_lines.push(Line::from(vec![
+            Span::styled(format!("{:<40} ", "RULE"), muted),
+            Span::styled(format!("{:<34} ", "HISTORICAL SIGNAL"), muted),
+            Span::styled("PROPOSED ACTION", muted),
+        ]));
+        for (rule, signal, action) in sim_rows.into_iter().take(4) {
+            ctrl_lines.push(Line::from(vec![
+                Span::styled(format!("{:<40} ", truncate_chars(rule, 40)), bold),
+                Span::styled(format!("{:<34} ", truncate_chars(&signal, 34)), muted),
+                Span::styled(action, accent),
             ]));
         }
-        opt_lines.push(Line::raw(""));
-        opt_lines.push(Line::from(vec![
-            Span::styled("3 Optimise", accent),
-            Span::styled(" to inspect evidence and apply changes", muted),
-        ]));
     }
-    frame.render_widget(Paragraph::new(opt_lines), opt_inner);
-
-    // CONTROL card
-    let ctrl_card = panel(palette, "CONTROL · Rule hooks and data protection");
-    let ctrl_inner = ctrl_card.inner(ctrl_row);
-    frame.render_widget(ctrl_card, ctrl_row);
-    let ctrl_lines = match crate::guard::weekly_activity(hook_home) {
-        Ok(week) => {
-            let mut totals = crate::activity::Counts::default();
-            for row in &week.dashboard.agents {
-                totals.add(&row.counts);
-            }
-            if totals.checks() == 0 {
-                vec![
-                    Line::styled("No hooks active yet.", bold),
-                    Line::from(vec![
-                        Span::styled("4 Control", accent),
-                        Span::styled(" to enable rule hooks and data protection", muted),
-                    ]),
-                ]
-            } else {
-                vec![
-                    Line::from(vec![
-                        Span::styled(format_count(totals.checks()), accent),
-                        Span::styled(" checks in last 7d · ", muted),
-                        Span::styled(format_count(totals.blocked), bold),
-                        Span::styled(" blocked · ", muted),
-                        Span::styled(format_count(week.dashboard.rule_blocks), bold),
-                        Span::styled(" rule blocks", muted),
-                    ]),
-                    Line::from(vec![
-                        Span::styled("4 Control", accent),
-                        Span::styled(" to manage rule hooks", muted),
-                    ]),
-                ]
-            }
-        }
-        Err(_) => vec![
-            Line::styled("No hooks active yet.", bold),
-            Line::from(vec![
-                Span::styled("4 Control", accent),
-                Span::styled(" to enable rule hooks and data protection", muted),
-            ]),
-        ],
-    };
     frame.render_widget(Paragraph::new(ctrl_lines), ctrl_inner);
+
+    // COVERAGE footer
+    frame.render_widget(
+        Paragraph::new(vec![
+            Line::from(vec![
+                Span::styled("COVERAGE  ", muted),
+                Span::styled(
+                    format!(
+                        "{} internal advisor messages excluded from main user messages",
+                        format_count(total.internal_advisor_messages)
+                    ),
+                    muted,
+                ),
+            ]),
+            Line::styled(
+                format!(
+                    "          {} identical-call loops · {} consecutive failure streaks · 3 Optimise · 4 Control",
+                    format_count(total.retry_loops),
+                    format_count(total.frustration.tool_failure_streaks)
+                ),
+                muted,
+            ),
+        ]),
+        cov_row,
+    );
 }
 
 fn draw_coverage_dashboard(

@@ -444,7 +444,7 @@ pub(crate) fn workflow_prompt(analysis: &crate::analysis::Analysis, scope: &Scop
 Return newline-delimited JSON, one complete object per line, no markdown or commentary.
 Schema: {"title":"Short imperative title","reason":"Brief observed problem.","evidence_ids":["finding-1"],"proposed_change":"One concrete change.","confidence":"high"}
 Use high, medium or low confidence. Title at most 58 characters, reason 90, proposed_change 300. No digits or counts in prose. The UI supplies statistics.
-Prioritize the user's goals. Merge the same problem across harnesses into one suggestion. Cite each listed finding exactly once. Never invent IDs, statistics or causes. If no findings are listed, return nothing.
+Prioritize the user's goals. Merge the same problem across harnesses into one suggestion. Tailor every suggestion dynamically to the user's actual tool failures, failure categories, excessive turns, aborts, repeated prompts, and project files. Cite matching finding IDs when applicable, or use [] for newly synthesized findings. Never invent statistics or causes.
 "#);
     if !analysis.ranking.work.is_empty() {
         output.push_str("Work: ");
@@ -494,6 +494,48 @@ Prioritize the user's goals. Merge the same problem across harnesses into one su
             distribution(item)
         ));
     }
+    let totals = analysis.totals();
+    if !totals.tool_stats.is_empty() {
+        let mut by_tool: Vec<_> = totals.tool_stats.iter().collect();
+        by_tool.sort_by(|a, b| {
+            b.1.failures
+                .cmp(&a.1.failures)
+                .then_with(|| b.1.calls.cmp(&a.1.calls))
+        });
+        output.push_str("\nTool failure breakdown:\n");
+        for (tool, stats) in by_tool.into_iter().take(10) {
+            let pct = if stats.calls > 0 {
+                (stats.failures as f64 / stats.calls as f64) * 100.0
+            } else {
+                0.0
+            };
+            output.push_str(&format!(
+                "- {tool}: {} failures / {} calls ({pct:.1}%)\n",
+                stats.failures, stats.calls
+            ));
+        }
+    }
+    if !totals.failure_categories.is_empty() {
+        let mut cats: Vec<_> = totals.failure_categories.iter().collect();
+        cats.sort_by(|a, b| b.1.cmp(a.1));
+        output.push_str("\nWhere agents struggle (failure categories):\n");
+        for (category, count) in cats.into_iter().take(8) {
+            output.push_str(&format!("- {category}: {count}\n"));
+        }
+    }
+    output.push_str(&format!(
+        "\nTurn & behavioral signals:\n- Main user messages: {} ({} internal advisor messages excluded)\n- Turns with errors: {}, Turns with 3+ errors: {}, Turns with 50+ calls: {}\n- Failure streaks: {}, Rapid aborts: {}, Repeated prompts: {}, Corrections: {}, Repeated tool approaches: {}\n",
+        totals.tasks,
+        totals.internal_advisor_messages,
+        totals.turns_with_errors,
+        totals.turns_with_three_plus_errors,
+        totals.turns_with_fifty_plus_calls,
+        totals.frustration.tool_failure_streaks,
+        totals.frustration.rapid_aborts,
+        totals.frustration.repeated_prompts,
+        totals.frustration.correction_turns,
+        totals.repeated_tool_approaches,
+    ));
     output.push_str("\nCounts do not establish causes. Tracking does not prove improvement.\n");
     output.push_str(&analysis.report.plain_text(scope));
     output

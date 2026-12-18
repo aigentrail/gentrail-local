@@ -25,6 +25,7 @@ pub(super) fn report() -> Report {
             retry_loops: 1,
             potentially_risky_actions: 2,
             potential_pii_outputs: 4,
+            ..Counts::default()
         },
         codex: Counts {
             frustration: crate::frustration::FrustrationSignals {
@@ -39,6 +40,7 @@ pub(super) fn report() -> Report {
             retry_loops: 2,
             potentially_risky_actions: 1,
             potential_pii_outputs: 1,
+            ..Counts::default()
         },
         pi: Counts {
             tasks: 5,

@@ -23,6 +23,7 @@ struct PendingCall {
     signature: [u8; 32],
     risk: Option<RiskPattern>,
     tool: ToolClass,
+    tool_name: String,
     history_index: Option<usize>,
     operation: crate::analysis::Operation,
     replay: [Option<(crate::test_rule::Tool, bool)>; 2],
@@ -45,6 +46,10 @@ pub(crate) struct RecordState {
     pending: HashMap<[u8; 32], PendingCall>,
     previous: [u8; 32],
     failures: u32,
+    turn_calls: u32,
+    turn_errors: u32,
+    last_failed_tool: Option<String>,
+    same_tool_failures: u32,
     diagnostics: Diagnostics,
     frustration: crate::frustration::SessionSignals,
     sequence: crate::analysis::Sequence,
@@ -248,7 +253,12 @@ impl RecordState {
                 && !entry.is_sidechain.unwrap_or(false);
             if content.is_string() {
                 if prompt {
-                    counts.tasks += 1;
+                    let text = content.as_str().unwrap_or_default();
+                    if crate::frustration::is_internal_advisor_message(text) {
+                        counts.internal_advisor_messages += 1;
+                    } else {
+                        counts.tasks += 1;
+                    }
                 }
                 if entry.kind.as_deref() == Some("assistant") {
                     self.count_output(&output_text(Some(&content)), counts)?;
@@ -412,6 +422,13 @@ impl RecordState {
     ) {
         if !text.trim().is_empty() {
             self.sequence.break_chain();
+            self.turn_calls = 0;
+            self.turn_errors = 0;
+            self.last_failed_tool = None;
+            self.same_tool_failures = 0;
+        }
+        if crate::frustration::is_internal_advisor_message(text) {
+            return;
         }
         let before = signals.correction_turns;
         self.frustration.prompt(text, timestamp, signals);
@@ -428,8 +445,13 @@ impl RecordState {
     ) -> Result<(), String> {
         match message.role.as_deref() {
             Some("user") => {
-                if !output_text(message.content.as_ref()).is_empty() {
-                    counts.tasks += 1;
+                let text = output_text(message.content.as_ref());
+                if !text.is_empty() {
+                    if crate::frustration::is_internal_advisor_message(&text) {
+                        counts.internal_advisor_messages += 1;
+                    } else {
+                        counts.tasks += 1;
+                    }
                 }
             }
             Some("assistant") => {
@@ -555,12 +577,25 @@ impl RecordState {
                 row.exact[test as usize].matches += 1;
             }
         }
+        let tool_name: String = name.trim().chars().take(32).collect();
+        if !tool_name.is_empty() {
+            counts
+                .tool_stats
+                .entry(tool_name.clone())
+                .or_default()
+                .calls += 1;
+        }
+        self.turn_calls = self.turn_calls.saturating_add(1);
+        if self.turn_calls == 50 {
+            counts.turns_with_fifty_plus_calls += 1;
+        }
         self.pending.insert(
             key,
             PendingCall {
                 signature: fingerprint.finalize().into(),
                 risk,
                 tool: ToolClass::from_name(name),
+                tool_name,
                 history_index,
                 operation,
                 replay,
@@ -652,10 +687,30 @@ impl RecordState {
         self.frustration.outcome(failed, &mut counts.frustration);
         if !failed {
             self.failures = 0;
+            self.last_failed_tool = None;
+            self.same_tool_failures = 0;
             return;
         }
         counts.failed_tool_calls += 1;
         debug_assert!(counts.failed_tool_calls <= counts.tool_calls);
+        if !pending.tool_name.is_empty() {
+            counts
+                .tool_stats
+                .entry(pending.tool_name.clone())
+                .or_default()
+                .failures += 1;
+        }
+        let category = crate::frustration::classify_failure(output);
+        *counts
+            .failure_categories
+            .entry(category.to_owned())
+            .or_default() += 1;
+        self.turn_errors = self.turn_errors.saturating_add(1);
+        if self.turn_errors == 1 {
+            counts.turns_with_errors += 1;
+        } else if self.turn_errors == 3 {
+            counts.turns_with_three_plus_errors += 1;
+        }
         self.diagnostics.failure(pending.tool, output);
         if self.failures == 0 || signature != self.previous {
             self.failures = 0;
@@ -667,6 +722,17 @@ impl RecordState {
             counts.retry_loops += 1;
             debug_assert!(counts.retry_loops <= counts.failed_tool_calls / 3);
             self.diagnostics.retry_loop(pending.tool);
+        }
+        if !pending.tool_name.is_empty() {
+            if self.last_failed_tool.as_deref() == Some(pending.tool_name.as_str()) {
+                self.same_tool_failures = self.same_tool_failures.saturating_add(1);
+            } else {
+                self.last_failed_tool = Some(pending.tool_name);
+                self.same_tool_failures = 1;
+            }
+            if self.same_tool_failures == 3 && self.failures < 3 {
+                counts.repeated_tool_approaches += 1;
+            }
         }
     }
 }
