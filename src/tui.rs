@@ -2160,58 +2160,37 @@ fn draw_overview_dashboard(
     };
     if sessions == 0 {
         let has_other_logs = analysis.report.coverage.files > 0;
-        let warning_style = Style::default()
+        let cta_style = Style::default()
             .fg(palette.warning)
-            .add_modifier(Modifier::BOLD);
-        let cta_style = warning_style.add_modifier(Modifier::REVERSED);
-        let title = if has_other_logs {
-            format!(
-                " No sessions in this project ({} logs found across all projects) ",
-                format_count(u64::from(analysis.report.coverage.files))
-            )
-        } else {
-            " No agent sessions found ".to_owned()
+            .add_modifier(Modifier::BOLD | Modifier::REVERSED);
+        let card = panel(palette, "No sessions in this project");
+        let card_rect = Rect {
+            width: area.width.min(64),
+            height: area.height.min(7),
+            ..area
         };
-        let card = Block::bordered()
-            .border_type(BorderType::Rounded)
-            .border_style(Style::default().fg(palette.warning))
-            .title(Line::styled(title, warning_style))
-            .padding(PANEL_PADDING);
-        let [card_area, _] =
-            Layout::vertical([Constraint::Length(10), Constraint::Min(0)]).areas(area);
-        let inner = card.inner(card_area);
-        frame.render_widget(card, card_area);
+        let inner = card.inner(card_rect);
+        frame.render_widget(card, card_rect);
         let body = if has_other_logs {
             vec![
                 Line::styled(
-                    "Your current scope only includes this folder, which has no matching sessions in the last 30 days.",
-                    Style::default().fg(palette.text),
+                    format!(
+                        "{} logs found in other projects.",
+                        format_count(u64::from(analysis.report.coverage.files))
+                    ),
+                    muted,
                 ),
                 Line::raw(""),
                 Line::from(vec![
-                    Span::styled(
-                        format!(
-                            "  Enter / a   Scan all projects ({} logs)  ",
-                            format_count(u64::from(analysis.report.coverage.files))
-                        ),
-                        cta_style,
-                    ),
-                    Span::styled("    r  Rescan this project", muted),
+                    Span::styled(" ↵ Scan all projects ", cta_style),
+                    Span::styled("   r Rescan", muted),
                 ]),
-                Line::raw(""),
-                Line::styled(
-                    "Or press 4 Settings to change your default project scope.",
-                    muted,
-                ),
             ]
         } else {
             vec![
-                Line::styled(
-                    "Gentrail scans local transcripts from Claude Code, Codex, pi, omp, and Antigravity.",
-                    Style::default().fg(palette.text),
-                ),
+                Line::styled("No local agent logs found.", muted),
                 Line::raw(""),
-                Line::from(vec![Span::styled("  r   Scan now  ", cta_style)]),
+                Line::from(vec![Span::styled(" r Scan now ", cta_style)]),
             ]
         };
         frame.render_widget(Paragraph::new(body), inner);
