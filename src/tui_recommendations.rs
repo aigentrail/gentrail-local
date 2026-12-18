@@ -1520,21 +1520,48 @@ impl Panel {
         }
         if open && count > 0 && !analysis.coverage.by_source.is_empty() && area.height >= 6 {
             let totals = analysis.totals();
-            let coverage = if analysis.coverage.uncertain() {
-                "Partial coverage · 2 Details"
+            let sessions: u64 = analysis
+                .sessions_by_agent
+                .values()
+                .copied()
+                .map(u64::from)
+                .sum();
+            let fail_pct = if totals.tool_calls > 0 {
+                (totals.failed_tool_calls as f64 / totals.tool_calls as f64) * 100.0
             } else {
-                "30 days"
+                0.0
+            };
+            let bold = Style::default()
+                .fg(palette.text)
+                .add_modifier(Modifier::BOLD);
+            let accent = Style::default()
+                .fg(palette.accent)
+                .add_modifier(Modifier::BOLD);
+            let fail_style = if fail_pct >= 5.0 {
+                Style::default()
+                    .fg(palette.danger)
+                    .add_modifier(Modifier::BOLD)
+            } else if totals.failed_tool_calls > 0 {
+                Style::default()
+                    .fg(palette.warning)
+                    .add_modifier(Modifier::BOLD)
+            } else {
+                Style::default()
+                    .fg(palette.success)
+                    .add_modifier(Modifier::BOLD)
             };
             frame.render_widget(
-                Span::styled(
-                    format!(
-                        "{} tasks · {} calls · {} retry loops · {coverage}",
-                        format_count(totals.tasks),
-                        format_count(totals.tool_calls),
-                        format_count(totals.retry_loops)
-                    ),
-                    muted,
-                ),
+                Line::from(vec![
+                    Span::styled(format_count(totals.tool_calls), accent),
+                    Span::styled(" calls  ·  ", muted),
+                    Span::styled(format_count(sessions), bold),
+                    Span::styled(" sessions  ·  ", muted),
+                    Span::styled(format_count(totals.failed_tool_calls), fail_style),
+                    Span::styled(" failures  ·  ", muted),
+                    Span::styled(format!("{fail_pct:.2}%"), fail_style),
+                    Span::styled(" failure rate  ·  ", muted),
+                    Span::styled("30 days", muted),
+                ]),
                 row(y),
             );
             y += 2;
