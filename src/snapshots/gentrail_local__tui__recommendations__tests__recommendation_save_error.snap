@@ -27,7 +27,7 @@ Buffer {
         "                                                                                                    ",
         "Could not save dismissal. Database is busy.                                                         ",
         "› Review direct change                                                                              ",
-        "  Implement with an agent                                                                           ",
+        "  Review with an agent                                                                              ",
         "  Skip this suggestion                                                                              ",
     ],
     styles: [
@@ -54,7 +54,7 @@ Buffer {
         x: 0, y: 21, fg: Rgb(96, 118, 255), bg: Reset, modifier: BOLD,
         x: 22, y: 21, fg: Reset, bg: Reset, modifier: NONE,
         x: 0, y: 22, fg: Rgb(242, 243, 246), bg: Reset, modifier: NONE,
-        x: 25, y: 22, fg: Reset, bg: Reset, modifier: NONE,
+        x: 22, y: 22, fg: Reset, bg: Reset, modifier: NONE,
         x: 0, y: 23, fg: Rgb(242, 243, 246), bg: Reset, modifier: NONE,
         x: 22, y: 23, fg: Reset, bg: Reset, modifier: NONE,
     ]

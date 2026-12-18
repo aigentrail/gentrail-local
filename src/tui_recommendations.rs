@@ -458,7 +458,7 @@ impl Panel {
         if self.filter == State::Open && !installed && !review.tracked {
             let agent = (
                 format!(
-                    "Implement with {}",
+                    "Review with {}",
                     self.reviewer.map_or("an agent", fix::Agent::label)
                 ),
                 Command::Fix,
@@ -497,10 +497,7 @@ impl Panel {
         if let Presentation::Detail(review) = &self.presentation {
             if review.origin == Origin::Suggestions && self.filter == State::Open && !review.tracked
             {
-                rows.extend([
-                    ("Save draft", Char('s')),
-                    ("Implement with agent", Char('g')),
-                ]);
+                rows.extend([("Save draft", Char('s')), ("Review with agent", Char('g'))]);
             }
             if !review.has_rule() {
                 rows.push((
@@ -528,7 +525,7 @@ impl Panel {
             if self.filter == State::Open {
                 rows.push(("Select or clear all", Char('a')));
                 if !self.checked.is_empty() {
-                    rows.push(("Implement selected", Char('i')));
+                    rows.push(("Review selected", Char('i')));
                 }
             }
             rows.extend([
@@ -906,7 +903,7 @@ impl Panel {
                     if self.filter == State::Open {
                         help.push_str("  Space Toggle  a All/none");
                         if !self.checked.is_empty() {
-                            help.push_str("  ⏎ Implement");
+                            help.push_str("  ⏎ Review");
                         }
                     }
                 } else if self
@@ -1608,8 +1605,7 @@ impl Panel {
                     palette.border
                 }))
                 .padding(PANEL_PADDING);
-            let inner = panel.inner(right);
-            frame.render_widget(panel, right);
+            let inner_width = right.width.saturating_sub(6).max(1);
 
             if self.preview_evidence {
                 let item = &analysis.recommendations[index];
@@ -1654,12 +1650,33 @@ impl Panel {
                 }
                 ev_lines.push(Line::raw(""));
                 ev_lines.push(Line::styled("Press esc or e to return to Preview", muted));
-                frame.render_widget(Paragraph::new(ev_lines).wrap(Wrap { trim: true }), inner);
+                let paragraph = Paragraph::new(ev_lines).wrap(Wrap { trim: true });
+                let card_h = (paragraph.line_count(inner_width) as u16)
+                    .saturating_add(4)
+                    .clamp(6, right.height);
+                let card_rect = Rect {
+                    height: card_h,
+                    ..right
+                };
+                let inner = panel.inner(card_rect);
+                frame.render_widget(panel, card_rect);
+                frame.render_widget(paragraph, inner);
                 list = left;
             } else {
+                let inner = panel.inner(right);
+                frame.render_widget(panel, right);
                 let item = &analysis.recommendations[index];
                 let suggestion = self.suggestion(item);
-                let reason = suggestion.map_or_else(|| item.reason(), |s| s.reason.as_str());
+                let reason = suggestion.map_or_else(
+                    || item.reason(),
+                    |s| {
+                        if s.details.is_empty() {
+                            s.reason.as_str()
+                        } else {
+                            s.details.as_str()
+                        }
+                    },
+                );
                 let proposal = match suggestion {
                     Some(s) => s.proposed_change.as_str(),
                     None => item.proposed_change(),
@@ -1914,7 +1931,7 @@ impl Panel {
                         "suggestions"
                     };
                     Line::raw(format!(
-                        "Implement {selected_count} selected {noun}{}",
+                        "Review {selected_count} selected {noun}{}",
                         self.reviewer
                             .map_or_else(String::new, |agent| format!(" with {}", agent.label()))
                     ))
@@ -1924,13 +1941,20 @@ impl Panel {
             };
             let mut lines = if command == Command::Implement {
                 let label = title.to_string();
-                let cta_style = Style::default()
-                    .fg(palette.accent)
-                    .add_modifier(Modifier::BOLD | Modifier::REVERSED);
+                let cta_style = if focused {
+                    Style::default()
+                        .fg(palette.accent)
+                        .add_modifier(Modifier::BOLD | Modifier::REVERSED)
+                } else {
+                    Style::default()
+                        .fg(palette.accent)
+                        .add_modifier(Modifier::BOLD)
+                };
                 let width = usize::from(list.width).max(label.chars().count() + 6);
                 let full_blank = " ".repeat(width);
+                let prefix = if focused { "› " } else { "  " };
                 let inner_pad = width.saturating_sub(label.chars().count() + 5);
-                let mid = format!("  {label}{}⏎  ", " ".repeat(inner_pad));
+                let mid = format!("{prefix}{label}{}⏎  ", " ".repeat(inner_pad));
                 vec![
                     Line::styled(full_blank.clone(), cta_style),
                     Line::styled(mid, cta_style),
