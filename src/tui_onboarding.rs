@@ -779,22 +779,20 @@ impl Setup {
                         if focused {
                             Block::new()
                                 .title(Line::styled(
-                                    format!(" ▸ {title} "),
+                                    format!(" {title} "),
                                     Style::default()
                                         .fg(palette.accent)
                                         .bg(palette.surface_bg())
                                         .add_modifier(Modifier::BOLD),
                                 ))
-                                .borders(ratatui::widgets::Borders::ALL)
-                                .border_type(BorderType::Thick)
+                                .borders(ratatui::widgets::Borders::TOP)
                                 .border_style(
                                     Style::default()
-                                        .fg(palette.accent)
-                                        .bg(palette.surface_bg())
-                                        .add_modifier(Modifier::BOLD),
+                                        .fg(palette.surface_bg())
+                                        .bg(palette.surface_bg()),
                                 )
                                 .style(Style::default().bg(palette.surface_bg()))
-                                .padding(Padding::new(2, 2, 0, 0))
+                                .padding(Padding::new(3, 2, 0, 1))
                         } else {
                             Block::new()
                                 .title(Line::styled(format!(" {title} "), dim))
@@ -829,7 +827,7 @@ impl Setup {
                         draw_gutter(frame, card_window, self.section == Section::Window);
                     let card_harness =
                         draw_gutter(frame, card_harness, self.section == Section::Harness);
-                    let cta_area = draw_gutter(frame, cta_area, self.section == Section::Scan);
+                    let cta_area = draw_gutter(frame, cta_area, false);
 
                     let active_style = Style::default()
                         .fg(palette.accent)
@@ -880,21 +878,26 @@ impl Setup {
                         card_sources,
                     );
 
-                    // 2. Scope card (vertical list with unified selector)
+                    // 2. Scope card (vertical list)
                     let is_all = matches!(self.scope, Scope::User);
                     let scope_focused = self.section == Section::Scope;
+                    let radio_line = |active: bool, label: String| {
+                        Line::from(vec![
+                            Span::styled(
+                                if active { "(●) " } else { "( ) " },
+                                Style::default().fg(if active {
+                                    palette.success
+                                } else {
+                                    palette.muted
+                                }),
+                            ),
+                            Span::styled(label, if active { bold } else { Style::default() }),
+                        ])
+                    };
                     frame.render_widget(
                         Paragraph::new(vec![
-                            palette.list_line(
-                                scope_focused && !is_all,
-                                Some(ListMark::Radio(!is_all)),
-                                format!("This project ({project_name})"),
-                            ),
-                            palette.list_line(
-                                scope_focused && is_all,
-                                Some(ListMark::Radio(is_all)),
-                                "All projects",
-                            ),
+                            radio_line(!is_all, format!("This project ({project_name})")),
+                            radio_line(is_all, "All projects".to_owned()),
                         ])
                         .block(card("Scope", scope_focused)),
                         card_scope,
@@ -902,31 +905,19 @@ impl Setup {
 
                     // 3. Window card
                     let win_focused = self.section == Section::Window;
-                    let win_bg = if win_focused {
-                        palette.surface_bg()
-                    } else {
-                        Color::Reset
-                    };
                     frame.render_widget(
                         Paragraph::new(Line::from(vec![
-                            Span::styled(
-                                if win_focused { "▌ " } else { "  " },
-                                Style::default()
-                                    .fg(palette.accent)
-                                    .bg(win_bg)
-                                    .add_modifier(Modifier::BOLD),
-                            ),
-                            Span::styled("[←]  ", active_style.bg(win_bg)),
+                            Span::styled("[←]  ", active_style),
                             Span::styled(
                                 (self.end - chrono::Duration::days(30))
                                     .format("%d %b")
                                     .to_string(),
-                                bold.bg(win_bg),
+                                bold,
                             ),
-                            Span::styled(" ───▶ ", accent.bg(win_bg)),
-                            Span::styled(self.end.format("%d %b").to_string(), bold.bg(win_bg)),
-                            Span::styled("  [→]", active_style.bg(win_bg)),
-                            Span::styled("   30 days · UTC", dim.bg(win_bg)),
+                            Span::styled(" ───▶ ", accent),
+                            Span::styled(self.end.format("%d %b").to_string(), bold),
+                            Span::styled("  [→]", active_style),
+                            Span::styled("   30 days · UTC", dim),
                         ]))
                         .block(card("Window", win_focused)),
                         card_window,
@@ -944,13 +935,7 @@ impl Setup {
                     let harness_focused = self.section == Section::Harness;
                     let harness_lines: Vec<Line<'static>> = harnesses
                         .into_iter()
-                        .map(|agent| {
-                            palette.list_line(
-                                harness_focused && agent == active_agent,
-                                Some(ListMark::Radio(agent == active_agent)),
-                                agent.label(),
-                            )
-                        })
+                        .map(|agent| radio_line(agent == active_agent, agent.label().to_owned()))
                         .collect();
                     frame.render_widget(
                         Paragraph::new(harness_lines).block(card("Harness", harness_focused)),
