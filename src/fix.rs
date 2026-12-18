@@ -12,7 +12,7 @@ use std::process::Command;
 
 const RESPONSE_STYLE: &str = "Use plain language. Skip greetings, personal identifiers and praise. Merge overlapping findings. Cite exact counts and label uncertainty.";
 
-const REVIEW_INSTRUCTIONS: &str = "Prioritize the top concrete issues (up to 8) backed by tool failures, error signatures, and recurring cross-session user prompts.\n\
+const REVIEW_INSTRUCTIONS: &str = "Prioritize all distinct concrete issues backed by tool failures, error signatures, and recurring cross-session user prompts.\n\
 Distinguish harness/tool fixes (hooks, schemas, timeouts, recovery) from guidance promotions (repeated user instructions for AGENTS.md, rules, or skills).\n\
 Check existing guidance for gaps or conflicts without editing. Ask before reading paths, running commands, installing or using the network. Never read raw transcripts or secrets, upload logs, bypass safeguards or run destructive commands.\n\
 Before editing, verify current contents, preserve unrelated work, label new files and show the exact diff. Ask for explicit approval. Launch grants none.\n\
