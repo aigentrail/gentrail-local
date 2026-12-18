@@ -455,6 +455,7 @@ struct App {
     modal: Modal,
     scored_findings: Vec<crate::factory::ScoredFinding>,
     home_selected: usize,
+    see_selected: usize,
     rail_focus: Option<usize>,
     scan: ScanState,
     targets: HitTargets,
@@ -489,6 +490,7 @@ impl App {
             modal: Modal::None,
             scored_findings: Vec::new(),
             home_selected: 0,
+            see_selected: 0,
             rail_focus: None,
             scan: ScanState::Idle,
             targets: HitTargets::default(),
@@ -1406,6 +1408,28 @@ impl App {
             KeyCode::Up | KeyCode::Char('k') if self.view == View::Home => {
                 self.home_selected = self.home_selected.saturating_sub(1);
             }
+            KeyCode::Down | KeyCode::Char('j')
+                if self.view == View::ScanDetails
+                    && matches!(&self.scan, ScanState::Ready(report) if report.open_suggestions() > 0) =>
+            {
+                if let ScanState::Ready(report) = &self.scan {
+                    let count = report.open_suggestions().min(3);
+                    if count > 0 {
+                        self.see_selected = (self.see_selected + 1) % count;
+                    }
+                }
+            }
+            KeyCode::Up | KeyCode::Char('k')
+                if self.view == View::ScanDetails
+                    && matches!(&self.scan, ScanState::Ready(report) if report.open_suggestions() > 0) =>
+            {
+                if let ScanState::Ready(report) = &self.scan {
+                    let count = report.open_suggestions().min(3);
+                    if count > 0 {
+                        self.see_selected = (self.see_selected + count - 1) % count;
+                    }
+                }
+            }
             KeyCode::Enter if self.view == View::ScanDetails => {
                 if matches!(&self.scan, ScanState::Ready(report) if report.open_suggestions() > 0) {
                     self.view = View::Recommendations;
@@ -1873,6 +1897,7 @@ impl App {
                             body,
                             report,
                             &self.scored_findings,
+                            self.see_selected,
                         );
                     } else {
                         let lines =
@@ -2359,6 +2384,7 @@ fn draw_overview_dashboard(
     area: Rect,
     analysis: &Analysis,
     scored: &[crate::factory::ScoredFinding],
+    see_selected: usize,
 ) {
     let bold = Style::default()
         .fg(palette.text)
@@ -2559,16 +2585,20 @@ fn draw_overview_dashboard(
     };
     frame.render_widget(Paragraph::new(stats_lines), stats_row);
 
-    // TOP FINDINGS card (top 3 actionable recommendations right on See)
+    // TOP FINDINGS card (top 3 actionable recommendations with interactive selector)
     if !top_findings.is_empty() && findings_row.height >= 4 {
         let f_card = panel(
             palette,
-            "TOP FINDINGS · Press Enter or 2 Optimize to review & apply",
+            "TOP FINDINGS · ↑↓ select · Enter review in 2 Optimize",
         );
         let f_inner = f_card.inner(findings_row);
         frame.render_widget(f_card, findings_row);
+        let selected_idx = see_selected.min(top_findings.len().saturating_sub(1));
+        let title_w = usize::from(f_inner.width).saturating_sub(56).max(24);
+        let bg = palette.surface_bg();
         let mut f_lines = Vec::new();
-        for item in &top_findings {
+        for (idx, item) in top_findings.iter().enumerate() {
+            let focused = idx == selected_idx;
             let (prio, prio_style) = if item.count >= 20 || item.sessions >= 5 {
                 ("HIGH  ", danger)
             } else if item.count >= 5 || item.sessions >= 3 {
@@ -2587,22 +2617,30 @@ fn draw_overview_dashboard(
             } else {
                 "AGENTS.md    "
             };
-            f_lines.push(Line::from(vec![
-                Span::styled(prio, prio_style),
-                Span::styled(format!("  {dest}  "), accent),
-                Span::styled(
-                    format!("{:<44} ", truncate_chars(item.suggestion(), 44)),
-                    bold,
-                ),
-                Span::styled(
-                    format!(
-                        "{} matches across {} sessions",
-                        format_count(item.count),
-                        format_count(u64::from(item.sessions))
-                    ),
-                    muted,
-                ),
-            ]));
+            let full_title = format!("{} — {}", item.suggestion(), item.reason());
+            let title_text = format!("{:<title_w$} ", truncate_chars(&full_title, title_w));
+            let stats_text = format!(
+                "{} matches · {} sessions",
+                format_count(item.count),
+                format_count(u64::from(item.sessions))
+            );
+            if focused {
+                f_lines.push(Line::from(vec![
+                    Span::styled("▌ › ", accent.bg(bg)),
+                    Span::styled(prio, prio_style.bg(bg)),
+                    Span::styled(format!("  {dest}  "), accent.bg(bg)),
+                    Span::styled(title_text, bold.bg(bg)),
+                    Span::styled(stats_text, muted.bg(bg)),
+                ]));
+            } else {
+                f_lines.push(Line::from(vec![
+                    Span::styled("    ", muted),
+                    Span::styled(prio, prio_style),
+                    Span::styled(format!("  {dest}  "), accent),
+                    Span::styled(title_text, bold),
+                    Span::styled(stats_text, muted),
+                ]));
+            }
         }
         frame.render_widget(Paragraph::new(f_lines), f_inner);
     }
@@ -2838,9 +2876,13 @@ fn draw_overview_dashboard(
             muted,
         ));
     } else {
+        let rule_w = (usize::from(ctrl_inner.width) * 42 / 100).max(28);
+        let sig_w = usize::from(ctrl_inner.width)
+            .saturating_sub(rule_w + 18)
+            .max(24);
         ctrl_lines.push(Line::from(vec![
-            Span::styled(format!("{:<40} ", "RULE"), muted),
-            Span::styled(format!("{:<34} ", "HISTORICAL SIGNAL"), muted),
+            Span::styled(format!("{:<rule_w$} ", "RULE"), muted),
+            Span::styled(format!("{:<sig_w$} ", "HISTORICAL SIGNAL"), muted),
             Span::styled("PROPOSED ACTION", muted),
         ]));
         for finding in scored.iter().take(4) {
@@ -2852,11 +2894,14 @@ fn draw_overview_dashboard(
             };
             ctrl_lines.push(Line::from(vec![
                 Span::styled(
-                    format!("{:<40} ", truncate_chars(&finding.rule_name, 40)),
+                    format!("{:<rule_w$} ", truncate_chars(&finding.rule_name, rule_w)),
                     bold,
                 ),
                 Span::styled(
-                    format!("{:<34} ", truncate_chars(&finding.signal_summary, 34)),
+                    format!(
+                        "{:<sig_w$} ",
+                        truncate_chars(&finding.signal_summary, sig_w)
+                    ),
                     muted,
                 ),
                 Span::styled(gate_label, gate_style),
