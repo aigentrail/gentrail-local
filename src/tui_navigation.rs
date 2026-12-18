@@ -13,17 +13,19 @@ const GENTRAIL_LOGO: [&str; 5] = [
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum NavPage {
-    Suggestions,
-    Activity,
-    Hooks,
+    Overview,
+    See,
+    Optimise,
+    Control,
     Settings,
 }
 
-const NAV_PAGES: [(NavPage, char, &str); 4] = [
-    (NavPage::Suggestions, '1', "Suggestions"),
-    (NavPage::Activity, '2', "Activity"),
-    (NavPage::Hooks, '3', "Hooks"),
-    (NavPage::Settings, '4', "Settings"),
+const NAV_PAGES: [(NavPage, char, &str); 5] = [
+    (NavPage::Overview, '1', "Overview"),
+    (NavPage::See, '2', "See"),
+    (NavPage::Optimise, '3', "Optimise"),
+    (NavPage::Control, '4', "Control"),
+    (NavPage::Settings, '5', "Settings"),
 ];
 
 impl App {
@@ -32,8 +34,8 @@ impl App {
             NAV_PAGES.to_vec()
         } else {
             vec![
-                (NavPage::Suggestions, '1', "Suggestions"),
-                (NavPage::Hooks, '2', "Hooks"),
+                (NavPage::Optimise, '1', "Optimise"),
+                (NavPage::Control, '2', "Control"),
                 (NavPage::Settings, '3', "Settings"),
             ]
         }
@@ -62,14 +64,16 @@ impl App {
             NavPage::Settings
         } else if let Some(screen) = &self.screen {
             match screen.navigation_control() {
-                Some(Control::Hooks) => NavPage::Hooks,
-                Some(Control::Activity) => NavPage::Activity,
-                _ => NavPage::Suggestions,
+                Some(Control::Hooks) => NavPage::Control,
+                Some(Control::Activity) => NavPage::See,
+                _ => NavPage::Optimise,
             }
+        } else if self.view == View::Overview {
+            NavPage::Overview
         } else if self.view == View::ScanDetails {
-            NavPage::Activity
+            NavPage::See
         } else {
-            NavPage::Suggestions
+            NavPage::Optimise
         }
     }
 
@@ -81,15 +85,19 @@ impl App {
         self.screen = None;
         self.notice = None;
         match page {
-            NavPage::Suggestions => {
-                self.view = View::Recommendations;
+            NavPage::Overview => {
+                self.view = View::Overview;
                 Action::Continue
             }
-            NavPage::Activity => {
+            NavPage::See => {
                 self.view = View::ScanDetails;
                 Action::Continue
             }
-            NavPage::Hooks => self.control(Control::Hooks),
+            NavPage::Optimise => {
+                self.view = View::Recommendations;
+                Action::Continue
+            }
+            NavPage::Control => self.control(Control::Hooks),
             NavPage::Settings => self.control(Control::Settings),
         }
     }
@@ -138,7 +146,7 @@ impl App {
                     return Some(self.control(Control::Rescan));
                 }
                 if self.targets.home.contains(point) {
-                    return Some(self.open_nav_page(NavPage::Suggestions));
+                    return Some(self.open_nav_page(NavPage::Optimise));
                 }
                 let pages = self.visible_nav_pages();
                 let Some(index) = self
@@ -324,7 +332,7 @@ impl App {
                 Style::default().fg(palette.muted)
             };
             let key_prefix = format!("{key} ");
-            let badge = if nav_page == NavPage::Suggestions && open_count > 0 {
+            let badge = if nav_page == NavPage::Optimise && open_count > 0 {
                 format!(" ({open_count})")
             } else {
                 String::new()

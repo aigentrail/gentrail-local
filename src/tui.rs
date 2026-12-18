@@ -348,7 +348,7 @@ const LIST_KEYS: &str = "↑↓ Move  Enter Open";
 #[derive(Default)]
 struct HitTargets {
     rail: Rect,
-    nav_pages: [Rect; 4],
+    nav_pages: [Rect; 5],
     rescan: Rect,
     highlights: Vec<(Rect, usize)>,
     home: Rect,
@@ -362,6 +362,7 @@ struct HitTargets {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum View {
     Home,
+    Overview,
     Recommendations,
     ScanDetails,
     Progress,
@@ -369,7 +370,7 @@ enum View {
 impl View {
     fn tab_index(self) -> usize {
         match self {
-            Self::Home | Self::Recommendations => 0,
+            Self::Home | Self::Overview | Self::Recommendations => 0,
             Self::ScanDetails => 1,
             Self::Progress => 2,
         }
@@ -1826,6 +1827,15 @@ impl App {
                         self.targets.focus.push((Focus::Content, body));
                     }
                 }
+                View::Overview => {
+                    draw_overview_dashboard(
+                        palette,
+                        frame,
+                        body,
+                        report,
+                        self.configuration.hook_home(),
+                    );
+                }
                 View::Recommendations => {
                     self.recommendations.draw(
                         palette,
@@ -2194,6 +2204,189 @@ fn card_table<const N: usize>(
     lines
 }
 
+fn draw_overview_dashboard(
+    palette: &Palette,
+    frame: &mut Frame,
+    area: Rect,
+    analysis: &Analysis,
+    hook_home: Option<&std::path::Path>,
+) {
+    let bold = Style::default()
+        .fg(palette.text)
+        .add_modifier(Modifier::BOLD);
+    let muted = Style::default().fg(palette.muted);
+    let accent = Style::default()
+        .fg(palette.accent)
+        .add_modifier(Modifier::BOLD);
+    let total = analysis.totals();
+    let sessions: u64 = analysis
+        .sessions_by_agent
+        .values()
+        .copied()
+        .map(u64::from)
+        .sum();
+    let fail_pct = if total.tool_calls > 0 {
+        (total.failed_tool_calls as f64 / total.tool_calls as f64) * 100.0
+    } else {
+        0.0
+    };
+
+    let area = Rect {
+        width: area.width.min(140),
+        ..area
+    };
+    let [stats_row, _, see_row, _, opt_row, _, ctrl_row] = Layout::vertical([
+        Constraint::Length(1),
+        Constraint::Length(1),
+        Constraint::Length(7),
+        Constraint::Length(1),
+        Constraint::Min(6),
+        Constraint::Length(1),
+        Constraint::Length(6),
+    ])
+    .areas(area);
+
+    // Top summary strip
+    frame.render_widget(
+        Line::from(vec![
+            Span::styled(format_count(total.tool_calls), bold),
+            Span::styled(" calls  ·  ", muted),
+            Span::styled(format_count(sessions), bold),
+            Span::styled(" sessions  ·  ", muted),
+            Span::styled(format_count(total.failed_tool_calls), bold),
+            Span::styled(" failures  ·  ", muted),
+            Span::styled(format!("{fail_pct:.2}%"), bold),
+            Span::styled(" failure rate  ·  ", muted),
+            Span::styled(format_count(total.frustration.tool_failure_streaks), bold),
+            Span::styled(" failure streaks", muted),
+        ]),
+        stats_row,
+    );
+
+    // SEE card
+    let see_card = panel(palette, "SEE");
+    let see_inner = see_card.inner(see_row);
+    frame.render_widget(see_card, see_row);
+    let [m1, m2, m3, m4] = Layout::horizontal([
+        Constraint::Ratio(1, 4),
+        Constraint::Ratio(1, 4),
+        Constraint::Ratio(1, 4),
+        Constraint::Ratio(1, 4),
+    ])
+    .areas(see_inner);
+    let metric = |value: String, label: &str| {
+        vec![
+            Line::styled(value, accent),
+            Line::styled(label.to_owned(), muted),
+        ]
+    };
+    frame.render_widget(
+        Paragraph::new(metric(format_count(total.tasks), "Tasks")),
+        m1,
+    );
+    frame.render_widget(
+        Paragraph::new(metric(
+            format_count(total.failed_tool_calls),
+            "Failed tool calls",
+        )),
+        m2,
+    );
+    frame.render_widget(
+        Paragraph::new(metric(
+            format_count(total.frustration.correction_turns),
+            "User corrections",
+        )),
+        m3,
+    );
+    frame.render_widget(
+        Paragraph::new(metric(format_count(total.retry_loops), "Retry loops")),
+        m4,
+    );
+
+    // OPTIMISE card
+    let open: Vec<_> = analysis
+        .recommendations
+        .iter()
+        .filter(|item| analysis.actionable(item))
+        .collect();
+    let opt_title = if open.is_empty() {
+        "OPTIMISE".to_owned()
+    } else {
+        format!("OPTIMISE · {} open", open.len())
+    };
+    let opt_card = panel(palette, &opt_title);
+    let opt_inner = opt_card.inner(opt_row);
+    frame.render_widget(opt_card, opt_row);
+    let mut opt_lines = Vec::new();
+    if open.is_empty() {
+        opt_lines.push(Line::styled(
+            "No open suggestions. Press 3 Optimise to view tracked changes.",
+            muted,
+        ));
+    } else {
+        for item in open
+            .iter()
+            .take(opt_inner.height.saturating_sub(2) as usize)
+        {
+            opt_lines.push(Line::from(vec![
+                Span::styled("[ ] ", Style::default().fg(palette.accent)),
+                Span::styled(item.title.clone(), bold),
+            ]));
+        }
+        opt_lines.push(Line::raw(""));
+        opt_lines.push(Line::from(vec![
+            Span::styled("3 Optimise", accent),
+            Span::styled(" to inspect evidence and apply changes", muted),
+        ]));
+    }
+    frame.render_widget(Paragraph::new(opt_lines), opt_inner);
+
+    // CONTROL card
+    let ctrl_card = panel(palette, "CONTROL · Rule hooks and data protection");
+    let ctrl_inner = ctrl_card.inner(ctrl_row);
+    frame.render_widget(ctrl_card, ctrl_row);
+    let ctrl_lines = match crate::guard::weekly_activity(hook_home) {
+        Ok(week) => {
+            let mut totals = crate::activity::Counts::default();
+            for row in &week.dashboard.agents {
+                totals.add(&row.counts);
+            }
+            if totals.checks() == 0 {
+                vec![
+                    Line::styled("No hooks active yet.", bold),
+                    Line::from(vec![
+                        Span::styled("4 Control", accent),
+                        Span::styled(" to enable rule hooks and data protection", muted),
+                    ]),
+                ]
+            } else {
+                vec![
+                    Line::from(vec![
+                        Span::styled(format_count(totals.checks()), accent),
+                        Span::styled(" checks in last 7d · ", muted),
+                        Span::styled(format_count(totals.blocked), bold),
+                        Span::styled(" blocked · ", muted),
+                        Span::styled(format_count(week.dashboard.rule_blocks), bold),
+                        Span::styled(" rule blocks", muted),
+                    ]),
+                    Line::from(vec![
+                        Span::styled("4 Control", accent),
+                        Span::styled(" to manage rule hooks", muted),
+                    ]),
+                ]
+            }
+        }
+        Err(_) => vec![
+            Line::styled("No hooks active yet.", bold),
+            Line::from(vec![
+                Span::styled("4 Control", accent),
+                Span::styled(" to enable rule hooks and data protection", muted),
+            ]),
+        ],
+    };
+    frame.render_widget(Paragraph::new(ctrl_lines), ctrl_inner);
+}
+
 fn draw_coverage_dashboard(
     palette: &Palette,
     frame: &mut Frame,
@@ -2365,7 +2558,7 @@ fn draw_coverage_dashboard(
                 vec![
                     Line::styled("Off", bold),
                     Line::styled(
-                        "Press 3 to enable hooks",
+                        "Press 4 to enable hooks",
                         Style::default().fg(palette.accent),
                     ),
                 ]

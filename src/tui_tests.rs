@@ -343,7 +343,7 @@ fn launcher_stays_idle_until_an_explicit_scan() -> Result<(), Box<dyn std::error
     }
     insta::assert_debug_snapshot!("startup", terminal.backend().buffer());
     let text = screen_text(&terminal);
-    assert!(text.contains("Suggestions"));
+    assert!(text.contains("Optimise"));
     assert!(app.targets.tabs.iter().all(|area| area.is_empty()));
     assert_eq!(press(&mut app, KeyCode::BackTab), Action::Continue);
     press(&mut app, KeyCode::Enter);
@@ -693,7 +693,7 @@ fn mouse_targets_follow_tabs_list_offsets_and_home_selection()
         let nav_label = if app.targets.rail.is_empty() {
             "Review coverage"
         } else {
-            "Activity"
+            "See"
         };
         let (x, y) = text_position(&terminal, nav_label);
         if app.targets.rail.is_empty() {
@@ -790,13 +790,13 @@ fn hook_controls_stay_local_and_do_not_scan() -> Result<(), Box<dyn std::error::
 fn navigation_and_scan_workers_remain_bounded() -> Result<(), Box<dyn std::error::Error>> {
     let mut app = app(Theme::Dark);
     let mut terminal = Terminal::new(TestBackend::new(80, 24))?;
-    app.view = View::Recommendations;
+    app.view = View::Overview;
     terminal.draw(|frame| app.draw(frame))?;
     press(&mut app, KeyCode::Right);
     assert_eq!(app.view, View::ScanDetails);
     terminal.draw(|frame| app.draw(frame))?;
     press(&mut app, KeyCode::Left);
-    assert_eq!(app.view, View::Recommendations);
+    assert_eq!(app.view, View::Overview);
     terminal.draw(|frame| app.draw(frame))?;
     press(&mut app, KeyCode::Right);
     assert_eq!(app.view, View::ScanDetails);
@@ -1028,7 +1028,7 @@ fn navigation_stays_aligned_across_fullscreen_layouts(tc: hegel::TestCase) {
     let nav_label = if rail.is_empty() {
         "Review coverage"
     } else {
-        "Activity"
+        "See"
     };
     let (x, y) = text_position(&terminal, nav_label);
     if rail.is_empty() {
@@ -1188,16 +1188,22 @@ fn scan_navigation_uses_only_visible_tabs(tc: hegel::TestCase) {
     let height = tc.draw(gs::integers::<u16>().min_value(10).max_value(70));
     let mut app = app(Theme::Dark);
     let mut terminal = Terminal::new(TestBackend::new(width, height)).unwrap();
-    let views = [View::Recommendations, View::ScanDetails];
-    for (index, view) in views.into_iter().enumerate() {
+    terminal.draw(|frame| app.draw(frame)).unwrap();
+    let has_rail = !app.targets.rail.is_empty();
+    let views: &[View] = if has_rail {
+        &[View::Overview, View::ScanDetails, View::Recommendations]
+    } else {
+        &[View::Recommendations, View::ScanDetails]
+    };
+    for (index, &view) in views.iter().enumerate() {
         press(&mut app, KeyCode::Char(char::from(b'1' + index as u8)));
         assert_eq!(app.view, view);
         terminal.draw(|frame| app.draw(frame)).unwrap();
         let next_index = (index + 1) % views.len();
-        let target = if app.targets.rail.is_empty() {
-            app.targets.tabs[next_index]
-        } else {
+        let target = if has_rail {
             app.targets.nav_pages[next_index]
+        } else {
+            app.targets.tabs[next_index]
         };
         mouse(
             &mut app,
@@ -1206,7 +1212,7 @@ fn scan_navigation_uses_only_visible_tabs(tc: hegel::TestCase) {
             target.y,
         );
         assert_eq!(app.view, views[next_index]);
-        if app.targets.rail.is_empty() {
+        if !has_rail {
             press(&mut app, KeyCode::Left);
             assert_eq!(app.view, view);
             press(&mut app, KeyCode::Right);

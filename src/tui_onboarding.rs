@@ -782,17 +782,13 @@ impl Setup {
                                     format!(" {title} "),
                                     Style::default()
                                         .fg(palette.accent)
-                                        .bg(palette.surface_bg())
                                         .add_modifier(Modifier::BOLD),
                                 ))
-                                .borders(ratatui::widgets::Borders::TOP)
-                                .border_style(
-                                    Style::default()
-                                        .fg(palette.surface_bg())
-                                        .bg(palette.surface_bg()),
-                                )
+                                .borders(ratatui::widgets::Borders::ALL)
+                                .border_type(BorderType::Rounded)
+                                .border_style(Style::default().fg(palette.accent))
                                 .style(Style::default().bg(palette.surface_bg()))
-                                .padding(Padding::new(3, 2, 0, 1))
+                                .padding(Padding::new(2, 2, 0, 0))
                         } else {
                             Block::new()
                                 .title(Line::styled(format!(" {title} "), dim))
@@ -810,7 +806,6 @@ impl Setup {
                         if focused {
                             let bar_style = Style::default()
                                 .fg(palette.accent)
-                                .bg(palette.surface_bg())
                                 .add_modifier(Modifier::BOLD);
                             let bar_lines: Vec<Line<'static>> = (0..gutter.height)
                                 .map(|_| Line::styled("▌ ", bar_style))
