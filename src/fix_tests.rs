@@ -150,9 +150,10 @@ fn reviewer_contract_and_recommendation_are_reviewable() {
     Run the relevant tests after editing.
 
     Review instructions:
-    Use plain language. Skip greetings, personal identifiers and praise. Merge overlapping findings. Use at most two sentences per suggestion: state the impact and likely cause, then propose one concrete fix. Label uncertainty. Give details only on request.
-    Prioritize one change or explain insufficient evidence. Check existing guidance for gaps or conflicts.
-    Ask before reading specific paths, running commands, installing or using the network. Never read transcripts or secrets, upload logs, bypass safeguards or run destructive commands.
+    Use plain language. Skip greetings, personal identifiers and praise. Merge overlapping findings. Cite exact counts and label uncertainty.
+    Prioritize the top concrete issues (up to 8) backed by tool failures, error signatures, and recurring cross-session user prompts.
+    Distinguish harness/tool fixes (hooks, schemas, timeouts, recovery) from guidance promotions (repeated user instructions for AGENTS.md, rules, or skills).
+    Check existing guidance for gaps or conflicts without editing. Ask before reading paths, running commands, installing or using the network. Never read raw transcripts or secrets, upload logs, bypass safeguards or run destructive commands.
     Before editing, verify current contents, preserve unrelated work, label new files and show the exact diff. Ask for explicit approval. Launch grants none.
     When asked, compare rates over equivalent windows and scopes. Include baseline, denominator, success threshold and rollback criterion. Mark unknowns.
     ");

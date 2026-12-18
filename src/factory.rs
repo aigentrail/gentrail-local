@@ -423,11 +423,9 @@ mod tests {
                 failures,
             },
         );
-        claude.sampled_evidence.push(crate::report::EvidenceSample {
-            category: "Missing files or paths".into(),
-            tool: "Bash".into(),
-            snippet: "No such file or directory".into(),
-        });
+        claude
+            .error_signatures
+            .insert(("Bash".into(), "No such file or directory".into()), 2);
         let analysis = Analysis::from(Report {
             schema_version: 1,
             window_start: DateTime::UNIX_EPOCH,
@@ -444,7 +442,7 @@ mod tests {
         let prompt = crate::fix::workflow_prompt(&analysis, &crate::scope::Scope::User);
         assert!(prompt.contains("Tool failure breakdown:"));
         assert!(prompt.contains("Scored factory findings"));
-        assert!(prompt.contains("Sampled failure excerpts (showing 1 of"));
+        assert!(prompt.contains("Top normalized error signatures (PII-redacted):"));
         assert!(prompt.contains("Personal data & credential exposure"));
     }
 

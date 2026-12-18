@@ -40,11 +40,27 @@ Top failing tools by category:
 Top risky command patterns:
 - Recursive or forced file removal: 8
 
-Only fixed categories and aggregates are included, not raw inputs, outputs, paths or session IDs. Counts do not establish causes. Missing roots, unknown outcomes and scan bounds limit coverage.
+Tool failure breakdown:
+- Bash: 4 failures / 4 calls (100.0%)
+- Grep: 2 failures / 2 calls (100.0%)
+- Other / unrecognized: 1 failures / 1 calls (100.0%)
+- Read: 0 failures / 1 calls (0.0%)
+
+Top normalized error signatures (PII-redacted):
+- [Bash] (4x) <token> [EMAIL] [SECRET] 1111
+- [Grep] (2x) <token> [EMAIL] [SECRET] 1111
+
+Turn & behavioral signals:
+- Main user messages: 0 (0 internal advisor messages excluded)
+- Turns with errors: 1, Turns with 3+ errors: 1, Turns with 50+ calls: 0
+- Failure streaks: 1, Rapid aborts: 0, Repeated prompts: 0, Post-failure turns: 0, Repeated tool approaches: 0
+
+Only PII-redacted aggregates, normalized error signatures, and recurring cross-session prompt patterns are included, not raw transcripts or session IDs. Counts do not establish causes. Missing roots, unknown outcomes and scan bounds limit coverage.
 
 Review instructions:
-Use plain language. Skip greetings, personal identifiers and praise. Merge overlapping findings. Use at most two sentences per suggestion: state the impact and likely cause, then propose one concrete fix. Label uncertainty. Give details only on request.
-Prioritize one change or explain insufficient evidence. Check existing guidance for gaps or conflicts.
-Ask before reading specific paths, running commands, installing or using the network. Never read transcripts or secrets, upload logs, bypass safeguards or run destructive commands.
+Use plain language. Skip greetings, personal identifiers and praise. Merge overlapping findings. Cite exact counts and label uncertainty.
+Prioritize the top concrete issues (up to 8) backed by tool failures, error signatures, and recurring cross-session user prompts.
+Distinguish harness/tool fixes (hooks, schemas, timeouts, recovery) from guidance promotions (repeated user instructions for AGENTS.md, rules, or skills).
+Check existing guidance for gaps or conflicts without editing. Ask before reading paths, running commands, installing or using the network. Never read raw transcripts or secrets, upload logs, bypass safeguards or run destructive commands.
 Before editing, verify current contents, preserve unrelated work, label new files and show the exact diff. Ask for explicit approval. Launch grants none.
 When asked, compare rates over equivalent windows and scopes. Include baseline, denominator, success threshold and rollback criterion. Mark unknowns.

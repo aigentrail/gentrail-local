@@ -53,6 +53,7 @@ pub(crate) struct RecordState {
     diagnostics: Diagnostics,
     frustration: crate::frustration::SessionSignals,
     sequence: crate::analysis::Sequence,
+    seen_prompts: std::collections::BTreeSet<String>,
 }
 
 #[derive(Default, Deserialize)]
@@ -232,7 +233,7 @@ impl RecordState {
             Source::Omp => &mut report.omp,
             Source::Agy => &mut report.agy,
         };
-        self.observe_frustration(&entry, source, timestamp, &mut counts.frustration);
+        self.observe_frustration(&entry, source, timestamp, counts);
         if matches!(source, Source::Pi | Source::Omp) {
             if entry.kind.as_deref() == Some("message")
                 && let Some(message) = entry.message
@@ -350,7 +351,7 @@ impl RecordState {
         entry: &Entry,
         source: Source,
         timestamp: DateTime<Utc>,
-        signals: &mut crate::frustration::FrustrationSignals,
+        counts: &mut Counts,
     ) {
         match source {
             Source::Claude
@@ -368,9 +369,9 @@ impl RecordState {
                     text.trim(),
                     "[Request interrupted by user]" | "[Request interrupted by user for tool use]"
                 ) {
-                    self.frustration.abort(timestamp, signals);
+                    self.frustration.abort(timestamp, &mut counts.frustration);
                 } else {
-                    self.observe_prompt(&text, timestamp, signals);
+                    self.observe_prompt(&text, timestamp, counts);
                 }
             }
             Source::Pi | Source::Omp if entry.kind.as_deref() == Some("message") => {
@@ -379,10 +380,10 @@ impl RecordState {
                         Some("user") => self.observe_prompt(
                             &output_text(message.content.as_ref()),
                             timestamp,
-                            signals,
+                            counts,
                         ),
                         Some("assistant") if message.stop_reason.as_deref() == Some("aborted") => {
-                            self.frustration.abort(timestamp, signals)
+                            self.frustration.abort(timestamp, &mut counts.frustration)
                         }
                         _ => {}
                     }
@@ -394,9 +395,11 @@ impl RecordState {
                         Some("user_message") => self.observe_prompt(
                             payload.message.as_deref().unwrap_or_default(),
                             timestamp,
-                            signals,
+                            counts,
                         ),
-                        Some("turn_aborted") => self.frustration.abort(timestamp, signals),
+                        Some("turn_aborted") => {
+                            self.frustration.abort(timestamp, &mut counts.frustration)
+                        }
                         _ => {}
                     }
                 }
@@ -411,15 +414,10 @@ impl RecordState {
         timestamp: DateTime<Utc>,
         counts: &mut Counts,
     ) {
-        self.observe_prompt(text, timestamp, &mut counts.frustration);
+        self.observe_prompt(text, timestamp, counts);
     }
 
-    fn observe_prompt(
-        &mut self,
-        text: &str,
-        timestamp: DateTime<Utc>,
-        signals: &mut crate::frustration::FrustrationSignals,
-    ) {
+    fn observe_prompt(&mut self, text: &str, timestamp: DateTime<Utc>, counts: &mut Counts) {
         if !text.trim().is_empty() {
             self.sequence.break_chain();
             self.turn_calls = 0;
@@ -430,9 +428,18 @@ impl RecordState {
         if crate::frustration::is_internal_advisor_message(text) {
             return;
         }
-        let before = signals.correction_turns;
-        self.frustration.prompt(text, timestamp, signals);
-        if signals.correction_turns > before {
+        if let Some(sig) = normalize_prompt_signature(text)
+            && self.seen_prompts.len() < 64
+            && self.seen_prompts.insert(sig.clone())
+            && (counts.recurring_prompts.len() < crate::report::RECURRING_PROMPTS_MAX
+                || counts.recurring_prompts.contains_key(&sig))
+        {
+            *counts.recurring_prompts.entry(sig).or_default() += 1;
+        }
+        let before = counts.frustration.correction_turns;
+        self.frustration
+            .prompt(text, timestamp, &mut counts.frustration);
+        if counts.frustration.correction_turns > before {
             self.sequence.correction(text);
         }
     }
@@ -577,7 +584,8 @@ impl RecordState {
                 row.exact[test as usize].matches += 1;
             }
         }
-        let tool_name: String = name.trim().chars().take(32).collect();
+        let raw_tool: String = name.trim().chars().take(32).collect();
+        let tool_name = sanitize_tool_name(&raw_tool, crate::fix::ToolClass::from_name(name));
         if !tool_name.is_empty() {
             counts
                 .tool_stats
@@ -694,32 +702,31 @@ impl RecordState {
         counts.failed_tool_calls += 1;
         debug_assert!(counts.failed_tool_calls <= counts.tool_calls);
         if !pending.tool_name.is_empty() {
-            counts
-                .tool_stats
-                .entry(pending.tool_name.clone())
-                .or_default()
-                .failures += 1;
+            let safe_tool = sanitize_tool_name(&pending.tool_name, pending.tool);
+            counts.tool_stats.entry(safe_tool).or_default().failures += 1;
         }
         let category = crate::frustration::classify_failure(output);
         *counts
             .failure_categories
             .entry(category.to_owned())
             .or_default() += 1;
-        if counts.sampled_evidence.len() < crate::report::SAMPLED_EVIDENCE_MAX {
-            let snippet: String = output
-                .split_whitespace()
-                .collect::<Vec<_>>()
-                .join(" ")
-                .chars()
-                .take(160)
-                .collect();
-            if !snippet.is_empty() {
-                counts.sampled_evidence.push(crate::report::EvidenceSample {
-                    category: category.to_owned(),
-                    tool: pending.tool_name.clone(),
-                    snippet,
-                });
+        let tool_label = sanitize_tool_name(&pending.tool_name, pending.tool);
+        if let Some(sig) = normalize_error_signature(output) {
+            let key = (tool_label.clone(), sig);
+            if counts.error_signatures.len() < crate::report::ERROR_SIGNATURE_MAX
+                || counts.error_signatures.contains_key(&key)
+            {
+                *counts.error_signatures.entry(key).or_default() += 1;
             }
+        }
+        if counts.sampled_evidence.len() < crate::report::SAMPLED_EVIDENCE_MAX
+            && let Some(snippet) = normalize_error_signature(output)
+        {
+            counts.sampled_evidence.push(crate::report::EvidenceSample {
+                category: category.to_owned(),
+                tool: tool_label,
+                snippet,
+            });
         }
         self.turn_errors = self.turn_errors.saturating_add(1);
         if self.turn_errors == 1 {
@@ -840,6 +847,73 @@ fn exit_code(raw: Option<&Value>) -> Option<i64> {
         .split_once("Output:")
         .map_or(text.as_str(), |(header, _)| header);
     EXIT_CODE.captures(header)?[1].parse().ok()
+}
+
+fn normalize_error_signature(output: &str) -> Option<String> {
+    let first_line = output
+        .lines()
+        .map(str::trim)
+        .find(|line| !line.is_empty())?;
+    let truncated: String = first_line.chars().take(240).collect();
+    let redacted = crate::pii::redact(&truncated).ok()?;
+    let mut tokens = Vec::new();
+    for token in redacted.split_whitespace() {
+        if token.starts_with('/') && token.len() > 2 {
+            tokens.push("<path>");
+        } else if token.len() >= 6 && token.bytes().all(|b| b.is_ascii_hexdigit() || b == b'-') {
+            tokens.push("<id>");
+        } else if is_opaque_token(token) {
+            tokens.push("<token>");
+        } else {
+            tokens.push(token);
+        }
+    }
+    let normalized: String = tokens.join(" ").chars().take(140).collect();
+    if normalized.is_empty() {
+        None
+    } else {
+        Some(normalized)
+    }
+}
+
+fn sanitize_tool_name(name: &str, class: crate::fix::ToolClass) -> String {
+    if name.is_empty() || name.len() > 32 || is_opaque_token(name) {
+        class.name().to_owned()
+    } else {
+        name.to_owned()
+    }
+}
+
+fn is_opaque_token(token: &str) -> bool {
+    let trimmed = token.trim_matches(|c: char| !c.is_ascii_alphanumeric() && c != '-' && c != '_');
+    if trimmed.len() < 16 {
+        return false;
+    }
+    let has_digit = trimmed.bytes().any(|b| b.is_ascii_digit());
+    let has_alpha = trimmed.bytes().any(|b| b.is_ascii_alphabetic());
+    let has_sep = trimmed.bytes().any(|b| b == b'-' || b == b'_');
+    has_alpha && (has_digit || has_sep)
+}
+
+fn normalize_prompt_signature(text: &str) -> Option<String> {
+    let trimmed = text.trim();
+    if trimmed.is_empty() || trimmed.len() > 240 {
+        return None;
+    }
+    let redacted = crate::pii::redact(trimmed).ok()?;
+    let collapsed: String = redacted
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ")
+        .to_lowercase()
+        .chars()
+        .take(140)
+        .collect();
+    if collapsed.is_empty() {
+        None
+    } else {
+        Some(collapsed)
+    }
 }
 
 #[cfg(test)]

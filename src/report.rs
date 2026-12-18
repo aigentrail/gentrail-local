@@ -40,6 +40,8 @@ pub struct EvidenceSample {
 }
 
 pub(crate) const SAMPLED_EVIDENCE_MAX: usize = 12;
+pub(crate) const ERROR_SIGNATURE_MAX: usize = 256;
+pub(crate) const RECURRING_PROMPTS_MAX: usize = 256;
 
 #[derive(Clone, Default, Debug, Eq, Serialize, Deserialize)]
 pub struct Counts {
@@ -66,6 +68,10 @@ pub struct Counts {
     pub repeated_tool_approaches: u64,
     #[serde(skip)]
     pub sampled_evidence: Vec<EvidenceSample>,
+    #[serde(skip)]
+    pub error_signatures: std::collections::BTreeMap<(String, String), u64>,
+    #[serde(skip)]
+    pub recurring_prompts: std::collections::BTreeMap<String, u32>,
 }
 
 impl PartialEq for Counts {
@@ -202,6 +208,14 @@ impl Counts {
             }
             self.sampled_evidence.push(sample.clone());
         }
+        for (key, count) in &other.error_signatures {
+            *self.error_signatures.entry(key.clone()).or_default() += count;
+        }
+        trim_top_u64(&mut self.error_signatures, ERROR_SIGNATURE_MAX);
+        for (prompt, sessions) in &other.recurring_prompts {
+            *self.recurring_prompts.entry(prompt.clone()).or_default() += sessions;
+        }
+        trim_top_u32(&mut self.recurring_prompts, RECURRING_PROMPTS_MAX);
     }
 
     pub(crate) fn merge(&mut self, other: &Self) {
@@ -212,26 +226,28 @@ impl Counts {
         self.retry_loops += other.retry_loops;
         self.potentially_risky_actions += other.potentially_risky_actions;
         self.potential_pii_outputs += other.potential_pii_outputs;
-        for (tool, stats) in &other.tool_stats {
-            let entry = self.tool_stats.entry(tool.clone()).or_default();
-            entry.calls += stats.calls;
-            entry.failures += stats.failures;
-        }
-        for (category, count) in &other.failure_categories {
-            *self.failure_categories.entry(category.clone()).or_default() += count;
-        }
-        self.internal_advisor_messages += other.internal_advisor_messages;
-        self.turns_with_errors += other.turns_with_errors;
-        self.turns_with_three_plus_errors += other.turns_with_three_plus_errors;
-        self.turns_with_fifty_plus_calls += other.turns_with_fifty_plus_calls;
-        self.repeated_tool_approaches += other.repeated_tool_approaches;
-        for sample in &other.sampled_evidence {
-            if self.sampled_evidence.len() >= SAMPLED_EVIDENCE_MAX {
-                break;
-            }
-            self.sampled_evidence.push(sample.clone());
-        }
+        self.merge_enrichments(other);
     }
+}
+
+fn trim_top_u64<K: Ord>(map: &mut std::collections::BTreeMap<K, u64>, limit: usize) {
+    if map.len() <= limit {
+        return;
+    }
+    let mut entries: Vec<_> = std::mem::take(map).into_iter().collect();
+    entries.sort_by_key(|a| std::cmp::Reverse(a.1));
+    entries.truncate(limit);
+    *map = entries.into_iter().collect();
+}
+
+fn trim_top_u32<K: Ord>(map: &mut std::collections::BTreeMap<K, u32>, limit: usize) {
+    if map.len() <= limit {
+        return;
+    }
+    let mut entries: Vec<_> = std::mem::take(map).into_iter().collect();
+    entries.sort_by_key(|a| std::cmp::Reverse(a.1));
+    entries.truncate(limit);
+    *map = entries.into_iter().collect();
 }
 
 impl Report {

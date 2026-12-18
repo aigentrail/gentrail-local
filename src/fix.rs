@@ -10,10 +10,11 @@ use std::io::Write;
 use std::path::PathBuf;
 use std::process::Command;
 
-const RESPONSE_STYLE: &str = "Use plain language. Skip greetings, personal identifiers and praise. Merge overlapping findings. Use at most two sentences per suggestion: state the impact and likely cause, then propose one concrete fix. Label uncertainty. Give details only on request.";
+const RESPONSE_STYLE: &str = "Use plain language. Skip greetings, personal identifiers and praise. Merge overlapping findings. Cite exact counts and label uncertainty.";
 
-const REVIEW_INSTRUCTIONS: &str = "Prioritize one change or explain insufficient evidence. Check existing guidance for gaps or conflicts.\n\
-Ask before reading specific paths, running commands, installing or using the network. Never read transcripts or secrets, upload logs, bypass safeguards or run destructive commands.\n\
+const REVIEW_INSTRUCTIONS: &str = "Prioritize the top concrete issues (up to 8) backed by tool failures, error signatures, and recurring cross-session user prompts.\n\
+Distinguish harness/tool fixes (hooks, schemas, timeouts, recovery) from guidance promotions (repeated user instructions for AGENTS.md, rules, or skills).\n\
+Check existing guidance for gaps or conflicts without editing. Ask before reading paths, running commands, installing or using the network. Never read raw transcripts or secrets, upload logs, bypass safeguards or run destructive commands.\n\
 Before editing, verify current contents, preserve unrelated work, label new files and show the exact diff. Ask for explicit approval. Launch grants none.\n\
 When asked, compare rates over equivalent windows and scopes. Include baseline, denominator, success threshold and rollback criterion. Mark unknowns.\n";
 
@@ -495,47 +496,7 @@ Prioritize the user's goals. Merge the same problem across harnesses into one su
         ));
     }
     let totals = analysis.totals();
-    if !totals.tool_stats.is_empty() {
-        let mut by_tool: Vec<_> = totals.tool_stats.iter().collect();
-        by_tool.sort_by(|a, b| {
-            b.1.failures
-                .cmp(&a.1.failures)
-                .then_with(|| b.1.calls.cmp(&a.1.calls))
-        });
-        output.push_str("\nTool failure breakdown:\n");
-        for (tool, stats) in by_tool.into_iter().take(10) {
-            let pct = if stats.calls > 0 {
-                (stats.failures as f64 / stats.calls as f64) * 100.0
-            } else {
-                0.0
-            };
-            output.push_str(&format!(
-                "- {tool}: {} failures / {} calls ({pct:.1}%)\n",
-                stats.failures, stats.calls
-            ));
-        }
-    }
-    if !totals.failure_categories.is_empty() {
-        let mut cats: Vec<_> = totals.failure_categories.iter().collect();
-        cats.sort_by(|a, b| b.1.cmp(a.1));
-        output.push_str("\nWhere agents struggle (failure categories):\n");
-        for (category, count) in cats.into_iter().take(8) {
-            output.push_str(&format!("- {category}: {count}\n"));
-        }
-    }
-    output.push_str(&format!(
-        "\nTurn & behavioral signals:\n- Main user messages: {} ({} internal advisor messages excluded)\n- Turns with errors: {}, Turns with 3+ errors: {}, Turns with 50+ calls: {}\n- Failure streaks: {}, Rapid aborts: {}, Repeated prompts: {}, Corrections: {}, Repeated tool approaches: {}\n",
-        totals.tasks,
-        totals.internal_advisor_messages,
-        totals.turns_with_errors,
-        totals.turns_with_three_plus_errors,
-        totals.turns_with_fifty_plus_calls,
-        totals.frustration.tool_failure_streaks,
-        totals.frustration.rapid_aborts,
-        totals.frustration.repeated_prompts,
-        totals.frustration.correction_turns,
-        totals.repeated_tool_approaches,
-    ));
+    append_evidence_sections(&mut output, &totals);
     let scored =
         crate::factory::score_analysis(analysis, &crate::factory::FactoryConfig::default());
     if !scored.is_empty() {
@@ -550,22 +511,69 @@ Prioritize the user's goals. Merge the same problem across harnesses into one su
             ));
         }
     }
-    if !totals.sampled_evidence.is_empty() {
-        output.push_str(&format!(
-            "\nSampled failure excerpts (showing {} of {} total failed tool calls):\n",
-            totals.sampled_evidence.len(),
-            totals.failed_tool_calls
-        ));
-        for sample in &totals.sampled_evidence {
-            output.push_str(&format!(
-                "- [{} · {}] {}\n",
-                sample.category, sample.tool, sample.snippet
-            ));
-        }
-    }
     output.push_str("\nCounts do not establish causes. Tracking does not prove improvement.\n");
     output.push_str(&analysis.report.plain_text(scope));
     output
+}
+
+fn append_evidence_sections(output: &mut String, totals: &crate::report::Counts) {
+    if !totals.tool_stats.is_empty() {
+        let mut by_tool: Vec<_> = totals.tool_stats.iter().collect();
+        by_tool.sort_by(|a, b| {
+            b.1.failures
+                .cmp(&a.1.failures)
+                .then_with(|| b.1.calls.cmp(&a.1.calls))
+        });
+        output.push_str("\nTool failure breakdown:\n");
+        for (tool, stats) in by_tool.into_iter().take(15) {
+            let pct = if stats.calls > 0 {
+                (stats.failures as f64 / stats.calls as f64) * 100.0
+            } else {
+                0.0
+            };
+            output.push_str(&format!(
+                "- {tool}: {} failures / {} calls ({pct:.1}%)\n",
+                stats.failures, stats.calls
+            ));
+        }
+    }
+    let mut sigs: Vec<_> = totals
+        .error_signatures
+        .iter()
+        .filter(|(_, count)| **count >= 2)
+        .collect();
+    if !sigs.is_empty() {
+        sigs.sort_by(|a, b| b.1.cmp(a.1).then_with(|| a.0.cmp(b.0)));
+        output.push_str("\nTop normalized error signatures (PII-redacted):\n");
+        for ((tool, sig), count) in sigs.into_iter().take(25) {
+            output.push_str(&format!("- [{tool}] ({count}x) {sig}\n"));
+        }
+    }
+    let mut recurring: Vec<_> = totals
+        .recurring_prompts
+        .iter()
+        .filter(|(_, sessions)| **sessions >= 2)
+        .collect();
+    if !recurring.is_empty() {
+        recurring.sort_by(|a, b| b.1.cmp(a.1).then_with(|| a.0.cmp(b.0)));
+        output.push_str("\nRecurring user prompts across sessions (PII-redacted):\n");
+        for (prompt, sessions) in recurring.into_iter().take(15) {
+            output.push_str(&format!("- ({sessions} sessions) {prompt}\n"));
+        }
+    }
+    output.push_str(&format!(
+        "\nTurn & behavioral signals:\n- Main user messages: {} ({} internal advisor messages excluded)\n- Turns with errors: {}, Turns with 3+ errors: {}, Turns with 50+ calls: {}\n- Failure streaks: {}, Rapid aborts: {}, Repeated prompts: {}, Post-failure turns: {}, Repeated tool approaches: {}\n",
+        totals.tasks,
+        totals.internal_advisor_messages,
+        totals.turns_with_errors,
+        totals.turns_with_three_plus_errors,
+        totals.turns_with_fifty_plus_calls,
+        totals.frustration.tool_failure_streaks,
+        totals.frustration.rapid_aborts,
+        totals.frustration.repeated_prompts,
+        totals.frustration.correction_turns,
+        totals.repeated_tool_approaches,
+    ));
 }
 
 pub(crate) fn implementation_prompt(
@@ -672,7 +680,7 @@ impl ToolClass {
         }
     }
 
-    fn name(self) -> &'static str {
+    pub(crate) fn name(self) -> &'static str {
         match self {
             Self::Shell => "Shell",
             Self::Read => "File read",
@@ -725,7 +733,7 @@ impl RiskPattern {
             .find_map(|(category, matched)| matched.map(|_| category))
     }
 
-    fn name(self) -> &'static str {
+    pub(crate) fn name(self) -> &'static str {
         match self {
             Self::FileRemoval => "Recursive or forced file removal",
             Self::GitHistory => "Destructive Git reset or clean",
@@ -833,7 +841,9 @@ pub fn prompt(report: &Report, scope: &Scope) -> String {
     for (name, count) in risks {
         output.push_str(&format!("- {name}: {count}\n"));
     }
-    output.push_str("\nOnly fixed categories and aggregates are included, not raw inputs, outputs, paths or session IDs. Counts do not establish causes. Missing roots, unknown outcomes and scan bounds limit coverage.\n\n");
+    let totals = report.totals();
+    append_evidence_sections(&mut output, &totals);
+    output.push_str("\nOnly PII-redacted aggregates, normalized error signatures, and recurring cross-session prompt patterns are included, not raw transcripts or session IDs. Counts do not establish causes. Missing roots, unknown outcomes and scan bounds limit coverage.\n\n");
     output.push_str("Review instructions:\n");
     output.push_str(RESPONSE_STYLE);
     output.push('\n');

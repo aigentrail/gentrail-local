@@ -301,7 +301,7 @@ fn run(arguments: impl Iterator<Item = OsString>) -> Result<ExitCode, String> {
                 };
                 fix::Handoff::for_recommendation(agent, item, &scope)
             } else {
-                let report = scan::scan_cached(&home, end, &scope)?;
+                let report = scan::scan_scoped(&home, end, &scope)?;
                 let Some(agent) = installed else {
                     write_output(fix::prompt(&report, &scope).as_bytes())?;
                     return Ok(ExitCode::SUCCESS);
