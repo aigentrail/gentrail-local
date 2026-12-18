@@ -1794,27 +1794,7 @@ impl App {
             }
         }
         if !self.targets.rail.is_empty() && !detail {
-            let items: &[(&str, &str)] = if self.screen.is_some() {
-                &[
-                    ("↑↓", "move"),
-                    ("←→", "pages"),
-                    ("⏎", "select"),
-                    ("p", "scope"),
-                    ("^K", "commands"),
-                    ("q", "quit"),
-                ]
-            } else {
-                &[
-                    ("↑↓", "move"),
-                    ("←→", "pages"),
-                    ("⏎", "open"),
-                    ("p", "scope"),
-                    ("r", "rescan"),
-                    ("^K", "commands"),
-                    ("q", "quit"),
-                ]
-            };
-            draw_key_footer(frame, keys, palette, items);
+            draw_key_footer(frame, keys, palette, NAV_FOOTER_ITEMS);
         } else {
             frame.render_widget(
                 Paragraph::new(help).style(Style::default().fg(palette.muted)),
@@ -1943,12 +1923,17 @@ impl App {
     }
 }
 
-fn draw_key_footer(
-    frame: &mut Frame,
-    area: Rect,
-    palette: &Palette,
-    items: &[(&str, &str)],
-) {
+const NAV_FOOTER_ITEMS: &[(&str, &str)] = &[
+    ("↑↓", "move"),
+    ("←→", "pages"),
+    ("⏎", "open"),
+    ("p", "scope"),
+    ("r", "rescan"),
+    ("^K", "commands"),
+    ("q", "quit"),
+];
+
+fn draw_key_footer(frame: &mut Frame, area: Rect, palette: &Palette, items: &[(&str, &str)]) {
     let key_style = Style::default()
         .fg(palette.text)
         .add_modifier(Modifier::BOLD);

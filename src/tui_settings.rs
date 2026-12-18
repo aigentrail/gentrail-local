@@ -515,17 +515,7 @@ impl Settings {
                 .wrap(Wrap { trim: true }),
                 inner,
             );
-            draw_key_footer(
-                frame,
-                footer,
-                palette,
-                &[
-                    ("↑↓", "move"),
-                    ("←→", "pages"),
-                    ("⏎", "edit"),
-                    ("esc", "back"),
-                ],
-            );
+            draw_key_footer(frame, footer, palette, NAV_FOOTER_ITEMS);
             return;
         }
         let (body, buttons) = action_layout(body, 2);
