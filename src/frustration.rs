@@ -78,7 +78,6 @@ pub(crate) struct SessionSignals {
     previous_prompt: Option<[u8; 32]>,
     prompt_time: Option<DateTime<Utc>>,
     failures: u32,
-    turn_tool_calls: u32,
     turn_tool_failures: u32,
 }
 
@@ -104,16 +103,17 @@ impl SessionSignals {
             signals.repeated_prompts += 1;
         }
         self.previous_prompt = Some(signature);
-        self.prompt_time = Some(timestamp);
-        // Behavioral intervention: user follows up immediately after a turn with
-        // failed tool calls, or sends a brief steering reply after a heavy tool turn.
-        let post_failure = self.turn_tool_failures > 0;
-        let short_steering = self.turn_tool_calls >= 8 && text.trim().chars().count() <= 120;
-        if post_failure || short_steering {
+        // Objective post-failure intervention: user replied within the same active session
+        // after a previous turn with failed tool calls.
+        let same_session = self.prompt_time.is_some_and(|prev| {
+            let elapsed = timestamp.signed_duration_since(prev);
+            elapsed >= chrono::Duration::zero() && elapsed <= chrono::Duration::hours(1)
+        });
+        if same_session && self.turn_tool_failures > 0 {
             signals.correction_turns += 1;
         }
-        self.turn_tool_calls = 0;
         self.turn_tool_failures = 0;
+        self.prompt_time = Some(timestamp);
     }
 
     pub(crate) fn abort(&mut self, timestamp: DateTime<Utc>, signals: &mut FrustrationSignals) {
@@ -127,7 +127,6 @@ impl SessionSignals {
     }
 
     pub(crate) fn outcome(&mut self, failed: bool, signals: &mut FrustrationSignals) {
-        self.turn_tool_calls = self.turn_tool_calls.saturating_add(1);
         if failed {
             self.turn_tool_failures = self.turn_tool_failures.saturating_add(1);
         }
@@ -155,93 +154,9 @@ pub(crate) fn is_internal_advisor_message(text: &str) -> bool {
         )
 }
 
-pub(crate) fn classify_failure(output: &str) -> &'static str {
-    let lower = output.to_ascii_lowercase();
-    if lower.contains("no such file or directory")
-        || lower.contains("enoent")
-        || lower.contains("cannot find")
-        || lower.contains("file not found")
-        || lower.contains("does not exist")
-        || lower.contains("path not found")
-    {
-        "Missing files or paths"
-    } else if lower.contains("accessibility")
-        || lower.contains("applescript")
-        || lower.contains("desktop")
-        || lower.contains("window not found")
-        || lower.contains("ui element")
-        || lower.contains("osascript")
-        || lower.contains("powerpoint")
-        || lower.contains("click failed")
-    {
-        "Desktop automation issues"
-    } else if lower.contains("timed out")
-        || lower.contains("timeout")
-        || lower.contains("deadline exceeded")
-        || lower.contains("etimedout")
-    {
-        "Timeout-related errors"
-    } else if lower.contains("script error:")
-        || lower.contains("no tool calls were made")
-        || lower.contains("syntaxerror:")
-        || lower.contains("variable name expected")
-    {
-        "Codemode script errors"
-    } else if lower.contains("oldtext")
-        || lower.contains("old_text")
-        || lower.contains("target content not found")
-        || lower.contains("not found in the file")
-        || lower.contains("matches multiple")
-        || (lower.contains("match") && lower.contains("locations"))
-    {
-        "Ambiguous or nonmatching edits"
-    } else if lower.contains("command not found")
-        || lower.contains("not recognized as an internal")
-        || lower.contains("no such program")
-        || lower.contains("executable file not found")
-        || lower.contains(": not found")
-    {
-        "Commands unavailable"
-    } else if lower.contains("permission denied")
-        || lower.contains("eacces")
-        || lower.contains("unauthorized")
-        || lower.contains("forbidden")
-        || lower.contains("operation not permitted")
-    {
-        "Permission or auth errors"
-    } else if lower.contains("syntax error")
-        || lower.contains("compile")
-        || lower.contains("error[e")
-        || lower.contains("parse error")
-        || lower.contains("typeerror")
-    {
-        "Syntax or build errors"
-    } else if lower.contains("test result: failed")
-        || lower.contains("assertion ")
-        || lower.contains("panicked at")
-        || lower.contains("pytest")
-        || lower.contains("failed (")
-    {
-        "Test or assertion failures"
-    } else if lower.contains("fatal:")
-        || lower.contains("merge conflict")
-        || lower.contains("not a git repository")
-        || lower.contains("non-fast-forward")
-        || lower.contains("cannot lock ref")
-    {
-        "Git or VCS errors"
-    } else if lower.contains("connection refused")
-        || lower.contains("econnrefused")
-        || lower.contains("rate limit")
-        || lower.contains("429")
-        || lower.contains("502")
-        || lower.contains("503")
-        || lower.contains("dns")
-    {
-        "Network or API errors"
-    } else {
-        "Other tool errors"
-    }
+pub(crate) fn classify_failure(_output: &str) -> &'static str {
+    // Semantic failure clustering is delegated to the local LLM harness.
+    "Tool failure"
 }
 
 #[cfg(test)]

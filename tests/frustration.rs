@@ -35,7 +35,7 @@ fn synthetic_session_signals_are_deterministic_private_and_session_local()
     assert_eq!(
         report["pi"]["frustration"],
         json!({
-            "correction_turns":1, "repeated_prompts":1, "rapid_aborts":1, "tool_failure_streaks":1
+            "correction_turns":0, "repeated_prompts":1, "rapid_aborts":1, "tool_failure_streaks":1
         })
     );
     assert_eq!(report["pi"]["retry_loops"], 0);
@@ -153,7 +153,7 @@ fn scope_and_unknown_gaps_do_not_fabricate_repetition_or_streaks()
         "2026-02-01T00:00:00Z".parse()?,
         &gentrail_local::scope::Scope::Dir("/synthetic/project".into()),
     )?;
-    assert_eq!(report.pi.frustration.correction_turns, 1);
+    assert_eq!(report.pi.frustration.correction_turns, 0);
     assert_eq!(report.pi.frustration.repeated_prompts, 1);
     assert_eq!(report.pi.frustration.rapid_aborts, 1);
     assert_eq!(report.pi.frustration.tool_failure_streaks, 0);

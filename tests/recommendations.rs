@@ -43,7 +43,16 @@ fn only_recurring_patterns_survive_cache_and_selected_handoff(tc: TestCase) {
         if !format && first_failed && !last_failed && first != last {
             observe("claude-recovery-tests");
         }
-        let mut transcript=json!({"timestamp":"2026-01-10T00:00:00Z","type":"user","message":{"content":format!("{prompt}. private-{index}")}}).to_string();
+        let mut transcript = String::new();
+        if bits & 1 != 0 {
+            transcript.push_str(&json!({"timestamp":"2026-01-09T23:59:00Z","type":"user","message":{"content":"Start"}}).to_string());
+            transcript.push('\n');
+            transcript.push_str(&json!({"timestamp":"2026-01-09T23:59:10Z","type":"assistant","message":{"content":[{"type":"tool_use","id":"pre","name":"Read","input":{"file_path":"x"}}]}}).to_string());
+            transcript.push('\n');
+            transcript.push_str(&json!({"timestamp":"2026-01-09T23:59:20Z","type":"user","message":{"content":[{"type":"tool_result","tool_use_id":"pre","is_error":true,"content":"failed"}]}}).to_string());
+            transcript.push('\n');
+        }
+        transcript.push_str(&json!({"timestamp":"2026-01-10T00:00:00Z","type":"user","message":{"content":format!("{prompt}. private-{index}")}}).to_string());
         for (id, command, failed) in [("a", first, first_failed), ("b", last, last_failed)] {
             transcript.push('\n');
             transcript.push_str(&json!({"timestamp":"2026-01-10T00:01:00Z","type":"assistant","message":{"content":[{"type":"tool_use","id":id,"name":"Bash","input":{"command":command}}]}}).to_string());

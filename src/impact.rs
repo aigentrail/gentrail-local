@@ -800,7 +800,15 @@ mod tests {
             .enumerate()
         {
             let record = serde_json::json!({"timestamp":"2026-01-10T00:00:00Z","type":"user","message":{"content":prompt}});
-            std::fs::write(root.join(format!("{index}.jsonl")), format!("{record}\n")).unwrap();
+            let content = if index == 0 {
+                let first = serde_json::json!({"timestamp":"2026-01-09T23:59:57Z","type":"user","message":{"content":"Fix it"}});
+                let call = serde_json::json!({"timestamp":"2026-01-09T23:59:58Z","type":"assistant","message":{"content":[{"type":"tool_use","id":"t1","name":"Bash","input":{"command":"cargo test"}}]}});
+                let fail = serde_json::json!({"timestamp":"2026-01-09T23:59:59Z","type":"user","message":{"content":[{"type":"tool_result","tool_use_id":"t1","is_error":true,"content":"failed"}]}});
+                format!("{first}\n{call}\n{fail}\n{record}\n")
+            } else {
+                format!("{record}\n")
+            };
+            std::fs::write(root.join(format!("{index}.jsonl")), content).unwrap();
         }
         for _ in 0..2 {
             let analysis = crate::analysis::scan(home.path(), end(), &Scope::User).unwrap();
