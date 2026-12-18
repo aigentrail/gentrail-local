@@ -2281,27 +2281,59 @@ fn draw_overview_dashboard(
     ])
     .areas(area);
 
+    let danger = Style::default()
+        .fg(palette.danger)
+        .add_modifier(Modifier::BOLD);
+    let warning = Style::default()
+        .fg(palette.warning)
+        .add_modifier(Modifier::BOLD);
+    let success = Style::default()
+        .fg(palette.success)
+        .add_modifier(Modifier::BOLD);
+    let fail_style = if fail_pct >= 5.0 {
+        danger
+    } else if total.failed_tool_calls > 0 {
+        warning
+    } else {
+        success
+    };
     let core_spans = vec![
-        Span::styled(format_count(total.tool_calls), bold),
+        Span::styled(format_count(total.tool_calls), accent),
         Span::styled(" calls  ·  ", muted),
         Span::styled(format_count(sessions), bold),
         Span::styled(" sessions  ·  ", muted),
-        Span::styled(format_count(total.failed_tool_calls), bold),
+        Span::styled(format_count(total.failed_tool_calls), fail_style),
         Span::styled(" failures  ·  ", muted),
-        Span::styled(format!("{fail_pct:.2}%"), bold),
+        Span::styled(format!("{fail_pct:.2}%"), fail_style),
         Span::styled(" failure rate  ·  ", muted),
         Span::styled("30 days", muted),
     ];
+    let count_style = |n: u64, hot: Style| if n > 0 { hot } else { muted };
     let friction_spans = vec![
-        Span::styled(format_count(total.frustration.tool_failure_streaks), bold),
+        Span::styled(
+            format_count(total.frustration.tool_failure_streaks),
+            count_style(total.frustration.tool_failure_streaks, danger),
+        ),
         Span::styled(" failure streaks  ·  ", muted),
-        Span::styled(format_count(total.retry_loops), bold),
+        Span::styled(
+            format_count(total.retry_loops),
+            count_style(total.retry_loops, warning),
+        ),
         Span::styled(" identical loops  ·  ", muted),
-        Span::styled(format_count(total.frustration.rapid_aborts), bold),
+        Span::styled(
+            format_count(total.frustration.rapid_aborts),
+            count_style(total.frustration.rapid_aborts, warning),
+        ),
         Span::styled(" rapid aborts  ·  ", muted),
-        Span::styled(format_count(total.frustration.repeated_prompts), bold),
+        Span::styled(
+            format_count(total.frustration.repeated_prompts),
+            count_style(total.frustration.repeated_prompts, warning),
+        ),
         Span::styled(" repeated prompts  ·  ", muted),
-        Span::styled(format_count(total.frustration.correction_turns), bold),
+        Span::styled(
+            format_count(total.frustration.correction_turns),
+            count_style(total.frustration.correction_turns, warning),
+        ),
         Span::styled(" corrections", muted),
     ];
     let stats_lines = if single_stats_row {
@@ -2332,20 +2364,25 @@ fn draw_overview_dashboard(
         Constraint::Ratio(1, 4),
     ])
     .areas(see_metrics);
-    let metric = |value: String, label: &str| {
+    let metric = |value: String, label: &str, style: Style| {
         vec![
-            Line::styled(value, accent),
+            Line::styled(value, style),
             Line::styled(label.to_owned(), muted),
         ]
     };
     frame.render_widget(
-        Paragraph::new(metric(format_count(total.tasks), "Main user messages")),
+        Paragraph::new(metric(
+            format_count(total.tasks),
+            "Main user messages",
+            accent,
+        )),
         m1,
     );
     frame.render_widget(
         Paragraph::new(metric(
             format_count(total.turns_with_errors),
             "Turns with errors",
+            count_style(total.turns_with_errors, warning),
         )),
         m2,
     );
@@ -2353,6 +2390,7 @@ fn draw_overview_dashboard(
         Paragraph::new(metric(
             format_count(total.turns_with_three_plus_errors),
             "Turns with 3+ errors",
+            count_style(total.turns_with_three_plus_errors, danger),
         )),
         m3,
     );
@@ -2360,35 +2398,58 @@ fn draw_overview_dashboard(
         Paragraph::new(metric(
             format_count(total.turns_with_fifty_plus_calls),
             "Turns with 50+ calls",
+            count_style(total.turns_with_fifty_plus_calls, warning),
         )),
         m4,
     );
 
-    let [tool_col, _, struggle_col] = Layout::horizontal([
+    let [work_col, _, struggle_col] = Layout::horizontal([
         Constraint::Percentage(48),
         Constraint::Length(3),
         Constraint::Fill(1),
     ])
     .areas(see_lists);
 
-    // Left: TOOL FAILURES horizontal bar chart
-    let mut tool_lines = vec![Line::styled("TOOL FAILURES", muted), Line::raw("")];
-    let max_fail = by_tool.first().map(|(_, s)| s.failures).unwrap_or(1).max(1);
-    let max_rows = tool_col.height.saturating_sub(2) as usize;
-    if by_tool.is_empty() {
-        let empty_msg = if sessions == 0 && analysis.report.coverage.files > 0 {
-            format!(
-                "No sessions in this project scope ({} logs found overall). Press 4 Settings -> All projects.",
-                format_count(u64::from(analysis.report.coverage.files))
-            )
-        } else {
-            "No tool failures recorded.".to_owned()
-        };
-        tool_lines.push(Line::styled(empty_msg, muted));
+    // Left: WHERE YOUR AGENTS WORK (top tools by total calls)
+    let mut by_calls: Vec<_> = total
+        .tool_stats
+        .iter()
+        .filter(|(_, s)| s.calls > 0)
+        .collect();
+    by_calls.sort_by(|a, b| b.1.calls.cmp(&a.1.calls).then_with(|| a.0.cmp(b.0)));
+    let mut work_lines = vec![Line::styled("WHERE YOUR AGENTS WORK", muted), Line::raw("")];
+    let max_calls = by_calls.first().map(|(_, s)| s.calls).unwrap_or(1).max(1);
+    let max_rows = work_col.height.saturating_sub(2) as usize;
+    if by_calls.is_empty() {
+        work_lines.push(Line::styled("No tool calls recorded.", muted));
     } else {
-        let name_w = (usize::from(tool_col.width) / 3).clamp(12, 22);
-        let bar_w = usize::from(tool_col.width)
-            .saturating_sub(name_w + 15)
+        let name_w = (usize::from(work_col.width) / 3).clamp(12, 22);
+        let bar_w = usize::from(work_col.width)
+            .saturating_sub(name_w + 10)
+            .clamp(10, 40);
+        for (tool, stats) in by_calls.into_iter().take(max_rows) {
+            let bar_len = ((stats.calls * bar_w as u64) / max_calls).max(1) as usize;
+            let bar = "█".repeat(bar_len);
+            let pad = " ".repeat(bar_w.saturating_sub(bar_len));
+            work_lines.push(Line::from(vec![
+                Span::styled(format!("{:<name_w$} ", truncate_chars(tool, name_w)), bold),
+                Span::styled(bar, Style::default().fg(palette.accent)),
+                Span::raw(pad),
+                Span::styled(format!(" {:>7}", format_count(stats.calls)), muted),
+            ]));
+        }
+    }
+    frame.render_widget(Paragraph::new(work_lines), work_col);
+
+    // Right: WHERE THEY STRUGGLE (top tools by failures with semantic heat colors)
+    let mut struggle_lines = vec![Line::styled("WHERE THEY STRUGGLE", muted), Line::raw("")];
+    let max_fail = by_tool.first().map(|(_, s)| s.failures).unwrap_or(1).max(1);
+    if by_tool.is_empty() {
+        struggle_lines.push(Line::styled("No tool failures recorded.", muted));
+    } else {
+        let name_w = (usize::from(struggle_col.width) / 3).clamp(12, 22);
+        let bar_w = usize::from(struggle_col.width)
+            .saturating_sub(name_w + 16)
             .clamp(10, 40);
         for (tool, stats) in by_tool.into_iter().take(max_rows) {
             let pct = if stats.calls > 0 {
@@ -2396,32 +2457,24 @@ fn draw_overview_dashboard(
             } else {
                 0.0
             };
+            let bar_color = if pct >= 15.0 {
+                palette.danger
+            } else if pct >= 5.0 {
+                palette.warning
+            } else {
+                palette.accent
+            };
             let bar_len = ((stats.failures * bar_w as u64) / max_fail).max(1) as usize;
             let bar = "█".repeat(bar_len);
             let pad = " ".repeat(bar_w.saturating_sub(bar_len));
-            tool_lines.push(Line::from(vec![
-                Span::styled(format!("{:<name_w$} ", truncate_chars(tool, name_w)), bold),
-                Span::styled(bar, Style::default().fg(palette.accent)),
-                Span::raw(pad),
-                Span::styled(format!(" {:>5}  {:>5.1}%", stats.failures, pct), muted),
-            ]));
-        }
-    }
-    frame.render_widget(Paragraph::new(tool_lines), tool_col);
-
-    // Right: WHERE YOUR AGENTS STRUGGLE
-    let mut struggle_lines = vec![
-        Line::styled("WHERE YOUR AGENTS STRUGGLE", muted),
-        Line::raw(""),
-    ];
-    if cats.is_empty() {
-        struggle_lines.push(Line::styled("No recurring failure categories.", muted));
-    } else {
-        let cat_w = usize::from(struggle_col.width).saturating_sub(8).max(20);
-        for (cat, count) in cats.into_iter().take(max_rows) {
             struggle_lines.push(Line::from(vec![
-                Span::styled(format!("{:<cat_w$} ", truncate_chars(cat, cat_w)), bold),
-                Span::styled(format!("{:>6}", format_count(*count)), accent),
+                Span::styled(format!("{:<name_w$} ", truncate_chars(tool, name_w)), bold),
+                Span::styled(bar, Style::default().fg(bar_color)),
+                Span::raw(pad),
+                Span::styled(
+                    format!(" {:>5}  {:>5.1}%", stats.failures, pct),
+                    Style::default().fg(bar_color),
+                ),
             ]));
         }
     }
@@ -2433,9 +2486,15 @@ fn draw_overview_dashboard(
     frame.render_widget(ctrl_card, ctrl_row);
     let mut ctrl_lines = vec![
         Line::from(vec![
-            Span::styled(format_count(total.potential_pii_outputs), bold),
+            Span::styled(
+                format_count(total.potential_pii_outputs),
+                count_style(total.potential_pii_outputs, danger),
+            ),
             Span::styled(" potential PII outputs  ·  ", muted),
-            Span::styled(format_count(total.potentially_risky_actions), bold),
+            Span::styled(
+                format_count(total.potentially_risky_actions),
+                count_style(total.potentially_risky_actions, warning),
+            ),
             Span::styled(" risky command matches  ·  ", muted),
             Span::styled("External disclosure: not established", muted),
         ]),
@@ -2453,6 +2512,12 @@ fn draw_overview_dashboard(
             Span::styled("PROPOSED ACTION", muted),
         ]));
         for finding in scored.iter().take(4) {
+            let gate_label = finding.proposed_gate.label();
+            let gate_style = match gate_label {
+                "BLOCK" => danger,
+                "ASK FIRST" | "NOTIFY" => warning,
+                _ => success,
+            };
             ctrl_lines.push(Line::from(vec![
                 Span::styled(
                     format!("{:<40} ", truncate_chars(&finding.rule_name, 40)),
@@ -2462,7 +2527,7 @@ fn draw_overview_dashboard(
                     format!("{:<34} ", truncate_chars(&finding.signal_summary, 34)),
                     muted,
                 ),
-                Span::styled(finding.proposed_gate.label(), accent),
+                Span::styled(gate_label, gate_style),
             ]));
         }
     }

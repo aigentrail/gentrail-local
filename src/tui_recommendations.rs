@@ -2037,11 +2037,11 @@ impl Panel {
                 };
                 let (prio_label, prio_color) = priority_badge(matches, item.sessions, palette);
                 let kind_label = change_kind_label(item);
-                let meta_rest = format!(
-                    " · {} · {} matches{tracked}",
-                    display_text(&agents.join(" · ")),
-                    format_count(matches)
-                );
+                let prio_cell = format!("{prio_label:<6}");
+                let kind_cell = format!("  {kind_label:<13}");
+                let agent_cell = format!("{:<10}", display_text(&agents.join(",")));
+                let rest_cell =
+                    format!("  {agent_cell}  {} matches{tracked}", format_count(matches));
                 let meta_line = if focused {
                     let bg = palette.surface_bg();
                     Line::from(vec![
@@ -2054,30 +2054,24 @@ impl Panel {
                         ),
                         Span::styled(indent, muted.bg(bg)),
                         Span::styled(
-                            prio_label,
+                            prio_cell,
                             Style::default()
                                 .fg(prio_color)
                                 .bg(bg)
                                 .add_modifier(Modifier::BOLD),
                         ),
-                        Span::styled(
-                            format!(" · {kind_label}"),
-                            Style::default().fg(palette.accent).bg(bg),
-                        ),
-                        Span::styled(meta_rest, muted.bg(bg)),
+                        Span::styled(kind_cell, Style::default().fg(palette.accent).bg(bg)),
+                        Span::styled(rest_cell, muted.bg(bg)),
                     ])
                 } else {
                     Line::from(vec![
                         Span::styled(format!(" {indent}"), muted),
                         Span::styled(
-                            prio_label,
+                            prio_cell,
                             Style::default().fg(prio_color).add_modifier(Modifier::BOLD),
                         ),
-                        Span::styled(
-                            format!(" · {kind_label}"),
-                            Style::default().fg(palette.accent),
-                        ),
-                        Span::styled(meta_rest, muted),
+                        Span::styled(kind_cell, Style::default().fg(palette.accent)),
+                        Span::styled(rest_cell, muted),
                     ])
                 };
                 lines.push(meta_line);
