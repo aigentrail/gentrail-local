@@ -1588,20 +1588,23 @@ impl App {
             return;
         }
         if let Some(setup) = &mut self.setup {
-            let area = if let Some(Notice::Error(error)) = &self.notice {
-                let [message, body] =
-                    Layout::vertical([Constraint::Length(2), Constraint::Min(1)]).areas(main);
+            let subheader_right = setup.project_label();
+            let footer_items = setup.footer_items();
+            let shell_body =
+                draw_shell_chrome(frame, palette, "Scan setup", &subheader_right, footer_items);
+            let mut body_rect = shell_body.rect();
+            if let Some(Notice::Error(error)) = &self.notice {
+                let [message, rest] =
+                    Layout::vertical([Constraint::Length(2), Constraint::Min(1)]).areas(body_rect);
                 frame.render_widget(
                     Paragraph::new(error.as_str())
                         .wrap(Wrap { trim: true })
                         .style(Style::default().fg(palette.danger)),
                     message,
                 );
-                body
-            } else {
-                main
-            };
-            setup.draw(palette, frame, header.union(area), footer);
+                body_rect = rest;
+            }
+            setup.draw(palette, frame, ShellBody(body_rect));
             return;
         }
         if let ScanState::Loading(_, _, progress) = &self.scan
@@ -1913,6 +1916,91 @@ const NAV_FOOTER_ITEMS: &[(&str, &str)] = &[
     ("^K", "commands"),
     ("q", "quit"),
 ];
+
+/// Sealed content region produced only by [`draw_shell_chrome`].
+/// Screens taking `ShellBody` cannot bypass the shared header, divider, outer inset, or footer.
+#[derive(Clone, Copy, Debug)]
+struct ShellBody(Rect);
+
+impl ShellBody {
+    fn rect(self) -> Rect {
+        self.0
+    }
+}
+
+fn draw_shell_chrome(
+    frame: &mut Frame,
+    palette: &Palette,
+    subheader_left: &str,
+    subheader_right: &str,
+    footer_items: &[(&str, &str)],
+) -> ShellBody {
+    let full = frame.area();
+    let tall = full.height >= 26 && full.width >= 115;
+    let bar_height = if tall { 9 } else { 2 };
+    let [bar, rest, footer_area] = Layout::vertical([
+        Constraint::Length(bar_height),
+        Constraint::Min(0),
+        Constraint::Length(2),
+    ])
+    .areas(full);
+
+    let divider = Block::new()
+        .borders(ratatui::widgets::Borders::BOTTOM)
+        .border_style(Style::default().fg(palette.border));
+    frame.render_widget(divider, bar);
+
+    let y = if tall { bar.y + 7 } else { bar.y };
+    if tall {
+        let logo_rect = Rect::new(bar.x + GUTTER_X, bar.y + GUTTER_Y, 64, 5).intersection(bar);
+        frame.render_widget(
+            Paragraph::new(crate::tui::navigation::gentrail_logo_lines(palette)),
+            logo_rect,
+        );
+    }
+    let left_rect = Rect::new(
+        bar.x + GUTTER_X,
+        y,
+        bar.width.saturating_sub(GUTTER_X * 2),
+        1,
+    )
+    .intersection(bar);
+    frame.render_widget(
+        Line::styled(
+            subheader_left.to_owned(),
+            Style::default()
+                .fg(palette.accent)
+                .add_modifier(Modifier::BOLD),
+        ),
+        left_rect,
+    );
+    if !subheader_right.is_empty() {
+        frame.render_widget(
+            Paragraph::new(Line::styled(
+                subheader_right.to_owned(),
+                Style::default().fg(palette.muted),
+            ))
+            .alignment(Alignment::Right),
+            left_rect,
+        );
+    }
+
+    let footer_row = Rect::new(
+        footer_area.x + GUTTER_X,
+        footer_area.y + 1,
+        footer_area.width.saturating_sub(GUTTER_X * 2),
+        1,
+    );
+    draw_key_footer(frame, footer_row, palette, footer_items);
+
+    let content = Rect::new(
+        rest.x + GUTTER_X,
+        rest.y + 1,
+        rest.width.saturating_sub(GUTTER_X * 2),
+        rest.height.saturating_sub(1),
+    );
+    ShellBody(content)
+}
 
 fn draw_footer_divider(frame: &mut Frame, footer_y: u16, palette: &Palette) {
     let divider_y = footer_y.saturating_sub(1);

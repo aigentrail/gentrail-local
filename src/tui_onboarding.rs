@@ -555,7 +555,36 @@ impl Setup {
                 .collect(),
         }
     }
-    pub fn draw(&mut self, palette: &Palette, frame: &mut Frame, body: Rect, footer: Rect) {
+    pub(super) fn project_label(&self) -> String {
+        let scope_raw = self.scope_label();
+        let name = std::path::Path::new(&scope_raw)
+            .file_name()
+            .and_then(|n| n.to_str())
+            .unwrap_or(&scope_raw);
+        format!("project {name}")
+    }
+
+    pub(super) fn footer_items(&self) -> &'static [(&'static str, &'static str)] {
+        match self.page {
+            Page::Access => &[
+                ("↑↓", "section"),
+                ("←→ / space", "change"),
+                ("⏎", "scan"),
+                ("esc", "exit"),
+            ],
+            Page::Sample => &[("⏎ / esc", "back")],
+            Page::Details => &[("↑↓", "scroll"), ("esc", "back")],
+            Page::Goal => &[("↑↓", "choose"), ("⏎", "continue"), ("esc", "exit")],
+        }
+    }
+
+    pub(super) fn draw(
+        &mut self,
+        palette: &Palette,
+        frame: &mut Frame,
+        shell_body: super::ShellBody,
+    ) {
+        let body = shell_body.rect();
         let bold = Style::default()
             .fg(palette.text)
             .add_modifier(Modifier::BOLD);
@@ -782,10 +811,6 @@ impl Setup {
                         status_inner,
                     );
 
-                    frame.render_widget(
-                        Paragraph::new("↑↓ choose   ⏎ continue   t sample   esc exit").style(dim),
-                        footer,
-                    );
                     return;
                 }
                 body = contextual_panel(
@@ -861,49 +886,14 @@ impl Setup {
                 "↑↓ Scroll    Esc Back"
             }
             Page::Access => {
-                if body.width >= 80 && body.height >= 20 {
-                    let [top_bar, center_area, _] = Layout::vertical([
-                        Constraint::Length(7),
-                        Constraint::Min(14),
-                        Constraint::Length(1),
-                    ])
-                    .areas(body);
-
-                    let top_block = Block::new()
-                        .borders(ratatui::widgets::Borders::BOTTOM)
-                        .border_style(Style::default().fg(palette.border));
-                    let top_inner = top_block.inner(top_bar);
-                    frame.render_widget(top_block, top_bar);
-                    let [logo_area, meta_area] =
-                        Layout::horizontal([Constraint::Length(64), Constraint::Min(0)])
-                            .areas(top_inner);
-                    frame.render_widget(
-                        Paragraph::new(navigation::gentrail_logo_lines(palette)),
-                        logo_area,
-                    );
+                if body.width >= 80 && body.height >= 16 {
                     let scope_raw = self.scope_label();
                     let project_name = std::path::Path::new(&scope_raw)
                         .file_name()
                         .and_then(|n| n.to_str())
                         .unwrap_or(&scope_raw);
-                    frame.render_widget(
-                        Paragraph::new(vec![
-                            Line::raw(""),
-                            Line::raw(""),
-                            Line::raw(""),
-                            Line::raw(""),
-                            Line::from(vec![
-                                Span::styled("project ", dim),
-                                Span::styled(project_name.to_owned(), bold),
-                            ]),
-                        ])
-                        .alignment(Alignment::Right),
-                        meta_area,
-                    );
-
-                    let col = center_area.inner(Margin::new(0, GUTTER_Y));
                     let [heading_area, columns_area] =
-                        Layout::vertical([Constraint::Length(2), Constraint::Min(14)]).areas(col);
+                        Layout::vertical([Constraint::Length(2), Constraint::Min(14)]).areas(body);
                     let [left_col, _, right_col] = Layout::horizontal([
                         Constraint::Percentage(56),
                         Constraint::Length(4),
@@ -1148,32 +1138,6 @@ impl Setup {
                         ])
                         .block(card("What Gentrail does", false)),
                         info_card,
-                    );
-
-                    // Universal 4-key footer
-                    let [foot_left, foot_right] =
-                        Layout::horizontal([Constraint::Min(0), Constraint::Length(22)])
-                            .areas(footer);
-                    frame.render_widget(
-                        Line::from(vec![
-                            Span::styled("↑↓", bold),
-                            Span::styled(" section   ", dim),
-                            Span::styled("←→ / space", bold),
-                            Span::styled(" change   ", dim),
-                            Span::styled("⏎", bold),
-                            Span::styled(" scan   ", dim),
-                            Span::styled("esc", bold),
-                            Span::styled(" back", dim),
-                        ]),
-                        foot_left,
-                    );
-                    frame.render_widget(
-                        Paragraph::new(Line::from(vec![
-                            Span::styled("● ", Style::default().fg(palette.success)),
-                            Span::styled("local", dim),
-                        ]))
-                        .alignment(Alignment::Right),
-                        foot_right,
                     );
                     return;
                 }
@@ -1470,6 +1434,6 @@ impl Setup {
             }
         }
         frame.render_widget(paragraph.scroll((self.scroll, 0)), body);
-        frame.render_widget(Paragraph::new(keys).style(dim), footer);
+        let _ = keys;
     }
 }
