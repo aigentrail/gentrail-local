@@ -2169,12 +2169,12 @@ fn draw_overview_dashboard(
     let list_rows = by_tool.len().max(cats.len()).clamp(1, 8) as u16;
     let see_height = 9 + list_rows;
     let ctrl_height = if scored.is_empty() {
-        5
+        7
     } else {
-        5 + scored.len().min(4) as u16
+        7 + scored.len().min(4) as u16
     };
     let [stats_row, _, see_row, _, ctrl_row, _, cov_row, _] = Layout::vertical([
-        Constraint::Length(1),
+        Constraint::Length(2),
         Constraint::Length(1),
         Constraint::Length(see_height),
         Constraint::Length(1),
@@ -2185,19 +2185,32 @@ fn draw_overview_dashboard(
     ])
     .areas(area);
 
-    // Top summary strip
+    // Top summary strip (2 rows: core counts + friction signals)
     frame.render_widget(
-        Line::from(vec![
-            Span::styled(format_count(total.tool_calls), bold),
-            Span::styled(" calls  ·  ", muted),
-            Span::styled(format_count(sessions), bold),
-            Span::styled(" sessions  ·  ", muted),
-            Span::styled(format_count(total.failed_tool_calls), bold),
-            Span::styled(" failures  ·  ", muted),
-            Span::styled(format!("{fail_pct:.2}%"), bold),
-            Span::styled(" failure rate  ·  ", muted),
-            Span::styled(format_count(total.frustration.tool_failure_streaks), bold),
-            Span::styled(" failure streaks", muted),
+        Paragraph::new(vec![
+            Line::from(vec![
+                Span::styled(format_count(total.tool_calls), bold),
+                Span::styled(" calls  ·  ", muted),
+                Span::styled(format_count(sessions), bold),
+                Span::styled(" sessions  ·  ", muted),
+                Span::styled(format_count(total.failed_tool_calls), bold),
+                Span::styled(" failures  ·  ", muted),
+                Span::styled(format!("{fail_pct:.2}%"), bold),
+                Span::styled(" failure rate  ·  ", muted),
+                Span::styled("30 days", muted),
+            ]),
+            Line::from(vec![
+                Span::styled(format_count(total.frustration.tool_failure_streaks), bold),
+                Span::styled(" failure streaks  ·  ", muted),
+                Span::styled(format_count(total.retry_loops), bold),
+                Span::styled(" identical loops  ·  ", muted),
+                Span::styled(format_count(total.frustration.rapid_aborts), bold),
+                Span::styled(" rapid aborts  ·  ", muted),
+                Span::styled(format_count(total.frustration.repeated_prompts), bold),
+                Span::styled(" repeated prompts  ·  ", muted),
+                Span::styled(format_count(total.frustration.correction_turns), bold),
+                Span::styled(" corrections", muted),
+            ]),
         ]),
         stats_row,
     );
@@ -2264,7 +2277,15 @@ fn draw_overview_dashboard(
     let max_fail = by_tool.first().map(|(_, s)| s.failures).unwrap_or(1).max(1);
     let max_rows = tool_col.height.saturating_sub(2) as usize;
     if by_tool.is_empty() {
-        tool_lines.push(Line::styled("No tool failures recorded.", muted));
+        let empty_msg = if sessions == 0 && analysis.report.coverage.files > 0 {
+            format!(
+                "No sessions in this project scope ({} logs found overall). Press 4 Settings -> All projects.",
+                format_count(u64::from(analysis.report.coverage.files))
+            )
+        } else {
+            "No tool failures recorded.".to_owned()
+        };
+        tool_lines.push(Line::styled(empty_msg, muted));
     } else {
         for (tool, stats) in by_tool.into_iter().take(max_rows) {
             let pct = if stats.calls > 0 {
@@ -2306,7 +2327,16 @@ fn draw_overview_dashboard(
     let ctrl_card = panel(palette, "CONTROL · Suggested rules based on your activity");
     let ctrl_inner = ctrl_card.inner(ctrl_row);
     frame.render_widget(ctrl_card, ctrl_row);
-    let mut ctrl_lines = Vec::new();
+    let mut ctrl_lines = vec![
+        Line::from(vec![
+            Span::styled(format_count(total.potential_pii_outputs), bold),
+            Span::styled(" potential PII outputs  ·  ", muted),
+            Span::styled(format_count(total.potentially_risky_actions), bold),
+            Span::styled(" risky command matches  ·  ", muted),
+            Span::styled("External disclosure: not established", muted),
+        ]),
+        Line::raw(""),
+    ];
     if scored.is_empty() {
         ctrl_lines.push(Line::styled(
             "No historical rule triggers detected. Press 3 Control to configure hooks.",

@@ -1612,12 +1612,26 @@ impl Panel {
                 let bold = Style::default()
                     .fg(palette.text)
                     .add_modifier(Modifier::BOLD);
+                let sample_header = if item.evidence.len() < item.count as usize {
+                    format!(
+                        "MATCHED SESSIONS (showing {} of {} matches across {} sessions)",
+                        format_count(item.evidence.len() as u64),
+                        format_count(item.count),
+                        format_count(u64::from(item.sessions)),
+                    )
+                } else {
+                    format!(
+                        "MATCHED SESSIONS ({} matches across {} sessions)",
+                        format_count(item.count),
+                        format_count(u64::from(item.sessions)),
+                    )
+                };
                 let mut ev_lines = vec![
                     Line::styled(display_text(&item.title), bold),
                     Line::styled(summary(item), muted),
                     Line::raw(""),
                     Line::styled(
-                        "MATCHED SESSIONS",
+                        sample_header,
                         Style::default()
                             .fg(palette.accent)
                             .add_modifier(Modifier::BOLD),
