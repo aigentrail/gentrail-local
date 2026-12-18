@@ -862,7 +862,7 @@ impl App {
                 Ok(onboarding::Outcome::Scan(selection, reviewer)) => {
                     self.setup = None;
                     self.home_selected = 0;
-                    self.view = View::Recommendations;
+                    self.view = View::Home;
                     self.start_scan(selection, reviewer);
                 }
             }
