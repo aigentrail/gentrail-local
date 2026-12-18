@@ -832,68 +832,80 @@ impl Setup {
                         card_sources,
                     );
 
-                    // 2. Scope card (vertical list)
+                    // 2. Scope card (vertical list with unified selector)
                     let is_all = matches!(self.scope, Scope::User);
+                    let scope_focused = self.section == Section::Scope;
                     frame.render_widget(
                         Paragraph::new(vec![
-                            if !is_all {
-                                Line::styled(
-                                    format!("● This project ({project_name})"),
-                                    active_style,
-                                )
-                            } else {
-                                Line::styled(format!("○ This project ({project_name})"), dim)
-                            },
-                            if is_all {
-                                Line::styled("● All projects", active_style)
-                            } else {
-                                Line::styled("○ All projects", dim)
-                            },
+                            palette.list_line(
+                                scope_focused && !is_all,
+                                Some(ListMark::Radio(!is_all)),
+                                format!("This project ({project_name})"),
+                            ),
+                            palette.list_line(
+                                scope_focused && is_all,
+                                Some(ListMark::Radio(is_all)),
+                                "All projects",
+                            ),
                         ])
-                        .block(card("Scope", self.section == Section::Scope)),
+                        .block(card("Scope", scope_focused)),
                         card_scope,
                     );
 
                     // 3. Window card
+                    let win_focused = self.section == Section::Window;
+                    let win_bg = if win_focused {
+                        palette.surface_bg()
+                    } else {
+                        Color::Reset
+                    };
                     frame.render_widget(
                         Paragraph::new(Line::from(vec![
-                            Span::styled("[←]  ", active_style),
+                            Span::styled(
+                                if win_focused { "▌ " } else { "  " },
+                                Style::default()
+                                    .fg(palette.accent)
+                                    .bg(win_bg)
+                                    .add_modifier(Modifier::BOLD),
+                            ),
+                            Span::styled("[←]  ", active_style.bg(win_bg)),
                             Span::styled(
                                 (self.end - chrono::Duration::days(30))
                                     .format("%d %b")
                                     .to_string(),
-                                bold,
+                                bold.bg(win_bg),
                             ),
-                            Span::styled(" ───▶ ", accent),
-                            Span::styled(self.end.format("%d %b").to_string(), bold),
-                            Span::styled("  [→]", active_style),
-                            Span::styled("   30 days · UTC", dim),
+                            Span::styled(" ───▶ ", accent.bg(win_bg)),
+                            Span::styled(self.end.format("%d %b").to_string(), bold.bg(win_bg)),
+                            Span::styled("  [→]", active_style.bg(win_bg)),
+                            Span::styled("   30 days · UTC", dim.bg(win_bg)),
                         ]))
-                        .block(card("Window", self.section == Section::Window)),
+                        .block(card("Window", win_focused)),
                         card_window,
                     );
 
-                    // 4. Harness card (vertical list including omp)
+                    // 4. Harness card (vertical list including omp and agy)
                     let harnesses = [
                         fix::Agent::Claude,
                         fix::Agent::Codex,
                         fix::Agent::Omp,
                         fix::Agent::Pi,
+                        fix::Agent::Agy,
                     ];
                     let active_agent = self.profile.agent.unwrap_or(fix::Agent::Claude);
+                    let harness_focused = self.section == Section::Harness;
                     let harness_lines: Vec<Line<'static>> = harnesses
                         .into_iter()
                         .map(|agent| {
-                            if agent == active_agent {
-                                Line::styled(format!("● {}", agent.label()), active_style)
-                            } else {
-                                Line::styled(format!("○ {}", agent.label()), dim)
-                            }
+                            palette.list_line(
+                                harness_focused && agent == active_agent,
+                                Some(ListMark::Radio(agent == active_agent)),
+                                agent.label(),
+                            )
                         })
                         .collect();
                     frame.render_widget(
-                        Paragraph::new(harness_lines)
-                            .block(card("Harness", self.section == Section::Harness)),
+                        Paragraph::new(harness_lines).block(card("Harness", harness_focused)),
                         card_harness,
                     );
 

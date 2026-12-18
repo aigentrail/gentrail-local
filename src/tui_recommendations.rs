@@ -1913,12 +1913,29 @@ impl Panel {
                         agents.push(entry.agent.as_str());
                     }
                 }
-                let indent = if open { "      " } else { "  " };
+                let indent = if open { "     " } else { " " };
+                let sub_line = |text: String| -> Line<'static> {
+                    if focused {
+                        let bg = palette.surface_bg();
+                        Line::from(vec![
+                            Span::styled(
+                                "▌",
+                                Style::default()
+                                    .fg(palette.accent)
+                                    .bg(bg)
+                                    .add_modifier(Modifier::BOLD),
+                            ),
+                            Span::styled(format!("{indent}{text}"), muted.bg(bg)),
+                        ])
+                    } else {
+                        Line::styled(format!(" {indent}{text}"), muted)
+                    }
+                };
                 if stride == 4 {
                     let reason = self
                         .suggestion(item)
                         .map_or_else(|| item.reason(), |s| s.reason.as_str());
-                    lines.push(Line::styled(format!("{indent}{reason}"), muted));
+                    lines.push(sub_line(reason.to_owned()));
                 }
                 let tracked = if !open
                     && members.iter().all(|&i| {
@@ -1931,14 +1948,11 @@ impl Panel {
                 } else {
                     ""
                 };
-                lines.push(Line::styled(
-                    format!(
-                        "{indent}{} · {} matches{tracked}",
-                        display_text(&agents.join(" · ")),
-                        format_count(matches)
-                    ),
-                    muted,
-                ));
+                lines.push(sub_line(format!(
+                    "{} · {} matches{tracked}",
+                    display_text(&agents.join(" · ")),
+                    format_count(matches)
+                )));
             }
             let width = if split && matches!(command, Command::Open(_)) {
                 list.width - 1
