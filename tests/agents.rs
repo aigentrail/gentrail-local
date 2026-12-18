@@ -86,7 +86,7 @@ fn pi_and_omp_both_layouts_and_credential_exclusion() -> Result<(), Box<dyn std:
         "frustration":{"correction_turns":0,"repeated_prompts":0,"rapid_aborts":0,"tool_failure_streaks":0}})
     );
     assert_eq!(report["coverage"]["files"], 4);
-    assert_eq!(report["coverage"]["missing_roots"], 9);
+    assert_eq!(report["coverage"]["missing_roots"], 10);
     assert_eq!(report["coverage"]["invalid_records"], 0);
     assert_eq!(report["coverage"]["unresolved_tool_calls"], 0);
     Ok(())
