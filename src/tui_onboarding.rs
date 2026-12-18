@@ -849,6 +849,7 @@ impl Setup {
                     ])
                     .areas(columns_area);
 
+                    let scope_h = if self.scope_picker.is_some() { 10 } else { 5 };
                     let [
                         card_scope,
                         _,
@@ -861,7 +862,7 @@ impl Setup {
                         cta_area,
                         _,
                     ] = Layout::vertical([
-                        Constraint::Length(5),
+                        Constraint::Length(scope_h),
                         Constraint::Length(1),
                         Constraint::Length(5),
                         Constraint::Length(1),
@@ -972,16 +973,19 @@ impl Setup {
                     } else {
                         "Scope"
                     };
+                    let mut scope_lines = vec![
+                        radio_line(self.scope_choice == 0, "All projects".to_owned()),
+                        radio_line(
+                            self.scope_choice == 1,
+                            format!("This directory ({project_name})"),
+                        ),
+                        radio_line(self.scope_choice == 2, custom_label),
+                    ];
+                    if let Some(picker) = &self.scope_picker {
+                        scope_lines.extend(picker.inline_lines(palette, &self.home, 4));
+                    }
                     frame.render_widget(
-                        Paragraph::new(vec![
-                            radio_line(self.scope_choice == 0, "All projects".to_owned()),
-                            radio_line(
-                                self.scope_choice == 1,
-                                format!("This directory ({project_name})"),
-                            ),
-                            radio_line(self.scope_choice == 2, custom_label),
-                        ])
-                        .block(card(scope_title, scope_focused)),
+                        Paragraph::new(scope_lines).block(card(scope_title, scope_focused)),
                         card_scope,
                     );
 
@@ -1039,9 +1043,6 @@ impl Setup {
                         scan_focused,
                     );
                     self.targets.push((cta_rect, Target::Activate));
-                    if let Some(picker) = &self.scope_picker {
-                        picker.draw(frame, frame.area(), palette, &self.home);
-                    }
 
                     // Column 2: quiet secondary context
                     let [info_card, _] =

@@ -191,6 +191,46 @@ impl ScopePicker {
         }
     }
 
+    pub(super) fn inline_lines(
+        &self,
+        palette: &Palette,
+        home: &Path,
+        max_items: usize,
+    ) -> Vec<Line<'static>> {
+        let accent = Style::default()
+            .fg(palette.accent)
+            .add_modifier(Modifier::BOLD);
+        let bold = Style::default()
+            .fg(palette.text)
+            .add_modifier(Modifier::BOLD);
+        let muted = Style::default().fg(palette.muted);
+        let mut lines = vec![Line::from(vec![
+            Span::styled("  > ", accent),
+            Span::styled(
+                if self.query.is_empty() {
+                    "Type folder name or path…".to_owned()
+                } else {
+                    format!("{}▎", self.query)
+                },
+                if self.query.is_empty() { muted } else { bold },
+            ),
+        ])];
+        let items = self.filtered(home);
+        if items.is_empty() {
+            lines.push(Line::styled("    No matching directories", muted));
+        } else {
+            for (idx, entry) in items.iter().take(max_items).enumerate() {
+                let focused = idx == self.selected;
+                lines.push(Line::from(vec![
+                    Span::styled(if focused { "  › " } else { "    " }, accent),
+                    Span::styled(entry.label.clone(), if focused { accent } else { bold }),
+                    Span::styled(format!("  {}", entry.detail), muted),
+                ]));
+            }
+        }
+        lines
+    }
+
     pub(super) fn draw(&self, frame: &mut Frame, area: Rect, palette: &Palette, home: &Path) {
         let width = area.width.clamp(36, 72);
         let height = area.height.clamp(9, 18);
