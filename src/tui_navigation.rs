@@ -265,7 +265,7 @@ impl App {
             && self.settings.is_none()
             && matches!(self.scan, ScanState::Ready(_))
         {
-            self.view = View::Recommendations;
+            self.view = View::ScanDetails;
         }
         let tall = area.height >= 26 && area.width >= 115;
         let bar_height = if tall {
