@@ -536,6 +536,20 @@ Prioritize the user's goals. Merge the same problem across harnesses into one su
         totals.frustration.correction_turns,
         totals.repeated_tool_approaches,
     ));
+    let scored =
+        crate::factory::score_analysis(analysis, &crate::factory::FactoryConfig::default());
+    if !scored.is_empty() {
+        output.push_str("\nScored factory findings (simulated gates):\n");
+        for finding in scored {
+            output.push_str(&format!(
+                "- [{}] {} ({}) -> gate {}\n",
+                finding.severity.label(),
+                finding.rule_name,
+                finding.signal_summary,
+                finding.proposed_gate.label()
+            ));
+        }
+    }
     output.push_str("\nCounts do not establish causes. Tracking does not prove improvement.\n");
     output.push_str(&analysis.report.plain_text(scope));
     output

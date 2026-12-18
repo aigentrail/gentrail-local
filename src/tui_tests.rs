@@ -577,13 +577,18 @@ fn frustration_observations_are_visible_in_both_themes_and_sizes()
             let mut terminal = Terminal::new(TestBackend::new(width, 46))?;
             terminal.draw(|frame| app.draw(frame))?;
             let text = screen_text(&terminal);
-            for label in [
-                "Session friction",
-                "Corrections",
-                "Repeats",
-                "Aborts",
-                "Fail streaks",
-            ] {
+            let labels: &[&str] = if width >= 115 {
+                &["SEE", "failure streaks", "CONTROL"]
+            } else {
+                &[
+                    "Session friction",
+                    "Corrections",
+                    "Repeats",
+                    "Aborts",
+                    "Fail streaks",
+                ]
+            };
+            for label in labels {
                 assert!(text.contains(label), "{width} {suffix}: {label}");
             }
             insta::assert_debug_snapshot!(
@@ -792,16 +797,16 @@ fn hook_controls_stay_local_and_do_not_scan() -> Result<(), Box<dyn std::error::
 fn navigation_and_scan_workers_remain_bounded() -> Result<(), Box<dyn std::error::Error>> {
     let mut app = app(Theme::Dark);
     let mut terminal = Terminal::new(TestBackend::new(80, 24))?;
-    app.view = View::Overview;
+    app.view = View::ScanDetails;
     terminal.draw(|frame| app.draw(frame))?;
     press(&mut app, KeyCode::Right);
-    assert_eq!(app.view, View::ScanDetails);
+    assert_eq!(app.view, View::Recommendations);
     terminal.draw(|frame| app.draw(frame))?;
     press(&mut app, KeyCode::Left);
-    assert_eq!(app.view, View::Overview);
+    assert_eq!(app.view, View::ScanDetails);
     terminal.draw(|frame| app.draw(frame))?;
     press(&mut app, KeyCode::Right);
-    assert_eq!(app.view, View::ScanDetails);
+    assert_eq!(app.view, View::Recommendations);
     assert_eq!(press(&mut app, KeyCode::Char('q')), Action::Quit);
     assert_eq!(
         app.key(KeyEvent::new(KeyCode::Char('c'), KeyModifiers::CONTROL)),
@@ -1046,7 +1051,7 @@ fn navigation_stays_aligned_across_fullscreen_layouts(tc: hegel::TestCase) {
         press(&mut app, KeyCode::Enter);
         assert_eq!(app.view, View::ScanDetails);
     } else {
-        press(&mut app, KeyCode::Char('2'));
+        press(&mut app, KeyCode::Char('1'));
         assert_eq!(app.view, View::ScanDetails);
     }
     press(&mut app, KeyCode::Char('1'));
@@ -1090,15 +1095,15 @@ fn navigation_stays_aligned_across_fullscreen_layouts(tc: hegel::TestCase) {
         terminal.draw(|frame| app.draw(frame)).unwrap();
         assert_eq!(app.targets.body.x, overview.x);
     } else {
-        let details = app.targets.nav_pages[1];
+        let optimise = app.targets.nav_pages[1];
         mouse(
             &mut app,
             MouseEventKind::Down(MouseButton::Left),
-            details.x,
-            details.y,
+            optimise.x,
+            optimise.y,
         );
         terminal.draw(|frame| app.draw(frame)).unwrap();
-        assert_eq!(app.view, View::ScanDetails);
+        assert_eq!(app.view, View::Recommendations);
     }
 }
 
@@ -1138,8 +1143,8 @@ fn details_paging_covers_the_report_without_moving_tabs(tc: hegel::TestCase) {
     let last = app.details.max_offset;
     if app.targets.body.width >= 115 && app.targets.body.height >= 20 {
         let text = screen_text(&terminal);
-        assert!(text.contains("Activity by agent"));
-        assert!(text.contains("Scan coverage"));
+        assert!(text.contains("SEE"));
+        assert!(text.contains("CONTROL"));
     } else {
         let page = app.details.height;
         assert!(page > 0);
@@ -1169,7 +1174,7 @@ fn details_paging_covers_the_report_without_moving_tabs(tc: hegel::TestCase) {
     let keys: &[char] = if app.targets.rail.is_empty() {
         &['1', '2', '3']
     } else {
-        &['1', '2']
+        &['2', '1']
     };
     for &key in keys {
         press(&mut app, KeyCode::Char(key));
@@ -1193,7 +1198,7 @@ fn scan_navigation_uses_only_visible_tabs(tc: hegel::TestCase) {
     terminal.draw(|frame| app.draw(frame)).unwrap();
     let has_rail = !app.targets.rail.is_empty();
     let views: &[View] = if has_rail {
-        &[View::Overview, View::ScanDetails, View::Recommendations]
+        &[View::ScanDetails, View::Recommendations]
     } else {
         &[View::Recommendations, View::ScanDetails]
     };
@@ -1214,6 +1219,7 @@ fn scan_navigation_uses_only_visible_tabs(tc: hegel::TestCase) {
             target.y,
         );
         assert_eq!(app.view, views[next_index]);
+        terminal.draw(|frame| app.draw(frame)).unwrap();
         if !has_rail {
             press(&mut app, KeyCode::Left);
             assert_eq!(app.view, view);
@@ -1237,7 +1243,11 @@ fn scan_navigation_uses_only_visible_tabs(tc: hegel::TestCase) {
     );
     assert_eq!(
         app.view,
-        View::ScanDetails,
+        if has_rail {
+            View::Recommendations
+        } else {
+            View::ScanDetails
+        },
         "resize must discard stale tab targets"
     );
     press(&mut app, KeyCode::Esc);

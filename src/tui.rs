@@ -348,7 +348,7 @@ const LIST_KEYS: &str = "↑↓ Move  Enter Open";
 #[derive(Default)]
 struct HitTargets {
     rail: Rect,
-    nav_pages: [Rect; 5],
+    nav_pages: [Rect; 4],
     rescan: Rect,
     highlights: Vec<(Rect, usize)>,
     home: Rect,
@@ -362,7 +362,6 @@ struct HitTargets {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum View {
     Home,
-    Overview,
     Recommendations,
     ScanDetails,
     Progress,
@@ -370,7 +369,7 @@ enum View {
 impl View {
     fn tab_index(self) -> usize {
         match self {
-            Self::Home | Self::Overview | Self::Recommendations => 0,
+            Self::Home | Self::Recommendations => 0,
             Self::ScanDetails => 1,
             Self::Progress => 2,
         }
@@ -1827,15 +1826,6 @@ impl App {
                         self.targets.focus.push((Focus::Content, body));
                     }
                 }
-                View::Overview => {
-                    draw_overview_dashboard(
-                        palette,
-                        frame,
-                        body,
-                        report,
-                        self.configuration.hook_home(),
-                    );
-                }
                 View::Recommendations => {
                     self.recommendations.draw(
                         palette,
@@ -1854,12 +1844,11 @@ impl App {
                 }
                 View::ScanDetails => {
                     if body.width >= 115 && body.height >= 20 {
-                        draw_coverage_dashboard(
+                        draw_overview_dashboard(
                             palette,
                             frame,
                             body,
                             report,
-                            &self.configuration.scope,
                             self.configuration.hook_home(),
                         );
                     } else {
@@ -2134,76 +2123,6 @@ fn source_details(lines: &mut Vec<Line<'static>>, analysis: &Analysis, palette: 
     }
 }
 
-fn card_table<const N: usize>(
-    palette: &Palette,
-    width: u16,
-    headers: [&str; N],
-    colors: [Color; N],
-    rows: impl IntoIterator<Item = (&'static str, [u64; N])>,
-) -> Vec<Line<'static>> {
-    let rows: Vec<_> = rows.into_iter().collect();
-    let active: Vec<usize> = (0..N)
-        .filter(|&i| i < 5 || rows.iter().any(|(_, vals)| vals[i] > 0))
-        .collect();
-    let label_w = rows
-        .iter()
-        .map(|(name, _)| name.len())
-        .max()
-        .unwrap_or(5)
-        .max("Agent".len())
-        + 2;
-    let col_w: Vec<usize> = active
-        .iter()
-        .map(|&i| {
-            rows.iter()
-                .map(|(_, v)| format_count(v[i]).len())
-                .max()
-                .unwrap_or(1)
-                .max(headers[i].len())
-                + 2
-        })
-        .collect();
-    let muted = Style::default().fg(palette.muted);
-    let mut header_spans = vec![Span::styled(format!("{:<label_w$}", "Agent"), muted)];
-    for (&i, &w) in active.iter().zip(&col_w) {
-        header_spans.push(Span::styled(format!("{:>w$}", headers[i]), muted));
-    }
-    let rule_w = (label_w + col_w.iter().sum::<usize>()).min(usize::from(width));
-    let mut lines = vec![
-        Line::from(header_spans),
-        Line::styled("─".repeat(rule_w), Style::default().fg(palette.border)),
-    ];
-    for (name, vals) in rows {
-        let is_total = name == "Total";
-        let name_style = if is_total {
-            Style::default()
-                .fg(palette.text)
-                .add_modifier(Modifier::BOLD)
-        } else {
-            Style::default().fg(palette.text)
-        };
-        let mut spans = vec![Span::styled(format!("{name:<label_w$}"), name_style)];
-        for (&i, &w) in active.iter().zip(&col_w) {
-            let color = if vals[i] > 0 {
-                colors[i]
-            } else {
-                palette.muted
-            };
-            let style = if is_total {
-                Style::default().fg(color).add_modifier(Modifier::BOLD)
-            } else {
-                Style::default().fg(color)
-            };
-            spans.push(Span::styled(
-                format!("{:>w$}", format_count(vals[i])),
-                style,
-            ));
-        }
-        lines.push(Line::from(spans));
-    }
-    lines
-}
-
 fn truncate_chars(text: &str, max: usize) -> String {
     if text.chars().count() <= max {
         text.to_owned()
@@ -2383,64 +2302,16 @@ fn draw_overview_dashboard(
     }
     frame.render_widget(Paragraph::new(struggle_lines), struggle_col);
 
-    // CONTROL · Suggested rules based on your activity (historical simulation)
+    // CONTROL · Suggested rules based on your activity (factory scorer simulation)
     let ctrl_card = panel(palette, "CONTROL · Suggested rules based on your activity");
     let ctrl_inner = ctrl_card.inner(ctrl_row);
     frame.render_widget(ctrl_card, ctrl_row);
-    let mut sim_rows: Vec<(&str, String, &str)> = Vec::new();
-    if total.frustration.tool_failure_streaks > 0 {
-        sim_rows.push((
-            "Three consecutive same-tool failures",
-            format!(
-                "{} sequences · {} failed calls",
-                format_count(total.frustration.tool_failure_streaks),
-                format_count(total.failed_tool_calls)
-            ),
-            "REASSESS",
-        ));
-    }
-    if total.frustration.rapid_aborts > 0 {
-        sim_rows.push((
-            "Rapid user aborts",
-            format!(
-                "{} occurrences",
-                format_count(total.frustration.rapid_aborts)
-            ),
-            "PAUSE",
-        ));
-    }
-    if total.turns_with_fifty_plus_calls > 0 {
-        sim_rows.push((
-            "Excessive tool activity",
-            format!(
-                "{} turns exceeding 49 calls",
-                format_count(total.turns_with_fifty_plus_calls)
-            ),
-            "NOTIFY",
-        ));
-    }
-    if total.repeated_tool_approaches > 0 {
-        sim_rows.push((
-            "Repeated tool approach with changing args",
-            format!("{} sequences", format_count(total.repeated_tool_approaches)),
-            "PAUSE",
-        ));
-    }
-    if total.frustration.correction_turns > 0 || total.frustration.repeated_prompts > 0 {
-        sim_rows.push((
-            "User corrections & repeated prompts",
-            format!(
-                "{} corrections · {} repeats",
-                format_count(total.frustration.correction_turns),
-                format_count(total.frustration.repeated_prompts)
-            ),
-            "ASK FIRST",
-        ));
-    }
+    let factory_config = crate::factory::FactoryConfig::load(None, _hook_home);
+    let scored = crate::factory::score_analysis(analysis, &factory_config);
     let mut ctrl_lines = Vec::new();
-    if sim_rows.is_empty() {
+    if scored.is_empty() {
         ctrl_lines.push(Line::styled(
-            "No historical rule triggers detected. Press 4 Control to configure hooks.",
+            "No historical rule triggers detected. Press 3 Control to configure hooks.",
             muted,
         ));
     } else {
@@ -2449,11 +2320,17 @@ fn draw_overview_dashboard(
             Span::styled(format!("{:<34} ", "HISTORICAL SIGNAL"), muted),
             Span::styled("PROPOSED ACTION", muted),
         ]));
-        for (rule, signal, action) in sim_rows.into_iter().take(4) {
+        for finding in scored.into_iter().take(4) {
             ctrl_lines.push(Line::from(vec![
-                Span::styled(format!("{:<40} ", truncate_chars(rule, 40)), bold),
-                Span::styled(format!("{:<34} ", truncate_chars(&signal, 34)), muted),
-                Span::styled(action, accent),
+                Span::styled(
+                    format!("{:<40} ", truncate_chars(&finding.rule_name, 40)),
+                    bold,
+                ),
+                Span::styled(
+                    format!("{:<34} ", truncate_chars(&finding.signal_summary, 34)),
+                    muted,
+                ),
+                Span::styled(finding.proposed_gate.label(), accent),
             ]));
         }
     }
@@ -2474,7 +2351,7 @@ fn draw_overview_dashboard(
             ]),
             Line::styled(
                 format!(
-                    "          {} identical-call loops · {} consecutive failure streaks · 3 Optimise · 4 Control",
+                    "          {} identical-call loops · {} consecutive failure streaks · 2 Optimise · 3 Control",
                     format_count(total.retry_loops),
                     format_count(total.frustration.tool_failure_streaks)
                 ),
@@ -2482,359 +2359,6 @@ fn draw_overview_dashboard(
             ),
         ]),
         cov_row,
-    );
-}
-
-fn draw_coverage_dashboard(
-    palette: &Palette,
-    frame: &mut Frame,
-    area: Rect,
-    analysis: &Analysis,
-    scope: &Scope,
-    hook_home: Option<&std::path::Path>,
-) {
-    let bold = Style::default()
-        .fg(palette.text)
-        .add_modifier(Modifier::BOLD);
-    let muted = Style::default().fg(palette.muted);
-    let accent = Style::default()
-        .fg(palette.accent)
-        .add_modifier(Modifier::BOLD);
-    let coverage = &analysis.coverage;
-    let total = analysis.totals();
-    let sessions: u64 = analysis
-        .sessions_by_agent
-        .values()
-        .copied()
-        .map(u64::from)
-        .sum();
-
-    let area = Rect {
-        width: area.width.min(140),
-        ..area
-    };
-    let [cards_row, _, main_row] = Layout::vertical([
-        Constraint::Length(5),
-        Constraint::Length(1),
-        Constraint::Min(0),
-    ])
-    .areas(area);
-
-    let [card_sessions, _, card_calls, _, card_friction, _, card_prot] = Layout::horizontal([
-        Constraint::Ratio(1, 4),
-        Constraint::Length(2),
-        Constraint::Ratio(1, 4),
-        Constraint::Length(2),
-        Constraint::Ratio(1, 4),
-        Constraint::Length(2),
-        Constraint::Ratio(1, 4),
-    ])
-    .areas(cards_row);
-
-    // Card 1: Sessions
-    let c1 = panel(palette, "Sessions");
-    let c1_inner = c1.inner(card_sessions);
-    frame.render_widget(c1, card_sessions);
-    frame.render_widget(
-        Paragraph::new(vec![
-            Line::from(vec![
-                Span::styled(format_count(sessions), accent),
-                Span::styled(
-                    if sessions == 1 {
-                        " session"
-                    } else {
-                        " sessions"
-                    },
-                    bold,
-                ),
-            ]),
-            Line::styled(
-                format!("Last 30 days · {} tasks", format_count(total.tasks)),
-                muted,
-            ),
-        ]),
-        c1_inner,
-    );
-
-    // Card 2: Tool failure rate
-    let fail_pct = total
-        .failed_tool_calls
-        .saturating_mul(100)
-        .checked_div(total.tool_calls)
-        .unwrap_or(0);
-    let c2 = panel(palette, "Failure rate");
-    let c2_inner = c2.inner(card_calls);
-    frame.render_widget(c2, card_calls);
-    frame.render_widget(
-        Paragraph::new(vec![
-            Line::from(vec![
-                Span::styled(
-                    format!("{fail_pct}%"),
-                    Style::default()
-                        .fg(if fail_pct >= 25 {
-                            palette.danger
-                        } else if fail_pct > 0 {
-                            palette.warning
-                        } else {
-                            palette.success
-                        })
-                        .add_modifier(Modifier::BOLD),
-                ),
-                Span::styled(
-                    format!(
-                        " ({} / {} calls)",
-                        format_count(total.failed_tool_calls),
-                        format_count(total.tool_calls)
-                    ),
-                    muted,
-                ),
-            ]),
-            Line::styled(
-                format!("{} retry loops", format_count(total.retry_loops)),
-                Style::default().fg(if total.retry_loops > 0 {
-                    palette.warning
-                } else {
-                    palette.muted
-                }),
-            ),
-        ]),
-        c2_inner,
-    );
-
-    // Card 3: Friction
-    let friction_total = total.frustration.total();
-    let c3 = panel(palette, "Friction");
-    let c3_inner = c3.inner(card_friction);
-    frame.render_widget(c3, card_friction);
-    frame.render_widget(
-        Paragraph::new(vec![
-            Line::from(vec![
-                Span::styled(
-                    format_count(friction_total),
-                    Style::default()
-                        .fg(if friction_total > 0 {
-                            palette.warning
-                        } else {
-                            palette.success
-                        })
-                        .add_modifier(Modifier::BOLD),
-                ),
-                Span::styled(
-                    if friction_total == 1 {
-                        " signal"
-                    } else {
-                        " signals"
-                    },
-                    bold,
-                ),
-            ]),
-            Line::styled(
-                format!(
-                    "{} corrections · {} streaks",
-                    format_count(total.frustration.correction_turns),
-                    format_count(total.frustration.tool_failure_streaks)
-                ),
-                muted,
-            ),
-        ]),
-        c3_inner,
-    );
-
-    // Card 4: Protection (7d)
-    let c4 = panel(palette, "Protection (7d)");
-    let c4_inner = c4.inner(card_prot);
-    frame.render_widget(c4, card_prot);
-    let prot_summary = match crate::guard::weekly_activity(hook_home) {
-        Ok(week) => {
-            let mut totals = crate::activity::Counts::default();
-            for row in &week.dashboard.agents {
-                totals.add(&row.counts);
-            }
-            let today = week.checks[6];
-            let peak = week.checks.iter().copied().max().unwrap_or_default();
-            if totals.checks() == 0 {
-                vec![
-                    Line::styled("Off", bold),
-                    Line::styled(
-                        "Press 4 to enable hooks",
-                        Style::default().fg(palette.accent),
-                    ),
-                ]
-            } else {
-                vec![
-                    Line::from(vec![
-                        Span::styled(format_count(totals.checks()), accent),
-                        Span::styled(" checks", bold),
-                        Span::styled(
-                            format!(" · {} blocked", format_count(totals.blocked)),
-                            Style::default().fg(if totals.blocked > 0 {
-                                palette.warning
-                            } else {
-                                palette.muted
-                            }),
-                        ),
-                    ]),
-                    Line::styled(
-                        format!(
-                            "Today {} · Peak {} · {} rule blocks",
-                            format_count(today),
-                            format_count(peak),
-                            format_count(week.dashboard.rule_blocks)
-                        ),
-                        muted,
-                    ),
-                ]
-            }
-        }
-        Err(_) => vec![
-            Line::styled("Off", bold),
-            Line::styled(
-                "Press 3 to enable hooks",
-                Style::default().fg(palette.accent),
-            ),
-        ],
-    };
-    frame.render_widget(Paragraph::new(prot_summary), c4_inner);
-
-    // Main 2-column split
-    let [left_col, _, right_col] = Layout::horizontal([
-        Constraint::Percentage(50),
-        Constraint::Length(2),
-        Constraint::Percentage(50),
-    ])
-    .areas(main_row);
-
-    let agents: Vec<_> = analysis
-        .sources()
-        .into_iter()
-        .filter_map(|(source, counts)| {
-            let n = u64::from(
-                analysis
-                    .sessions_by_agent
-                    .get(&source)
-                    .copied()
-                    .unwrap_or_default(),
-            );
-            (n > 0 || counts != &Counts::default()).then_some((source.identity().1, counts, n))
-        })
-        .collect();
-
-    // Left card: Activity by agent (sized to content)
-    let mut activity_lines = Vec::new();
-    if agents.is_empty() {
-        activity_lines.push(Line::styled("No session activity found.", muted));
-    } else {
-        let rows = agents.iter().copied().chain([("Total", &total, sessions)]);
-        activity_lines.extend(card_table(
-            palette,
-            left_col.width.saturating_sub(4),
-            [
-                "Sessions", "Tasks", "Calls", "Failed", "Retries", "Risk", "PII",
-            ],
-            [
-                palette.text,
-                palette.text,
-                palette.text,
-                palette.danger,
-                palette.warning,
-                palette.warning,
-                palette.danger,
-            ],
-            rows.map(|(name, c, n)| {
-                (
-                    name,
-                    [
-                        n,
-                        c.tasks,
-                        c.tool_calls,
-                        c.failed_tool_calls,
-                        c.retry_loops,
-                        c.potentially_risky_actions,
-                        c.potential_pii_outputs,
-                    ],
-                )
-            }),
-        ));
-    }
-    if !coverage.by_source.is_empty() {
-        activity_lines.push(Line::raw(""));
-        source_details(&mut activity_lines, analysis, palette);
-    }
-    let activity_height = (activity_lines.len() as u16 + 4).min(left_col.height);
-    let activity_rect = Rect {
-        height: activity_height,
-        ..left_col
-    };
-    let activity_card = panel(palette, "Activity by agent");
-    let activity_inner = activity_card.inner(activity_rect);
-    frame.render_widget(activity_card, activity_rect);
-    frame.render_widget(
-        Paragraph::new(activity_lines).wrap(Wrap { trim: false }),
-        activity_inner,
-    );
-
-    // Right column: Session friction (top, sized to content) + Scan coverage (bottom, remaining)
-    let mut friction_lines = Vec::new();
-    if total.frustration.total() == 0 {
-        friction_lines.push(Line::styled("No friction signals recorded.", muted));
-    } else {
-        let rows = agents.iter().copied().chain([("Total", &total, sessions)]);
-        friction_lines.extend(card_table(
-            palette,
-            right_col.width.saturating_sub(4),
-            ["Corrections", "Repeats", "Aborts", "Fail streaks"],
-            [
-                palette.warning,
-                palette.warning,
-                palette.warning,
-                palette.danger,
-            ],
-            rows.filter(|(_, c, _)| c.frustration.total() > 0)
-                .map(|(name, c, _)| {
-                    let f = c.frustration;
-                    (
-                        name,
-                        [
-                            f.correction_turns,
-                            f.repeated_prompts,
-                            f.rapid_aborts,
-                            f.tool_failure_streaks,
-                        ],
-                    )
-                }),
-        ));
-    }
-    let friction_height = (friction_lines.len() as u16 + 4).min(main_row.height / 2);
-    let [friction_area, _, notes_area] = Layout::vertical([
-        Constraint::Length(friction_height),
-        Constraint::Length(1),
-        Constraint::Min(0),
-    ])
-    .areas(right_col);
-
-    let friction_card = panel(palette, "Session friction");
-    let friction_inner = friction_card.inner(friction_area);
-    frame.render_widget(friction_card, friction_area);
-    frame.render_widget(
-        Paragraph::new(friction_lines).wrap(Wrap { trim: false }),
-        friction_inner,
-    );
-
-    let mut notes_lines = scan_coverage(palette, analysis, scope);
-    if notes_lines.first().is_some_and(|l| l.spans.is_empty()) {
-        notes_lines.remove(0);
-    }
-    let notes_height = (notes_lines.len() as u16 + 4).min(notes_area.height);
-    let notes_rect = Rect {
-        height: notes_height,
-        ..notes_area
-    };
-    let notes_card = panel(palette, "Scan coverage");
-    let notes_inner = notes_card.inner(notes_rect);
-    frame.render_widget(notes_card, notes_rect);
-    frame.render_widget(
-        Paragraph::new(notes_lines).wrap(Wrap { trim: false }),
-        notes_inner,
     );
 }
 

@@ -170,6 +170,7 @@ pub(super) struct Setup {
     first: bool,
     profile: Profile,
     goal: usize,
+    goals: Vec<usize>,
     project: Scope,
     scope: Scope,
     end: DateTime<Utc>,
@@ -224,6 +225,7 @@ impl Setup {
             first,
             profile,
             goal,
+            goals: Vec::new(),
             project,
             scope: config.scope.clone(),
             end,
@@ -292,6 +294,13 @@ impl Setup {
             (Page::Goal, Down | Tab) => self.goal = (self.goal + 1) % QUESTIONS.len(),
             (Page::Goal, Up | BackTab) => {
                 self.goal = (self.goal + QUESTIONS.len() - 1) % QUESTIONS.len()
+            }
+            (Page::Goal, Char(' ')) => {
+                if let Some(pos) = self.goals.iter().position(|&g| g == self.goal) {
+                    self.goals.remove(pos);
+                } else {
+                    self.goals.push(self.goal);
+                }
             }
             (Page::Goal, Enter) => self.page = Page::Access,
             (Page::Access, Esc) if self.first => self.page = Page::Goal,
@@ -412,7 +421,11 @@ impl Setup {
             (Page::Access, Enter) if self.sources.is_empty() => self.page = Page::Sample,
             (Page::Access, Enter) => {
                 if self.first {
-                    self.profile.goals = vec![QUESTIONS[self.goal].0];
+                    self.profile.goals = if self.goals.is_empty() {
+                        vec![QUESTIONS[self.goal].0]
+                    } else {
+                        self.goals.iter().map(|&i| QUESTIONS[i].0).collect()
+                    };
                     self.profile.presidio = crate::presidio::Settings::read(home)?;
                     self.profile.save(home)?;
                 }
@@ -506,44 +519,85 @@ impl Setup {
                         meta_area,
                     );
 
-                    // Main 50/50 split with generous gap
-                    let [left_col, _, right_col] = Layout::horizontal([
-                        Constraint::Percentage(48),
-                        Constraint::Length(4),
-                        Constraint::Fill(1),
-                    ])
-                    .areas(main_area);
+                    // Detected sessions strip above goals (clear supported vs detected)
+                    let [detected_strip, goals_area] =
+                        Layout::vertical([Constraint::Length(5), Constraint::Min(10)])
+                            .areas(main_area.inner(Margin::new(2, 1)));
 
-                    // Left column: heading + 3-cell-tall goal rows (Enter advances directly)
+                    let mut detected_spans = Vec::new();
+                    for (idx, source) in Source::ALL.into_iter().enumerate() {
+                        if idx > 0 {
+                            detected_spans.push(Span::styled("   ", dim));
+                        }
+                        if self.sources.contains(&source) {
+                            detected_spans
+                                .push(Span::styled("✓ ", Style::default().fg(palette.success)));
+                            detected_spans.push(Span::styled(source.identity().1, bold));
+                            detected_spans.push(Span::styled(" (logs found)", dim));
+                        } else {
+                            detected_spans.push(Span::styled("– ", dim));
+                            detected_spans.push(Span::styled(source.identity().1, dim));
+                            detected_spans.push(Span::styled(" (not found)", dim));
+                        }
+                    }
+                    let detected_box = Block::new()
+                        .title(Line::styled(" Detected sessions on this machine ", bold))
+                        .borders(ratatui::widgets::Borders::ALL)
+                        .border_type(BorderType::Rounded)
+                        .border_style(Style::default().fg(palette.border))
+                        .padding(Padding::new(2, 2, 0, 0));
+                    frame.render_widget(
+                        Paragraph::new(Line::from(detected_spans))
+                            .wrap(Wrap { trim: true })
+                            .block(detected_box),
+                        detected_strip,
+                    );
+
+                    // Goals multi-select list below detected strip
                     let mut left_lines = vec![
                         Line::raw(""),
-                        Line::styled("What would you like to improve?", bold),
+                        Line::from(vec![
+                            Span::styled("What would you like to improve?", bold),
+                            Span::styled("   Space to toggle multiple", dim),
+                        ]),
                         Line::raw(""),
                     ];
-                    let full_pad = " ".repeat(usize::from(left_col.width).saturating_sub(1));
+                    let full_pad = " ".repeat(usize::from(goals_area.width).saturating_sub(1));
                     let bar_style = Style::default()
                         .fg(palette.accent)
                         .bg(row_bg)
                         .add_modifier(Modifier::BOLD);
                     let bg_style = Style::default().bg(row_bg);
                     for (i, (_, question, _)) in QUESTIONS.iter().enumerate() {
-                        let selected = i == self.goal;
-                        let row_y = left_col.y + left_lines.len() as u16;
-                        if row_y + 2 < left_col.bottom() {
+                        let focused = i == self.goal;
+                        let checked = self.goals.contains(&i);
+                        let mark = if checked { "[✓] " } else { "[ ] " };
+                        let row_y = goals_area.y + left_lines.len() as u16;
+                        if row_y + 2 < goals_area.bottom() {
                             self.targets.push((
-                                Rect::new(left_col.x, row_y, left_col.width, 3),
+                                Rect::new(goals_area.x, row_y, goals_area.width, 3),
                                 Target::Goal(i),
                             ));
                         }
-                        if selected {
-                            let pad = usize::from(left_col.width)
-                                .saturating_sub(3 + question.chars().count());
+                        if focused {
+                            let pad = usize::from(goals_area.width)
+                                .saturating_sub(7 + question.chars().count());
                             left_lines.push(Line::from(vec![
                                 Span::styled("▌", bar_style),
                                 Span::styled(full_pad.clone(), bg_style),
                             ]));
                             left_lines.push(Line::from(vec![
-                                Span::styled("▌› ", bar_style),
+                                Span::styled("▌  ", bar_style),
+                                Span::styled(
+                                    mark,
+                                    Style::default()
+                                        .fg(if checked {
+                                            palette.success
+                                        } else {
+                                            palette.muted
+                                        })
+                                        .bg(row_bg),
+                                ),
                                 Span::styled(*question, bold.bg(row_bg)),
                                 Span::styled(" ".repeat(pad), bg_style),
                             ]));
@@ -555,6 +609,14 @@ impl Setup {
                             left_lines.push(Line::raw(""));
                             left_lines.push(Line::from(vec![
                                 Span::raw("   "),
+                                Span::styled(
+                                    mark,
+                                    Style::default().fg(if checked {
+                                        palette.success
+                                    } else {
+                                        palette.muted
+                                    }),
+                                ),
                                 Span::styled(*question, Style::default().fg(palette.text)),
                             ]));
                             left_lines.push(Line::raw(""));
@@ -562,43 +624,7 @@ impl Setup {
                     }
                     frame.render_widget(
                         Paragraph::new(left_lines).wrap(Wrap { trim: false }),
-                        left_col,
-                    );
-
-                    // Right column: one unified Ready to scan card (detected + supported agents)
-                    let mut detected_lines = Vec::new();
-                    for source in Source::ALL {
-                        if self.sources.contains(&source) {
-                            detected_lines.push(Line::from(vec![
-                                Span::styled("✓ ", Style::default().fg(palette.success)),
-                                Span::styled(source.identity().1, bold),
-                            ]));
-                        } else {
-                            detected_lines.push(Line::from(vec![
-                                Span::styled("– ", dim),
-                                Span::styled(source.identity().1, dim),
-                            ]));
-                        }
-                    }
-                    let card_height =
-                        (detected_lines.len() as u16 + 4).min(right_col.height.saturating_sub(1));
-                    let [_, right_card, _] = Layout::vertical([
-                        Constraint::Length(1),
-                        Constraint::Length(card_height),
-                        Constraint::Min(0),
-                    ])
-                    .areas(right_col);
-                    let card_block = Block::new()
-                        .title(Line::styled(" Agents ", bold))
-                        .borders(ratatui::widgets::Borders::ALL)
-                        .border_type(BorderType::Rounded)
-                        .border_style(Style::default().fg(palette.border))
-                        .padding(Padding::new(2, 2, 1, 1));
-                    frame.render_widget(
-                        Paragraph::new(detected_lines)
-                            .wrap(Wrap { trim: true })
-                            .block(card_block),
-                        right_card,
+                        goals_area,
                     );
 
                     // Bottom status strip with top border

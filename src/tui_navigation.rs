@@ -13,19 +13,17 @@ const GENTRAIL_LOGO: [&str; 5] = [
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum NavPage {
-    Overview,
     See,
     Optimise,
     Control,
     Settings,
 }
 
-const NAV_PAGES: [(NavPage, char, &str); 5] = [
-    (NavPage::Overview, '1', "Overview"),
-    (NavPage::See, '2', "See"),
-    (NavPage::Optimise, '3', "Optimise"),
-    (NavPage::Control, '4', "Control"),
-    (NavPage::Settings, '5', "Settings"),
+const NAV_PAGES: [(NavPage, char, &str); 4] = [
+    (NavPage::See, '1', "See"),
+    (NavPage::Optimise, '2', "Optimise"),
+    (NavPage::Control, '3', "Control"),
+    (NavPage::Settings, '4', "Settings"),
 ];
 
 impl App {
@@ -68,8 +66,6 @@ impl App {
                 Some(Control::Activity) => NavPage::See,
                 _ => NavPage::Optimise,
             }
-        } else if self.view == View::Overview {
-            NavPage::Overview
         } else if self.view == View::ScanDetails {
             NavPage::See
         } else {
@@ -85,10 +81,6 @@ impl App {
         self.screen = None;
         self.notice = None;
         match page {
-            NavPage::Overview => {
-                self.view = View::Overview;
-                Action::Continue
-            }
             NavPage::See => {
                 self.view = View::ScanDetails;
                 Action::Continue

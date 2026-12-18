@@ -7,6 +7,7 @@ mod artifact;
 pub mod backup;
 pub mod cel;
 pub mod connect;
+pub mod factory;
 pub mod fix;
 pub mod frustration;
 mod go_regex;
