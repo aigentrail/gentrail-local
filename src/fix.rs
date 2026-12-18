@@ -440,7 +440,7 @@ fn distribution(item: &crate::analysis::Recommendation) -> String {
 /// Preview exactly the aggregates the selected harness will receive. Never include session keys.
 pub(crate) fn workflow_prompt(analysis: &crate::analysis::Analysis, scope: &Scope) -> String {
     let mut output = String::from("Workflow review · last 30 days\n");
-    output.push_str(r#"Use only the evidence below. Do not use tools, inspect files or make edits.
+    output.push_str(r#"Use the evidence below. You may read project files (such as AGENTS.md, CLAUDE.md, or config files) to tailor your suggestions, but do not edit files or run destructive commands.
 Return newline-delimited JSON, one complete object per line, no markdown or commentary.
 Schema: {"title":"Short imperative title","reason":"Brief observed problem.","evidence_ids":["finding-1"],"proposed_change":"One concrete change.","confidence":"high"}
 Use high, medium or low confidence. Title at most 58 characters, reason 90, proposed_change 300. No digits or counts in prose. The UI supplies statistics.

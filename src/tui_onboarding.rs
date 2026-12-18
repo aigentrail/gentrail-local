@@ -763,24 +763,30 @@ impl Setup {
                     .areas(left_col);
 
                     let card = |title: &str, focused: bool| {
-                        let border_color = if focused {
-                            palette.accent
+                        if focused {
+                            Block::new()
+                                .title(Line::styled(
+                                    format!(" ▸ {title} "),
+                                    Style::default()
+                                        .fg(palette.accent)
+                                        .add_modifier(Modifier::BOLD),
+                                ))
+                                .borders(ratatui::widgets::Borders::ALL)
+                                .border_type(BorderType::Thick)
+                                .border_style(
+                                    Style::default()
+                                        .fg(palette.accent)
+                                        .add_modifier(Modifier::BOLD),
+                                )
+                                .padding(Padding::new(2, 2, 0, 0))
                         } else {
-                            palette.border
-                        };
-                        let title_style = if focused {
-                            Style::default()
-                                .fg(palette.accent)
-                                .add_modifier(Modifier::BOLD)
-                        } else {
-                            bold
-                        };
-                        Block::new()
-                            .title(Line::styled(format!(" {title} "), title_style))
-                            .borders(ratatui::widgets::Borders::ALL)
-                            .border_type(BorderType::Rounded)
-                            .border_style(Style::default().fg(border_color))
-                            .padding(Padding::new(2, 2, 0, 0))
+                            Block::new()
+                                .title(Line::styled(format!(" {title} "), dim))
+                                .borders(ratatui::widgets::Borders::ALL)
+                                .border_type(BorderType::Rounded)
+                                .border_style(Style::default().fg(palette.border))
+                                .padding(Padding::new(2, 2, 0, 0))
+                        }
                     };
 
                     let active_style = Style::default()
