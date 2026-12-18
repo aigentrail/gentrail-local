@@ -1546,7 +1546,11 @@ impl Panel {
             let hint = if !open {
                 "Use [ or ] to change the filter."
             } else if analysis.sessions_by_agent.is_empty() {
-                "No agent sessions found for this project in the last 30 days. Press r to rescan or 4 Settings to widen scope."
+                if analysis.report.coverage.files > 0 {
+                    "No sessions in this project (logs found in other projects). Press p to pick a folder or scan all projects."
+                } else {
+                    "No local agent logs found. Press r to rescan."
+                }
             } else if analysis.ranking.applied.is_empty() {
                 "No open suggestions. Patterns must appear in at least two sessions."
             } else {
