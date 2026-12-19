@@ -131,6 +131,15 @@ impl Connection {
         format!("{base}/api/v1/access")
     }
 
+    pub fn policy_bundle_url(&self) -> String {
+        let base = self
+            .endpoint
+            .strip_suffix("/api/v1/decide")
+            .unwrap_or(&self.endpoint)
+            .trim_end_matches('/');
+        format!("{base}/api/v1/policy-bundle")
+    }
+
     pub fn trace_url(&self) -> String {
         if let Some(ingest) = &self.ingest_endpoint {
             return ingest.clone();
@@ -556,4 +565,180 @@ pub fn sync_sessions(
     let report = crate::scan::scan_scoped(home, end, scope)?;
     let span_count = export_otlp_traces(&conn, &report)?;
     Ok(span_count)
+}
+
+const POLICY_BUNDLE_BYTES_MAX: usize = 256 * 1024;
+const POLICY_BUNDLE_RULES_MAX: usize = 256;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum PolicyTier {
+    OrgMandatory,
+    TeamDefault,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum PolicyExecution {
+    Local,
+    EscalateRemote,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+#[serde(rename_all = "UPPERCASE")]
+pub enum PolicyAction {
+    Allow,
+    Log,
+    Warn,
+    Ask,
+    Block,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct BundleSignature {
+    pub algorithm: String,
+    pub key_id: String,
+    pub value: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct PolicyBundleRule {
+    pub id: String,
+    pub name: String,
+    pub tier: PolicyTier,
+    pub execution: PolicyExecution,
+    pub action: PolicyAction,
+    #[serde(default)]
+    pub message: String,
+    #[serde(default = "default_enabled")]
+    pub enabled: bool,
+    pub condition: Value,
+}
+
+fn default_enabled() -> bool {
+    true
+}
+
+/// Versioned policy bundle matching `infra/cue/policy_bundle.cue`.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct PolicyBundle {
+    pub schema_version: u32,
+    pub bundle_id: String,
+    pub org_id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub team_id: Option<String>,
+    pub revision: u64,
+    pub etag: String,
+    pub issued_at: String,
+    pub expires_at: String,
+    pub when_unreachable: WhenUnreachable,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub signature: Option<BundleSignature>,
+    #[serde(default)]
+    pub rules: Vec<PolicyBundleRule>,
+}
+
+impl PolicyBundle {
+    pub fn validate(&self) -> Result<(), String> {
+        if self.schema_version != 1 {
+            return Err(format!(
+                "unsupported policy bundle schema_version {}",
+                self.schema_version
+            ));
+        }
+        if self.bundle_id.is_empty() || self.org_id.is_empty() || self.etag.is_empty() {
+            return Err("policy bundle missing required identity fields".into());
+        }
+        if self.rules.len() > POLICY_BUNDLE_RULES_MAX {
+            return Err(format!(
+                "policy bundle exceeds {POLICY_BUNDLE_RULES_MAX} rule limit"
+            ));
+        }
+        Ok(())
+    }
+
+    pub fn path(home: &Path, agent: Agent) -> PathBuf {
+        home.join(".gentrail")
+            .join("connections")
+            .join(format!("{}-policy-bundle.json", agent.name()))
+    }
+
+    pub fn save(&self, home: &Path, agent: Agent) -> Result<PathBuf, String> {
+        self.validate()?;
+        let path = Self::path(home, agent);
+        let dir = path
+            .parent()
+            .ok_or_else(|| "invalid policy bundle path".to_owned())?;
+        std::fs::create_dir_all(dir).map_err(|e| format!("create connections dir: {e}"))?;
+        let bytes =
+            serde_json::to_vec_pretty(self).map_err(|e| format!("encode policy bundle: {e}"))?;
+        if bytes.len() > POLICY_BUNDLE_BYTES_MAX {
+            return Err("policy bundle exceeds size limit".into());
+        }
+        let tmp = dir.join(format!(".{}-policy-bundle.tmp", agent.name()));
+        std::fs::write(&tmp, &bytes).map_err(|e| format!("write policy bundle: {e}"))?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let _ = std::fs::set_permissions(&tmp, std::fs::Permissions::from_mode(0o600));
+        }
+        std::fs::rename(&tmp, &path).map_err(|e| format!("install policy bundle: {e}"))?;
+        Ok(path)
+    }
+
+    pub fn load(home: &Path, agent: Agent) -> Result<Option<Self>, String> {
+        let path = Self::path(home, agent);
+        let meta = match std::fs::symlink_metadata(&path) {
+            Ok(m) => m,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+            Err(e) => return Err(format!("stat policy bundle: {e}")),
+        };
+        if meta.file_type().is_symlink() || !meta.is_file() {
+            return Err("refusing to read non-regular policy bundle".into());
+        }
+        if meta.len() > POLICY_BUNDLE_BYTES_MAX as u64 {
+            return Err("policy bundle exceeds size limit".into());
+        }
+        let bytes = std::fs::read(&path).map_err(|e| format!("read policy bundle: {e}"))?;
+        let bundle: Self =
+            serde_json::from_slice(&bytes).map_err(|e| format!("decode policy bundle: {e}"))?;
+        bundle.validate()?;
+        Ok(Some(bundle))
+    }
+}
+
+/// Fetches `GET <base>/api/v1/policy-bundle` with optional `If-None-Match` ETag.
+/// Returns `Ok(None)` on `304 Not Modified`.
+pub fn fetch_policy_bundle(
+    conn: &Connection,
+    etag: Option<&str>,
+) -> Result<Option<PolicyBundle>, String> {
+    conn.validate()?;
+    let url = conn.policy_bundle_url();
+    let mut req = http_agent()
+        .get(&url)
+        .header("Authorization", &format!("Bearer {}", conn.api_key));
+    if let Some(tag) = etag.filter(|t| !t.is_empty()) {
+        req = req.header("If-None-Match", tag);
+    }
+    let mut resp = req
+        .call()
+        .map_err(|e| format!("policy bundle fetch failed: {e}"))?;
+    let status = resp.status().as_u16();
+    if status == 304 {
+        return Ok(None);
+    }
+    if status != 200 {
+        return Err(format!("policy bundle endpoint returned HTTP {status}"));
+    }
+    let bytes = resp
+        .body_mut()
+        .with_config()
+        .limit(POLICY_BUNDLE_BYTES_MAX as u64)
+        .read_to_vec()
+        .map_err(|e| format!("read policy bundle: {e}"))?;
+    let bundle: PolicyBundle =
+        serde_json::from_slice(&bytes).map_err(|e| format!("decode policy bundle: {e}"))?;
+    bundle.validate()?;
+    Ok(Some(bundle))
 }
