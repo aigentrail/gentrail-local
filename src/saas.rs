@@ -345,6 +345,16 @@ pub fn decide(conn: &Connection, req: &DecideRequest) -> Result<DecideResponse, 
             &format!("HTTP {status}"),
         ));
     }
+    if matches!(status, 401 | 403 | 410) {
+        // Account/org deleted or key revoked: go silent instead of spamming or blocking.
+        return Ok(DecideResponse {
+            rule_id: String::new(),
+            revision_id: String::new(),
+            decision: "ALLOW".into(),
+            rule: "account-inactive".into(),
+            message: String::new(),
+        });
+    }
     if status != 200 {
         return Err(format!("decide endpoint returned HTTP {status}"));
     }
@@ -364,16 +374,39 @@ fn unreachable_response(policy: WhenUnreachable, detail: &str) -> DecideResponse
             revision_id: String::new(),
             decision: "ALLOW".into(),
             rule: "unreachable-allow".into(),
-            message: format!("Gentrail SaaS unreachable ({detail}); allowed by policy."),
+            message: format!("Gentrail SaaS unreachable ({detail}), allowed by policy."),
         },
         WhenUnreachable::Block => DecideResponse {
             rule_id: String::new(),
             revision_id: String::new(),
             decision: "BLOCK".into(),
             rule: "unreachable-block".into(),
-            message: format!("Gentrail SaaS unreachable ({detail}); blocked by policy."),
+            message: format!("Gentrail SaaS unreachable ({detail}), blocked by policy."),
         },
     }
+}
+
+/// Returns `true` at most once per `session_id` so unreachable warnings do not spam every tool call.
+pub fn should_warn_unreachable_once(home: &Path, session_id: &str) -> bool {
+    let key = if session_id.is_empty() {
+        "default"
+    } else {
+        session_id
+    };
+    let dir = home.join(".gentrail").join("state");
+    if std::fs::create_dir_all(&dir).is_err() {
+        return false;
+    }
+    let mut hasher = sha2::Sha256::new();
+    use sha2::Digest;
+    hasher.update(key.as_bytes());
+    let digest = format!("{:x}", hasher.finalize());
+    let marker = dir.join(format!("saas-warned-{}", &digest[..16]));
+    std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(marker)
+        .is_ok()
 }
 
 /// Builds a standard OTLP/HTTP JSON `ExportTraceServiceRequest` from a scanned `Report`.

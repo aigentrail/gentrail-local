@@ -201,7 +201,15 @@ fn run_checked(
                     Outcome::Block(reason)
                 }
                 crate::saas::Decision::Warn | crate::saas::Decision::Ask => Outcome::Warn(reason),
-                crate::saas::Decision::Allow => local_outcome,
+                crate::saas::Decision::Allow => {
+                    if resp.rule == "unreachable-allow"
+                        && crate::saas::should_warn_unreachable_once(home, &req.invocation_id)
+                    {
+                        Outcome::Warn(reason)
+                    } else {
+                        local_outcome
+                    }
+                }
             });
         }
     }
