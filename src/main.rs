@@ -184,6 +184,7 @@ enum Command {
     },
     Hook {
         agy: bool,
+        agent: Option<fix::Agent>,
         home: Option<PathBuf>,
         scope: Scope,
         mode: Mode,
@@ -577,6 +578,7 @@ fn run(arguments: impl Iterator<Item = OsString>) -> Result<ExitCode, String> {
             scope,
             mode,
             agy,
+            agent,
         } => {
             let home = home.or_else(|| std::env::var_os("HOME").map(PathBuf::from));
             if agy {
@@ -588,7 +590,13 @@ fn run(arguments: impl Iterator<Item = OsString>) -> Result<ExitCode, String> {
                 ))?;
                 return Ok(ExitCode::SUCCESS);
             }
-            match hook::run(&scope, home.as_deref(), mode, &mut std::io::stdin().lock()) {
+            match hook::run_for_agent(
+                &scope,
+                home.as_deref(),
+                mode,
+                agent,
+                &mut std::io::stdin().lock(),
+            ) {
                 hook::Outcome::Allow => {}
                 hook::Outcome::Block(reason) => {
                     writeln!(std::io::stderr().lock(), "gentrail: blocked: {reason}")
@@ -1135,6 +1143,7 @@ fn parse(arguments: impl Iterator<Item = OsString>) -> Result<Command, String> {
     } else if command == "hook" {
         Ok(Command::Hook {
             agy,
+            agent,
             home,
             scope: Scope::resolve(scope.as_deref().unwrap_or("user"))?,
             mode,

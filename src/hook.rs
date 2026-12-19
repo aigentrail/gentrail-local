@@ -100,7 +100,17 @@ pub fn agy(scope: &Scope, home: Option<&Path>, mode: Mode, input: &mut impl Read
 }
 
 pub fn run(scope: &Scope, home: Option<&Path>, mode: Mode, input: &mut impl Read) -> Outcome {
-    run_checked(scope, home, mode, input).unwrap_or(Outcome::Allow)
+    run_for_agent(scope, home, mode, None, input)
+}
+
+pub fn run_for_agent(
+    scope: &Scope,
+    home: Option<&Path>,
+    mode: Mode,
+    agent: Option<crate::fix::Agent>,
+    input: &mut impl Read,
+) -> Outcome {
+    run_checked(scope, home, mode, agent, input).unwrap_or(Outcome::Allow)
 }
 
 #[cfg(unix)]
@@ -108,11 +118,12 @@ fn run_checked(
     scope: &Scope,
     home: Option<&Path>,
     mode: Mode,
+    agent: Option<crate::fix::Agent>,
     input: &mut impl Read,
 ) -> Result<Outcome, String> {
     let directory = storage(scope, home)?;
+    let raw_input = read_bounded(input)?;
     let evaluation = (|| {
-        let input = read_bounded(input)?;
         let rules = match open_file(&directory, "rules.json", false) {
             Ok(mut file) => read_bounded(&mut file)?,
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
@@ -120,7 +131,7 @@ fn run_checked(
             }
             Err(_) => return Err("cannot open hook rules".into()),
         };
-        evaluate(&input, &rules, mode, home)
+        evaluate(&raw_input, &rules, mode, home)
     })();
     let (evaluation, error) = match evaluation {
         Ok(evaluation) => (evaluation, false),
@@ -147,16 +158,54 @@ fn run_checked(
             python3: evaluation.python3,
         },
     )?;
-    Ok(match (mode, evaluation.action) {
+    let local_outcome = match (mode, evaluation.action) {
         (Mode::Observe, _) | (_, Action::Allow | Action::Log) => Outcome::Allow,
         (Mode::Enforce, Action::Warn) => Outcome::Warn(evaluation.reason),
         (Mode::Enforce, Action::Block) => {
             if let Some(home) = home {
                 crate::activity::rule_block(home);
             }
-            Outcome::Block(evaluation.reason)
+            return Ok(Outcome::Block(evaluation.reason));
         }
-    })
+    };
+    // Opt-in remote SaaS decision: only runs when a saved Connection exists for this agent.
+    if mode == Mode::Enforce
+        && let (Some(home), Some(agent)) = (home, agent)
+        && let Ok(Some(conn)) = crate::saas::Connection::load(home, agent)
+        && let Ok(parsed) = serde_json::from_slice::<Input>(&raw_input)
+        && parsed.hook_event_name == "PreToolUse"
+    {
+        let req = crate::saas::DecideRequest {
+            event_type: "pre_tool_use".to_owned(),
+            tool_id: parsed.tool_name.clone(),
+            tool_name: parsed.tool_name,
+            tool_args: parsed.tool_input,
+            agent_id: agent.name().to_owned(),
+            invocation_id: parsed
+                .session_id
+                .as_ref()
+                .and_then(|v| v.as_str())
+                .unwrap_or_default()
+                .to_owned(),
+            request_id: String::new(),
+        };
+        if let Ok(resp) = crate::saas::decide(&conn, &req) {
+            let reason = if resp.message.is_empty() {
+                "blocked by Gentrail SaaS policy".to_owned()
+            } else {
+                resp.message.clone()
+            };
+            return Ok(match resp.parsed_decision() {
+                crate::saas::Decision::Block => {
+                    crate::activity::rule_block(home);
+                    Outcome::Block(reason)
+                }
+                crate::saas::Decision::Warn | crate::saas::Decision::Ask => Outcome::Warn(reason),
+                crate::saas::Decision::Allow => local_outcome,
+            });
+        }
+    }
+    Ok(local_outcome)
 }
 
 #[cfg(not(unix))]
@@ -164,6 +213,7 @@ fn run_checked(
     _scope: &Scope,
     _home: Option<&Path>,
     _mode: Mode,
+    _agent: Option<crate::fix::Agent>,
     _input: &mut impl Read,
 ) -> Result<Outcome, String> {
     // No weaker filesystem boundary on unsupported platforms.
