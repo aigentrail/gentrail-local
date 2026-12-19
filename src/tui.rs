@@ -2141,6 +2141,8 @@ fn draw_action_button(
     rect
 }
 
+const TABLE_COL_GAP: usize = 4;
+
 fn panel(palette: &Palette, title: &str) -> Block<'static> {
     let block = Block::bordered()
         .border_type(BorderType::Rounded)
@@ -2616,7 +2618,20 @@ fn draw_overview_dashboard(
         let f_inner = f_card.inner(findings_row);
         frame.render_widget(f_card, findings_row);
         let selected_idx = see_selected.min(top_findings.len().saturating_sub(1));
-        let title_w = usize::from(f_inner.width).saturating_sub(56).max(24);
+        let max_title_w = usize::from(f_inner.width)
+            .saturating_sub(56 + TABLE_COL_GAP)
+            .max(24);
+        let natural_title_w = top_findings
+            .iter()
+            .map(|item| {
+                format!("{} — {}", item.suggestion(), item.reason())
+                    .chars()
+                    .count()
+            })
+            .max()
+            .unwrap_or(24);
+        let title_w = natural_title_w.min(max_title_w);
+        let gap = " ".repeat(TABLE_COL_GAP);
         let bg = palette.surface_bg();
         let mut f_lines = Vec::new();
         for (idx, item) in top_findings.iter().enumerate() {
@@ -2640,7 +2655,7 @@ fn draw_overview_dashboard(
                 "AGENTS.md    "
             };
             let full_title = format!("{} — {}", item.suggestion(), item.reason());
-            let title_text = format!("{:<title_w$} ", truncate_chars(&full_title, title_w));
+            let title_text = format!("{:<title_w$}{gap}", truncate_chars(&full_title, title_w));
             let stats_text = format!(
                 "{} matches · {} sessions",
                 format_count(item.count),
@@ -2898,10 +2913,26 @@ fn draw_overview_dashboard(
             muted,
         ));
     } else {
-        let rule_w = (usize::from(ctrl_inner.width) * 42 / 100).max(28);
-        let sig_w = usize::from(ctrl_inner.width)
+        let max_rule_w = (usize::from(ctrl_inner.width) * 45 / 100).max(28);
+        let natural_rule_w = scored
+            .iter()
+            .take(4)
+            .map(|r| r.rule_name.chars().count())
+            .max()
+            .unwrap_or(12)
+            .max(12);
+        let rule_w = natural_rule_w.min(max_rule_w) + TABLE_COL_GAP;
+        let max_sig_w = usize::from(ctrl_inner.width)
             .saturating_sub(rule_w + 18)
-            .max(24);
+            .max(20);
+        let natural_sig_w = scored
+            .iter()
+            .take(4)
+            .map(|r| r.signal_summary.chars().count())
+            .max()
+            .unwrap_or(17)
+            .max(17);
+        let sig_w = natural_sig_w.min(max_sig_w) + TABLE_COL_GAP;
         ctrl_lines.push(Line::from(vec![
             Span::styled(format!("{:<rule_w$} ", "RULE"), muted),
             Span::styled(format!("{:<sig_w$} ", "HISTORICAL SIGNAL"), muted),
