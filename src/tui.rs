@@ -350,7 +350,6 @@ fn next_focus(index: usize, count: usize, key: KeyCode) -> usize {
     (index + step) % count
 }
 
-const LIST_KEYS: &str = "↑↓ Move  Enter Open";
 
 #[derive(Default)]
 struct HitTargets {

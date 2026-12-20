@@ -25,7 +25,7 @@ Buffer {
         "       LOW     AGENTS.md      omp         2 m    │  e Evidence                                    │ ",
         "                                                 │                                                │ ",
         "                                                 ╰────────────────────────────────────────────────╯ ",
-        " ↑↓ Move  Enter Open  ^D Details  Space Toggle  a All/none                                          ",
+        " ^D Details  Space Toggle  a All/none                                                               ",
         "────────────────────────────────────────────────────────────────────────────────────────────────────",
         " ↑↓ move  ←→ pages  ⏎ open  p scope  r rescan  ^K commands  q quit                           ? Help ",
         "                                                                                                    ",

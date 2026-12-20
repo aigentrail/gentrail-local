@@ -25,7 +25,7 @@ Buffer {
         "                                                                                                    ",
         "                                                                                                    ",
         "                                                                                                    ",
-        " ↑↓ Move  Enter Open  ^D Details                                                                    ",
+        " ^D Details                                                                                         ",
         "────────────────────────────────────────────────────────────────────────────────────────────────────",
         " ↑↓ move  ←→ pages  ⏎ open  p scope  r rescan  ^K commands  q quit                           ? Help ",
         "                                                                                                    ",

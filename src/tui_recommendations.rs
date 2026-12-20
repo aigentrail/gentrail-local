@@ -913,8 +913,7 @@ impl Panel {
                     .iter()
                     .any(|(_, cmd)| matches!(cmd, Command::Open(_)))
                 {
-                    help.push_str(LIST_KEYS);
-                    help.push_str("  ^D Details");
+                    help.push_str("^D Details");
                     if self.filter == State::Open {
                         help.push_str("  Space Toggle  a All/none");
                         if !self.checked.is_empty() {
