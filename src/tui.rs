@@ -445,6 +445,13 @@ impl Modal {
     }
 }
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+enum SeeFocus {
+    #[default]
+    TopFindings,
+    Control,
+}
+
 struct App {
     configuration: Configuration,
     palette: Palette,
@@ -455,7 +462,10 @@ struct App {
     modal: Modal,
     scored_findings: Vec<crate::factory::ScoredFinding>,
     home_selected: usize,
+    see_focus: SeeFocus,
     see_selected: usize,
+    see_control_selected: usize,
+    background_refresh: Option<(mpsc::Receiver<Result<Analysis, String>>, Scope)>,
     rail_focus: Option<usize>,
     scan: ScanState,
     targets: HitTargets,
@@ -490,7 +500,10 @@ impl App {
             modal: Modal::None,
             scored_findings: Vec::new(),
             home_selected: 0,
+            see_focus: SeeFocus::TopFindings,
             see_selected: 0,
+            see_control_selected: 0,
+            background_refresh: None,
             rail_focus: None,
             scan: ScanState::Idle,
             targets: HitTargets::default(),
@@ -517,6 +530,27 @@ impl App {
                         crate::factory::FactoryConfig::load(None, self.configuration.hook_home());
                     self.scored_findings = crate::factory::score_analysis(&saved, &config);
                     self.scan = ScanState::Ready(Box::new(saved));
+                    if self.configuration.end.is_none()
+                        && let Ok(selection) = scan::Selection::new(
+                            self.configuration.scope.clone(),
+                            std::time::SystemTime::now().into(),
+                            crate::report::Source::ALL.to_vec(),
+                            None,
+                        )
+                    {
+                        let home = self.configuration.home.clone();
+                        let scope = self.configuration.scope.clone();
+                        let (tx, rx) = mpsc::sync_channel(1);
+                        if std::thread::Builder::new()
+                            .name("gentrail-bg-refresh".into())
+                            .spawn(move || {
+                                let _ = tx.send(selection.analyze(&home, &|_| {}));
+                            })
+                            .is_ok()
+                        {
+                            self.background_refresh = Some((rx, scope));
+                        }
+                    }
                 }
                 Ok(None) => {}
                 Err(error) => self.notice = Some(Notice::Error(error)),
@@ -705,6 +739,27 @@ impl App {
         }
         if let Some(screen) = &mut self.screen {
             screen.poll();
+        }
+        if let Some((rx, scope)) = &self.background_refresh {
+            match rx.try_recv() {
+                Ok(Ok(fresh)) => {
+                    if *scope == self.configuration.scope
+                        && matches!(self.scan, ScanState::Ready(_))
+                    {
+                        let config = crate::factory::FactoryConfig::load(
+                            None,
+                            self.configuration.hook_home(),
+                        );
+                        self.scored_findings = crate::factory::score_analysis(&fresh, &config);
+                        self.scan = ScanState::Ready(Box::new(fresh));
+                    }
+                    self.background_refresh = None;
+                }
+                Ok(Err(_)) | Err(mpsc::TryRecvError::Disconnected) => {
+                    self.background_refresh = None;
+                }
+                Err(mpsc::TryRecvError::Empty) => {}
+            }
         }
         let ScanState::Loading(receiver, scope, progress) = &mut self.scan else {
             return Ok(Action::Continue);
@@ -1408,8 +1463,33 @@ impl App {
             KeyCode::Up | KeyCode::Char('k') if self.view == View::Home => {
                 self.home_selected = self.home_selected.saturating_sub(1);
             }
+            KeyCode::Tab | KeyCode::BackTab if self.view == View::ScanDetails => {
+                if !self.scored_findings.is_empty() {
+                    self.see_focus = match self.see_focus {
+                        SeeFocus::TopFindings => SeeFocus::Control,
+                        SeeFocus::Control => SeeFocus::TopFindings,
+                    };
+                }
+            }
             KeyCode::Down | KeyCode::Char('j')
                 if self.view == View::ScanDetails
+                    && self.see_focus == SeeFocus::Control
+                    && !self.scored_findings.is_empty() =>
+            {
+                let count = self.scored_findings.len().min(4);
+                self.see_control_selected = (self.see_control_selected + 1) % count;
+            }
+            KeyCode::Up | KeyCode::Char('k')
+                if self.view == View::ScanDetails
+                    && self.see_focus == SeeFocus::Control
+                    && !self.scored_findings.is_empty() =>
+            {
+                let count = self.scored_findings.len().min(4);
+                self.see_control_selected = (self.see_control_selected + count - 1) % count;
+            }
+            KeyCode::Down | KeyCode::Char('j')
+                if self.view == View::ScanDetails
+                    && self.see_focus == SeeFocus::TopFindings
                     && matches!(&self.scan, ScanState::Ready(report) if !recommendations::Panel::highlights(report).is_empty()) =>
             {
                 if let ScanState::Ready(report) = &self.scan {
@@ -1421,6 +1501,7 @@ impl App {
             }
             KeyCode::Up | KeyCode::Char('k')
                 if self.view == View::ScanDetails
+                    && self.see_focus == SeeFocus::TopFindings
                     && matches!(&self.scan, ScanState::Ready(report) if !recommendations::Panel::highlights(report).is_empty()) =>
             {
                 if let ScanState::Ready(report) = &self.scan {
@@ -1431,6 +1512,9 @@ impl App {
                 }
             }
             KeyCode::Enter if self.view == View::ScanDetails => {
+                if self.see_focus == SeeFocus::Control && !self.scored_findings.is_empty() {
+                    return self.control(Control::Hooks);
+                }
                 if let ScanState::Ready(report) = &self.scan {
                     let highlights = recommendations::Panel::highlights(report);
                     if !highlights.is_empty() {
@@ -1902,6 +1986,7 @@ impl App {
                             body,
                             report,
                             &self.scored_findings,
+                            self.see_focus,
                             self.see_selected,
                         );
                     } else {
@@ -2409,6 +2494,7 @@ fn draw_overview_dashboard(
     area: Rect,
     analysis: &Analysis,
     scored: &[crate::factory::ScoredFinding],
+    see_focus: SeeFocus,
     see_selected: usize,
 ) {
     let bold = Style::default()
@@ -2611,10 +2697,17 @@ fn draw_overview_dashboard(
 
     // TOP FINDINGS card (top 3 actionable recommendations with interactive selector)
     if !top_findings.is_empty() && findings_row.height >= 4 {
-        let f_card = focused_panel(
-            palette,
-            "TOP FINDINGS · ↑↓ select · Enter open in 2 Optimize",
-        );
+        let f_focused = see_focus == SeeFocus::TopFindings;
+        let f_title = if f_focused {
+            "TOP FINDINGS · ↑↓ select · Tab Control · Enter open in 2 Optimize"
+        } else {
+            "TOP FINDINGS"
+        };
+        let f_card = if f_focused {
+            focused_panel(palette, f_title)
+        } else {
+            panel(palette, f_title)
+        };
         let f_inner = f_card.inner(findings_row);
         frame.render_widget(f_card, findings_row);
         let selected_idx = see_selected.min(top_findings.len().saturating_sub(1));
@@ -2884,7 +2977,17 @@ fn draw_overview_dashboard(
     }
 
     // CONTROL · Suggested rules based on your activity (factory scorer simulation)
-    let ctrl_card = panel(palette, "CONTROL · Suggested rules based on your activity");
+    let ctrl_focused = see_focus == SeeFocus::Control && !scored.is_empty();
+    let ctrl_title = if ctrl_focused {
+        "CONTROL · ↑↓ select · Tab Findings · Enter open in 3 Control"
+    } else {
+        "CONTROL · Suggested rules based on your activity"
+    };
+    let ctrl_card = if ctrl_focused {
+        focused_panel(palette, ctrl_title)
+    } else {
+        panel(palette, ctrl_title)
+    };
     let ctrl_inner = ctrl_card.inner(ctrl_row);
     frame.render_widget(ctrl_card, ctrl_row);
     let mut ctrl_lines = vec![
