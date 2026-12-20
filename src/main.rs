@@ -983,7 +983,7 @@ fn parse(arguments: impl Iterator<Item = OsString>) -> Result<Command, String> {
                         .to_owned(),
                 );
             }
-            ("fix", "--agent") if agent.is_none() => {
+            ("fix" | "hook", "--agent") if agent.is_none() => {
                 agent = Some(fix::Agent::parse(
                     value.to_str().ok_or("--agent must be UTF-8")?,
                 )?);
