@@ -554,6 +554,7 @@ pub fn export_otlp_traces(conn: &Connection, report: &Report) -> Result<usize, S
 }
 
 /// Scans sessions in `scope` and idempotently exports OTLP traces for `agent` to SaaS.
+/// Also refreshes the cached `PolicyBundle` (best-effort, using ETag) when available.
 pub fn sync_sessions(
     home: &Path,
     end: DateTime<Utc>,
@@ -564,6 +565,13 @@ pub fn sync_sessions(
         .ok_or_else(|| format!("no SaaS connection configured for {}", agent.name()))?;
     let report = crate::scan::scan_scoped(home, end, scope)?;
     let span_count = export_otlp_traces(&conn, &report)?;
+    let existing_etag = PolicyBundle::load(home, agent)
+        .ok()
+        .flatten()
+        .map(|b| b.etag);
+    if let Ok(Some(bundle)) = fetch_policy_bundle(&conn, existing_etag.as_deref()) {
+        let _ = bundle.save(home, agent);
+    }
     Ok(span_count)
 }
 

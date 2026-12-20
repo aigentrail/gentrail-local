@@ -168,52 +168,115 @@ fn run_checked(
             return Ok(Outcome::Block(evaluation.reason));
         }
     };
-    // Opt-in remote SaaS decision: only runs when a saved Connection exists for this agent.
+    // Cached SaaS PolicyBundle (OrgMandatory / TeamDefault) + opt-in remote escalation.
     if mode == Mode::Enforce
         && let (Some(home), Some(agent)) = (home, agent)
-        && let Ok(Some(conn)) = crate::saas::Connection::load(home, agent)
         && let Ok(parsed) = serde_json::from_slice::<Input>(&raw_input)
         && parsed.hook_event_name == "PreToolUse"
     {
-        let req = crate::saas::DecideRequest {
-            event_type: "pre_tool_use".to_owned(),
-            tool_id: parsed.tool_name.clone(),
-            tool_name: parsed.tool_name,
-            tool_args: parsed.tool_input,
-            agent_id: agent.name().to_owned(),
-            invocation_id: parsed
-                .session_id
-                .as_ref()
-                .and_then(|v| v.as_str())
-                .unwrap_or_default()
-                .to_owned(),
-            request_id: String::new(),
-        };
-        if let Ok(resp) = crate::saas::decide(&conn, &req) {
-            let reason = if resp.message.is_empty() {
-                "blocked by Gentrail SaaS policy".to_owned()
-            } else {
-                resp.message.clone()
-            };
-            return Ok(match resp.parsed_decision() {
-                crate::saas::Decision::Block => {
+        let mut combined_outcome = local_outcome;
+        let mut should_call_remote = true;
+        if let Ok(Some(bundle)) = crate::saas::PolicyBundle::load(home, agent) {
+            let event = serde_json::from_slice::<Value>(&raw_input).unwrap_or_else(|_| json!({}));
+            let (bundle_action, bundle_reason, escalate) = evaluate_policy_bundle(&bundle, &event);
+            match bundle_action {
+                crate::saas::PolicyAction::Block => {
                     crate::activity::rule_block(home);
-                    Outcome::Block(reason)
+                    return Ok(Outcome::Block(bundle_reason));
                 }
-                crate::saas::Decision::Warn | crate::saas::Decision::Ask => Outcome::Warn(reason),
-                crate::saas::Decision::Allow => {
-                    if resp.rule == "unreachable-allow"
-                        && crate::saas::should_warn_unreachable_once(home, &req.invocation_id)
-                    {
-                        Outcome::Warn(reason)
-                    } else {
-                        local_outcome
+                crate::saas::PolicyAction::Warn | crate::saas::PolicyAction::Ask => {
+                    if matches!(combined_outcome, Outcome::Allow) {
+                        combined_outcome = Outcome::Warn(bundle_reason);
                     }
                 }
-            });
+                crate::saas::PolicyAction::Allow | crate::saas::PolicyAction::Log => {}
+            }
+            should_call_remote = escalate;
         }
+        if should_call_remote && let Ok(Some(conn)) = crate::saas::Connection::load(home, agent) {
+            let req = crate::saas::DecideRequest {
+                event_type: "pre_tool_use".to_owned(),
+                tool_id: parsed.tool_name.clone(),
+                tool_name: parsed.tool_name,
+                tool_args: parsed.tool_input,
+                agent_id: agent.name().to_owned(),
+                invocation_id: parsed
+                    .session_id
+                    .as_ref()
+                    .and_then(|v| v.as_str())
+                    .unwrap_or_default()
+                    .to_owned(),
+                request_id: String::new(),
+            };
+            if let Ok(resp) = crate::saas::decide(&conn, &req) {
+                let reason = if resp.message.is_empty() {
+                    "blocked by Gentrail SaaS policy".to_owned()
+                } else {
+                    resp.message.clone()
+                };
+                return Ok(match resp.parsed_decision() {
+                    crate::saas::Decision::Block => {
+                        crate::activity::rule_block(home);
+                        Outcome::Block(reason)
+                    }
+                    crate::saas::Decision::Warn | crate::saas::Decision::Ask => {
+                        Outcome::Warn(reason)
+                    }
+                    crate::saas::Decision::Allow => {
+                        if resp.rule == "unreachable-allow"
+                            && crate::saas::should_warn_unreachable_once(home, &req.invocation_id)
+                        {
+                            Outcome::Warn(reason)
+                        } else {
+                            combined_outcome
+                        }
+                    }
+                });
+            }
+        }
+        return Ok(combined_outcome);
     }
     Ok(local_outcome)
+}
+
+fn evaluate_policy_bundle(
+    bundle: &crate::saas::PolicyBundle,
+    event: &Value,
+) -> (crate::saas::PolicyAction, String, bool) {
+    let mut best_action = crate::saas::PolicyAction::Allow;
+    let mut best_reason = String::new();
+    let mut escalate = false;
+    for rule in &bundle.rules {
+        if !rule.enabled {
+            continue;
+        }
+        let matcher = match &rule.condition {
+            Value::String(expr) => Matcher::from_expression(expr).ok(),
+            other => serde_json::from_value::<Condition>(other.clone())
+                .ok()
+                .and_then(|c| Matcher::new(&c).ok()),
+        };
+        let Some(matcher) = matcher else { continue };
+        if !matches!(matcher.matches(event), Ok(true)) {
+            continue;
+        }
+        match rule.execution {
+            crate::saas::PolicyExecution::EscalateRemote => {
+                escalate = true;
+            }
+            crate::saas::PolicyExecution::Local => {
+                if rule.action > best_action {
+                    best_action = rule.action;
+                    best_reason = if rule.message.is_empty() {
+                        rule.name.clone()
+                    } else {
+                        rule.message.clone()
+                    };
+                }
+            }
+        }
+    }
+    (best_action, best_reason, escalate)
 }
 
 #[cfg(not(unix))]
