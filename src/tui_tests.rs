@@ -1509,3 +1509,52 @@ fn deterministic_tui_event_simulation_preserves_invariants(tc: hegel::TestCase) 
         terminal.draw(|frame| app.draw(frame)).unwrap();
     }
 }
+
+#[hegel::test]
+#[allow(clippy::unwrap_used)]
+fn chrome_stability_and_see_tab_focus_invariants(tc: hegel::TestCase) {
+    use hegel::generators as gs;
+    let width = tc.draw(gs::integers::<u16>().min_value(80).max_value(250));
+    let height = tc.draw(gs::integers::<u16>().min_value(24).max_value(65));
+    let dark = tc.draw(gs::booleans());
+    let mut app = app(if dark { Theme::Dark } else { Theme::Light });
+    let mut terminal = Terminal::new(TestBackend::new(width, height)).unwrap();
+
+    let divider_rows = |term: &Terminal<TestBackend>| -> Vec<u16> {
+        let buf = term.backend().buffer();
+        let area = buf.area;
+        (0..area.height)
+            .filter(|&y| {
+                (0..area.width)
+                    .filter(|&x| buf[(x, y)].symbol() == "─")
+                    .count()
+                    >= 40
+            })
+            .collect()
+    };
+
+    app.view = View::ScanDetails;
+    terminal.draw(|frame| app.draw(frame)).unwrap();
+    let see_dividers = divider_rows(&terminal);
+    assert!(
+        !see_dividers.is_empty(),
+        "expected chrome dividers on 1 See at {width}x{height}"
+    );
+    let top_divider = see_dividers[0];
+    let bottom_divider = *see_dividers.last().unwrap();
+
+    // Tab toggles focus between TopFindings and Control without shifting chrome.
+    let _ = app.event(Event::Key(KeyEvent::new(KeyCode::Tab, KeyModifiers::NONE)));
+    let _ = app.event(Event::Key(KeyEvent::new(KeyCode::Down, KeyModifiers::NONE)));
+    terminal.draw(|frame| app.draw(frame)).unwrap();
+    let after_tab = divider_rows(&terminal);
+    assert_eq!(after_tab[0], top_divider);
+    assert_eq!(*after_tab.last().unwrap(), bottom_divider);
+
+    // Switching to 2 Optimize keeps identical top and bottom chrome divider rows.
+    app.view = View::Recommendations;
+    terminal.draw(|frame| app.draw(frame)).unwrap();
+    let opt_dividers = divider_rows(&terminal);
+    assert_eq!(opt_dividers[0], top_divider);
+    assert_eq!(*opt_dividers.last().unwrap(), bottom_divider);
+}
