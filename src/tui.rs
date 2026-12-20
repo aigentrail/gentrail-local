@@ -2244,6 +2244,20 @@ fn panel(palette: &Palette, title: &str) -> Block<'static> {
     }
 }
 
+fn section_panel(palette: &Palette, title: &str) -> Block<'static> {
+    Block::new()
+        .borders(ratatui::widgets::Borders::TOP)
+        .border_style(Style::default().fg(palette.border))
+        .style(Style::default().bg(Color::Reset).fg(palette.text))
+        .padding(Padding::new(GUTTER_X, GUTTER_X, 1, 0))
+        .title(Line::styled(
+            format!(" {title} "),
+            Style::default()
+                .fg(palette.muted)
+                .add_modifier(Modifier::BOLD),
+        ))
+}
+
 fn focused_panel(palette: &Palette, title: &str) -> Block<'static> {
     let block = Block::bordered()
         .border_type(BorderType::Rounded)
@@ -2776,7 +2790,7 @@ fn draw_overview_dashboard(
     }
 
     // SEE card: top 4 turn metrics + bottom 2-col (TOOL FAILURES bar chart | WHERE YOUR AGENTS STRUGGLE)
-    let see_card = panel(palette, "SEE");
+    let see_card = section_panel(palette, "SEE");
     let see_inner = see_card.inner(see_row);
     frame.render_widget(see_card, see_row);
     let [see_metrics, _, see_lists] = Layout::vertical([
@@ -2931,7 +2945,7 @@ fn draw_overview_dashboard(
 
     // PROJECTS card (per-project tokens, estimated cost, duration, sub-agents, models)
     if !top_projects.is_empty() && projects_row.height >= 5 {
-        let p_card = panel(palette, "PROJECTS · Tokens, estimated cost & duration");
+        let p_card = section_panel(palette, "PROJECTS · Tokens, estimated cost & duration");
         let p_inner = p_card.inner(projects_row);
         frame.render_widget(p_card, projects_row);
         let mut p_lines = vec![Line::from(vec![
