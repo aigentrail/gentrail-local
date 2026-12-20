@@ -94,6 +94,81 @@ pub(super) struct Screen {
     pub(super) implementation: Option<Implementation>,
 }
 
+fn saas_status_lines(palette: &Palette, home: &std::path::Path) -> Vec<Line<'static>> {
+    let muted = Style::default().fg(palette.muted);
+    let mut connected = Vec::new();
+    let mut org_rules = Vec::new();
+    for agent in [
+        fix::Agent::Claude,
+        fix::Agent::Codex,
+        fix::Agent::Pi,
+        fix::Agent::Omp,
+        fix::Agent::Agy,
+    ] {
+        if let Ok(Some(_)) = crate::saas::Connection::load(home, agent) {
+            connected.push(agent.name());
+        }
+        if let Ok(Some(bundle)) = crate::saas::PolicyBundle::load(home, agent) {
+            for rule in bundle.rules.into_iter().filter(|r| r.enabled) {
+                if !org_rules.iter().any(|(id, _, _, _)| id == &rule.id) {
+                    org_rules.push((rule.id, rule.tier, rule.action, rule.name));
+                }
+            }
+        }
+    }
+    let mut out = vec![Line::default()];
+    if connected.is_empty() {
+        out.push(Line::from(vec![
+            Span::styled("SaaS: ", muted),
+            Span::styled("Local only (offline)", muted),
+        ]));
+    } else {
+        out.push(Line::from(vec![
+            Span::styled("SaaS: ", muted),
+            Span::styled(
+                format!("Connected ({})", connected.join(", ")),
+                Style::default()
+                    .fg(palette.success)
+                    .add_modifier(Modifier::BOLD),
+            ),
+        ]));
+    }
+    if !org_rules.is_empty() {
+        out.push(Line::default());
+        out.push(Line::styled(
+            "Org policy bundle (read-only)",
+            section_style(palette),
+        ));
+        for (_, tier, action, name) in org_rules.into_iter().take(4) {
+            let tier_label = match tier {
+                crate::saas::PolicyTier::OrgMandatory => "ORG ",
+                crate::saas::PolicyTier::TeamDefault => "TEAM",
+            };
+            let action_label = match action {
+                crate::saas::PolicyAction::Block => ("BLOCK", palette.danger),
+                crate::saas::PolicyAction::Ask => ("ASK  ", palette.warning),
+                crate::saas::PolicyAction::Warn => ("WARN ", palette.warning),
+                crate::saas::PolicyAction::Log => ("LOG  ", palette.muted),
+                crate::saas::PolicyAction::Allow => ("ALLOW", palette.success),
+            };
+            out.push(Line::from(vec![
+                Span::styled(
+                    format!("{tier_label}  "),
+                    Style::default().fg(palette.accent),
+                ),
+                Span::styled(
+                    format!("{}  ", action_label.0),
+                    Style::default()
+                        .fg(action_label.1)
+                        .add_modifier(Modifier::BOLD),
+                ),
+                Span::styled(name, Style::default().fg(palette.text)),
+            ]));
+        }
+    }
+    out
+}
+
 fn draw_activity_dashboard(
     week: &crate::guard::WeeklyActivity,
     palette: &Palette,
@@ -1324,6 +1399,7 @@ impl Screen {
                         Span::styled(" rule triggers", muted),
                     ]));
                 }
+                lines.extend(saas_status_lines(palette, &configuration.home));
             }
         }
         if self.page == Page::Activity
