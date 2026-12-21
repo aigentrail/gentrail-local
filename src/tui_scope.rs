@@ -7,6 +7,31 @@ struct ScopeEntry {
     label: String,
     detail: String,
     scope: Scope,
+    frecency: u64,
+}
+
+fn dir_frecency(path: &Path) -> u64 {
+    let probe = path.join(".git/HEAD");
+    let modified = std::fs::metadata(&probe)
+        .or_else(|_| std::fs::metadata(path))
+        .and_then(|m| m.modified())
+        .ok();
+    let age_secs = modified
+        .and_then(|t| std::time::SystemTime::now().duration_since(t).ok())
+        .map_or(u64::MAX, |d| d.as_secs());
+    let recency = if age_secs < 3_600 {
+        1_000
+    } else if age_secs < 86_400 {
+        600
+    } else if age_secs < 7 * 86_400 {
+        300
+    } else if age_secs < 30 * 86_400 {
+        100
+    } else {
+        10
+    };
+    let git_bonus = if probe.exists() { 200 } else { 0 };
+    recency + git_bonus
 }
 
 #[derive(Clone, Debug)]
@@ -22,6 +47,7 @@ impl ScopePicker {
             label: "All projects".to_owned(),
             detail: "Every local agent session".to_owned(),
             scope: Scope::User,
+            frecency: u64::MAX,
         }];
         if let Ok(default_scope) = Scope::tui_default()
             && let Scope::Repo(path) | Scope::Dir(path) = &default_scope
@@ -34,8 +60,10 @@ impl ScopePicker {
                 label: format!("{name} (current)"),
                 detail: display_path(home, path),
                 scope: default_scope,
+                frecency: u64::MAX - 1,
             });
         }
+        let pinned_count = entries.len();
         let mut seen: std::collections::HashSet<PathBuf> = entries
             .iter()
             .filter_map(|e| match &e.scope {
@@ -89,9 +117,16 @@ impl ScopePicker {
                     label,
                     detail: display_path(home, &path),
                     scope,
+                    frecency: dir_frecency(&path),
                 });
             }
         }
+        // Keep All projects + Current pinned at top; rank remaining folders by frecency.
+        entries[pinned_count..].sort_by(|a, b| {
+            b.frecency
+                .cmp(&a.frecency)
+                .then_with(|| a.label.cmp(&b.label))
+        });
 
         let selected = entries
             .iter()
@@ -110,17 +145,22 @@ impl ScopePicker {
         if query.is_empty() {
             return self.entries.clone();
         }
-        let mut matches: Vec<(usize, ScopeEntry)> = self
+        let mut matches: Vec<(usize, std::cmp::Reverse<u64>, ScopeEntry)> = self
             .entries
             .iter()
             .filter_map(|entry| {
                 let score = fuzzy_score(query, &entry.label)
                     .or_else(|| fuzzy_score(query, &entry.detail))?;
-                Some((score, entry.clone()))
+                let bonus = (entry.frecency.min(1_200) / 100) as usize;
+                Some((
+                    score.saturating_sub(bonus),
+                    std::cmp::Reverse(entry.frecency),
+                    entry.clone(),
+                ))
             })
             .collect();
-        matches.sort_by_key(|(score, _)| *score);
-        let mut results: Vec<ScopeEntry> = matches.into_iter().map(|(_, e)| e).collect();
+        matches.sort_by_key(|(score, rev_frecency, _)| (*score, *rev_frecency));
+        let mut results: Vec<ScopeEntry> = matches.into_iter().map(|(_, _, e)| e).collect();
 
         // Allow typing an explicit path (supports leading ~/).
         let expanded = expand_tilde(home, query);
@@ -146,6 +186,7 @@ impl ScopePicker {
                         label,
                         detail: display_path(home, &expanded),
                         scope,
+                        frecency: dir_frecency(&expanded),
                     },
                 );
             }
