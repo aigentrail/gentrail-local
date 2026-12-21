@@ -206,6 +206,11 @@ enum Command {
         theme: tui::Theme,
     },
     Saas(SaasAction),
+    Setup {
+        agent: fix::Agent,
+        server: String,
+        home: Option<PathBuf>,
+    },
 }
 
 enum SaasAction {
@@ -365,6 +370,51 @@ fn run(arguments: impl Iterator<Item = OsString>) -> Result<ExitCode, String> {
         Command::Update { check_only } => {
             let result = update::run(check_only)?;
             write_output(format!("{result}\n").as_bytes())?;
+        }
+        Command::Setup {
+            agent,
+            server,
+            home,
+        } => {
+            let home = home
+                .or_else(|| std::env::var_os("HOME").map(PathBuf::from))
+                .ok_or("HOME is not set")?;
+            let conn = match gentrail_local::saas::Connection::load(&home, agent)? {
+                Some(existing) => existing,
+                None => gentrail_local::saas::desktop_login(&home, agent, &server, |url| {
+                    let _ = writeln!(
+                        std::io::stderr().lock(),
+                        "Open this link in your browser to approve:\n  {url}"
+                    );
+                })?,
+            };
+            let hook_agent = match agent {
+                fix::Agent::Claude => hooks::Agent::Claude,
+                fix::Agent::Codex => hooks::Agent::Codex,
+                fix::Agent::Pi => hooks::Agent::Pi,
+                fix::Agent::Omp => hooks::Agent::Omp,
+                fix::Agent::Agy => hooks::Agent::Agy,
+            };
+            let _ = hooks::run(
+                hooks::Action::Install,
+                hooks::Selection::One(hook_agent),
+                &Scope::User,
+                Mode::Enforce,
+                Some(&home),
+            );
+            let spans = gentrail_local::saas::sync_sessions(
+                &home,
+                std::time::SystemTime::now().into(),
+                &Scope::User,
+                agent,
+            )?;
+            let out = format!(
+                "Setup complete for {} ({}): hooks configured, {} trace spans synced.\n",
+                agent.name(),
+                conn.endpoint,
+                spans,
+            );
+            write_output(out.as_bytes())?;
         }
         Command::Saas(action) => match action {
             SaasAction::Login {
@@ -831,6 +881,9 @@ fn parse(arguments: impl Iterator<Item = OsString>) -> Result<Command, String> {
     if command == "saas" {
         return parse_saas(&arguments[1..]);
     }
+    if command == "setup" {
+        return parse_setup(&arguments[1..]);
+    }
     if !matches!(
         command,
         "activity"
@@ -1272,6 +1325,59 @@ fn strip_commented_flag(text: &str) -> (bool, String) {
     } else {
         (false, text.to_owned())
     }
+}
+
+fn parse_setup(raw_args: &[OsString]) -> Result<Command, String> {
+    let args: Vec<String> = raw_args
+        .iter()
+        .map(|s| {
+            s.to_str()
+                .map(str::to_owned)
+                .ok_or("argument must be UTF-8")
+        })
+        .collect::<Result<_, _>>()?;
+    let mut agent: Option<fix::Agent> = None;
+    let mut server: Option<String> = None;
+    let mut home: Option<PathBuf> = None;
+    let mut i = 0;
+    while i < args.len() {
+        let (flag, ignored) = if let Some(rest) = args[i].strip_prefix("--/") {
+            (format!("--{rest}"), true)
+        } else {
+            (args[i].clone(), false)
+        };
+        match flag.as_str() {
+            "--agent" => {
+                i += 1;
+                let value = args.get(i).ok_or("--agent requires a value")?;
+                let parsed = fix::Agent::parse(value)?;
+                if !ignored {
+                    agent = Some(parsed);
+                }
+            }
+            "--server" | "--url" => {
+                i += 1;
+                let value = args.get(i).ok_or("--url requires a value")?;
+                if !ignored {
+                    server = Some(value.clone());
+                }
+            }
+            "--home" => {
+                i += 1;
+                let value = args.get(i).ok_or("--home requires a value")?;
+                if !ignored {
+                    home = Some(PathBuf::from(value));
+                }
+            }
+            other => return Err(format!("unknown setup option: {other}")),
+        }
+        i += 1;
+    }
+    Ok(Command::Setup {
+        agent: agent.ok_or("setup requires --agent")?,
+        server: server.unwrap_or_else(|| "https://app.gentrail.ai".to_owned()),
+        home,
+    })
 }
 
 fn parse_saas(raw_args: &[OsString]) -> Result<Command, String> {

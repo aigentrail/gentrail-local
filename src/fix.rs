@@ -38,6 +38,9 @@ impl Agent {
     pub const ALL: [Self; 5] = [Self::Claude, Self::Codex, Self::Pi, Self::Omp, Self::Agy];
 
     pub fn parse(name: &str) -> Result<Self, String> {
+        if name == "claude-code" {
+            return Ok(Self::Claude);
+        }
         Self::ALL
             .into_iter()
             .find(|agent| agent.name() == name)
