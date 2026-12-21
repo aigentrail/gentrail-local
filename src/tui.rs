@@ -2943,7 +2943,18 @@ fn draw_overview_dashboard(
 
     // PROJECTS card (per-project tokens, estimated cost, duration, sub-agents, models)
     if !top_projects.is_empty() && projects_row.height >= 5 {
-        let p_card = section_panel(palette, "PROJECTS · Tokens, estimated cost & duration");
+        let savings = analysis.report.cost_savings_summary();
+        let p_title = if savings.total_cost_micros > 0 && savings.total_savings_micros > 0 {
+            format!(
+                "PROJECTS · Est. spend ${:.2} · Potential savings ${:.2} ({}% recoverable)",
+                savings.total_cost_micros as f64 / 1_000_000.0,
+                savings.total_savings_micros as f64 / 1_000_000.0,
+                savings.recoverable_pct,
+            )
+        } else {
+            "PROJECTS · Tokens, estimated cost & duration".to_owned()
+        };
+        let p_card = section_panel(palette, &p_title);
         let p_inner = p_card.inner(projects_row);
         frame.render_widget(p_card, projects_row);
         let mut p_lines = vec![Line::from(vec![

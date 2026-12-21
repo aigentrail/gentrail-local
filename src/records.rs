@@ -83,6 +83,44 @@ struct UsageCost {
     total: Option<f64>,
 }
 
+fn is_frontier_model(model: &str) -> bool {
+    let lower = model.to_ascii_lowercase();
+    lower.contains("opus")
+        || lower.contains("o1")
+        || lower.contains("o3-pro")
+        || lower.contains("gpt-5-pro")
+        || lower.contains("ultra")
+}
+
+fn is_routine_read_only_turn(content: &Option<Value>) -> bool {
+    let Some(items) = content.as_ref().and_then(Value::as_array) else {
+        return false;
+    };
+    let mut saw_tool = false;
+    for item in items {
+        let Some(kind) = item.get("type").and_then(Value::as_str) else {
+            continue;
+        };
+        if kind != "tool_use" && kind != "toolCall" {
+            continue;
+        }
+        saw_tool = true;
+        let name = item
+            .get("name")
+            .and_then(Value::as_str)
+            .unwrap_or_default()
+            .to_ascii_lowercase();
+        let routine = matches!(
+            name.as_str(),
+            "read" | "read_file" | "glob" | "grep" | "find" | "search" | "ls" | "list_dir"
+        );
+        if !routine {
+            return false;
+        }
+    }
+    saw_tool
+}
+
 #[derive(Default, Deserialize)]
 #[serde(default)]
 struct Usage {
@@ -93,6 +131,9 @@ struct Usage {
     #[serde(rename = "cacheRead")]
     cache_read: Option<u64>,
     cache_read_input_tokens: Option<u64>,
+    #[serde(rename = "cacheWrite")]
+    cache_write: Option<u64>,
+    cache_creation_input_tokens: Option<u64>,
     cost: Option<UsageCost>,
 }
 
@@ -310,12 +351,20 @@ impl RecordState {
                     .cache_read
                     .or(usage.cache_read_input_tokens)
                     .unwrap_or(0);
+                let cache_write = usage
+                    .cache_write
+                    .or(usage.cache_creation_input_tokens)
+                    .unwrap_or(0);
                 self.session_metrics.input_tokens =
                     self.session_metrics.input_tokens.saturating_add(input);
                 self.session_metrics.output_tokens =
                     self.session_metrics.output_tokens.saturating_add(output);
                 self.session_metrics.cache_read_tokens =
                     self.session_metrics.cache_read_tokens.saturating_add(cache);
+                self.session_metrics.cache_write_tokens = self
+                    .session_metrics
+                    .cache_write_tokens
+                    .saturating_add(cache_write);
                 let micros = usage
                     .cost
                     .as_ref()
@@ -323,15 +372,29 @@ impl RecordState {
                     .filter(|v| v.is_finite() && *v >= 0.0)
                     .map(|usd| (usd * 1_000_000.0).round() as u64)
                     .unwrap_or_else(|| {
-                        // Conservative blended estimate: $3/1M in, $15/1M out, $0.30/1M cache read.
+                        // Conservative blended estimate: $3/1M in, $15/1M out, $0.30/1M cache read, $3.75/1M cache write.
                         (input.saturating_mul(3))
                             .saturating_add(output.saturating_mul(15))
                             .saturating_add(cache / 3)
+                            .saturating_add(cache_write.saturating_mul(4))
                     });
                 self.session_metrics.estimated_cost_micros = self
                     .session_metrics
                     .estimated_cost_micros
                     .saturating_add(micros);
+                if let Some(model) = msg.model.as_deref()
+                    && is_frontier_model(model)
+                    && is_routine_read_only_turn(&msg.content)
+                {
+                    self.session_metrics.frontier_routine_turns = self
+                        .session_metrics
+                        .frontier_routine_turns
+                        .saturating_add(1);
+                    self.session_metrics.frontier_routine_cost_micros = self
+                        .session_metrics
+                        .frontier_routine_cost_micros
+                        .saturating_add(micros);
+                }
             }
         }
         let counts = match source {

@@ -47,10 +47,25 @@ pub struct ProjectMetrics {
     pub input_tokens: u64,
     pub output_tokens: u64,
     pub cache_read_tokens: u64,
+    #[serde(default)]
+    pub cache_write_tokens: u64,
     pub estimated_cost_micros: u64,
+    #[serde(default)]
+    pub frontier_routine_turns: u64,
+    #[serde(default)]
+    pub frontier_routine_cost_micros: u64,
     pub duration_ms: u64,
     pub sub_agents: u32,
     pub models: std::collections::BTreeSet<String>,
+}
+
+#[derive(Clone, Copy, Default, Debug, PartialEq, Eq)]
+pub struct CostSavingsSummary {
+    pub total_cost_micros: u64,
+    pub cache_write_waste_micros: u64,
+    pub overprovisioned_savings_micros: u64,
+    pub total_savings_micros: u64,
+    pub recoverable_pct: u64,
 }
 
 impl ProjectMetrics {
@@ -65,12 +80,47 @@ impl ProjectMetrics {
         self.cache_read_tokens = self
             .cache_read_tokens
             .saturating_add(other.cache_read_tokens);
+        self.cache_write_tokens = self
+            .cache_write_tokens
+            .saturating_add(other.cache_write_tokens);
         self.estimated_cost_micros = self
             .estimated_cost_micros
             .saturating_add(other.estimated_cost_micros);
+        self.frontier_routine_turns = self
+            .frontier_routine_turns
+            .saturating_add(other.frontier_routine_turns);
+        self.frontier_routine_cost_micros = self
+            .frontier_routine_cost_micros
+            .saturating_add(other.frontier_routine_cost_micros);
         self.duration_ms = self.duration_ms.saturating_add(other.duration_ms);
         self.sub_agents = self.sub_agents.saturating_add(other.sub_agents);
         self.models.extend(other.models.iter().cloned());
+    }
+
+    /// Estimates recoverable savings from prompt cache writes that are not amortized
+    /// by cache reads (when `cache_write_tokens > cache_read_tokens / 2`) and from
+    /// routing routine read/search turns off frontier models (~70% cheaper on mid-tier).
+    pub fn cost_savings(&self) -> CostSavingsSummary {
+        // Unamortized cache writes: ~$3.75/1M write premium vs ~$0.30/1M read.
+        let excess_writes = self
+            .cache_write_tokens
+            .saturating_sub(self.cache_read_tokens / 2);
+        let cache_write_waste_micros = excess_writes.saturating_mul(3);
+        let overprovisioned_savings_micros = self.frontier_routine_cost_micros * 7 / 10;
+        let total_savings_micros = cache_write_waste_micros
+            .saturating_add(overprovisioned_savings_micros)
+            .min(self.estimated_cost_micros);
+        let recoverable_pct = total_savings_micros
+            .saturating_mul(100)
+            .checked_div(self.estimated_cost_micros)
+            .unwrap_or(0);
+        CostSavingsSummary {
+            total_cost_micros: self.estimated_cost_micros,
+            cache_write_waste_micros,
+            overprovisioned_savings_micros,
+            total_savings_micros,
+            recoverable_pct,
+        }
     }
 }
 
@@ -306,6 +356,13 @@ fn trim_top_u32<K: Ord>(map: &mut std::collections::BTreeMap<K, u32>, limit: usi
 }
 
 impl Report {
+    pub fn cost_savings_summary(&self) -> CostSavingsSummary {
+        let mut agg = ProjectMetrics::default();
+        for metrics in self.projects.values() {
+            agg.merge(metrics);
+        }
+        agg.cost_savings()
+    }
     pub(crate) fn merge(&mut self, other: &Self) {
         self.claude.merge(&other.claude);
         self.codex.merge(&other.codex);
