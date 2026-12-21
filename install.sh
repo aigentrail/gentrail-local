@@ -5,10 +5,10 @@
   set -eu
   umask 077
   case "$(uname -s)-$(uname -m)" in
-    Darwin-arm64)  target=darwin-arm64;  digest=e2cfc88cdfd0d41eb9a4e74788a570b402759279816d170af92c23b36cf566f3 ;;
-    Darwin-x86_64) target=darwin-x86_64; digest=295516aad7ed7bb78f42184495e917850f001f885c1edf6862773585e5ec5d44 ;;
-    Linux-aarch64|Linux-arm64) target=linux-aarch64; digest=5f362ce34fa641dde6b9a683f80ced8715b0cc7f5286944ac2fbc3a56be9dda0 ;;
-    Linux-x86_64) target=linux-x86_64; digest=fd983aa2ecdf1e6114234f801737c52e01363df5f3be08f7ea74786e82ef52de ;;
+    Darwin-arm64)  target=darwin-arm64;  digest=d656a445815556138b1bf20967361f2e51ba0f714a3daadfdb098608b3ea662a ;;
+    Darwin-x86_64) target=darwin-x86_64; digest=0ef0368ba7c748f5734b3d6caa0704ee124b58b03d30a6eb1a39e79e4431f6fc ;;
+    Linux-aarch64|Linux-arm64) target=linux-aarch64; digest=e0c4bc1d47d982affc7f6f3a40b718894ef21b0d8f4ff0fd46e7715355e8ddc5 ;;
+    Linux-x86_64) target=linux-x86_64; digest=0f4fb73856721df3661324d9fba1d42f14db60ad2e5baae6c58c8ad1d0a2cc73 ;;
     *) echo 'Unsupported operating system or architecture' >&2; exit 1 ;;
   esac
   dir="${GENTRAIL_BIN_DIR:-$HOME/.local/bin}"
@@ -31,7 +31,7 @@
   trap 'rm -rf "$tmp"' EXIT
   cd "$tmp"
   curl -q -fLsS --retry 3 --proto '=https' --proto-redir '=https' -o archive.tar.gz \
-    "https://github.com/aigentrail/gentrail-local/releases/download/v0.8.0/gentrail-$target.tar.gz"
+    "https://github.com/aigentrail/gentrail-local/releases/download/v0.8.2/gentrail-$target.tar.gz"
   if command -v sha256sum >/dev/null; then
     printf '%s  archive.tar.gz\n' "$digest" | sha256sum -c -
   else
