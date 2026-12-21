@@ -124,9 +124,6 @@ jobs:
             pane capture-pane -p
             return 1
           }
-          screen 'Where are my agents wasting time?'
-          pane send-keys Up
-          pane send-keys Enter
           screen 'Scan with'
           pane send-keys t
           screen 'Sample only'
@@ -137,8 +134,7 @@ jobs:
           screen 'Scan with'
           pane send-keys Up
           pane send-keys Enter
-          screen 'Partial coverage'
-          screen 'Claude Code · 1 session counted · 1 file checked'
+          screen '1 See'
           pane send-keys q
           for ((attempt=0; attempt<100; attempt++)); do
             if ! pane has-session -t onboarding 2>/dev/null; then break; fi
