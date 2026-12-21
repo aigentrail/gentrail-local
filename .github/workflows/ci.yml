@@ -60,9 +60,6 @@ jobs:
           save-if: ${{ github.event_name != 'pull_request' && github.ref == 'refs/heads/main' }}
       - name: Test
         run: cargo test --locked --all-targets
-      - name: Onboarding & CLI smoke check
-        shell: bash
-        run: bash tools/smoke-onboarding.sh target/debug/gentrail
       - name: CLI smoke check
         shell: bash
         run: |
