@@ -435,13 +435,12 @@ impl Setup {
                         self.focus = ((i + delta).rem_euclid(count as isize)) as usize;
                     }
                     Section::Scope => {
-                        let i = self.scope_choice as isize;
-                        self.scope_choice = ((i + delta).rem_euclid(3)) as usize;
-                        match self.scope_choice {
-                            0 => self.scope = Scope::User,
-                            1 => self.scope = self.project.clone(),
-                            _ => {}
-                        }
+                        self.scope = if self.scope == Scope::User {
+                            self.project.clone()
+                        } else {
+                            Scope::User
+                        };
+                        self.scope_choice = usize::from(self.scope != Scope::User);
                         self.sources
                             .retain(|s| *s != Source::Agy || self.scope == Scope::User);
                         self.focus = 0;
@@ -880,7 +879,7 @@ impl Setup {
                     ])
                     .areas(columns_area);
 
-                    let scope_h = if self.scope_picker.is_some() { 10 } else { 8 };
+                    let scope_h = 3;
                     let [
                         card_scope,
                         _,
@@ -984,33 +983,27 @@ impl Setup {
                         ])
                     };
                     let scope_title = if scope_focused {
-                        if self.scope_picker.is_some() {
-                            "Scope · type to filter · ↑↓ pick · Enter select · Esc done"
-                        } else {
-                            "Scope · ←→ pick · Enter search"
-                        }
+                        "Scope · ←→ switch · Enter search"
                     } else {
                         "Scope"
                     };
-                    let mut scope_lines = Vec::new();
-                    if let Some(picker) = &self.scope_picker {
-                        let (q, is_placeholder) = picker.query_display();
-                        scope_lines.push(Line::from(vec![
-                            Span::styled("> ", active_style),
-                            Span::styled(q, if is_placeholder { dim } else { bold }),
-                        ]));
-                        scope_lines.extend(picker.inline_lines(palette, &self.home, 6));
+                    let scope_raw = self.scope_label();
+                    let scope_display = if self.scope == Scope::User {
+                        "All projects".to_owned()
                     } else {
-                        let preview_picker =
-                            super::scope_picker::ScopePicker::open(&self.home, &self.scope);
-                        scope_lines.push(Line::from(vec![
-                            Span::styled("> ", if scope_focused { active_style } else { dim }),
-                            Span::styled("Press Enter to search folders…", dim),
-                        ]));
-                        scope_lines.extend(preview_picker.inline_lines(palette, &self.home, 5));
-                    }
+                        std::path::Path::new(&scope_raw)
+                            .file_name()
+                            .and_then(|n| n.to_str())
+                            .unwrap_or(&scope_raw)
+                            .to_owned()
+                    };
                     frame.render_widget(
-                        Paragraph::new(scope_lines).block(card(scope_title, scope_focused)),
+                        Paragraph::new(Line::from(vec![
+                            Span::styled("● ", Style::default().fg(palette.success)),
+                            Span::styled(scope_display, bold),
+                            Span::styled("   ←→ toggle · Enter search folders…", dim),
+                        ]))
+                        .block(card(scope_title, scope_focused)),
                         card_scope,
                     );
 
@@ -1102,6 +1095,9 @@ impl Setup {
                         .block(card("What Gentrail does", false)),
                         info_card,
                     );
+                    if let Some(picker) = &self.scope_picker {
+                        picker.draw(frame, body, palette, &self.home);
+                    }
                     return;
                 }
                 let (title, message) = if self.sources.is_empty() {
