@@ -750,3 +750,139 @@ pub fn fetch_policy_bundle(
     bundle.validate()?;
     Ok(Some(bundle))
 }
+
+#[derive(Debug, Deserialize)]
+struct DesktopBeginResponse {
+    device_code: String,
+    verification_path: String,
+    expires_in: u64,
+    interval: u64,
+}
+
+#[derive(Debug, Deserialize)]
+struct DesktopCredential {
+    api_key: String,
+    #[serde(default)]
+    ingest_endpoint: String,
+}
+
+#[derive(Debug, Deserialize)]
+struct DesktopPollResponse {
+    status: String,
+    #[serde(default)]
+    credential: Option<DesktopCredential>,
+}
+
+/// Runs the hosted Gentrail browser approval (device-code) login flow:
+/// `POST <origin>/api/v1/desktop/connections` -> prints approval URL ->
+/// polls `POST <origin>/api/v1/desktop/connections/poll` -> saves `Connection`.
+pub fn desktop_login(
+    home: &Path,
+    agent: Agent,
+    server: &str,
+    on_url: impl FnOnce(&str),
+) -> Result<Connection, String> {
+    let origin = server
+        .trim()
+        .strip_suffix("/api/v1/decide")
+        .unwrap_or(server.trim())
+        .trim_end_matches('/');
+    validate_url(origin)?;
+
+    let device_name = std::env::var("HOSTNAME")
+        .ok()
+        .filter(|s| !s.trim().is_empty())
+        .unwrap_or_else(|| "local-machine".to_owned());
+    let begin_body = serde_json::to_vec(&json!({
+        "client": agent.name(),
+        "agent_id": format!("gentrail-{}", agent.name()),
+        "device_name": device_name,
+    }))
+    .map_err(|e| format!("encode desktop login request: {e}"))?;
+
+    let mut resp = http_agent()
+        .post(&format!("{origin}/api/v1/desktop/connections"))
+        .header("Content-Type", "application/json")
+        .send(begin_body)
+        .map_err(|e| format!("desktop login start failed: {e}"))?;
+    let status = resp.status().as_u16();
+    if status != 201 && status != 200 {
+        return Err(format!("desktop login start returned HTTP {status}"));
+    }
+    let bytes = resp
+        .body_mut()
+        .with_config()
+        .limit(DECIDE_RESPONSE_BYTES_MAX as u64)
+        .read_to_vec()
+        .map_err(|e| format!("read desktop login response: {e}"))?;
+    let begin: DesktopBeginResponse =
+        serde_json::from_slice(&bytes).map_err(|e| format!("decode desktop login: {e}"))?;
+    if begin.device_code.is_empty() || !begin.verification_path.starts_with('/') {
+        return Err("Gentrail returned an invalid desktop approval link".into());
+    }
+
+    let approval_url = format!("{origin}{}", begin.verification_path);
+    on_url(&approval_url);
+
+    let deadline =
+        std::time::Instant::now() + std::time::Duration::from_secs(begin.expires_in.clamp(30, 600));
+    let mut interval = std::time::Duration::from_secs(begin.interval.clamp(1, 10));
+    let poll_body = serde_json::to_vec(&json!({ "device_code": begin.device_code }))
+        .map_err(|e| format!("encode desktop poll: {e}"))?;
+
+    while std::time::Instant::now() < deadline {
+        std::thread::sleep(interval);
+        let mut poll_resp = http_agent()
+            .post(&format!("{origin}/api/v1/desktop/connections/poll"))
+            .header("Content-Type", "application/json")
+            .send(poll_body.clone())
+            .map_err(|e| format!("desktop login poll failed: {e}"))?;
+        let poll_status = poll_resp.status().as_u16();
+        if poll_status == 429 {
+            interval = (interval + std::time::Duration::from_secs(2))
+                .min(std::time::Duration::from_secs(15));
+            continue;
+        }
+        if poll_status != 200 {
+            return Err(format!("desktop login poll returned HTTP {poll_status}"));
+        }
+        let poll_bytes = poll_resp
+            .body_mut()
+            .with_config()
+            .limit(DECIDE_RESPONSE_BYTES_MAX as u64)
+            .read_to_vec()
+            .map_err(|e| format!("read desktop poll response: {e}"))?;
+        let parsed: DesktopPollResponse = serde_json::from_slice(&poll_bytes)
+            .map_err(|e| format!("decode desktop poll response: {e}"))?;
+        match parsed.status.as_str() {
+            "pending" => continue,
+            "slow_down" => {
+                interval = (interval + std::time::Duration::from_secs(2))
+                    .min(std::time::Duration::from_secs(15));
+            }
+            "denied" => return Err("desktop connection was declined".into()),
+            "expired" => return Err("desktop connection expired; start again".into()),
+            "authorized" => {
+                let cred = parsed
+                    .credential
+                    .ok_or_else(|| "authorized response missing credential".to_owned())?;
+                let ingest = if cred.ingest_endpoint.trim().is_empty() {
+                    None
+                } else {
+                    Some(cred.ingest_endpoint.as_str())
+                };
+                let conn = Connection::new(
+                    agent,
+                    &format!("{origin}/api/v1/decide"),
+                    &cred.api_key,
+                    ingest,
+                    WhenUnreachable::Allow,
+                )?;
+                conn.save(home)?;
+                return Ok(conn);
+            }
+            other => return Err(format!("unexpected desktop login status: {other}")),
+        }
+    }
+    Err("desktop connection expired; start again".into())
+}

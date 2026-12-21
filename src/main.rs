@@ -209,6 +209,11 @@ enum Command {
 }
 
 enum SaasAction {
+    Login {
+        agent: fix::Agent,
+        server: String,
+        home: Option<PathBuf>,
+    },
     Connect {
         agent: fix::Agent,
         server: String,
@@ -362,6 +367,23 @@ fn run(arguments: impl Iterator<Item = OsString>) -> Result<ExitCode, String> {
             write_output(format!("{result}\n").as_bytes())?;
         }
         Command::Saas(action) => match action {
+            SaasAction::Login {
+                agent,
+                server,
+                home,
+            } => {
+                let home = home
+                    .or_else(|| std::env::var_os("HOME").map(PathBuf::from))
+                    .ok_or("HOME is not set")?;
+                let conn = gentrail_local::saas::desktop_login(&home, agent, &server, |url| {
+                    let _ = writeln!(
+                        std::io::stderr().lock(),
+                        "Open this link in your browser to approve:\n  {url}"
+                    );
+                })?;
+                let out = format!("Connected {} to {}\n", agent.name(), conn.endpoint);
+                write_output(out.as_bytes())?;
+            }
             SaasAction::Connect {
                 agent,
                 server,
@@ -1290,7 +1312,7 @@ fn parse_saas(raw_args: &[OsString]) -> Result<Command, String> {
                     agent = Some(parsed);
                 }
             }
-            "--server" => {
+            "--server" | "--url" => {
                 i += 1;
                 let value = rest.get(i).ok_or("--server requires a value")?.clone();
                 if !ignored {
@@ -1347,6 +1369,11 @@ fn parse_saas(raw_args: &[OsString]) -> Result<Command, String> {
     }
 
     match sub.as_str() {
+        "login" => Ok(Command::Saas(SaasAction::Login {
+            agent: agent.ok_or("saas login requires --agent")?,
+            server: server.unwrap_or_else(|| "https://app.gentrail.ai".to_owned()),
+            home,
+        })),
         "connect" => Ok(Command::Saas(SaasAction::Connect {
             agent: agent.ok_or("saas connect requires --agent")?,
             server: server.ok_or("saas connect requires --server")?,
