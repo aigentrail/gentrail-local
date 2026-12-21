@@ -485,24 +485,8 @@ impl Setup {
                         }
                     }
                     Section::Scope => {
-                        if self.scope_choice == 2 {
-                            self.scope_picker =
-                                Some(super::scope_picker::ScopePicker::open(home, &self.scope));
-                        } else {
-                            self.scope_choice = (self.scope_choice + 1) % 3;
-                            match self.scope_choice {
-                                0 => self.scope = Scope::User,
-                                1 => self.scope = self.project.clone(),
-                                _ => {
-                                    self.scope_picker = Some(
-                                        super::scope_picker::ScopePicker::open(home, &self.scope),
-                                    );
-                                }
-                            }
-                            self.sources
-                                .retain(|s| *s != Source::Agy || self.scope == Scope::User);
-                            self.focus = 0;
-                        }
+                        self.scope_picker =
+                            Some(super::scope_picker::ScopePicker::open(home, &self.scope));
                     }
                     Section::Harness => {
                         let choices = [
@@ -887,11 +871,6 @@ impl Setup {
             }
             Page::Access => {
                 if body.width >= 80 && body.height >= 16 {
-                    let scope_raw = self.scope_label();
-                    let project_name = std::path::Path::new(&scope_raw)
-                        .file_name()
-                        .and_then(|n| n.to_str())
-                        .unwrap_or(&scope_raw);
                     let [heading_area, columns_area] =
                         Layout::vertical([Constraint::Length(2), Constraint::Min(14)]).areas(body);
                     let [left_col, _, right_col] = Layout::horizontal([
@@ -901,7 +880,7 @@ impl Setup {
                     ])
                     .areas(columns_area);
 
-                    let scope_h = if self.scope_picker.is_some() { 12 } else { 5 };
+                    let scope_h = if self.scope_picker.is_some() { 10 } else { 8 };
                     let [
                         card_scope,
                         _,
@@ -1004,39 +983,31 @@ impl Setup {
                             Span::styled(label, if active { bold } else { Style::default() }),
                         ])
                     };
-                    let custom_label = if self.scope_choice == 2
-                        && self.scope != Scope::User
-                        && self.scope != self.project
-                    {
-                        format!("Select directory ({project_name})")
-                    } else {
-                        "Select directory…".to_owned()
-                    };
                     let scope_title = if scope_focused {
-                        "Scope · ←→ pick · Enter browse"
+                        if self.scope_picker.is_some() {
+                            "Scope · type to filter · ↑↓ pick · Enter select · Esc done"
+                        } else {
+                            "Scope · ←→ pick · Enter search"
+                        }
                     } else {
                         "Scope"
                     };
-                    let third_line = if let Some(picker) = &self.scope_picker {
+                    let mut scope_lines = Vec::new();
+                    if let Some(picker) = &self.scope_picker {
                         let (q, is_placeholder) = picker.query_display();
-                        Line::from(vec![
-                            Span::styled("(●) ", Style::default().fg(palette.success)),
+                        scope_lines.push(Line::from(vec![
                             Span::styled("> ", active_style),
                             Span::styled(q, if is_placeholder { dim } else { bold }),
-                        ])
-                    } else {
-                        radio_line(self.scope_choice == 2, custom_label)
-                    };
-                    let mut scope_lines = vec![
-                        radio_line(self.scope_choice == 0, "All projects".to_owned()),
-                        radio_line(
-                            self.scope_choice == 1,
-                            format!("This directory ({project_name})"),
-                        ),
-                        third_line,
-                    ];
-                    if let Some(picker) = &self.scope_picker {
+                        ]));
                         scope_lines.extend(picker.inline_lines(palette, &self.home, 6));
+                    } else {
+                        let preview_picker =
+                            super::scope_picker::ScopePicker::open(&self.home, &self.scope);
+                        scope_lines.push(Line::from(vec![
+                            Span::styled("> ", if scope_focused { active_style } else { dim }),
+                            Span::styled("Press Enter to search folders…", dim),
+                        ]));
+                        scope_lines.extend(preview_picker.inline_lines(palette, &self.home, 5));
                     }
                     frame.render_widget(
                         Paragraph::new(scope_lines).block(card(scope_title, scope_focused)),
