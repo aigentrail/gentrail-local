@@ -457,17 +457,7 @@ impl Setup {
                         let i = self.focus as isize;
                         self.focus = ((i + delta).rem_euclid(count as isize)) as usize;
                     }
-                    Section::Scope => {
-                        self.scope = if self.scope == Scope::User {
-                            self.project.clone()
-                        } else {
-                            Scope::User
-                        };
-                        self.scope_choice = usize::from(self.scope != Scope::User);
-                        self.sources
-                            .retain(|s| *s != Source::Agy || self.scope == Scope::User);
-                        self.focus = 0;
-                    }
+                    Section::Scope => {}
                     Section::Window => {
                         if let Some(end) = self
                             .end
@@ -1023,7 +1013,7 @@ impl Setup {
                         }
                     } else {
                         let scope_title = if scope_focused {
-                            "Scope · ←→ switch · Enter search"
+                            "Scope · Enter search"
                         } else {
                             "Scope"
                         };
@@ -1041,7 +1031,7 @@ impl Setup {
                             Paragraph::new(Line::from(vec![
                                 Span::styled("● ", Style::default().fg(palette.success)),
                                 Span::styled(scope_display, bold),
-                                Span::styled("   ←→ toggle · Enter search folders…", dim),
+                                Span::styled("   Enter search folders…", dim),
                             ]))
                             .block(card(scope_title, scope_focused)),
                             card_scope,
