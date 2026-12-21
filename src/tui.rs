@@ -350,7 +350,6 @@ fn next_focus(index: usize, count: usize, key: KeyCode) -> usize {
     (index + step) % count
 }
 
-
 #[derive(Default)]
 struct HitTargets {
     rail: Rect,

@@ -1,6 +1,6 @@
 [package]
 name = "gentrail-local"
-version = "0.7.2"
+version = "0.8.0"
 edition = "2024"
 license = "Elastic-2.0"
 repository = "https://github.com/aigentrail/gentrail-local"

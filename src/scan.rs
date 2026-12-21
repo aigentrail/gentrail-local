@@ -335,10 +335,6 @@ fn scan_impl(
             complete,
         )?;
         analysis.recommendations = observations.recommendations();
-        crate::analysis::append_signal_recommendations(
-            &mut analysis.recommendations,
-            &analysis.report,
-        );
         analysis.ranking = crate::recommendation_state::reconcile(
             &mut history,
             scope,
