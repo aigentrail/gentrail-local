@@ -137,11 +137,14 @@
               cargo
               clippy
               cmake
+              jq
               (mdformat.withPlugins (plugins: [ plugins.mdformat-gfm ]))
               nixfmt
               perl
               rustc
               rustfmt
+              sqlite
+              tmux
             ];
             commands = [
               {
@@ -162,6 +165,7 @@
                   cargo fmt --all --check
                   cargo clippy --locked --all-targets -- -D warnings
                   cargo test --locked --all-targets
+                  bash tools/smoke-onboarding.sh target/debug/gentrail
                 '';
               }
             ];
