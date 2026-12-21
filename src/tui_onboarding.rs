@@ -153,6 +153,7 @@ impl Section {
 enum Target {
     Goal(usize),
     Scope,
+    ScopeRow(usize),
     Source(usize),
     Activate,
     ToggleServices,
@@ -335,6 +336,22 @@ impl Setup {
                     Some(Target::Scope) => {
                         self.section = Section::Scope;
                         Enter
+                    }
+                    Some(Target::ScopeRow(index)) => {
+                        if let Some(scope) = self
+                            .scope_picker
+                            .as_ref()
+                            .and_then(|p| p.select_index(home, index))
+                        {
+                            self.scope = scope;
+                            self.scope_choice = usize::from(self.scope != Scope::User);
+                            self.sources
+                                .retain(|s| *s != Source::Agy || self.scope == Scope::User);
+                            self.focus = 0;
+                            self.scope_picker = None;
+                        }
+                        self.targets.clear();
+                        return Ok(Outcome::Stay);
                     }
                     Some(Target::Source(index)) => {
                         self.section = Section::Sources;
@@ -885,7 +902,7 @@ impl Setup {
                     ])
                     .areas(columns_area);
 
-                    let scope_h = 3;
+                    let scope_h = if self.scope_picker.is_some() { 9 } else { 3 };
                     let [
                         card_scope,
                         _,
@@ -982,7 +999,7 @@ impl Setup {
                         }
                     }
 
-                    // 1. Scope card (first: All projects | This directory | Select directory...)
+                    // 1. Scope card (inline frecency/fuzzy search when active)
                     let scope_focused = self.section == Section::Scope;
                     let radio_line = |active: bool, label: String| {
                         Line::from(vec![
@@ -997,31 +1014,40 @@ impl Setup {
                             Span::styled(label, if active { bold } else { Style::default() }),
                         ])
                     };
-                    let scope_title = if scope_focused {
-                        "Scope · ←→ switch · Enter search"
+                    if let Some(picker) = &self.scope_picker {
+                        let block = card("Scope · ↑↓ move · Enter select · Esc close", true);
+                        let inner = block.inner(card_scope);
+                        frame.render_widget(block, card_scope);
+                        for (rect, idx) in picker.draw_inline(frame, inner, palette, &self.home) {
+                            self.targets.push((rect, Target::ScopeRow(idx)));
+                        }
                     } else {
-                        "Scope"
-                    };
-                    let scope_raw = self.scope_label();
-                    let scope_display = if self.scope == Scope::User {
-                        "All projects".to_owned()
-                    } else {
-                        std::path::Path::new(&scope_raw)
-                            .file_name()
-                            .and_then(|n| n.to_str())
-                            .unwrap_or(&scope_raw)
-                            .to_owned()
-                    };
-                    frame.render_widget(
-                        Paragraph::new(Line::from(vec![
-                            Span::styled("● ", Style::default().fg(palette.success)),
-                            Span::styled(scope_display, bold),
-                            Span::styled("   ←→ toggle · Enter search folders…", dim),
-                        ]))
-                        .block(card(scope_title, scope_focused)),
-                        card_scope,
-                    );
-                    self.targets.push((card_scope, Target::Scope));
+                        let scope_title = if scope_focused {
+                            "Scope · ←→ switch · Enter search"
+                        } else {
+                            "Scope"
+                        };
+                        let scope_raw = self.scope_label();
+                        let scope_display = if self.scope == Scope::User {
+                            "All projects".to_owned()
+                        } else {
+                            std::path::Path::new(&scope_raw)
+                                .file_name()
+                                .and_then(|n| n.to_str())
+                                .unwrap_or(&scope_raw)
+                                .to_owned()
+                        };
+                        frame.render_widget(
+                            Paragraph::new(Line::from(vec![
+                                Span::styled("● ", Style::default().fg(palette.success)),
+                                Span::styled(scope_display, bold),
+                                Span::styled("   ←→ toggle · Enter search folders…", dim),
+                            ]))
+                            .block(card(scope_title, scope_focused)),
+                            card_scope,
+                        );
+                        self.targets.push((card_scope, Target::Scope));
+                    }
 
                     // 3. Window card
                     let win_focused = self.section == Section::Window;
@@ -1111,9 +1137,6 @@ impl Setup {
                         .block(card("What Gentrail does", false)),
                         info_card,
                     );
-                    if let Some(picker) = &self.scope_picker {
-                        picker.draw(frame, body, palette, &self.home);
-                    }
                     return;
                 }
                 let (title, message) = if self.sources.is_empty() {

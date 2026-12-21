@@ -232,6 +232,89 @@ impl ScopePicker {
         }
     }
 
+    pub(super) fn select_index(&self, home: &Path, idx: usize) -> Option<Scope> {
+        self.filtered(home).get(idx).map(|e| e.scope.clone())
+    }
+
+    pub(super) fn draw_inline(
+        &self,
+        frame: &mut Frame,
+        inner: Rect,
+        palette: &Palette,
+        home: &Path,
+    ) -> Vec<(Rect, usize)> {
+        let mut row_targets = Vec::new();
+        if inner.height < 2 {
+            return row_targets;
+        }
+        let [input_area, list_area] =
+            Layout::vertical([Constraint::Length(1), Constraint::Min(1)]).areas(inner);
+
+        let muted = Style::default().fg(palette.muted);
+        let bold = Style::default()
+            .fg(palette.text)
+            .add_modifier(Modifier::BOLD);
+        let prompt = if self.query.is_empty() {
+            Line::from(vec![
+                Span::styled("> ", Style::default().fg(palette.accent)),
+                Span::styled("Type to filter or enter a path...", muted),
+            ])
+        } else {
+            Line::from(vec![
+                Span::styled("> ", Style::default().fg(palette.accent)),
+                Span::styled(self.query.clone(), bold),
+            ])
+        };
+        frame.render_widget(Paragraph::new(prompt), input_area);
+
+        let items = self.filtered(home);
+        let max_rows = list_area.height as usize;
+        let offset = self.selected.saturating_sub(max_rows.saturating_sub(1));
+        let mut lines = Vec::new();
+        if items.is_empty() {
+            lines.push(Line::styled("  No matching folders.", muted));
+        } else {
+            for (row_offset, (idx, entry)) in items
+                .iter()
+                .enumerate()
+                .skip(offset)
+                .take(max_rows)
+                .enumerate()
+            {
+                let focused = idx == self.selected;
+                let bg = if focused {
+                    Style::default().bg(palette.surface_bg())
+                } else {
+                    Style::default()
+                };
+                let bar = if focused {
+                    Span::styled("▌ ", bold.fg(palette.accent).patch(bg))
+                } else {
+                    Span::raw("  ")
+                };
+                lines.push(Line::from(vec![
+                    bar,
+                    Span::styled(
+                        format!("{:<24} ", truncate_chars(&entry.label, 24)),
+                        bold.patch(bg),
+                    ),
+                    Span::styled(entry.detail.clone(), muted.patch(bg)),
+                ]));
+                row_targets.push((
+                    Rect::new(
+                        list_area.x,
+                        list_area.y + row_offset as u16,
+                        list_area.width,
+                        1,
+                    ),
+                    idx,
+                ));
+            }
+        }
+        frame.render_widget(Paragraph::new(lines), list_area);
+        row_targets
+    }
+
     pub(super) fn draw(&self, frame: &mut Frame, area: Rect, palette: &Palette, home: &Path) {
         let width = area.width.clamp(36, 72);
         let height = area.height.clamp(9, 18);
