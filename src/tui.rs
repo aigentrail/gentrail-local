@@ -559,7 +559,15 @@ impl App {
             Ok(profile) => {
                 self.preferred = profile.as_ref().and_then(|p| p.agent);
                 self.recommendations.reviewer = self.preferred;
-                if profile.is_none() || matches!(self.scan, ScanState::Idle) {
+                let empty_scan = match &self.scan {
+                    ScanState::Idle => true,
+                    ScanState::Ready(a) => {
+                        a.sessions_by_agent.values().copied().sum::<u32>() == 0
+                            && a.report.coverage.files > 0
+                    }
+                    _ => false,
+                };
+                if profile.is_none() || empty_scan {
                     self.preview(profile);
                 }
             }
