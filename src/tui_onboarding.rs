@@ -152,6 +152,7 @@ impl Section {
 #[derive(Clone, Copy)]
 enum Target {
     Goal(usize),
+    Scope,
     Source(usize),
     Activate,
     ToggleServices,
@@ -331,7 +332,12 @@ impl Setup {
                         self.goal = index;
                         return Ok(Outcome::Stay);
                     }
+                    Some(Target::Scope) => {
+                        self.section = Section::Scope;
+                        Enter
+                    }
                     Some(Target::Source(index)) => {
+                        self.section = Section::Sources;
                         self.focus = index;
                         Char(' ')
                     }
@@ -966,6 +972,15 @@ impl Setup {
                         Paragraph::new(src_lines).block(card(src_title, sources_focused)),
                         card_sources,
                     );
+                    for (idx, _) in selectable.iter().enumerate() {
+                        let y = card_sources.y + 1 + idx as u16;
+                        if y < card_sources.y + card_sources.height.saturating_sub(1) {
+                            self.targets.push((
+                                Rect::new(card_sources.x, y, card_sources.width, 1),
+                                Target::Source(idx),
+                            ));
+                        }
+                    }
 
                     // 1. Scope card (first: All projects | This directory | Select directory...)
                     let scope_focused = self.section == Section::Scope;
@@ -1006,6 +1021,7 @@ impl Setup {
                         .block(card(scope_title, scope_focused)),
                         card_scope,
                     );
+                    self.targets.push((card_scope, Target::Scope));
 
                     // 3. Window card
                     let win_focused = self.section == Section::Window;

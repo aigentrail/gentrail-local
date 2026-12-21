@@ -331,6 +331,8 @@ fn launcher_stays_idle_until_an_explicit_scan() -> Result<(), Box<dyn std::error
     onboarding::Profile::default().save(home.path())?;
     let mut app = App::new(app.configuration);
     app.onboarding();
+    assert!(app.setup.is_some() && matches!(app.scan, ScanState::Idle));
+    press(&mut app, KeyCode::Esc);
     assert!(app.setup.is_none() && matches!(app.scan, ScanState::Idle));
     assert_eq!(press(&mut app, KeyCode::Char('s')), Action::Continue);
     assert!(app.settings.is_some());

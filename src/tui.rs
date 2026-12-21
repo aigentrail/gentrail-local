@@ -559,8 +559,8 @@ impl App {
             Ok(profile) => {
                 self.preferred = profile.as_ref().and_then(|p| p.agent);
                 self.recommendations.reviewer = self.preferred;
-                if profile.is_none() {
-                    self.preview(None);
+                if profile.is_none() || matches!(self.scan, ScanState::Idle) {
+                    self.preview(profile);
                 }
             }
             Err(error) => self.notice = Some(Notice::Error(error)),
