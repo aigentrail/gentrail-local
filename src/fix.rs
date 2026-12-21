@@ -846,6 +846,18 @@ impl Diagnostics {
 /// and the scope *kind* are included. Never call a transcript-to-text formatter here.
 pub fn prompt(report: &Report, scope: &Scope) -> String {
     let mut output = report.plain_text(scope);
+    let savings = report.cost_savings_summary();
+    if savings.total_cost_micros > 0 {
+        output.push_str(&format!(
+            "\nEstimated cost & recoverable savings:\n- Estimated spend: ${:.2}\n- Potential savings: ${:.2} ({}% recoverable)\n- Prompt cache-write waste: ${:.2}\n- Over-provisioned frontier model turns: ${:.2}\n- Failed/retry tool call waste: ${:.2}\n",
+            savings.total_cost_micros as f64 / 1_000_000.0,
+            savings.total_savings_micros as f64 / 1_000_000.0,
+            savings.recoverable_pct,
+            savings.cache_write_waste_micros as f64 / 1_000_000.0,
+            savings.overprovisioned_savings_micros as f64 / 1_000_000.0,
+            savings.retry_waste_micros as f64 / 1_000_000.0,
+        ));
+    }
     for (heading, values) in [
         (
             "Top retry loops by tool category",

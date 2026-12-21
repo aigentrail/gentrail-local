@@ -757,9 +757,13 @@ impl RecordState {
         }
         if let Some(val) = input
             && let Ok(serialized) = serde_json::to_string(val)
-            && crate::pii::contains_pii(&serialized).unwrap_or(false)
         {
-            counts.tool_call_pii_inputs += 1;
+            if crate::pii::contains_pii(&serialized).unwrap_or(false) {
+                counts.tool_call_pii_inputs += 1;
+            }
+            if crate::pii::has_combined_signal(&serialized) {
+                counts.combined_pii_signals += 1;
+            }
         }
         self.session_metrics.tool_calls = self.session_metrics.tool_calls.saturating_add(1);
         if matches!(

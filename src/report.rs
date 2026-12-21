@@ -64,6 +64,7 @@ pub struct CostSavingsSummary {
     pub total_cost_micros: u64,
     pub cache_write_waste_micros: u64,
     pub overprovisioned_savings_micros: u64,
+    pub retry_waste_micros: u64,
     pub total_savings_micros: u64,
     pub recoverable_pct: u64,
 }
@@ -107,17 +108,26 @@ impl ProjectMetrics {
             .saturating_sub(self.cache_read_tokens / 2);
         let cache_write_waste_micros = excess_writes.saturating_mul(3);
         let overprovisioned_savings_micros = self.frontier_routine_cost_micros * 7 / 10;
+        let retry_waste_micros = self
+            .estimated_cost_micros
+            .saturating_mul(self.failed_tool_calls.min(self.tool_calls))
+            .checked_div(self.tool_calls)
+            .unwrap_or(0);
         let total_savings_micros = cache_write_waste_micros
             .saturating_add(overprovisioned_savings_micros)
+            .saturating_add(retry_waste_micros)
             .min(self.estimated_cost_micros);
         let recoverable_pct = total_savings_micros
             .saturating_mul(100)
             .checked_div(self.estimated_cost_micros)
             .unwrap_or(0);
+        debug_assert!(total_savings_micros <= self.estimated_cost_micros);
+        debug_assert!(recoverable_pct <= 100);
         CostSavingsSummary {
             total_cost_micros: self.estimated_cost_micros,
             cache_write_waste_micros,
             overprovisioned_savings_micros,
+            retry_waste_micros,
             total_savings_micros,
             recoverable_pct,
         }
@@ -155,6 +165,8 @@ pub struct Counts {
     pub sampled_evidence: Vec<EvidenceSample>,
     #[serde(skip)]
     pub tool_call_pii_inputs: u64,
+    #[serde(skip)]
+    pub combined_pii_signals: u64,
     #[serde(skip)]
     pub error_signatures: std::collections::BTreeMap<(String, String), u64>,
     #[serde(skip)]
@@ -313,6 +325,7 @@ impl Counts {
             self.sampled_evidence.push(sample.clone());
         }
         self.tool_call_pii_inputs += other.tool_call_pii_inputs;
+        self.combined_pii_signals += other.combined_pii_signals;
         for (key, count) in &other.error_signatures {
             *self.error_signatures.entry(key.clone()).or_default() += count;
         }
@@ -556,4 +569,31 @@ fn serialize_timestamp<S: serde::Serializer>(
     let formatted = timestamp.to_rfc3339_opts(chrono::SecondsFormat::Nanos, true);
     let fraction_trimmed = formatted.trim_end_matches('Z').trim_end_matches('0');
     serializer.serialize_str(&format!("{}Z", fraction_trimmed.trim_end_matches('.')))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[hegel::test]
+    fn cost_savings_bounds_and_combined_pii_signals(tc: hegel::TestCase) {
+        use hegel::generators as gs;
+        let metrics = ProjectMetrics {
+            tool_calls: tc.draw(gs::integers::<u64>().max_value(100_000)),
+            failed_tool_calls: tc.draw(gs::integers::<u64>().max_value(100_000)),
+            cache_read_tokens: tc.draw(gs::integers::<u64>().max_value(10_000_000)),
+            cache_write_tokens: tc.draw(gs::integers::<u64>().max_value(10_000_000)),
+            estimated_cost_micros: tc.draw(gs::integers::<u64>().max_value(1_000_000_000)),
+            frontier_routine_cost_micros: tc.draw(gs::integers::<u64>().max_value(1_000_000_000)),
+            ..ProjectMetrics::default()
+        };
+        let summary = metrics.cost_savings();
+        assert!(summary.total_savings_micros <= summary.total_cost_micros);
+        assert!(summary.recoverable_pct <= 100);
+        assert!(crate::pii::has_combined_signal(
+            "Order #4821 shipped to postcode SW1A 1AA"
+        ));
+        assert!(!crate::pii::has_combined_signal("Order #4821 shipped"));
+        assert!(!crate::pii::has_combined_signal("postcode SW1A 1AA"));
+    }
 }

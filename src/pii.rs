@@ -180,6 +180,32 @@ pub(crate) fn merge_findings(mut findings: Vec<Finding>) -> Vec<Finding> {
     merged
 }
 
+pub fn has_combined_signal(text: &str) -> bool {
+    let lower = text.to_ascii_lowercase();
+    let has_identifier = detect(text)
+        .map(|f| {
+            f.iter()
+                .any(|item| matches!(item.kind, Kind::Email | Kind::Phone))
+        })
+        .unwrap_or(false)
+        || lower.contains("order #")
+        || lower.contains("order_id")
+        || lower.contains("order number")
+        || lower.contains("customer_id")
+        || lower.contains("invoice #");
+    if !has_identifier {
+        return false;
+    }
+    lower.contains("postcode")
+        || lower.contains("postal code")
+        || lower.contains("zip code")
+        || lower.contains("confidential")
+        || lower.contains("restricted")
+        || lower.contains("payroll")
+        || lower.contains("salary")
+        || lower.contains("home address")
+}
+
 pub fn redact(text: &str) -> Result<String, String> {
     let mut output = text.to_owned();
     // Shortening a value may bring a context word into another token's window.
