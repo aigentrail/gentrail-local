@@ -10,7 +10,7 @@ use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
-const LLM_SCAN_TIMEOUT: Duration = Duration::from_secs(90);
+const LLM_SCAN_TIMEOUT: Duration = Duration::from_secs(300);
 
 #[derive(serde::Deserialize)]
 struct RawRecommendation {
@@ -107,12 +107,32 @@ pub(crate) fn build_evidence_packet(analysis: &Analysis, home: &Path) -> String 
         }
     }
 
+    out.push_str("\n## Session & Config Paths on This Machine (inspect freely)\n");
+    for rel in [
+        ".config/pi/sessions",
+        ".pi/agent/sessions",
+        ".gemini/antigravity-cli/conversations",
+        ".codex/sessions",
+        ".claude/projects",
+        ".omp/agent/sessions",
+        ".config/pi/extensions",
+        ".claude/settings.json",
+        ".config/claude/settings.json",
+    ] {
+        let p = home.join(rel);
+        if p.exists() {
+            out.push_str(&format!("- {}\n", p.display()));
+        }
+    }
+
     out.push_str(
         "\n## Task\n\
-        Using the evidence above (and you may inspect local AGENTS.md / skill / hook files read-only if helpful), \
-        return ONLY a valid JSON array of 5 to 8 concrete, high-impact recommendations to improve the user's \
-        agent harness, tools, AGENTS.md, skills, or hooks. Be specific: name exact tools, error patterns, \
-        files, or commands. No generic platitudes.\n\n\
+        Use the pre-scan index above as a head start AND inspect the actual session logs, \
+        tool errors, user correction turns, AGENTS.md, skills, and hook configs freely — do not \
+        rely only on the summary counts above. Find the highest-leverage improvements to the user's \
+        harness, tools, AGENTS.md, skills, or hooks.\n\
+        Return ONLY a valid JSON array of 5 to 10 concrete, high-impact recommendations. \
+        Be specific: name exact tools, error messages, files, counts, and commands.\n\n\
         Required JSON schema (output ONLY the JSON array, no surrounding prose):\n\
         ```json\n\
         [\n\
@@ -214,64 +234,20 @@ pub(crate) fn enrich_with_harness(
     let mut cmd = Command::new(&installed.executable);
     let use_stdin = match installed.agent {
         Agent::Pi => {
-            cmd.args([
-                "-p",
-                "--no-session",
-                "--no-extensions",
-                "--no-mcp",
-                "--tools",
-                "read,grep,find,ls",
-                &prompt,
-            ]);
+            cmd.args(["-p", "--no-session", &prompt]);
             false
         }
         Agent::Claude => {
-            cmd.args([
-                "--print",
-                "--no-session-persistence",
-                "--strict-mcp-config",
-                "--settings",
-                r#"{"disableAllHooks":true}"#,
-                "--permission-mode",
-                "dontAsk",
-                "--tools",
-                "Read,Grep,Glob",
-                "--allowedTools",
-                "Read,Grep,Glob",
-                &prompt,
-            ]);
+            cmd.args(["--print", "--no-session-persistence", &prompt]);
             false
         }
         Agent::Omp => {
-            cmd.env("PI_AUTO_QA", "0").args([
-                "--print",
-                "--no-session",
-                "--no-extensions",
-                "--no-title",
-                "--no-prewalk",
-                "--tools",
-                "read,grep,glob",
-                &prompt,
-            ]);
+            cmd.env("PI_AUTO_QA", "0")
+                .args(["--print", "--no-session", "--no-title", &prompt]);
             false
         }
         Agent::Codex => {
-            cmd.args([
-                "exec",
-                "--ephemeral",
-                "--skip-git-repo-check",
-                "--sandbox",
-                "read-only",
-                "-c",
-                "mcp_servers={}",
-                "-c",
-                r#"web_search="disabled""#,
-                "--disable",
-                "hooks",
-                "--disable",
-                "plugins",
-                "-",
-            ]);
+            cmd.args(["exec", "--ephemeral", "--skip-git-repo-check", "-"]);
             true
         }
         Agent::Agy => {
@@ -328,10 +304,7 @@ pub(crate) fn enrich_with_harness(
     let stdout = String::from_utf8_lossy(&output.stdout);
     let llm_recs = parse_recommendations(&stdout)?;
     let count = llm_recs.len();
-    // Put LLM recommendations first, keeping deterministic signals below as fallback context.
-    let mut combined = llm_recs;
-    combined.append(&mut analysis.recommendations);
-    analysis.recommendations = combined;
+    analysis.recommendations = llm_recs;
     Ok(count)
 }
 
