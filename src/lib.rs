@@ -34,6 +34,7 @@ pub mod presidio;
 mod protection;
 mod recommendation_state;
 mod records;
+pub mod replay;
 pub mod report;
 pub mod saas;
 pub mod scan;

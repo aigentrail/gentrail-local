@@ -203,6 +203,18 @@ fn tool_definitions() -> Value {
                 "required": ["expression", "event"],
                 "additionalProperties": false
             }
+        },
+        {
+            "name": "replay_rule",
+            "description": "Replay a proposed CEL rule against local session history to measure exact match counts and blast radius before installing.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "expression": { "type": "string" }
+                },
+                "required": ["expression"],
+                "additionalProperties": false
+            }
         }
     ])
 }
@@ -224,6 +236,7 @@ fn handle_tool_call(home: &Path, scope: &Scope, id: Value, params: &Value) -> Va
         "run_scan" => &["scope"],
         "check_pii" | "redact_pii" => &["text"],
         "evaluate_cel" => &["event", "expression"],
+        "replay_rule" => &["expression"],
         _ => return jsonrpc_error(id, -32602, "unknown tool"),
     };
     if fields.keys().any(|key| !allowed.contains(&key.as_str())) {
@@ -235,6 +248,7 @@ fn handle_tool_call(home: &Path, scope: &Scope, id: Value, params: &Value) -> Va
         "check_pii" => tool_check_pii(&args),
         "redact_pii" => tool_redact_pii(&args),
         "evaluate_cel" => tool_evaluate_cel(&args),
+        "replay_rule" => tool_replay_rule(home, &args),
         _ => return jsonrpc_error(id, -32602, "unknown tool"),
     };
 
@@ -361,6 +375,15 @@ fn tool_run_scan(home: &Path, default_scope: &Scope, args: &Value) -> Result<Val
     }))
 }
 
+fn tool_replay_rule(home: &Path, args: &Value) -> Result<Value, String> {
+    let expression = args
+        .get("expression")
+        .and_then(Value::as_str)
+        .ok_or("missing expression")?;
+    let res = crate::replay::replay_cel(home, expression)?;
+    serde_json::to_value(res).map_err(|e| format!("encode replay result: {e}"))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -402,7 +425,7 @@ mod tests {
         assert_eq!(responses[2]["id"], 3);
         assert_eq!(
             responses[2]["result"]["tools"].as_array().map(Vec::len),
-            Some(5)
+            Some(6)
         );
         // Must not create .gentrail or history.db.
         assert!(!home.path().join(".gentrail").exists());

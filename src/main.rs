@@ -36,6 +36,7 @@ const HELP: &str = "Gentrail local edition. Offline by default. No account or se
 Usage:
   gentrail setup --agent claude|claude-code|codex|pi|omp|agy [--url HTTPS_URL] [--api-key KEY] [--mode observe|enforce] [--home DIRECTORY]
   gentrail saas login|connect|sync|status|disconnect --agent claude|codex|pi|omp|agy [--url HTTPS_URL] [--api-key KEY] [--home DIRECTORY]
+  gentrail replay --expression CEL [--home DIRECTORY]
   gentrail feedback [--output FILE] [--scope repo|dir|user] [--home DIRECTORY]
   gentrail backup NEW_FILE [--home DIRECTORY]
   gentrail restore FILE [--home DIRECTORY] [--replace]
@@ -111,6 +112,10 @@ enum Command {
     Feedback {
         output: PathBuf,
         scope: Scope,
+        home: Option<PathBuf>,
+    },
+    Replay {
+        expression: String,
         home: Option<PathBuf>,
     },
     Scan {
@@ -284,6 +289,11 @@ fn run(arguments: impl Iterator<Item = OsString>) -> Result<ExitCode, String> {
         Command::Help => write_output(HELP.as_bytes())?,
         Command::Version => {
             write_output(concat!("gentrail ", env!("CARGO_PKG_VERSION"), "\n").as_bytes())?
+        }
+        Command::Replay { expression, home } => {
+            let (home, _) = scan_inputs(home, None)?;
+            let res = gentrail_local::replay::replay_cel(&home, &expression)?;
+            write_json(&res)?
         }
         Command::Feedback {
             output,
@@ -954,6 +964,12 @@ fn parse(arguments: impl Iterator<Item = OsString>) -> Result<Command, String> {
             _ => Err("update accepts only --check or --help".into()),
         };
     }
+    if command == "replay" {
+        if arguments.iter().any(|a| a == "--help" || a == "-h") {
+            return Ok(Command::Help);
+        }
+        return parse_replay(&arguments[1..]);
+    }
     if command == "feedback" {
         if arguments.iter().any(|a| a == "--help" || a == "-h") {
             return Ok(Command::Help);
@@ -1413,6 +1429,39 @@ fn strip_commented_flag(text: &str) -> (bool, String) {
     } else {
         (false, text.to_owned())
     }
+}
+
+fn parse_replay(raw_args: &[OsString]) -> Result<Command, String> {
+    let mut expression = None;
+    let mut home = None;
+    let mut i = 0;
+    while i < raw_args.len() {
+        let arg = raw_args[i].to_str().ok_or("non-UTF-8 argument")?;
+        match arg {
+            "--expression" => {
+                i += 1;
+                expression = Some(
+                    raw_args
+                        .get(i)
+                        .and_then(|s| s.to_str())
+                        .ok_or("--expression requires a CEL string")?
+                        .to_owned(),
+                );
+            }
+            "--home" => {
+                i += 1;
+                home = Some(PathBuf::from(
+                    raw_args.get(i).ok_or("--home requires a directory")?,
+                ));
+            }
+            _ => return Err(format!("unknown replay option: {arg}")),
+        }
+        i += 1;
+    }
+    Ok(Command::Replay {
+        expression: expression.ok_or("replay requires --expression CEL")?,
+        home,
+    })
 }
 
 fn parse_feedback(raw_args: &[OsString]) -> Result<Command, String> {
