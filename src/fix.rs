@@ -37,6 +37,19 @@ impl Agent {
 
     pub const ALL: [Self; 5] = [Self::Claude, Self::Codex, Self::Pi, Self::Omp, Self::Agy];
 
+    pub(crate) fn step(self, delta: isize) -> Self {
+        // Exhaustive match so adding a new Agent variant forces updating `Self::ALL`.
+        let index = match self {
+            Self::Claude => 0,
+            Self::Codex => 1,
+            Self::Pi => 2,
+            Self::Omp => 3,
+            Self::Agy => 4,
+        };
+        let len = Self::ALL.len() as isize;
+        Self::ALL[((index as isize + delta).rem_euclid(len)) as usize]
+    }
+
     pub fn parse(name: &str) -> Result<Self, String> {
         if name == "claude-code" {
             return Ok(Self::Claude);

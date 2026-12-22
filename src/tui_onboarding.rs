@@ -464,15 +464,8 @@ impl Setup {
             (Page::Goal | Page::Access, Char('t')) => self.page = Page::Sample,
             (Page::Access, Char('l')) if !self.first => self.local_only = !self.local_only,
             (Page::Access, Char('a')) => {
-                let choices = [
-                    fix::Agent::Claude,
-                    fix::Agent::Codex,
-                    fix::Agent::Omp,
-                    fix::Agent::Pi,
-                ];
                 let current = self.profile.agent.unwrap_or(fix::Agent::Claude);
-                let index = choices.iter().position(|&c| c == current).unwrap_or(0);
-                self.profile.agent = Some(choices[(index + 1) % choices.len()]);
+                self.profile.agent = Some(current.step(1));
                 self.local_only = false;
             }
             (Page::Access, Char('s')) => {
@@ -503,18 +496,8 @@ impl Setup {
                         }
                     }
                     Section::Harness => {
-                        let choices = [
-                            fix::Agent::Claude,
-                            fix::Agent::Codex,
-                            fix::Agent::Omp,
-                            fix::Agent::Pi,
-                            fix::Agent::Agy,
-                        ];
                         let current = self.profile.agent.unwrap_or(fix::Agent::Claude);
-                        let i = choices.iter().position(|&c| c == current).unwrap_or(0) as isize;
-                        self.profile.agent = Some(
-                            choices[((i + delta).rem_euclid(choices.len() as isize)) as usize],
-                        );
+                        self.profile.agent = Some(current.step(delta));
                         self.local_only = false;
                     }
                     _ => {}
@@ -537,16 +520,8 @@ impl Setup {
                             Some(super::scope_picker::ScopePicker::open(home, &self.scope));
                     }
                     Section::Harness => {
-                        let choices = [
-                            fix::Agent::Claude,
-                            fix::Agent::Codex,
-                            fix::Agent::Omp,
-                            fix::Agent::Pi,
-                            fix::Agent::Agy,
-                        ];
                         let current = self.profile.agent.unwrap_or(fix::Agent::Claude);
-                        let index = choices.iter().position(|&c| c == current).unwrap_or(0);
-                        self.profile.agent = Some(choices[(index + 1) % choices.len()]);
+                        self.profile.agent = Some(current.step(1));
                         self.local_only = false;
                     }
                     Section::Window | Section::Scan => {}
@@ -1106,14 +1081,8 @@ impl Setup {
                         card_window,
                     );
 
-                    // 4. Harness card (vertical list including omp and agy)
-                    let harnesses = [
-                        fix::Agent::Claude,
-                        fix::Agent::Codex,
-                        fix::Agent::Omp,
-                        fix::Agent::Pi,
-                        fix::Agent::Agy,
-                    ];
+                    // 4. Harness card (uses canonical fix::Agent::ALL)
+                    let harnesses = fix::Agent::ALL;
                     let active_agent = self.profile.agent.unwrap_or(fix::Agent::Claude);
                     let harness_focused = self.section == Section::Harness;
                     let harness_lines: Vec<Line<'static>> = harnesses

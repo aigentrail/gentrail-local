@@ -98,13 +98,7 @@ fn saas_status_lines(palette: &Palette, home: &std::path::Path) -> Vec<Line<'sta
     let muted = Style::default().fg(palette.muted);
     let mut connected = Vec::new();
     let mut org_rules = Vec::new();
-    for agent in [
-        fix::Agent::Claude,
-        fix::Agent::Codex,
-        fix::Agent::Pi,
-        fix::Agent::Omp,
-        fix::Agent::Agy,
-    ] {
+    for agent in fix::Agent::ALL {
         if let Ok(Some(_)) = crate::saas::Connection::load(home, agent) {
             connected.push(agent.name());
         }
