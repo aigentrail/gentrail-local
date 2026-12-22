@@ -8,6 +8,33 @@ and this project adheres to
 
 ## [Unreleased]
 
+## [0.8.6] - 2026-12-22
+
+### Added
+
+- Live fire-and-forget OTLP tool-call span streaming from `gentrail hook` when
+  connected to SaaS.
+- Core fixed-footprint data structures (`RingBuffer`, `BitSet64`, `SlotMap`) in
+  `src/structures.rs`, adopted in `doctor`, `HarnessRegistry`, and
+  `sampled_evidence`.
+
+### Changed
+
+- Switched `sync_sessions` (`login`, `connect`, `sync`) to export individual
+  per-session OTLP traces instead of 8 aggregate summary spans.
+- Switched `replay`, `history-import`, and custom harness JSONL scanning to
+  line-by-line `BufReader` streaming and added streaming read-only SQLite
+  support (`agy_database::scan_path`).
+
+### Fixed
+
+- Scoped `gentrail history-import` strictly to the requested `--agent` and last
+  30 days, and removed the artificial 500-session cap.
+- Removed artificial 200-file directory traversal caps in `replay` and custom
+  harness scanning.
+- Parsed OTLP `partialSuccess.rejectedSpans` so `history-import` reports
+  accepted vs submitted vs rejected spans accurately.
+
 ## [0.8.5] - 2026-12-22
 
 ### Added
@@ -71,4 +98,5 @@ and this project adheres to
 
 [0.8.4]: https://github.com/aigentrail/gentrail-local/releases/tag/v0.8.4
 [0.8.5]: https://github.com/aigentrail/gentrail-local/compare/v0.8.4...v0.8.5
-[unreleased]: https://github.com/aigentrail/gentrail-local/compare/v0.8.5...HEAD
+[0.8.6]: https://github.com/aigentrail/gentrail-local/compare/v0.8.5...v0.8.6
+[unreleased]: https://github.com/aigentrail/gentrail-local/compare/v0.8.6...HEAD
