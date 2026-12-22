@@ -892,7 +892,9 @@ impl Setup {
                     ])
                     .areas(columns_area);
 
+                    let selectable: Vec<Source> = self.selectable().collect();
                     let scope_h = if self.scope_picker.is_some() { 9 } else { 3 };
+                    let sources_h = (selectable.len().max(1) as u16) + 2;
                     let [
                         card_scope,
                         _,
@@ -907,7 +909,7 @@ impl Setup {
                     ] = Layout::vertical([
                         Constraint::Length(scope_h),
                         Constraint::Length(1),
-                        Constraint::Length(5),
+                        Constraint::Length(sources_h),
                         Constraint::Length(1),
                         Constraint::Length(3),
                         Constraint::Length(1),
@@ -940,7 +942,6 @@ impl Setup {
 
                     // 1. Sources card
                     let sources_focused = self.section == Section::Sources;
-                    let selectable: Vec<Source> = self.selectable().collect();
                     let mut src_lines = Vec::new();
                     for (idx, source) in selectable.iter().enumerate() {
                         let checked = self.sources.contains(source);
