@@ -38,8 +38,13 @@ sessions.
 
 ## Agent-led CLI workflow
 
-Any coding agent (`claude`, `codex`, `pi`, `omp`, `agy`) can install and run
-Gentrail directly without opening the TUI:
+Paste this prompt into any coding agent (`claude`, `codex`, `pi`, `omp`, `agy`) to install or upgrade Gentrail and audit your last 30 days:
+
+```text
+Follow https://raw.githubusercontent.com/aigentrail/gentrail-local/main/docs/agent-setup.md to install (or upgrade) Gentrail and run a 30-day scan across all my agent sessions. Summarize my activity, token usage and spend, friction, and the highest-leverage improvements to my harness, tools, AGENTS.md, skills, or hooks with concrete diffs I can apply.
+```
+
+Or run the commands directly:
 
 ```sh
 # 1. Install

@@ -484,6 +484,28 @@ impl Report {
                 output.push('\n');
             }
         }
+        let (mut input_tok, mut output_tok, mut cache_read_tok, mut cost_micros) =
+            (0_u64, 0_u64, 0_u64, 0_u64);
+        for m in self.projects.values() {
+            input_tok = input_tok.saturating_add(m.input_tokens);
+            output_tok = output_tok.saturating_add(m.output_tokens);
+            cache_read_tok = cache_read_tok.saturating_add(m.cache_read_tokens);
+            cost_micros = cost_micros.saturating_add(m.estimated_cost_micros);
+        }
+        let all_tok = input_tok
+            .saturating_add(output_tok)
+            .saturating_add(cache_read_tok);
+        if all_tok > 0 || cost_micros > 0 {
+            output.push_str(&format!(
+                "\nTokens & spend: {} tokens ({} in · {} out · {} cache read) · ${:.2}\n",
+                all_tok,
+                input_tok,
+                output_tok,
+                cache_read_tok,
+                cost_micros as f64 / 1_000_000.0,
+            ));
+        }
+
         output.push_str("\nSession friction\n");
         let headers = [
             "Agent",
