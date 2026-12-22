@@ -8,6 +8,15 @@ and this project adheres to
 
 ## [Unreleased]
 
+## [0.8.7] - 2026-12-22
+
+### Fixed
+
+- Aligned the TUI Scan `Sources` checkbox column using monospaced ASCII `[x]` /
+  `[ ]` and removed duplicate inline keybinding hints from the card title.
+- Switched release arm64 verification to `macos-14` and `verify-installer` to
+  `macos-15-intel` to avoid `macos-15` arm64 runner queue timeouts.
+
 ## [0.8.6] - 2026-12-22
 
 ### Added
@@ -99,4 +108,5 @@ and this project adheres to
 [0.8.4]: https://github.com/aigentrail/gentrail-local/releases/tag/v0.8.4
 [0.8.5]: https://github.com/aigentrail/gentrail-local/compare/v0.8.4...v0.8.5
 [0.8.6]: https://github.com/aigentrail/gentrail-local/compare/v0.8.5...v0.8.6
-[unreleased]: https://github.com/aigentrail/gentrail-local/compare/v0.8.6...HEAD
+[0.8.7]: https://github.com/aigentrail/gentrail-local/compare/v0.8.6...v0.8.7
+[unreleased]: https://github.com/aigentrail/gentrail-local/compare/v0.8.7...HEAD
