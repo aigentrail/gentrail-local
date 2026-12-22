@@ -11,6 +11,10 @@
   <a href="#install">Install</a> | <a href="docs/agent-setup.md">Agent setup</a> | <a href="docs/guide.md">User guide</a> | <a href="docs/protection.md">Data protection</a> | <a href="CONTRIBUTING.md">Contribute</a>
 </p>
 
+<p align="center">
+  <img src="docs/gentrail.gif" width="720" alt="Gentrail Local TUI: inline scope finder, 30-day scan, top findings on 1 See, and jumping directly into 2 Optimize.">
+</p>
+
 ## Install
 
 macOS and Linux. See the [installation guide](INSTALL.md) or
