@@ -79,11 +79,17 @@ gentrail hooks status --agent <claude|codex|pi|omp|agy> --scope user
 
 ## 5. Presenting findings to the user
 
-- **Lead with problem and impact, not generic advice:** State what the agent
-  did, how often it happened, and why it matters before showing evidence or a
-  proposed diff.
-- **Priority order:** Rank findings **Safety / PII -> Cost -> Efficiency**. If
-  no security or PII violations were found, state that explicitly.
+Keep the report **tight and scannable** (no walls of text or half-page dumps):
+
+- **Compact summary first:** One short block with sessions, tool calls, failure
+  rate, token usage and spend, and an explicit security status (if no security
+  or PII violations were found, say so clearly).
+- **Problem and impact first, evidence second:** For each finding, lead with one
+  plain sentence stating what the agent did, how often it happened, and why it
+  hurts (for example: *"Your agent repeated failing commands 52 times across 13
+  sessions."*). Put supporting evidence and the concrete diff underneath.
+- **Priority order:** Rank findings **Safety / PII -> Cost -> Efficiency**. Use
+  "Top priority" rather than "strongest thing we found".
 - **Use your harness's best visual format:** If your harness supports visual
   widgets, tables, or SVGs, use them to present the summary and findings
   clearly.

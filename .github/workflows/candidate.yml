@@ -217,7 +217,7 @@ jobs:
             arch: x86_64
             minimum: '10.12'
     runs-on: ${{ matrix.os }}
-    timeout-minutes: 20
+    timeout-minutes: 40
     env:
       ARTIFACT: gentrail-darwin-${{ matrix.arch }}
     steps:
