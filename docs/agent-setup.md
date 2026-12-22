@@ -16,18 +16,18 @@ command -v gentrail && gentrail --version
   ```sh
   gentrail update
   ```
-- **If not installed** (or if `gentrail update` is unavailable on an older build), install the latest release:
+- **If not installed** (or if `gentrail update` is unavailable on an older build), install the latest `gentrail-local` release:
   ```sh
-  curl -LsSf https://gentrail.ai/install.sh | sh
+  curl -LsSf https://raw.githubusercontent.com/aigentrail/gentrail-local/main/install.sh | sh
   ```
 - Verify the installed version:
   ```sh
   gentrail --version
   ```
 
-## 2. Run a local 30-day scan (offline, read-only)
+## 2. Run a local 30-day scan (offline, source logs read-only)
 
-Run a read-only scan across all local agent sessions from the last 30 days:
+Run a local scan across all agent sessions from the last 30 days (reads source logs read-only and caches redacted aggregates in `~/.gentrail/history.db`):
 
 ```sh
 gentrail scan --scope user --text
