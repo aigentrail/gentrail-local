@@ -2,7 +2,25 @@ use crate::records::RecordState;
 use crate::report::Report;
 use rusqlite::config::DbConfig;
 use rusqlite::limits::Limit;
-use rusqlite::{Connection, MAIN_DB};
+use rusqlite::{Connection, MAIN_DB, OpenFlags};
+use std::path::Path;
+
+/// Stream rows directly from an on-disk SQLite conversation database in
+/// read-only mode without loading the entire file into memory.
+#[allow(dead_code)]
+pub(crate) fn scan_path(
+    path: &Path,
+    report: &mut Report,
+    history: &mut Option<Vec<crate::history::Event>>,
+    detector: Option<crate::records::ScanDetector>,
+) -> Result<(), String> {
+    let connection = Connection::open_with_flags(
+        path,
+        OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX,
+    )
+    .map_err(|_| "cannot open conversation database read-only")?;
+    scan_connection(connection, report, history, detector)
+}
 
 pub(crate) fn scan(
     database: Vec<u8>,
@@ -17,6 +35,15 @@ pub(crate) fn scan(
     connection
         .deserialize_read_exact(MAIN_DB, database.as_slice(), database.len(), true)
         .map_err(|_| "cannot decode conversation database")?;
+    scan_connection(connection, report, history, detector)
+}
+
+fn scan_connection(
+    mut connection: Connection,
+    report: &mut Report,
+    history: &mut Option<Vec<crate::history::Event>>,
+    detector: Option<crate::records::ScanDetector>,
+) -> Result<(), String> {
     connection
         .set_db_config(DbConfig::SQLITE_DBCONFIG_DEFENSIVE, true)
         .map_err(|_| "cannot restrict conversation reader")?;

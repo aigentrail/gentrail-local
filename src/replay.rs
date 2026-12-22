@@ -171,13 +171,16 @@ fn replay_dir(dir: &Path, matcher: &cel::Matcher, result: &mut ReplayResult, dep
         if path.extension().and_then(|e| e.to_str()) != Some("jsonl") {
             continue;
         }
-        let Ok(content) = fs::read_to_string(&path) else {
+        let Ok(file) = fs::File::open(&path) else {
             continue;
         };
         result.files_scanned += 1;
         let mut session_matched = false;
-        for line in content.lines() {
-            let Ok(val) = serde_json::from_str::<Value>(line) else {
+        for line in std::io::BufRead::lines(std::io::BufReader::new(file)) {
+            let Ok(line) = line else {
+                continue;
+            };
+            let Ok(val) = serde_json::from_str::<Value>(&line) else {
                 continue;
             };
             for (tool_name, tool_input) in extract_tool_calls(&val) {

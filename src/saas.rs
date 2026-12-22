@@ -846,7 +846,7 @@ fn collect_session_spans(
         {
             continue;
         }
-        let Ok(content) = std::fs::read_to_string(&path) else {
+        let Ok(file) = std::fs::File::open(&path) else {
             continue;
         };
         let mut tool_calls = 0i64;
@@ -856,8 +856,11 @@ fn collect_session_spans(
         let mut model: Option<String> = None;
         let mut project: Option<String> = None;
 
-        for line in content.lines() {
-            let Ok(val) = serde_json::from_str::<Value>(line) else {
+        for line in std::io::BufRead::lines(std::io::BufReader::new(file)) {
+            let Ok(line) = line else {
+                continue;
+            };
+            let Ok(val) = serde_json::from_str::<Value>(&line) else {
                 continue;
             };
             if project.is_none()
