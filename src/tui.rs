@@ -704,14 +704,15 @@ impl App {
                 if let Ok(analysis) = &mut result
                     && let Some(installed) = &harness
                     && analysis.sessions_by_agent.values().copied().sum::<u32>() > 0
-                {
-                    // Stage 2: enrich pre-scan evidence packet using the user's selected harness.
-                    let _ = crate::llm_scan::enrich_with_harness(
+                    && crate::llm_scan::enrich_with_harness(
                         analysis,
                         installed,
                         &home,
                         &cancel_flag,
-                    );
+                    )
+                    .is_err()
+                {
+                    analysis.recommendations.clear();
                 }
                 // Quitting may discard the UI result. Redacted history remains local.
                 let _ = sender.send(result);
