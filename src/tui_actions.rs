@@ -20,6 +20,7 @@ enum Command {
     Verify,
     Manage,
     Modes,
+    ReplayRules,
     ChooseRepairAgent,
     Repair(hooks::Agent),
     ChangeMode(hooks::Agent, ProtectionMode),
@@ -691,6 +692,7 @@ impl Screen {
                 ("Enable runtime guards…", Command::Install),
                 ("Remove runtime guards…", Command::Remove),
                 ("Mask personal information…", Command::Modes),
+                ("Replay rules against history", Command::ReplayRules),
             ],
             Page::Pii => vec![
                 ("Enter or paste text", Command::Edit),
@@ -913,6 +915,47 @@ impl Screen {
                     },
                     configuration,
                 );
+                return ScreenAction::Continue;
+            }
+            Command::ReplayRules => {
+                let rules_path = configuration.home.join(".config/gentrail/rules.json");
+                let mut report_lines = Vec::new();
+                if let Ok(raw) = std::fs::read_to_string(&rules_path)
+                    && let Ok(val) = serde_json::from_str::<serde_json::Value>(&raw)
+                    && let Some(rules) = val.get("rules").and_then(serde_json::Value::as_array)
+                {
+                    for rule in rules {
+                        let name = rule
+                            .get("name")
+                            .and_then(serde_json::Value::as_str)
+                            .unwrap_or("unnamed rule");
+                        let expr = rule
+                            .get("condition")
+                            .and_then(|c| c.get("cel"))
+                            .and_then(serde_json::Value::as_str)
+                            .unwrap_or("");
+                        if expr.is_empty() {
+                            continue;
+                        }
+                        match crate::replay::replay_cel(&configuration.home, expr) {
+                            Ok(res) => report_lines.push(format!(
+                                "• {name}: matched {} / {} calls across {} sessions",
+                                res.matched_calls, res.total_calls, res.matched_sessions
+                            )),
+                            Err(e) => report_lines.push(format!("• {name}: replay error ({e})")),
+                        }
+                    }
+                }
+                if report_lines.is_empty() {
+                    self.output =
+                        "No local CEL rules found in ~/.config/gentrail/rules.json to replay."
+                            .into();
+                } else {
+                    self.output = format!(
+                        "Rule replay results (read-only):\n{}",
+                        report_lines.join("\n")
+                    );
+                }
                 return ScreenAction::Continue;
             }
             Command::ChooseRepairAgent => {
