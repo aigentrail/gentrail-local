@@ -155,6 +155,7 @@ enum Target {
     Scope,
     ScopeRow(usize),
     Source(usize),
+    Harness(fix::Agent),
     Activate,
     ToggleServices,
 }
@@ -361,6 +362,14 @@ impl Setup {
                         self.scope_picker = None;
                         (Char(' '), KeyModifiers::NONE)
                     }
+                    Some(Target::Harness(agent)) => {
+                        self.section = Section::Harness;
+                        self.profile.agent = Some(agent);
+                        self.local_only = false;
+                        self.scope_picker = None;
+                        self.targets.clear();
+                        return Ok(Outcome::Stay);
+                    }
                     Some(Target::Activate) => {
                         if self.page == Page::Goal {
                             self.goal = QUESTIONS.len();
@@ -499,6 +508,7 @@ impl Setup {
                             fix::Agent::Codex,
                             fix::Agent::Omp,
                             fix::Agent::Pi,
+                            fix::Agent::Agy,
                         ];
                         let current = self.profile.agent.unwrap_or(fix::Agent::Claude);
                         let i = choices.iter().position(|&c| c == current).unwrap_or(0) as isize;
@@ -1114,6 +1124,15 @@ impl Setup {
                         Paragraph::new(harness_lines).block(card("Harness", harness_focused)),
                         card_harness,
                     );
+                    for (idx, agent) in harnesses.into_iter().enumerate() {
+                        let y = card_harness.y + 1 + idx as u16;
+                        if y < card_harness.y + card_harness.height.saturating_sub(1) {
+                            self.targets.push((
+                                Rect::new(card_harness.x, y, card_harness.width, 1),
+                                Target::Harness(agent),
+                            ));
+                        }
+                    }
 
                     // 5. Compact primary CTA button (shared ActionButton)
                     let cta_text = if self.sources.is_empty() {
