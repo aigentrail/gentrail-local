@@ -513,7 +513,11 @@ fn process_pending_transcript(
             } else {
                 None
             };
-            crate::agy_database::scan(data, wal.as_deref(), &mut file_report, &mut events, None)?;
+            if crate::agy_database::scan(data, wal.as_deref(), &mut file_report, &mut events, None)
+                .is_err()
+            {
+                file_report.coverage.bound().skipped_files += 1;
+            }
         }
     }
     Ok((item, file_report, events, bytes))
@@ -769,7 +773,18 @@ fn scan_directory(
                         Err(error) if error.kind() == io::ErrorKind::NotFound => None,
                         Err(_) => return Err("cannot inspect conversation journal".into()),
                     };
-                    crate::agy_database::scan(data, wal.as_deref(), target, &mut events, detector)?;
+                    if crate::agy_database::scan(
+                        data,
+                        wal.as_deref(),
+                        target,
+                        &mut events,
+                        detector,
+                    )
+                    .is_err()
+                    {
+                        report.coverage.bound().skipped_files += 1;
+                        continue;
+                    }
                 }
             }
             if let Some(history) = cache.history.as_mut() {
