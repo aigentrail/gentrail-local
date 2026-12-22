@@ -294,12 +294,25 @@ fn lookup_path<'a>(val: &'a Value, dotted: &str) -> Option<&'a Value> {
 
 #[derive(Clone, Debug)]
 pub struct HarnessRegistry {
-    specs: BTreeMap<String, HarnessSpec>,
+    specs: crate::structures::SlotMap<HarnessSpec>,
+    by_id: BTreeMap<String, crate::structures::SlotKey>,
 }
 
 impl HarnessRegistry {
+    fn insert_spec(&mut self, spec: HarnessSpec) {
+        if let Some(old_key) = self.by_id.remove(&spec.id) {
+            let _ = self.specs.remove(old_key);
+        }
+        let id = spec.id.clone();
+        let key = self.specs.insert(spec);
+        self.by_id.insert(id, key);
+    }
+
     pub fn builtins() -> Self {
-        let mut specs = BTreeMap::new();
+        let mut reg = Self {
+            specs: crate::structures::SlotMap::new(),
+            by_id: BTreeMap::new(),
+        };
         for mut spec in [
             HarnessSpec {
                 id: "claude".into(),
@@ -430,9 +443,9 @@ impl HarnessRegistry {
             },
         ] {
             spec.builtin = true;
-            specs.insert(spec.id.clone(), spec);
+            reg.insert_spec(spec);
         }
-        Self { specs }
+        reg
     }
 
     /// Load built-in harnesses and merge user-defined/overridden specs from
@@ -447,24 +460,26 @@ impl HarnessRegistry {
         let overrides: BTreeMap<String, HarnessSpec> =
             serde_json::from_str(&raw).map_err(|e| format!("parse {}: {e}", path.display()))?;
         for (id, mut spec) in overrides {
-            spec.id = id.clone();
+            spec.id = id;
             spec.builtin = false;
-            reg.specs.insert(id, spec);
+            reg.insert_spec(spec);
         }
         Ok(reg)
     }
 
     pub fn get(&self, id: &str) -> Option<&HarnessSpec> {
         let normalized = if id == "claude-code" { "claude" } else { id };
-        self.specs.get(normalized)
+        self.by_id
+            .get(normalized)
+            .and_then(|&key| self.specs.get(key))
     }
 
     pub fn all(&self) -> impl Iterator<Item = &HarnessSpec> {
-        self.specs.values()
+        self.by_id.values().filter_map(|&key| self.specs.get(key))
     }
 
     pub fn custom(&self) -> impl Iterator<Item = &HarnessSpec> {
-        self.specs.values().filter(|s| !s.builtin)
+        self.all().filter(|s| !s.builtin)
     }
 }
 

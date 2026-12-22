@@ -98,6 +98,7 @@ pub struct SlotKey {
     generation: u32,
 }
 
+#[derive(Clone, Debug)]
 struct Slot<T> {
     generation: u32,
     value: Option<T>,
@@ -105,6 +106,7 @@ struct Slot<T> {
 
 /// Generational handle-indexed arena: O(1) insert, lookup, and removal with
 /// stale-handle protection.
+#[derive(Clone, Debug)]
 pub struct SlotMap<T> {
     slots: Vec<Slot<T>>,
     free: Vec<u32>,
@@ -172,5 +174,9 @@ impl<T> SlotMap<T> {
 
     pub fn is_empty(&self) -> bool {
         self.len == 0
+    }
+
+    pub fn values(&self) -> impl Iterator<Item = &T> {
+        self.slots.iter().filter_map(|s| s.value.as_ref())
     }
 }

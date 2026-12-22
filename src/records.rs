@@ -909,14 +909,18 @@ impl RecordState {
                 *counts.error_signatures.entry(key).or_default() += 1;
             }
         }
-        if counts.sampled_evidence.len() < crate::report::SAMPLED_EVIDENCE_MAX
-            && let Some(snippet) = normalize_error_signature(output)
-        {
-            counts.sampled_evidence.push(crate::report::EvidenceSample {
+        if let Some(snippet) = normalize_error_signature(output) {
+            let mut ring =
+                crate::structures::RingBuffer::with_capacity(crate::report::SAMPLED_EVIDENCE_MAX);
+            for item in counts.sampled_evidence.drain(..) {
+                ring.push(item);
+            }
+            ring.push(crate::report::EvidenceSample {
                 category: category.to_owned(),
                 tool: tool_label,
                 snippet,
             });
+            counts.sampled_evidence = ring.into_vec();
         }
         self.turn_errors = self.turn_errors.saturating_add(1);
         if self.turn_errors == 1 {
