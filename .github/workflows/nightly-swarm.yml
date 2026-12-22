@@ -32,4 +32,5 @@ jobs:
           cargo fmt --all -- --check
           cargo clippy --locked --all-targets -- -D warnings
           cargo test --locked --all-targets
+          GENTRAIL_SWARM_SEEDS=200 cargo test --locked --test dst_swarm --test saas_parity
           bash tools/smoke-onboarding.sh target/debug/gentrail

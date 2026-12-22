@@ -8,6 +8,7 @@ pub mod backup;
 pub mod cel;
 pub mod connect;
 pub mod diagnostics;
+pub mod dst;
 pub mod error_classifier;
 pub mod factory;
 pub mod fix;
