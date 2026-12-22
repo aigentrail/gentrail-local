@@ -1034,7 +1034,7 @@ impl App {
             if let Event::Key(key) = event
                 && key.kind != KeyEventKind::Release
             {
-                match picker.key(&self.configuration.home, key.code) {
+                match picker.key(&self.configuration.home, key.code, key.modifiers) {
                     scope_picker::ScopeAction::Continue => {}
                     scope_picker::ScopeAction::Cancel => {
                         self.modal = Modal::None;

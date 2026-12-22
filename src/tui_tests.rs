@@ -287,7 +287,7 @@ fn local_rescan_keeps_saved_services_and_existing_hooks_untouched()
     profile.save(home.path())?;
     let mut app = App::new(config);
     app.onboarding();
-    press(&mut app, KeyCode::Char('r'));
+    press(&mut app, KeyCode::Tab);
     press(&mut app, KeyCode::Char('l'));
     let mut terminal = Terminal::new(TestBackend::new(70, 10))?;
     terminal.draw(|frame| app.draw(frame))?;

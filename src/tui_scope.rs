@@ -194,8 +194,51 @@ impl ScopePicker {
         results
     }
 
-    pub(super) fn key(&mut self, home: &Path, code: KeyCode) -> ScopeAction {
+    pub(super) fn query_is_empty(&self) -> bool {
+        self.query.is_empty()
+    }
+
+    pub(super) fn clear_query(&mut self) {
+        self.query.clear();
+        self.selected = 0;
+    }
+
+    pub(super) fn key(
+        &mut self,
+        home: &Path,
+        code: KeyCode,
+        modifiers: KeyModifiers,
+    ) -> ScopeAction {
         let count = self.filtered(home).len();
+        if modifiers.contains(KeyModifiers::CONTROL) {
+            match code {
+                KeyCode::Char('u') => {
+                    self.query.clear();
+                    self.selected = 0;
+                }
+                KeyCode::Char('w') => {
+                    while self.query.ends_with(char::is_whitespace) {
+                        self.query.pop();
+                    }
+                    while !self.query.is_empty() && !self.query.ends_with(char::is_whitespace) {
+                        self.query.pop();
+                    }
+                    self.selected = 0;
+                }
+                KeyCode::Char('h') => {
+                    self.query.pop();
+                    self.selected = 0;
+                }
+                KeyCode::Char('n') | KeyCode::Char('j') if count > 0 => {
+                    self.selected = (self.selected + 1).min(count - 1);
+                }
+                KeyCode::Char('p') | KeyCode::Char('k') if count > 0 => {
+                    self.selected = self.selected.saturating_sub(1);
+                }
+                _ => {}
+            }
+            return ScopeAction::Continue;
+        }
         match code {
             KeyCode::Esc => ScopeAction::Cancel,
             KeyCode::Enter => {

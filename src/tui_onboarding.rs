@@ -265,7 +265,7 @@ impl Setup {
             config.scope.clone()
         };
         let available = scan::discover(&config.home);
-        let sources = available
+        let sources: Vec<Source> = available
             .iter()
             .copied()
             .filter(|s| {
@@ -279,6 +279,7 @@ impl Setup {
             .iter()
             .position(|(g, ..)| profile.goals.contains(g))
             .unwrap_or_default();
+        let has_sources = !sources.is_empty();
         Ok(Self {
             targets: Vec::new(),
             page: Page::Access,
@@ -295,7 +296,8 @@ impl Setup {
             focus: 0,
             section: Section::Scope,
             scope_choice: usize::from(config.scope != Scope::User),
-            scope_picker: None,
+            scope_picker: has_sources
+                .then(|| super::scope_picker::ScopePicker::open(&config.home, &config.scope)),
             home: config.home.clone(),
             local_only: first,
             scroll: 0,
@@ -316,7 +318,7 @@ impl Setup {
     }
     pub fn event(&mut self, event: &Event, home: &std::path::Path) -> Result<Outcome, String> {
         use KeyCode::*;
-        let code = match event {
+        let (code, modifiers) = match event {
             Event::Resize(..) => {
                 self.targets.clear();
                 return Ok(Outcome::Stay);
@@ -335,7 +337,7 @@ impl Setup {
                     }
                     Some(Target::Scope) => {
                         self.section = Section::Scope;
-                        Enter
+                        (Enter, KeyModifiers::NONE)
                     }
                     Some(Target::ScopeRow(index)) => {
                         if let Some(scope) = self
@@ -356,26 +358,53 @@ impl Setup {
                     Some(Target::Source(index)) => {
                         self.section = Section::Sources;
                         self.focus = index;
-                        Char(' ')
+                        self.scope_picker = None;
+                        (Char(' '), KeyModifiers::NONE)
                     }
                     Some(Target::Activate) => {
                         if self.page == Page::Goal {
                             self.goal = QUESTIONS.len();
                         } else {
                             self.section = Section::Scan;
+                            self.scope_picker = None;
                         }
-                        Enter
+                        (Enter, KeyModifiers::NONE)
                     }
-                    Some(Target::ToggleServices) => Char('l'),
+                    Some(Target::ToggleServices) => (Char('l'), KeyModifiers::NONE),
                     None => return Ok(Outcome::Stay),
                 }
             }
-            Event::Key(key) if key.kind == KeyEventKind::Press => key.code,
+            Event::Key(key) if key.kind == KeyEventKind::Press => (key.code, key.modifiers),
             _ => return Ok(Outcome::Stay),
         };
         self.targets.clear();
         if let Some(picker) = &mut self.scope_picker {
-            match picker.key(home, code) {
+            match code {
+                Tab => {
+                    self.scope_picker = None;
+                    self.section = self.section.step(1);
+                    return Ok(Outcome::Stay);
+                }
+                BackTab => {
+                    self.scope_picker = None;
+                    self.section = self.section.step(-1);
+                    return Ok(Outcome::Stay);
+                }
+                Esc if !picker.query_is_empty() => {
+                    picker.clear_query();
+                    return Ok(Outcome::Stay);
+                }
+                Esc => {
+                    self.scope_picker = None;
+                    return Ok(if self.first {
+                        Outcome::Exit
+                    } else {
+                        Outcome::Back
+                    });
+                }
+                _ => {}
+            }
+            match picker.key(home, code, modifiers) {
                 super::scope_picker::ScopeAction::Continue => {}
                 super::scope_picker::ScopeAction::Cancel => self.scope_picker = None,
                 super::scope_picker::ScopeAction::Select(scope) => {
@@ -391,6 +420,7 @@ impl Setup {
                         .retain(|s| *s != Source::Agy || self.scope == Scope::User);
                     self.focus = 0;
                     self.scope_picker = None;
+                    self.section = Section::Scan;
                 }
             }
             return Ok(Outcome::Stay);
@@ -893,8 +923,16 @@ impl Setup {
                     .areas(columns_area);
 
                     let selectable: Vec<Source> = self.selectable().collect();
-                    let scope_h = if self.scope_picker.is_some() { 9 } else { 3 };
                     let sources_h = (selectable.len().max(1) as u16) + 2;
+                    let max_scope_h = left_col
+                        .height
+                        .saturating_sub(sources_h + 3 + 7 + 3 + 4)
+                        .clamp(3, 9);
+                    let scope_h = if self.scope_picker.is_some() {
+                        max_scope_h
+                    } else {
+                        3
+                    };
                     let [
                         card_scope,
                         _,
@@ -1005,7 +1043,9 @@ impl Setup {
                             Span::styled(label, if active { bold } else { Style::default() }),
                         ])
                     };
-                    if let Some(picker) = &self.scope_picker {
+                    if let Some(picker) = &self.scope_picker
+                        && card_scope.height >= 4
+                    {
                         let block = card("Scope · ↑↓ move · Enter select · Esc close", true);
                         let inner = block.inner(card_scope);
                         frame.render_widget(block, card_scope);
