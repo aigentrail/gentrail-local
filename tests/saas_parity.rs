@@ -196,6 +196,28 @@ fn saas_connection_access_and_omp_otlp_export_work_end_to_end() {
     assert!(serialized.contains("gentrail.project.demo-project"));
     assert!(serialized.contains("gpt-6.3-astra"));
     assert!(!serialized.contains("secret-canary-text"));
+
+    // Contract: every exported span must carry the exact attributes required by
+    // backend lambda-authproxy ingestion so spans are never silently skipped.
+    let exported_spans = received[0]["resourceSpans"][0]["scopeSpans"][0]["spans"]
+        .as_array()
+        .unwrap();
+    assert!(!exported_spans.is_empty());
+    for span in exported_spans {
+        let attrs = span["attributes"].as_array().unwrap();
+        let attr = |key: &str| {
+            attrs
+                .iter()
+                .find(|a| a["key"].as_str() == Some(key))
+                .and_then(|a| a["value"]["stringValue"].as_str())
+        };
+        assert_eq!(attr("aigentrail.agent.id"), Some("gentrail-omp"));
+        assert_eq!(attr("gen_ai.agent.id"), Some("gentrail-omp"));
+        assert_eq!(attr("agent.name"), Some("omp"));
+        assert_eq!(attr("gen_ai.agent.name"), Some("omp"));
+        assert_eq!(attr("gen_ai.operation.name"), Some("invoke_agent"));
+        assert!(attr("session.id").is_some_and(|s| !s.is_empty()));
+    }
 }
 
 #[test]
