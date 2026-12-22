@@ -1,4 +1,4 @@
-name: Nightly swarm & property tests
+name: nightly
 
 on:
   schedule:
