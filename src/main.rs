@@ -114,6 +114,18 @@ enum Command {
         scope: Scope,
         home: Option<PathBuf>,
     },
+    Doctor {
+        scope: Scope,
+        home: Option<PathBuf>,
+        online: bool,
+        json: bool,
+    },
+    HistoryImport {
+        agent: fix::Agent,
+        dry_run: bool,
+        json: bool,
+        home: Option<PathBuf>,
+    },
     Replay {
         expression: String,
         fault_suite: bool,
@@ -290,6 +302,54 @@ fn run(arguments: impl Iterator<Item = OsString>) -> Result<ExitCode, String> {
         Command::Help => write_output(HELP.as_bytes())?,
         Command::Version => {
             write_output(concat!("gentrail ", env!("CARGO_PKG_VERSION"), "\n").as_bytes())?
+        }
+        Command::Doctor {
+            scope,
+            home,
+            online,
+            json,
+        } => {
+            let (home, _) = scan_inputs(home, None)?;
+            let report = gentrail_local::doctor::run(&home, &scope, online);
+            if json {
+                write_json(&report)?;
+            } else {
+                write_output(report.render_text().as_bytes())?;
+            }
+            if report.status == gentrail_local::doctor::CheckStatus::Error {
+                return Err("doctor found one or more errors".to_owned());
+            }
+        }
+        Command::HistoryImport {
+            agent,
+            dry_run,
+            json,
+            home,
+        } => {
+            let (home, _) = scan_inputs(home, None)?;
+            let report = gentrail_local::saas::import_history(&home, agent, dry_run)?;
+            if json {
+                write_json(&report)?;
+            } else if report.dry_run {
+                write_output(
+                    format!(
+                        "Dry run ({}): {} historical session(s) ready to import as OTLP traces.\n",
+                        report.agent, report.sessions_found
+                    )
+                    .as_bytes(),
+                )?;
+            } else {
+                write_output(
+                    format!(
+                        "Imported {} / {} historical session(s) for {} in {} batch(es).\n",
+                        report.spans_submitted,
+                        report.sessions_found,
+                        report.agent,
+                        report.batches_sent
+                    )
+                    .as_bytes(),
+                )?;
+            }
         }
         Command::Replay {
             expression,
@@ -970,6 +1030,18 @@ fn parse(arguments: impl Iterator<Item = OsString>) -> Result<Command, String> {
             _ => Err("update accepts only --check or --help".into()),
         };
     }
+    if command == "doctor" {
+        if arguments.iter().any(|a| a == "--help" || a == "-h") {
+            return Ok(Command::Help);
+        }
+        return parse_doctor(&arguments[1..]);
+    }
+    if command == "history-import" {
+        if arguments.iter().any(|a| a == "--help" || a == "-h") {
+            return Ok(Command::Help);
+        }
+        return parse_history_import(&arguments[1..]);
+    }
     if command == "replay" {
         if arguments.iter().any(|a| a == "--help" || a == "-h") {
             return Ok(Command::Help);
@@ -1435,6 +1507,80 @@ fn strip_commented_flag(text: &str) -> (bool, String) {
     } else {
         (false, text.to_owned())
     }
+}
+
+fn parse_doctor(raw_args: &[OsString]) -> Result<Command, String> {
+    let mut scope = None;
+    let mut home = None;
+    let mut online = false;
+    let mut json = false;
+    let mut i = 0;
+    while i < raw_args.len() {
+        let arg = raw_args[i].to_str().ok_or("non-UTF-8 argument")?;
+        match arg {
+            "--scope" => {
+                i += 1;
+                let value = raw_args
+                    .get(i)
+                    .and_then(|s| s.to_str())
+                    .ok_or("--scope requires user or project")?;
+                scope = Some(Scope::resolve(value)?);
+            }
+            "--home" => {
+                i += 1;
+                home = Some(PathBuf::from(
+                    raw_args.get(i).ok_or("--home requires a directory")?,
+                ));
+            }
+            "--online" => online = true,
+            "--json" => json = true,
+            _ => return Err(format!("unknown doctor option: {arg}")),
+        }
+        i += 1;
+    }
+    Ok(Command::Doctor {
+        scope: scope.unwrap_or(Scope::User),
+        home,
+        online,
+        json,
+    })
+}
+
+fn parse_history_import(raw_args: &[OsString]) -> Result<Command, String> {
+    let mut agent = fix::Agent::Claude;
+    let mut dry_run = false;
+    let mut json = false;
+    let mut home = None;
+    let mut i = 0;
+    while i < raw_args.len() {
+        let arg = raw_args[i].to_str().ok_or("non-UTF-8 argument")?;
+        match arg {
+            "--agent" => {
+                i += 1;
+                let value = raw_args
+                    .get(i)
+                    .and_then(|s| s.to_str())
+                    .ok_or("--agent requires a harness name")?;
+                agent = fix::Agent::parse(value)?;
+            }
+            "--dry-run" => dry_run = true,
+            "--json" => json = true,
+            "--home" => {
+                i += 1;
+                home = Some(PathBuf::from(
+                    raw_args.get(i).ok_or("--home requires a directory")?,
+                ));
+            }
+            _ => return Err(format!("unknown history-import option: {arg}")),
+        }
+        i += 1;
+    }
+    Ok(Command::HistoryImport {
+        agent,
+        dry_run,
+        json,
+        home,
+    })
 }
 
 fn parse_replay(raw_args: &[OsString]) -> Result<Command, String> {

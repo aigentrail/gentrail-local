@@ -21,6 +21,8 @@ enum Command {
     Manage,
     Modes,
     ReplayRules,
+    Doctor,
+    HistoryImport,
     ChooseRepairAgent,
     Repair(hooks::Agent),
     ChangeMode(hooks::Agent, ProtectionMode),
@@ -693,6 +695,7 @@ impl Screen {
                 ("Remove runtime guards…", Command::Remove),
                 ("Mask personal information…", Command::Modes),
                 ("Replay rules against history", Command::ReplayRules),
+                ("Run doctor check", Command::Doctor),
             ],
             Page::Pii => vec![
                 ("Enter or paste text", Command::Edit),
@@ -703,6 +706,7 @@ impl Screen {
                 ("Preview sync summary locally", Command::Preview),
                 ("Check for updates…", Command::Update),
                 ("Choose an agent…", Command::ChooseAgent),
+                ("Import session history to SaaS", Command::HistoryImport),
             ],
             Page::Agent => self
                 .agents
@@ -915,6 +919,30 @@ impl Screen {
                     },
                     configuration,
                 );
+                return ScreenAction::Continue;
+            }
+            Command::Doctor => {
+                let report = crate::doctor::run(&configuration.home, &self.scope, false);
+                self.output = report.render_text();
+                return ScreenAction::Continue;
+            }
+            Command::HistoryImport => {
+                let agent = self
+                    .agents
+                    .first()
+                    .map(|a| a.agent)
+                    .unwrap_or(fix::Agent::Claude);
+                match crate::saas::import_history(&configuration.home, agent, false) {
+                    Ok(res) => {
+                        self.output = format!(
+                            "Imported {} / {} historical session(s) for {} in {} batch(es).",
+                            res.spans_submitted, res.sessions_found, res.agent, res.batches_sent
+                        );
+                    }
+                    Err(e) => {
+                        self.output = format!("History import failed: {e}");
+                    }
+                }
                 return ScreenAction::Continue;
             }
             Command::ReplayRules => {

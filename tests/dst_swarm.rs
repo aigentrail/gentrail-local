@@ -392,6 +392,60 @@ fn dst_multiverse_scanner_diagnostics_replay_and_hooks() -> TestResult {
         );
         tracker.sometimes("cel_replay_matched", matched > 0);
 
+        // 3b. Run real `gentrail doctor --json` and `gentrail history-import --dry-run --json`.
+        let doctor_out = run_bin(
+            &home,
+            &[
+                "doctor",
+                "--scope",
+                "user",
+                "--json",
+                "--home",
+                &home.to_string_lossy(),
+            ],
+            None,
+        )?;
+        tracker.always(
+            seed,
+            "doctor_never_panics_on_chaos",
+            doctor_out.status.success(),
+            &String::from_utf8_lossy(&doctor_out.stderr),
+        );
+        let doctor_json: Value = serde_json::from_slice(&doctor_out.stdout)?;
+        tracker.always(
+            seed,
+            "doctor_returns_checks",
+            doctor_json["checks"]
+                .as_array()
+                .is_some_and(|c| c.len() >= 5),
+            "doctor returned fewer than 5 checks",
+        );
+
+        let import_out = run_bin(
+            &home,
+            &[
+                "history-import",
+                "--agent",
+                "omp",
+                "--dry-run",
+                "--json",
+                "--home",
+                &home.to_string_lossy(),
+            ],
+            None,
+        )?;
+        tracker.always(
+            seed,
+            "history_import_dry_run_succeeds",
+            import_out.status.success(),
+            &String::from_utf8_lossy(&import_out.stderr),
+        );
+        let import_json: Value = serde_json::from_slice(&import_out.stdout)?;
+        tracker.sometimes(
+            "history_import_found_sessions",
+            import_json["sessions_found"].as_u64().unwrap_or(0) > 0,
+        );
+
         // 4. Randomly pick a harness, install enforce hook, test fail-open on garbage stdin,
         //    test BLOCK enforcement, and remove cleanly.
         let agent = *rng.choose(&HARNESSES);

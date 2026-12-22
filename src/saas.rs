@@ -591,6 +591,237 @@ pub fn sync_sessions(
     Ok(span_count)
 }
 
+#[derive(Clone, Debug, Default, Serialize, PartialEq, Eq)]
+pub struct HistoryImportReport {
+    pub agent: String,
+    pub dry_run: bool,
+    pub sessions_found: usize,
+    pub spans_submitted: usize,
+    pub batches_sent: usize,
+}
+
+/// Imports individual historical JSONL sessions under `home` as per-session
+/// OTLP/HTTP JSON traces (zero raw transcript text). When `dry_run` is true,
+/// counts sessions and spans without making any network calls.
+pub fn import_history(
+    home: &Path,
+    agent: Agent,
+    dry_run: bool,
+) -> Result<HistoryImportReport, String> {
+    let conn = if dry_run {
+        Connection::load(home, agent).ok().flatten()
+    } else {
+        Some(
+            Connection::load(home, agent)?
+                .ok_or_else(|| format!("no SaaS connection configured for {}", agent.name()))?,
+        )
+    };
+    let agent_id = conn
+        .as_ref()
+        .map(|c| c.agent_id.clone())
+        .unwrap_or_else(|| format!("gentrail-{}", agent.name()));
+    let client_name = conn
+        .as_ref()
+        .map(|c| c.client.clone())
+        .unwrap_or_else(|| agent.name().to_owned());
+
+    let registry = crate::harness::HarnessRegistry::load(home)?;
+    let mut spans = Vec::new();
+    for spec in registry.all() {
+        if spec.sessions.format != crate::harness::SessionFormat::Jsonl {
+            continue;
+        }
+        for rel in &spec.sessions.roots {
+            collect_session_spans(
+                &home.join(rel),
+                &spec.id,
+                &agent_id,
+                &client_name,
+                &mut spans,
+                0,
+            );
+        }
+    }
+
+    let sessions_found = spans.len();
+    if dry_run || spans.is_empty() {
+        return Ok(HistoryImportReport {
+            agent: agent.name().to_owned(),
+            dry_run,
+            sessions_found,
+            spans_submitted: 0,
+            batches_sent: 0,
+        });
+    }
+
+    let Some(conn) = conn else {
+        return Err(format!(
+            "no SaaS connection configured for {}",
+            agent.name()
+        ));
+    };
+    let mut spans_submitted = 0usize;
+    let mut batches_sent = 0usize;
+    for chunk in spans.chunks(50) {
+        let payload = json!({
+            "resourceSpans": [{
+                "resource": {
+                    "attributes": [
+                        attr_str("service.name", "gentrail-local"),
+                        attr_str("service.version", env!("CARGO_PKG_VERSION")),
+                        attr_str("gentrail.agent_id", &conn.agent_id),
+                        attr_str("gentrail.client", &conn.client),
+                    ]
+                },
+                "scopeSpans": [{
+                    "scope": { "name": "gentrail.history_import", "version": env!("CARGO_PKG_VERSION") },
+                    "spans": chunk,
+                }]
+            }]
+        });
+        let body = serde_json::to_vec(&payload).map_err(|e| format!("encode OTLP batch: {e}"))?;
+        let resp = http_agent()
+            .post(&conn.trace_url())
+            .header("Content-Type", "application/json")
+            .header("Authorization", &format!("Bearer {}", conn.api_key))
+            .send(body)
+            .map_err(|e| format!("OTLP history import failed: {e}"))?;
+        let status = resp.status().as_u16();
+        if !(200..300).contains(&status) {
+            return Err(format!("OTLP history import rejected with HTTP {status}"));
+        }
+        spans_submitted += chunk.len();
+        batches_sent += 1;
+    }
+
+    Ok(HistoryImportReport {
+        agent: agent.name().to_owned(),
+        dry_run: false,
+        sessions_found,
+        spans_submitted,
+        batches_sent,
+    })
+}
+
+fn collect_session_spans(
+    dir: &Path,
+    source_id: &str,
+    agent_id: &str,
+    client_name: &str,
+    out: &mut Vec<Value>,
+    depth: u8,
+) {
+    if depth > 4 || out.len() >= 500 {
+        return;
+    }
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        if out.len() >= 500 {
+            break;
+        }
+        let path = entry.path();
+        if path.is_dir() {
+            collect_session_spans(&path, source_id, agent_id, client_name, out, depth + 1);
+            continue;
+        }
+        if path.extension().and_then(|e| e.to_str()) != Some("jsonl") {
+            continue;
+        }
+        let Ok(content) = std::fs::read_to_string(&path) else {
+            continue;
+        };
+        let mut tool_calls = 0i64;
+        let mut failed_calls = 0i64;
+        let mut input_tokens = 0i64;
+        let mut output_tokens = 0i64;
+        let mut model: Option<String> = None;
+        let mut project: Option<String> = None;
+
+        for line in content.lines() {
+            let Ok(val) = serde_json::from_str::<Value>(line) else {
+                continue;
+            };
+            if project.is_none()
+                && let Some(cwd) = val.get("cwd").and_then(Value::as_str)
+                && let Some(base) = Path::new(cwd).file_name().and_then(|s| s.to_str())
+            {
+                project = Some(base.to_owned());
+            }
+            if let Some(msg) = val.get("message") {
+                if model.is_none()
+                    && let Some(m) = msg.get("model").and_then(Value::as_str)
+                {
+                    model = Some(m.to_owned());
+                }
+                if let Some(u) = msg.get("usage") {
+                    input_tokens += u
+                        .get("input")
+                        .or_else(|| u.get("input_tokens"))
+                        .and_then(Value::as_i64)
+                        .unwrap_or(0);
+                    output_tokens += u
+                        .get("output")
+                        .or_else(|| u.get("output_tokens"))
+                        .and_then(Value::as_i64)
+                        .unwrap_or(0);
+                }
+                if let Some(blocks) = msg.get("content").and_then(Value::as_array) {
+                    for b in blocks {
+                        let k = b.get("type").and_then(Value::as_str).unwrap_or("");
+                        if matches!(k, "tool_use" | "toolCall") {
+                            tool_calls += 1;
+                        }
+                    }
+                }
+                if msg.get("isError").and_then(Value::as_bool) == Some(true) {
+                    failed_calls += 1;
+                }
+            }
+        }
+
+        let mtime_ns = std::fs::metadata(&path)
+            .and_then(|m| m.modified())
+            .ok()
+            .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+            .map(|d| d.as_nanos() as u64)
+            .unwrap_or(0);
+        let key = format!("{agent_id}:{source_id}:{}", path.display());
+        let trace_id = hex_id(&key, 16);
+        let span_id = hex_id(&format!("{key}:span"), 8);
+        let mut attrs = vec![
+            attr_str("aigentrail.agent.id", agent_id),
+            attr_str("gen_ai.agent.id", agent_id),
+            attr_str("agent.name", client_name),
+            attr_str("gen_ai.agent.name", client_name),
+            attr_str("session.id", &trace_id),
+            attr_str("gen_ai.operation.name", "invoke_agent"),
+            attr_str("gentrail.import.kind", "session"),
+            attr_str("gentrail.source", source_id),
+            attr_int("gentrail.tool_calls", tool_calls),
+            attr_int("gentrail.failed_tool_calls", failed_calls),
+            attr_int("gen_ai.usage.input_tokens", input_tokens),
+            attr_int("gen_ai.usage.output_tokens", output_tokens),
+        ];
+        if let Some(m) = model {
+            attrs.push(attr_str("gen_ai.request.model", &m));
+        }
+        if let Some(p) = project {
+            attrs.push(attr_str("gentrail.project", &p));
+        }
+        out.push(json!({
+            "traceId": trace_id,
+            "spanId": span_id,
+            "name": format!("gentrail.session.{source_id}"),
+            "kind": 1,
+            "startTimeUnixNano": mtime_ns.to_string(),
+            "endTimeUnixNano": mtime_ns.to_string(),
+            "attributes": attrs,
+        }));
+    }
+}
+
 const POLICY_BUNDLE_BYTES_MAX: usize = 256 * 1024;
 const POLICY_BUNDLE_RULES_MAX: usize = 256;
 
