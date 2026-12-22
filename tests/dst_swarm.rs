@@ -183,6 +183,10 @@ fn dst_multiverse_scanner_diagnostics_replay_and_hooks() -> TestResult {
     let (base_seed, seed_count) = swarm_config(16);
     let mut tracker = SimTracker::from_env();
     let saas_server = FaultSaasServer::start()?;
+    let swarm_start = Instant::now();
+    let binary_size_bytes = fs::metadata(env!("CARGO_BIN_EXE_gentrail"))
+        .map(|m| m.len())
+        .unwrap_or(0);
 
     for offset in 0..seed_count {
         let seed = base_seed.wrapping_add(offset);
@@ -356,13 +360,14 @@ fn dst_multiverse_scanner_diagnostics_replay_and_hooks() -> TestResult {
             inject_custom_harness && parsed["summary"]["tokens"].as_u64().unwrap_or(0) >= 42;
         tracker.sometimes("custom_harness_scanned", has_custom_tokens);
 
-        // 3. Run real `gentrail replay --expression` on valid CEL.
+        // 3. Run real `gentrail replay --expression --fault-suite` on valid CEL.
         let replay_out = run_bin(
             &home,
             &[
                 "replay",
                 "--expression",
                 "e.tool_name == 'Bash'",
+                "--fault-suite",
                 "--home",
                 &home.to_string_lossy(),
             ],
@@ -376,6 +381,15 @@ fn dst_multiverse_scanner_diagnostics_replay_and_hooks() -> TestResult {
         );
         let replay_json: Value = serde_json::from_slice(&replay_out.stdout)?;
         let matched = replay_json["matched_calls"].as_u64().unwrap_or(0);
+        let fault_cases = replay_json["fault_suite"]["total_cases"]
+            .as_u64()
+            .unwrap_or(0);
+        tracker.always(
+            seed,
+            "replay_fault_suite_populated",
+            fault_cases > 0,
+            "fault_suite.total_cases was 0",
+        );
         tracker.sometimes("cel_replay_matched", matched > 0);
 
         // 4. Randomly pick a harness, install enforce hook, test fail-open on garbage stdin,
@@ -649,6 +663,15 @@ fn dst_multiverse_scanner_diagnostics_replay_and_hooks() -> TestResult {
         );
     }
 
+    tracker.record_event(
+        0,
+        "metrics",
+        json!({
+            "binary_size_bytes": binary_size_bytes,
+            "swarm_wall_ms": swarm_start.elapsed().as_millis() as u64,
+            "seeds": seed_count,
+        }),
+    );
     tracker.finish();
     Ok(())
 }

@@ -12,6 +12,8 @@ jq -s '
   {
     seeds: ([.[] | select(.kind == "seed_run")] | length),
     violations: ([.[] | select(.kind == "always_violation")] | length),
+    binary_size_bytes: ([.[] | select(.kind == "metrics") | .data.binary_size_bytes] | last // 0),
+    swarm_wall_ms: ([.[] | select(.kind == "metrics") | .data.swarm_wall_ms] | last // 0),
     scan_ms_p95: (
       [.[] | select(.kind == "seed_run") | .data.scan_ms]
       | sort

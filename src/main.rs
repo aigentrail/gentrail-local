@@ -116,6 +116,7 @@ enum Command {
     },
     Replay {
         expression: String,
+        fault_suite: bool,
         home: Option<PathBuf>,
     },
     Scan {
@@ -290,9 +291,14 @@ fn run(arguments: impl Iterator<Item = OsString>) -> Result<ExitCode, String> {
         Command::Version => {
             write_output(concat!("gentrail ", env!("CARGO_PKG_VERSION"), "\n").as_bytes())?
         }
-        Command::Replay { expression, home } => {
+        Command::Replay {
+            expression,
+            fault_suite,
+            home,
+        } => {
             let (home, _) = scan_inputs(home, None)?;
-            let res = gentrail_local::replay::replay_cel(&home, &expression)?;
+            let res =
+                gentrail_local::replay::replay_cel_with_options(&home, &expression, fault_suite)?;
             write_json(&res)?
         }
         Command::Feedback {
@@ -1433,6 +1439,7 @@ fn strip_commented_flag(text: &str) -> (bool, String) {
 
 fn parse_replay(raw_args: &[OsString]) -> Result<Command, String> {
     let mut expression = None;
+    let mut fault_suite = false;
     let mut home = None;
     let mut i = 0;
     while i < raw_args.len() {
@@ -1448,6 +1455,9 @@ fn parse_replay(raw_args: &[OsString]) -> Result<Command, String> {
                         .to_owned(),
                 );
             }
+            "--fault-suite" => {
+                fault_suite = true;
+            }
             "--home" => {
                 i += 1;
                 home = Some(PathBuf::from(
@@ -1460,6 +1470,7 @@ fn parse_replay(raw_args: &[OsString]) -> Result<Command, String> {
     }
     Ok(Command::Replay {
         expression: expression.ok_or("replay requires --expression CEL")?,
+        fault_suite,
         home,
     })
 }
