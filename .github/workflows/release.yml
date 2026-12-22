@@ -305,7 +305,19 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
-          gh release create "$TAG" dist/*.tar.gz dist/LICENSE dist/SHA256SUMS dist/SHA256SUMS.sigstore.json --draft --verify-tag --title "$TAG" --generate-notes
+          VERSION="${TAG#v}"
+          NOTES_ARGS="--generate-notes"
+          if [ -f CHANGELOG.md ]; then
+            awk -v ver="$VERSION" '
+              $0 ~ "^## \\[" ver "\\]" { found=1; next }
+              found && /^## \[/ { exit }
+              found { print }
+            ' CHANGELOG.md > release-notes.md
+            if [ -s release-notes.md ]; then
+              NOTES_ARGS="--notes-file release-notes.md"
+            fi
+          fi
+          gh release create "$TAG" dist/*.tar.gz dist/LICENSE dist/SHA256SUMS dist/SHA256SUMS.sigstore.json --draft --verify-tag --title "$TAG" $NOTES_ARGS
           gh release download "$TAG" --dir downloaded
           cmp dist/SHA256SUMS downloaded/SHA256SUMS
           cmp dist/SHA256SUMS.sigstore.json downloaded/SHA256SUMS.sigstore.json

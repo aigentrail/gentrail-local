@@ -10,6 +10,7 @@
 !/sgconfig.yml
 !/rules/*.yml
 !/rule-tests/*.yml
+!/CHANGELOG.md
 !/LICENSE
 !/SECURITY.md
 !/CONTRIBUTING.md

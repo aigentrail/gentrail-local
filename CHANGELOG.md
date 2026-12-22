@@ -1,0 +1,74 @@
+# Changelog
+
+All notable changes to `gentrail-local` are documented in this file.
+
+The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
+and this project adheres to
+[Semantic Versioning](https://semver.org/spec/v2.0.0.html).
+
+## [Unreleased]
+
+## [0.8.5] - 2026-12-22
+
+### Added
+
+- `gentrail doctor` (offline and read-only by default, with `--online` and
+  `--json`) and TUI **Run doctor check** action in `3 Control` for checking
+  binary `PATH` status, session readability, hook anomalies, instruction files,
+  and SaaS connections.
+- `gentrail history-import` (with `--dry-run` and `--json`) and TUI **Import
+  session history to SaaS** action to export individual historical JSONL
+  sessions as per-session OTLP traces with zero raw transcript text.
+- OS keychain credential storage (`credstore`) using macOS Keychain (`security`)
+  and Linux Secret Service (`secret-tool`), with automatic fallback to `0600`
+  files in headless environments.
+- Flushed-out `gentrail feedback` bundle (`--note`, `--stdout`/`--json`) and TUI
+  **Export feedback bundle** action including offline `doctor` checks, scan
+  summary, environment metadata, and zero raw transcripts.
+- `gentrail replay --expression <CEL> --fault-suite` to test proposed CEL rules
+  against a synthesized suite of risky and benign agent tool calls before
+  installing them.
+- Antithesis-style Deterministic Simulation Testing (`src/dst.rs`,
+  `tests/dst_swarm.rs`) with structured JSONL pre-observability telemetry,
+  binary size and wall-clock tracking, and a fault-injecting mock SaaS server.
+- `ast-grep` `no-prod-panic` rule and structured 4-kind LLM fix routing
+  (`cel_rule`, `tool_or_hook_fix`, `skill_md`, `agents_md_diff`).
+
+### Changed
+
+- Consolidated GitHub Actions from 6 workflows down to `ci`, `release`, and
+  `nightly`.
+- Kept all TUI keybinding hints exclusively in the footer and refreshed
+  `docs/gentrail.gif` with multi-source sessions.
+
+### Fixed
+
+- Emitted backend-expected OTLP span attributes (`aigentrail.agent.id`,
+  `gen_ai.agent.id`, `agent.name`, `gen_ai.agent.name`, `session.id`,
+  `gen_ai.operation.name = "invoke_agent"`) so SaaS ingestion accepts traces
+  from all harnesses including OMP.
+
+## [0.8.4] - 2026-12-21
+
+### Added
+
+- Data-driven `HarnessRegistry` (`~/.config/gentrail/harnesses.json`) supporting
+  custom harnesses alongside Claude Code, Codex, pi, OMP, and Antigravity.
+- Extensible `ErrorClassifier` (`~/.config/gentrail/error_rules.json`) and
+  read-only `ConfigDiagnostics` flagging stale `/tmp`, `/var/folders`, and
+  debug-binary hooks.
+- Stage 2 harness-powered LLM scan with impact-first **Safety -> Cost ->
+  Efficiency** ordering, explicit security status line, token/cost totals, and
+  `stderr` scan progress.
+- `gentrail replay` and `gentrail mcp` (`run_scan`, `replay_rule`).
+
+### Fixed
+
+- Skipped unreadable or oversized Antigravity SQLite databases as partial
+  coverage instead of aborting the scan.
+- Fixed HTTP 400 desktop login fallback for non-Claude/Codex harnesses and
+  singularized `1 source` / `1 log` labels.
+
+[0.8.4]: https://github.com/aigentrail/gentrail-local/releases/tag/v0.8.4
+[0.8.5]: https://github.com/aigentrail/gentrail-local/compare/v0.8.4...v0.8.5
+[unreleased]: https://github.com/aigentrail/gentrail-local/compare/v0.8.5...HEAD
