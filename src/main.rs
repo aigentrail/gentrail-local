@@ -34,6 +34,8 @@ fn main() -> ExitCode {
 const HELP: &str = "Gentrail local edition. Offline by default. No account or service required.
 
 Usage:
+  gentrail setup --agent claude|claude-code|codex|pi|omp|agy [--url HTTPS_URL] [--api-key KEY] [--mode observe|enforce] [--home DIRECTORY]
+  gentrail saas login|connect|sync|status|disconnect --agent claude|codex|pi|omp|agy [--url HTTPS_URL] [--api-key KEY] [--home DIRECTORY]
   gentrail backup NEW_FILE [--home DIRECTORY]
   gentrail restore FILE [--home DIRECTORY] [--replace]
   gentrail mcp [--scope repo|dir|user] [--home DIRECTORY]
@@ -879,9 +881,15 @@ fn parse(arguments: impl Iterator<Item = OsString>) -> Result<Command, String> {
         };
     }
     if command == "saas" {
+        if arguments.iter().any(|a| a == "--help" || a == "-h") {
+            return Ok(Command::Help);
+        }
         return parse_saas(&arguments[1..]);
     }
     if command == "setup" {
+        if arguments.iter().any(|a| a == "--help" || a == "-h") {
+            return Ok(Command::Help);
+        }
         return parse_setup(&arguments[1..]);
     }
     if !matches!(

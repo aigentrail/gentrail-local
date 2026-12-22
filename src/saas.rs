@@ -793,21 +793,45 @@ pub fn desktop_login(
         .ok()
         .filter(|s| !s.trim().is_empty())
         .unwrap_or_else(|| "local-machine".to_owned());
-    let begin_body = serde_json::to_vec(&json!({
-        "client": agent.name(),
-        "agent_id": format!("gentrail-{}", agent.name()),
-        "device_name": device_name,
-    }))
-    .map_err(|e| format!("encode desktop login request: {e}"))?;
+    let send_begin = |client: &str| -> Result<ureq::http::Response<ureq::Body>, String> {
+        let begin_body = serde_json::to_vec(&json!({
+            "client": client,
+            "agent_id": format!("gentrail-{}", agent.name()),
+            "device_name": device_name,
+        }))
+        .map_err(|e| format!("encode desktop login request: {e}"))?;
+        http_agent()
+            .post(&format!("{origin}/api/v1/desktop/connections"))
+            .header("Content-Type", "application/json")
+            .send(begin_body)
+            .map_err(|e| format!("desktop login start failed: {e}"))
+    };
 
-    let mut resp = http_agent()
-        .post(&format!("{origin}/api/v1/desktop/connections"))
-        .header("Content-Type", "application/json")
-        .send(begin_body)
-        .map_err(|e| format!("desktop login start failed: {e}"))?;
-    let status = resp.status().as_u16();
+    let mut resp = send_begin(agent.name())?;
+    let mut status = resp.status().as_u16();
+    // Older Gentrail servers only allow "claude" and "codex" as the desktop client
+    // field; fall back to "codex" while preserving the real agent_id.
+    if status == 400 && !matches!(agent, Agent::Claude | Agent::Codex) {
+        resp = send_begin("codex")?;
+        status = resp.status().as_u16();
+    }
     if status != 201 && status != 200 {
-        return Err(format!("desktop login start returned HTTP {status}"));
+        let detail = resp
+            .body_mut()
+            .with_config()
+            .limit(512)
+            .read_to_string()
+            .unwrap_or_default();
+        let detail = detail.trim();
+        let suffix = if detail.is_empty() {
+            String::new()
+        } else {
+            format!(" ({detail})")
+        };
+        return Err(format!(
+            "desktop login start returned HTTP {status}{suffix}. To connect with an API key instead, run: gentrail saas connect --agent {} --url {origin} --api-key <key>",
+            agent.name()
+        ));
     }
     let bytes = resp
         .body_mut()

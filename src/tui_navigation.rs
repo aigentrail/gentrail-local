@@ -307,11 +307,17 @@ impl App {
         };
 
         let right_text = match &self.scan {
-            ScanState::Ready(analysis) if bar.width >= 108 => format!(
-                "✓ {} logs · {} sources",
-                format_count(u64::from(analysis.coverage.files)),
-                analysis.coverage.by_source.len()
-            ),
+            ScanState::Ready(analysis) if bar.width >= 108 => {
+                let files = u64::from(analysis.coverage.files);
+                let sources = analysis.coverage.by_source.len();
+                format!(
+                    "✓ {} {} · {} {}",
+                    format_count(files),
+                    if files == 1 { "log" } else { "logs" },
+                    sources,
+                    if sources == 1 { "source" } else { "sources" }
+                )
+            }
             _ => "r Rescan".into(),
         };
         let right_len = right_text.chars().count() as u16;
