@@ -923,7 +923,7 @@ impl Setup {
                     let max_scope_h = left_col
                         .height
                         .saturating_sub(sources_h + 3 + 7 + 3 + 4)
-                        .clamp(3, 9);
+                        .clamp(3, 10);
                     let scope_h = if self.scope_picker.is_some() {
                         max_scope_h
                     } else {
@@ -1040,7 +1040,7 @@ impl Setup {
                         ])
                     };
                     if let Some(picker) = &self.scope_picker
-                        && card_scope.height >= 4
+                        && card_scope.height >= 5
                     {
                         let block = card("Scope · ↑↓ move · Enter select · Esc close", true);
                         let inner = block.inner(card_scope);

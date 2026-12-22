@@ -287,11 +287,15 @@ impl ScopePicker {
         home: &Path,
     ) -> Vec<(Rect, usize)> {
         let mut row_targets = Vec::new();
-        if inner.height < 2 {
+        if inner.height < 3 {
             return row_targets;
         }
-        let [input_area, list_area] =
-            Layout::vertical([Constraint::Length(1), Constraint::Min(1)]).areas(inner);
+        let [input_area, _, list_area] = Layout::vertical([
+            Constraint::Length(1),
+            Constraint::Length(1),
+            Constraint::Min(1),
+        ])
+        .areas(inner);
 
         let muted = Style::default().fg(palette.muted);
         let bold = Style::default()
