@@ -396,11 +396,7 @@ impl Setup {
                 }
                 Esc => {
                     self.scope_picker = None;
-                    return Ok(if self.first {
-                        Outcome::Exit
-                    } else {
-                        Outcome::Back
-                    });
+                    return Ok(Outcome::Stay);
                 }
                 _ => {}
             }
