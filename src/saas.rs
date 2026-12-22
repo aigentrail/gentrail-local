@@ -603,26 +603,94 @@ pub fn sync_sessions(
     if let Ok(Some(bundle)) = fetch_policy_bundle(&conn, existing_etag.as_deref()) {
         let _ = bundle.save(home, agent);
     }
-    Ok(report.spans_submitted)
+    Ok(report.spans_accepted)
 }
 
 #[derive(Clone, Debug, Default, Serialize, PartialEq, Eq)]
 pub struct HistoryImportReport {
     pub agent: String,
     pub dry_run: bool,
+    pub window_days: u32,
     pub sessions_found: usize,
     pub spans_submitted: usize,
+    pub spans_accepted: usize,
+    pub spans_rejected: usize,
     pub batches_sent: usize,
 }
 
-/// Imports individual historical JSONL sessions under `home` as per-session
-/// OTLP/HTTP JSON traces (zero raw transcript text). When `dry_run` is true,
-/// counts sessions and spans without making any network calls.
+/// Best-effort fire-and-forget OTLP span for a live hook tool call when
+/// connected to SaaS (never blocks or fails the hook).
+pub fn emit_tool_call_span(conn: &Connection, req: &DecideRequest, decision: &str, rule: &str) {
+    let now_ns = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_nanos() as u64)
+        .unwrap_or(0);
+    let key = format!("{}:{}:{now_ns}", conn.agent_id, req.tool_name);
+    let trace_id = hex_id(&key, 16);
+    let span_id = hex_id(&format!("{key}:hook"), 8);
+    let session_id = if req.invocation_id.is_empty() {
+        trace_id.clone()
+    } else {
+        req.invocation_id.clone()
+    };
+    let payload = json!({
+        "resourceSpans": [{
+            "resource": {
+                "attributes": [
+                    attr_str("service.name", "gentrail-local"),
+                    attr_str("service.version", env!("CARGO_PKG_VERSION")),
+                    attr_str("gentrail.agent_id", &conn.agent_id),
+                    attr_str("gentrail.client", &conn.client),
+                ]
+            },
+            "scopeSpans": [{
+                "scope": { "name": "gentrail.hook", "version": env!("CARGO_PKG_VERSION") },
+                "spans": [{
+                    "traceId": trace_id,
+                    "spanId": span_id,
+                    "name": format!("gentrail.hook.{}", req.tool_name),
+                    "kind": 1,
+                    "startTimeUnixNano": now_ns.to_string(),
+                    "endTimeUnixNano": now_ns.to_string(),
+                    "attributes": [
+                        attr_str("aigentrail.agent.id", &conn.agent_id),
+                        attr_str("gen_ai.agent.id", &conn.agent_id),
+                        attr_str("agent.name", &conn.client),
+                        attr_str("gen_ai.agent.name", &conn.client),
+                        attr_str("session.id", &session_id),
+                        attr_str("gen_ai.operation.name", "invoke_agent"),
+                        attr_str("gentrail.tool_name", &req.tool_name),
+                        attr_str("gentrail.decision", decision),
+                        attr_str("gentrail.rule", rule),
+                    ]
+                }]
+            }]
+        }]
+    });
+    if let Ok(body) = serde_json::to_vec(&payload) {
+        let _ = http_agent()
+            .post(&conn.trace_url())
+            .header("Content-Type", "application/json")
+            .header("Authorization", &format!("Bearer {}", conn.api_key))
+            .send(body);
+    }
+}
+
+/// Imports individual historical JSONL sessions for `agent` from the last 30
+/// days as per-session OTLP/HTTP JSON traces (zero raw transcript text). When
+/// `dry_run` is true, counts sessions without making any network calls.
 pub fn import_history(
     home: &Path,
     agent: Agent,
     dry_run: bool,
 ) -> Result<HistoryImportReport, String> {
+    const WINDOW_DAYS: u32 = 30;
+    let cutoff = std::time::SystemTime::now()
+        .checked_sub(std::time::Duration::from_secs(
+            u64::from(WINDOW_DAYS) * 86_400,
+        ))
+        .unwrap_or(std::time::UNIX_EPOCH);
+
     let conn = if dry_run {
         Connection::load(home, agent).ok().flatten()
     } else {
@@ -643,7 +711,7 @@ pub fn import_history(
     let registry = crate::harness::HarnessRegistry::load(home)?;
     let mut spans = Vec::new();
     for spec in registry.all() {
-        if spec.sessions.format != crate::harness::SessionFormat::Jsonl {
+        if spec.id != agent.name() || spec.sessions.format != crate::harness::SessionFormat::Jsonl {
             continue;
         }
         for rel in &spec.sessions.roots {
@@ -652,6 +720,7 @@ pub fn import_history(
                 &spec.id,
                 &agent_id,
                 &client_name,
+                cutoff,
                 &mut spans,
                 0,
             );
@@ -663,8 +732,11 @@ pub fn import_history(
         return Ok(HistoryImportReport {
             agent: agent.name().to_owned(),
             dry_run,
+            window_days: WINDOW_DAYS,
             sessions_found,
             spans_submitted: 0,
+            spans_accepted: 0,
+            spans_rejected: 0,
             batches_sent: 0,
         });
     }
@@ -676,6 +748,7 @@ pub fn import_history(
         ));
     };
     let mut spans_submitted = 0usize;
+    let mut spans_rejected = 0usize;
     let mut batches_sent = 0usize;
     for chunk in spans.chunks(50) {
         let payload = json!({
@@ -695,7 +768,7 @@ pub fn import_history(
             }]
         });
         let body = serde_json::to_vec(&payload).map_err(|e| format!("encode OTLP batch: {e}"))?;
-        let resp = http_agent()
+        let mut resp = http_agent()
             .post(&conn.trace_url())
             .header("Content-Type", "application/json")
             .header("Authorization", &format!("Bearer {}", conn.api_key))
@@ -705,15 +778,32 @@ pub fn import_history(
         if !(200..300).contains(&status) {
             return Err(format!("OTLP history import rejected with HTTP {status}"));
         }
+        let rejected = resp
+            .body_mut()
+            .with_config()
+            .limit(64 * 1024)
+            .read_to_vec()
+            .ok()
+            .and_then(|b| serde_json::from_slice::<Value>(&b).ok())
+            .and_then(|v| {
+                let r = v.get("partialSuccess")?.get("rejectedSpans")?;
+                r.as_u64()
+                    .or_else(|| r.as_str().and_then(|s| s.parse::<u64>().ok()))
+            })
+            .unwrap_or(0) as usize;
         spans_submitted += chunk.len();
+        spans_rejected += rejected.min(chunk.len());
         batches_sent += 1;
     }
 
     Ok(HistoryImportReport {
         agent: agent.name().to_owned(),
         dry_run: false,
+        window_days: WINDOW_DAYS,
         sessions_found,
         spans_submitted,
+        spans_accepted: spans_submitted.saturating_sub(spans_rejected),
+        spans_rejected,
         batches_sent,
     })
 }
@@ -723,25 +813,37 @@ fn collect_session_spans(
     source_id: &str,
     agent_id: &str,
     client_name: &str,
+    cutoff: std::time::SystemTime,
     out: &mut Vec<Value>,
     depth: u8,
 ) {
-    if depth > 4 || out.len() >= 500 {
+    if depth > 4 {
         return;
     }
     let Ok(entries) = std::fs::read_dir(dir) else {
         return;
     };
     for entry in entries.flatten() {
-        if out.len() >= 500 {
-            break;
-        }
         let path = entry.path();
         if path.is_dir() {
-            collect_session_spans(&path, source_id, agent_id, client_name, out, depth + 1);
+            collect_session_spans(
+                &path,
+                source_id,
+                agent_id,
+                client_name,
+                cutoff,
+                out,
+                depth + 1,
+            );
             continue;
         }
         if path.extension().and_then(|e| e.to_str()) != Some("jsonl") {
+            continue;
+        }
+        if let Ok(meta) = std::fs::metadata(&path)
+            && let Ok(mtime) = meta.modified()
+            && mtime < cutoff
+        {
             continue;
         }
         let Ok(content) = std::fs::read_to_string(&path) else {

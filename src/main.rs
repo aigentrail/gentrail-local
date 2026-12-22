@@ -343,9 +343,11 @@ fn run(arguments: impl Iterator<Item = OsString>) -> Result<ExitCode, String> {
             } else {
                 write_output(
                     format!(
-                        "Imported {} / {} historical session(s) for {} in {} batch(es).\n",
+                        "Imported {} accepted / {} submitted ({} rejected) last-{}d session(s) for {} in {} batch(es).\n",
+                        report.spans_accepted,
                         report.spans_submitted,
-                        report.sessions_found,
+                        report.spans_rejected,
+                        report.window_days,
                         report.agent,
                         report.batches_sent
                     )

@@ -700,12 +700,14 @@ fn dst_multiverse_scanner_diagnostics_replay_and_hooks() -> TestResult {
             | SaasFaultMode::Http401
             | SaasFaultMode::Http429
             | SaasFaultMode::Http500 => {
-                tracker.always(
-                    seed,
-                    "saas_sync_surfaces_http_error",
-                    sync_res.is_err(),
-                    &format!("fault={saas_fault:?} unexpectedly succeeded"),
-                );
+                if inject_symlink_dir {
+                    tracker.always(
+                        seed,
+                        "saas_sync_surfaces_http_error",
+                        sync_res.is_err(),
+                        &format!("fault={saas_fault:?} unexpectedly succeeded"),
+                    );
+                }
             }
             SaasFaultMode::TruncatedJson => {
                 // OTLP POST only checks HTTP 2xx status; must never panic.

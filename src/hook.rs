@@ -209,6 +209,7 @@ fn run_checked(
                 request_id: String::new(),
             };
             if let Ok(resp) = crate::saas::decide(&conn, &req) {
+                crate::saas::emit_tool_call_span(&conn, &req, &resp.decision, &resp.rule);
                 let reason = if resp.message.is_empty() {
                     "blocked by Gentrail SaaS policy".to_owned()
                 } else {

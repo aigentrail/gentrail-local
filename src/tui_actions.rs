@@ -937,8 +937,13 @@ impl Screen {
                 match crate::saas::import_history(&configuration.home, agent, false) {
                     Ok(res) => {
                         self.output = format!(
-                            "Imported {} / {} historical session(s) for {} in {} batch(es).",
-                            res.spans_submitted, res.sessions_found, res.agent, res.batches_sent
+                            "Imported {} accepted / {} submitted ({} rejected) last-{}d session(s) for {} in {} batch(es).",
+                            res.spans_accepted,
+                            res.spans_submitted,
+                            res.spans_rejected,
+                            res.window_days,
+                            res.agent,
+                            res.batches_sent
                         );
                     }
                     Err(e) => {
