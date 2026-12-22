@@ -144,6 +144,8 @@ pub(crate) fn build_evidence_packet(analysis: &Analysis, home: &Path) -> String 
         If guidance for a failure pattern already exists in AGENTS.md/CLAUDE.md/skills, do NOT \
         recommend adding another paragraph of instructions — instead recommend a concrete tool-schema, \
         hook, or workflow fix that makes the mistake harder to repeat.\n\
+        Rank findings in priority order: 1) Safety/PII exposure, 2) Cost/spend waste, 3) Tooling efficiency. \
+        Lead each finding with what the agent did, how often it happened, and the concrete impact before the fix.\n\
         Return ONLY a valid JSON array of concrete, high-impact recommendations. \
         Be specific: name exact tools, error messages, files, counts, and commands.\n\n\
         Required JSON schema (output ONLY the JSON array, no surrounding prose):\n\

@@ -506,6 +506,10 @@ impl Report {
             ));
         }
 
+        if total.potentially_risky_actions == 0 && total.potential_pii_outputs == 0 {
+            output.push_str("\nSecurity: No security or PII violations detected in this window.\n");
+        }
+
         output.push_str("\nSession friction\n");
         let headers = [
             "Agent",

@@ -112,6 +112,13 @@ impl Analysis {
             "outcomes_unknown": unknown,
             "tokens": tokens,
             "estimated_cost_usd": (cost_micros as f64) / 1_000_000.0,
+            "risky_commands": total.potentially_risky_actions,
+            "pii_matches": total.potential_pii_outputs,
+            "security_status": if total.potentially_risky_actions == 0 && total.potential_pii_outputs == 0 {
+                "clean"
+            } else {
+                "findings"
+            },
             "coverage_status": if partial { "partial" } else { "complete" },
             "skipped_files": skipped,
         })
