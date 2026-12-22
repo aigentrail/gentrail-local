@@ -157,6 +157,17 @@ fn tool_definitions() -> Value {
             }
         },
         {
+            "name": "run_scan",
+            "description": "Run a fresh 30-day local pre-scan across detected agent sessions and return aggregate counts, recommendations, and a compact evidence packet.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "scope": { "type": "string", "enum": ["repo", "dir", "user"] }
+                },
+                "additionalProperties": false
+            }
+        },
+        {
             "name": "check_pii",
             "description": "Detect built-in PII kinds and byte spans in supplied text without echoing input text.",
             "inputSchema": {
@@ -210,6 +221,7 @@ fn handle_tool_call(home: &Path, scope: &Scope, id: Value, params: &Value) -> Va
     };
     let allowed: &[&str] = match name {
         "latest_findings" => &[],
+        "run_scan" => &["scope"],
         "check_pii" | "redact_pii" => &["text"],
         "evaluate_cel" => &["event", "expression"],
         _ => return jsonrpc_error(id, -32602, "unknown tool"),
@@ -219,6 +231,7 @@ fn handle_tool_call(home: &Path, scope: &Scope, id: Value, params: &Value) -> Va
     }
     let result = match name {
         "latest_findings" => tool_latest_findings(home, scope),
+        "run_scan" => tool_run_scan(home, scope, &args),
         "check_pii" => tool_check_pii(&args),
         "redact_pii" => tool_redact_pii(&args),
         "evaluate_cel" => tool_evaluate_cel(&args),
@@ -308,6 +321,46 @@ fn tool_latest_findings(home: &Path, scope: &Scope) -> Result<Value, String> {
     )
 }
 
+fn tool_run_scan(home: &Path, default_scope: &Scope, args: &Value) -> Result<Value, String> {
+    let scan_scope = match args.get("scope").and_then(Value::as_str) {
+        None => default_scope.clone(),
+        Some("user") => Scope::User,
+        Some("repo") => Scope::resolve("repo")?,
+        Some("dir") => Scope::resolve("dir")?,
+        Some(_) => return Err("scope must be repo, dir, or user".into()),
+    };
+    let end = crate::scan::window_end(None)?;
+    let selection = crate::scan::Selection::new(
+        scan_scope.clone(),
+        end,
+        crate::report::Source::ALL.to_vec(),
+        None,
+    )?;
+    let analysis = selection.analyze(home, &|_| {})?;
+    let recommendations = analysis
+        .recommendations
+        .iter()
+        .map(|item| {
+            json!({
+                "id": item.id,
+                "title": item.title,
+                "count": item.count,
+                "sessions": item.sessions,
+                "state": item.state,
+                "action": item.action,
+                "agent": item.agent,
+            })
+        })
+        .collect::<Vec<_>>();
+    let evidence_packet = crate::llm_scan::build_evidence_packet(&analysis, home);
+    Ok(json!({
+        "scope": scan_scope.name(),
+        "report": analysis.report,
+        "evidence_packet": evidence_packet,
+        "recommendations": recommendations,
+    }))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -349,7 +402,7 @@ mod tests {
         assert_eq!(responses[2]["id"], 3);
         assert_eq!(
             responses[2]["result"]["tools"].as_array().map(Vec::len),
-            Some(4)
+            Some(5)
         );
         // Must not create .gentrail or history.db.
         assert!(!home.path().join(".gentrail").exists());
