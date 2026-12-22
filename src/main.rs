@@ -325,6 +325,13 @@ fn run(arguments: impl Iterator<Item = OsString>) -> Result<ExitCode, String> {
                         .map_err(|e| format!("serialize scan analysis: {e}"))?;
                     if let Some(obj) = val.as_object_mut() {
                         obj.insert("summary".to_owned(), summary);
+                        obj.insert(
+                            "diagnostics".to_owned(),
+                            serde_json::to_value(
+                                gentrail_local::diagnostics::ConfigDiagnostics::collect(&home),
+                            )
+                            .unwrap_or_else(|_| serde_json::json!({})),
+                        );
                     }
                     write_json(&val)?
                 }

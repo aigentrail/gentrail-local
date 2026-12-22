@@ -98,12 +98,21 @@ pub(crate) fn build_evidence_packet(analysis: &Analysis, home: &Path) -> String 
         }
     }
 
-    // Check installed hook configs for stale /tmp or debug paths.
-    let hook_findings = inspect_hook_configs(home);
-    if !hook_findings.is_empty() {
+    // Structured read-only config diagnostics (hook anomalies + instruction files).
+    let diag = crate::diagnostics::ConfigDiagnostics::collect(home);
+    if !diag.hook_anomalies.is_empty() {
         out.push_str("\n## Installed Hook Config Anomalies\n");
-        for finding in hook_findings {
-            out.push_str(&format!("- {finding}\n"));
+        for anomaly in &diag.hook_anomalies {
+            out.push_str(&format!(
+                "- [{}] {} ({}): {}\n",
+                anomaly.code, anomaly.harness, anomaly.path, anomaly.message
+            ));
+        }
+    }
+    if !diag.instruction_files.is_empty() {
+        out.push_str("\n## Existing Instruction Files (check before recommending new rules)\n");
+        for file in &diag.instruction_files {
+            out.push_str(&format!("- {file}\n"));
         }
     }
 
@@ -131,7 +140,11 @@ pub(crate) fn build_evidence_packet(analysis: &Analysis, home: &Path) -> String 
         tool errors, user correction turns, AGENTS.md, skills, and hook configs freely — do not \
         rely only on the summary counts above. Find the highest-leverage improvements to the user's \
         harness, tools, AGENTS.md, skills, or hooks.\n\
-        Return ONLY a valid JSON array of 5 to 10 concrete, high-impact recommendations. \
+        IMPORTANT: Compare recurring failures against the existing instruction files listed above. \
+        If guidance for a failure pattern already exists in AGENTS.md/CLAUDE.md/skills, do NOT \
+        recommend adding another paragraph of instructions — instead recommend a concrete tool-schema, \
+        hook, or workflow fix that makes the mistake harder to repeat.\n\
+        Return ONLY a valid JSON array of concrete, high-impact recommendations. \
         Be specific: name exact tools, error messages, files, counts, and commands.\n\n\
         Required JSON schema (output ONLY the JSON array, no surrounding prose):\n\
         ```json\n\
@@ -148,27 +161,6 @@ pub(crate) fn build_evidence_packet(analysis: &Analysis, home: &Path) -> String 
         ```\n",
     );
     out
-}
-
-fn inspect_hook_configs(home: &Path) -> Vec<String> {
-    let mut findings = Vec::new();
-    let candidates = [
-        home.join(".config/pi/extensions/gentrail-local-user.js"),
-        home.join(".config/claude/settings.json"),
-        home.join(".claude/settings.json"),
-    ];
-    for path in candidates {
-        let Ok(content) = std::fs::read_to_string(&path) else {
-            continue;
-        };
-        if content.contains("/tmp/") || content.contains("/target/debug/") {
-            findings.push(format!(
-                "{} references a temporary or debug binary path (/tmp or target/debug)",
-                path.display()
-            ));
-        }
-    }
-    findings
 }
 
 /// Extract a JSON array from LLM output (tolerating markdown code fences).
