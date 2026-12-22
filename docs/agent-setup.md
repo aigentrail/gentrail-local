@@ -77,7 +77,20 @@ gentrail hooks install --agent <claude|codex|pi|omp|agy> --scope user --mode obs
 gentrail hooks status --agent <claude|codex|pi|omp|agy> --scope user
 ```
 
-## 5. Verification checklist
+## 5. Presenting findings to the user
+
+- **Lead with problem and impact, not generic advice:** State what the agent
+  did, how often it happened, and why it matters before showing evidence or a
+  proposed diff.
+- **Priority order:** Rank findings **Safety / PII -> Cost -> Efficiency**. If
+  no security or PII violations were found, state that explicitly.
+- **Use your harness's best visual format:** If your harness supports visual
+  widgets, tables, or SVGs, use them to present the summary and findings
+  clearly.
+- **End with a clear next step:** Ask *"Which of these do you want to address
+  first, or should I address all of them?"*
+
+## 6. Verification checklist
 
 Report back to the user with:
 

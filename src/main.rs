@@ -36,6 +36,7 @@ const HELP: &str = "Gentrail local edition. Offline by default. No account or se
 Usage:
   gentrail setup --agent claude|claude-code|codex|pi|omp|agy [--url HTTPS_URL] [--api-key KEY] [--mode observe|enforce] [--home DIRECTORY]
   gentrail saas login|connect|sync|status|disconnect --agent claude|codex|pi|omp|agy [--url HTTPS_URL] [--api-key KEY] [--home DIRECTORY]
+  gentrail feedback [--output FILE] [--scope repo|dir|user] [--home DIRECTORY]
   gentrail backup NEW_FILE [--home DIRECTORY]
   gentrail restore FILE [--home DIRECTORY] [--replace]
   gentrail mcp [--scope repo|dir|user] [--home DIRECTORY]
@@ -107,6 +108,11 @@ enum ProtectionMode {
 enum Command {
     Help,
     Version,
+    Feedback {
+        output: PathBuf,
+        scope: Scope,
+        home: Option<PathBuf>,
+    },
     Scan {
         home: Option<PathBuf>,
         end: Option<String>,
@@ -278,6 +284,43 @@ fn run(arguments: impl Iterator<Item = OsString>) -> Result<ExitCode, String> {
         Command::Help => write_output(HELP.as_bytes())?,
         Command::Version => {
             write_output(concat!("gentrail ", env!("CARGO_PKG_VERSION"), "\n").as_bytes())?
+        }
+        Command::Feedback {
+            output,
+            scope,
+            home,
+        } => {
+            let (home, _) = scan_inputs(home, None)?;
+            let end = scan::window_end(None)?;
+            let result = analysis::scan(&home, end, &scope)?;
+            let bundle = serde_json::json!({
+                "gentrail_version": env!("CARGO_PKG_VERSION"),
+                "scope": scope.name(),
+                "summary": result.summary_json(),
+                "diagnostics": gentrail_local::diagnostics::ConfigDiagnostics::collect(&home),
+                "recommendations": result.recommendations.iter().map(|r| serde_json::json!({
+                    "id": r.id,
+                    "title": r.title,
+                    "agent": r.agent,
+                    "count": r.count,
+                    "sessions": r.sessions,
+                })).collect::<Vec<_>>(),
+                "tester_feedback": {
+                    "was_this_useful": "",
+                    "would_you_buy_it": "",
+                    "want_saas_version": "",
+                    "notes": ""
+                }
+            });
+            let encoded = serde_json::to_vec_pretty(&bundle)
+                .map_err(|e| format!("encode feedback bundle: {e}"))?;
+            std::fs::write(&output, encoded)
+                .map_err(|e| format!("write feedback bundle {}: {e}", output.display()))?;
+            let msg = format!(
+                "Saved redacted feedback bundle to {} (no raw transcripts, nothing uploaded).\nReview and edit the tester_feedback fields before sharing.\n",
+                output.display()
+            );
+            write_output(msg.as_bytes())?;
         }
         Command::Scan {
             home,
@@ -911,6 +954,12 @@ fn parse(arguments: impl Iterator<Item = OsString>) -> Result<Command, String> {
             _ => Err("update accepts only --check or --help".into()),
         };
     }
+    if command == "feedback" {
+        if arguments.iter().any(|a| a == "--help" || a == "-h") {
+            return Ok(Command::Help);
+        }
+        return parse_feedback(&arguments[1..]);
+    }
     if command == "saas" {
         if arguments.iter().any(|a| a == "--help" || a == "-h") {
             return Ok(Command::Help);
@@ -1364,6 +1413,45 @@ fn strip_commented_flag(text: &str) -> (bool, String) {
     } else {
         (false, text.to_owned())
     }
+}
+
+fn parse_feedback(raw_args: &[OsString]) -> Result<Command, String> {
+    let mut output = PathBuf::from("gentrail-feedback.json");
+    let mut scope = None;
+    let mut home = None;
+    let mut i = 0;
+    while i < raw_args.len() {
+        let arg = raw_args[i].to_str().ok_or("non-UTF-8 argument")?;
+        match arg {
+            "--output" => {
+                i += 1;
+                output = PathBuf::from(raw_args.get(i).ok_or("--output requires a path")?);
+            }
+            "--scope" => {
+                i += 1;
+                scope = Some(
+                    raw_args
+                        .get(i)
+                        .and_then(|s| s.to_str())
+                        .ok_or("--scope requires repo, dir, or user")?
+                        .to_owned(),
+                );
+            }
+            "--home" => {
+                i += 1;
+                home = Some(PathBuf::from(
+                    raw_args.get(i).ok_or("--home requires a directory")?,
+                ));
+            }
+            _ => return Err(format!("unknown feedback option: {arg}")),
+        }
+        i += 1;
+    }
+    Ok(Command::Feedback {
+        output,
+        scope: Scope::resolve(scope.as_deref().unwrap_or("user"))?,
+        home,
+    })
 }
 
 fn parse_setup(raw_args: &[OsString]) -> Result<Command, String> {
