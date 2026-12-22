@@ -716,7 +716,7 @@ impl Setup {
                     for (i, (_, question, _)) in QUESTIONS.iter().enumerate() {
                         let focused = i == self.goal;
                         let checked = self.goals.contains(&i);
-                        let mark = if checked { "[✓] " } else { "[ ] " };
+                        let mark = if checked { "[x] " } else { "[ ] " };
                         let row_y = goals_area.y + left_lines.len() as u16;
                         if row_y + 2 < goals_area.bottom() {
                             self.targets.push((
@@ -970,7 +970,7 @@ impl Setup {
                         } else {
                             Span::raw("  ")
                         };
-                        let mark = if checked { "[✓] " } else { "[ ] " };
+                        let mark = if checked { "[x] " } else { "[ ] " };
                         src_lines.push(Line::from(vec![
                             cursor,
                             Span::styled(
@@ -990,13 +990,8 @@ impl Setup {
                     if selectable.is_empty() {
                         src_lines.push(Line::styled("  No local agent logs detected.", dim));
                     }
-                    let src_title = if sources_focused {
-                        "Sources · ←→ pick · Space toggle"
-                    } else {
-                        "Sources"
-                    };
                     frame.render_widget(
-                        Paragraph::new(src_lines).block(card(src_title, sources_focused)),
+                        Paragraph::new(src_lines).block(card("Sources", sources_focused)),
                         card_sources,
                     );
                     for (idx, _) in selectable.iter().enumerate() {
