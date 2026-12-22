@@ -181,19 +181,16 @@ fn saas_connection_access_and_omp_otlp_export_work_end_to_end() {
         Some(conn)
     );
 
-    // 3. Sync exports OTLP/HTTP JSON spans for OMP without leaking raw transcript text.
+    // 3. Sync exports per-session OTLP/HTTP JSON spans for OMP without leaking raw transcript text.
     let end = "2026-02-01T00:00:00Z".parse().unwrap();
     let spans = sync_sessions(home.path(), end, &Scope::User, Agent::Omp).unwrap();
-    assert!(
-        spans >= 2,
-        "expected source + project OTLP spans, got {spans}"
-    );
+    assert!(spans >= 1, "expected per-session OTLP spans, got {spans}");
 
     let received = server.received_otlp.lock().unwrap();
     assert_eq!(received.len(), 1);
     let serialized = serde_json::to_string(&received[0]).unwrap();
-    assert!(serialized.contains("gentrail.scan.omp"));
-    assert!(serialized.contains("gentrail.project.demo-project"));
+    assert!(serialized.contains("gentrail.session.omp"));
+    assert!(serialized.contains("demo-project"));
     assert!(serialized.contains("gpt-6.3-astra"));
     assert!(!serialized.contains("secret-canary-text"));
 }
