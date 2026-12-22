@@ -1027,18 +1027,14 @@ impl Setup {
                     if let Some(picker) = &self.scope_picker
                         && card_scope.height >= 5
                     {
-                        let block = card("Scope · ↑↓ move · Enter select · Esc close", true);
+                        let block = card("Scope", true);
                         let inner = block.inner(card_scope);
                         frame.render_widget(block, card_scope);
                         for (rect, idx) in picker.draw_inline(frame, inner, palette, &self.home) {
                             self.targets.push((rect, Target::ScopeRow(idx)));
                         }
                     } else {
-                        let scope_title = if scope_focused {
-                            "Scope · Enter search"
-                        } else {
-                            "Scope"
-                        };
+                        let scope_title = "Scope";
                         let scope_raw = self.scope_label();
                         let scope_display = if self.scope == Scope::User {
                             "All projects".to_owned()
@@ -1053,7 +1049,6 @@ impl Setup {
                             Paragraph::new(Line::from(vec![
                                 Span::styled("● ", Style::default().fg(palette.success)),
                                 Span::styled(scope_display, bold),
-                                Span::styled("   Enter search folders…", dim),
                             ]))
                             .block(card(scope_title, scope_focused)),
                             card_scope,

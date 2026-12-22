@@ -2736,11 +2736,7 @@ fn draw_overview_dashboard(
     // TOP FINDINGS card (top 3 actionable recommendations with interactive selector)
     if !top_findings.is_empty() && findings_row.height >= 4 {
         let f_focused = see_focus == SeeFocus::TopFindings;
-        let f_title = if f_focused {
-            "TOP FINDINGS · ↑↓ select · Tab Control · Enter open in 2 Optimize"
-        } else {
-            "TOP FINDINGS"
-        };
+        let f_title = "TOP FINDINGS";
         let f_card = if f_focused {
             focused_panel(palette, f_title)
         } else {
@@ -3027,11 +3023,7 @@ fn draw_overview_dashboard(
 
     // CONTROL · Suggested rules based on your activity (factory scorer simulation)
     let ctrl_focused = see_focus == SeeFocus::Control && !scored.is_empty();
-    let ctrl_title = if ctrl_focused {
-        "CONTROL · ↑↓ select · Tab Findings · Enter open in 3 Control"
-    } else {
-        "CONTROL · Suggested rules based on your activity"
-    };
+    let ctrl_title = "CONTROL";
     let ctrl_card = if ctrl_focused {
         focused_panel(palette, ctrl_title)
     } else {
