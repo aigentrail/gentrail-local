@@ -1,8 +1,6 @@
 # Gentrail Agent Setup Guide
 
-Hand this document to your coding agent (Claude Code, Codex, pi, omp, or Antigravity) to install or upgrade Gentrail, run a 30-day local scan, and optionally connect to a Gentrail server.
-
-> Gentrail is **100% offline/local by default**. Do not connect to a SaaS server unless the user explicitly provides a server URL (for example `https://dev.gentrail.ai`).
+Hand this document to your coding agent (Claude Code, Codex, pi, omp, or Antigravity) to install or upgrade Gentrail, run a 30-day local scan, and optionally connect to a Gentrail workspace.
 
 ## 1. Install or upgrade `gentrail`
 
@@ -45,9 +43,9 @@ Or launch the interactive TUI:
 gentrail --scope user
 ```
 
-## 3. Optional: connect to a Gentrail server (opt-in)
+## 3. Optional: connect to a Gentrail workspace
 
-Only run this step if the user asks to connect to a Gentrail server (such as `https://dev.gentrail.ai`):
+If the user provides a Gentrail server URL (such as `https://dev.gentrail.ai`):
 
 ```sh
 gentrail setup --agent <claude|claude-code|codex|pi|omp|agy> --url <SERVER_URL>
