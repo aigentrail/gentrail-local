@@ -455,6 +455,12 @@ pub fn build_otlp_payload(report: &Report, conn: &Connection) -> Value {
             "startTimeUnixNano": start_ns.to_string(),
             "endTimeUnixNano": end_ns.to_string(),
             "attributes": [
+                attr_str("aigentrail.agent.id", &conn.agent_id),
+                attr_str("gen_ai.agent.id", &conn.agent_id),
+                attr_str("agent.name", &conn.client),
+                attr_str("gen_ai.agent.name", &conn.client),
+                attr_str("session.id", &format!("{trace_id}:{span_id}")),
+                attr_str("gen_ai.operation.name", "invoke_agent"),
                 attr_str("gentrail.source", source.identity().0),
                 attr_int("gentrail.tasks", counts.tasks as i64),
                 attr_int("gentrail.tool_calls", counts.tool_calls as i64),
@@ -479,6 +485,12 @@ pub fn build_otlp_payload(report: &Report, conn: &Connection) -> Value {
             "startTimeUnixNano": start_ns.to_string(),
             "endTimeUnixNano": end_ns.to_string(),
             "attributes": [
+                attr_str("aigentrail.agent.id", &conn.agent_id),
+                attr_str("gen_ai.agent.id", &conn.agent_id),
+                attr_str("agent.name", &conn.client),
+                attr_str("gen_ai.agent.name", &conn.client),
+                attr_str("session.id", &format!("{trace_id}:{span_id}")),
+                attr_str("gen_ai.operation.name", "invoke_agent"),
                 attr_str("gentrail.project", project),
                 attr_int("gentrail.sessions", i64::from(m.sessions)),
                 attr_int("gentrail.tool_calls", m.tool_calls as i64),
@@ -500,6 +512,10 @@ pub fn build_otlp_payload(report: &Report, conn: &Connection) -> Value {
             "resource": {
                 "attributes": [
                     attr_str("service.name", "gentrail-local"),
+                    attr_str("aigentrail.agent.id", &conn.agent_id),
+                    attr_str("gen_ai.agent.id", &conn.agent_id),
+                    attr_str("agent.name", &conn.client),
+                    attr_str("gen_ai.agent.name", &conn.client),
                     attr_str("gentrail.agent_id", &conn.agent_id),
                     attr_str("gentrail.client", &conn.client),
                 ]
