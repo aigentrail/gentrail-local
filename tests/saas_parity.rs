@@ -514,7 +514,7 @@ fn swarm_policy_bundle_and_outage_invariants() {
         let conn = Connection::new(
             agent,
             &otlp_server.addr,
-            "k".into(),
+            "k",
             Some(&format!("{}/v1/traces", otlp_server.addr)),
             WhenUnreachable::Allow,
         )
