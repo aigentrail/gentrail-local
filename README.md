@@ -8,7 +8,7 @@
   <a href="https://github.com/aigentrail/gentrail-local/actions/workflows/ci.yml"><img alt="CI" src="https://github.com/aigentrail/gentrail-local/actions/workflows/ci.yml/badge.svg"></a>
   <a href="https://github.com/aigentrail/gentrail-local/releases/latest"><img alt="Latest release" src="https://img.shields.io/github/v/release/aigentrail/gentrail-local"></a>
   <br>
-  <a href="#install">Install</a> · <a href="docs/guide.md">User guide</a> · <a href="docs/protection.md">Data protection</a> · <a href="CONTRIBUTING.md">Contribute</a>
+  <a href="#install">Install</a> · <a href="docs/agent-setup.md">Agent setup</a> · <a href="docs/guide.md">User guide</a> · <a href="docs/protection.md">Data protection</a> · <a href="CONTRIBUTING.md">Contribute</a>
 </p>
 
 <p align="center">
@@ -77,6 +77,20 @@ proposing edits.
   diff before applying it.
 - [**Control**](docs/protection.md) — Simulate and install optional local hooks
   that block or ask before sensitive data or risky commands run.
+
+## Extensibility & MCP
+
+- **MCP server (`gentrail mcp`):** Exposes `run_scan`, `latest_findings`,
+  `check_pii`, `redact_pii`, and `evaluate_cel` so any coding agent can query
+  Gentrail directly.
+- **Custom harnesses (`~/.config/gentrail/harnesses.json`):** Add new agents or
+  override session roots, hook adapters (`json_command`, `js_extension`,
+  `mcp_only`), and invocation flags without code changes.
+- **Custom error rules (`~/.config/gentrail/error_rules.json`):** Extend the
+  built-in failure categories (`schema_invalid`, `stale_edit`, `missing_env`,
+  `timeout`, `permission`, `provider_or_quota`) with your own patterns.
+- **Optional workspace sync:** Connect to a Gentrail server with
+  `gentrail setup --agent <claude|codex|pi|omp|agy> --url <SERVER_URL>`.
 
 Local analysis works offline. No account or telemetry.
 [Privacy](docs/guide.md#what-can-leave-your-machine) · [Security](SECURITY.md) ·
