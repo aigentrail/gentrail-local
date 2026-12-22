@@ -180,7 +180,7 @@ fn run_bin(home: &Path, args: &[&str], stdin: Option<&[u8]>) -> Result<Output, S
 // Always/Sometimes invariants and pre-observability JSONL telemetry.
 #[test]
 fn dst_multiverse_scanner_diagnostics_replay_and_hooks() -> TestResult {
-    let (base_seed, seed_count) = swarm_config(16);
+    let (base_seed, seed_count) = swarm_config(24);
     let mut tracker = SimTracker::from_env();
     let saas_server = FaultSaasServer::start()?;
     let swarm_start = Instant::now();
@@ -204,7 +204,7 @@ fn dst_multiverse_scanner_diagnostics_replay_and_hooks() -> TestResult {
         let inject_stale_hook = rng.gen_bool(1, 2);
         let inject_custom_harness = rng.gen_bool(1, 2);
         let inject_readonly_dir = inject_claude && rng.gen_bool(1, 3);
-        let inject_symlink_dir = rng.gen_bool(1, 3);
+        let inject_symlink_dir = rng.gen_bool(3, 4);
 
         let claude_dir = home.join(".claude/projects/demo");
         if inject_claude {

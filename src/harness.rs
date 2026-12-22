@@ -224,7 +224,7 @@ impl HarnessSpec {
             let Ok(entries) = fs::read_dir(&root) else {
                 continue;
             };
-            for entry in entries.flatten().take(200) {
+            for entry in entries.flatten() {
                 let path = entry.path();
                 if path.extension().and_then(|e| e.to_str()) != Some("jsonl") {
                     continue;

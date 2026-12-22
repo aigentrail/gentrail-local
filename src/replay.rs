@@ -162,7 +162,7 @@ fn replay_dir(dir: &Path, matcher: &cel::Matcher, result: &mut ReplayResult, dep
     let Ok(entries) = fs::read_dir(dir) else {
         return;
     };
-    for entry in entries.flatten().take(200) {
+    for entry in entries.flatten() {
         let path = entry.path();
         if path.is_dir() {
             replay_dir(&path, matcher, result, depth + 1);
