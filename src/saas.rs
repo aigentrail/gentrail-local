@@ -169,8 +169,13 @@ impl Connection {
         if path.exists() && path.is_symlink() {
             return Err("refusing to write connection through symlink".into());
         }
-        let payload =
-            serde_json::to_vec_pretty(self).map_err(|e| format!("serialize connection: {e}"))?;
+        let account = format!("{}:{}", hex_id(&home.to_string_lossy(), 8), self.client);
+        let mut to_write = self.clone();
+        if crate::credstore::store(&account, &self.api_key) {
+            to_write.api_key = crate::credstore::KEYCHAIN_SENTINEL.to_owned();
+        }
+        let payload = serde_json::to_vec_pretty(&to_write)
+            .map_err(|e| format!("serialize connection: {e}"))?;
         let tmp = dir.join(format!(".{}.json.tmp", self.client));
         let mut file = fs::File::create(&tmp).map_err(|e| format!("create temp file: {e}"))?;
         #[cfg(unix)]
@@ -201,6 +206,15 @@ impl Connection {
         }
         let mut conn: Self =
             serde_json::from_slice(&raw).map_err(|e| format!("parse connection: {e}"))?;
+        if conn.api_key == crate::credstore::KEYCHAIN_SENTINEL {
+            let account = format!("{}:{}", hex_id(&home.to_string_lossy(), 8), conn.client);
+            conn.api_key = crate::credstore::load(&account).ok_or_else(|| {
+                format!(
+                    "SaaS API key for {} not found in OS keychain; run `gentrail saas login`",
+                    conn.client
+                )
+            })?;
+        }
         conn.normalize();
         conn.validate()?;
         Ok(Some(conn))
@@ -217,6 +231,8 @@ impl Connection {
     }
 
     pub fn remove(home: &Path, agent: Agent) -> Result<bool, String> {
+        let account = format!("{}:{}", hex_id(&home.to_string_lossy(), 8), agent.name());
+        crate::credstore::delete(&account);
         let path = connections_dir(home).join(format!("{}.json", agent.name()));
         if !path.exists() {
             return Ok(false);

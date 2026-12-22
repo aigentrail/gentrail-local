@@ -446,6 +446,34 @@ fn dst_multiverse_scanner_diagnostics_replay_and_hooks() -> TestResult {
             import_json["sessions_found"].as_u64().unwrap_or(0) > 0,
         );
 
+        let fb_out = run_bin(
+            &home,
+            &[
+                "feedback",
+                "--scope",
+                "user",
+                "--stdout",
+                "--note",
+                "swarm-check",
+                "--home",
+                &home.to_string_lossy(),
+            ],
+            None,
+        )?;
+        let fb_stdout = String::from_utf8_lossy(&fb_out.stdout);
+        tracker.always(
+            seed,
+            "feedback_never_panics_on_chaos",
+            fb_out.status.success(),
+            &String::from_utf8_lossy(&fb_out.stderr),
+        );
+        tracker.always(
+            seed,
+            "feedback_canary_never_leaks",
+            !fb_stdout.contains(&canary),
+            "canary leaked into feedback bundle",
+        );
+
         // 4. Randomly pick a harness, install enforce hook, test fail-open on garbage stdin,
         //    test BLOCK enforcement, and remove cleanly.
         let agent = *rng.choose(&HARNESSES);

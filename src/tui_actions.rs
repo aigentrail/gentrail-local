@@ -23,6 +23,7 @@ enum Command {
     ReplayRules,
     Doctor,
     HistoryImport,
+    Feedback,
     ChooseRepairAgent,
     Repair(hooks::Agent),
     ChangeMode(hooks::Agent, ProtectionMode),
@@ -707,6 +708,7 @@ impl Screen {
                 ("Check for updates…", Command::Update),
                 ("Choose an agent…", Command::ChooseAgent),
                 ("Import session history to SaaS", Command::HistoryImport),
+                ("Export feedback bundle", Command::Feedback),
             ],
             Page::Agent => self
                 .agents
@@ -941,6 +943,29 @@ impl Screen {
                     }
                     Err(e) => {
                         self.output = format!("History import failed: {e}");
+                    }
+                }
+                return ScreenAction::Continue;
+            }
+            Command::Feedback => {
+                let out_path = std::env::current_dir()
+                    .unwrap_or_else(|_| configuration.home.clone())
+                    .join("gentrail-feedback.json");
+                match crate::feedback::build_bundle(&configuration.home, &self.scope, None)
+                    .and_then(|b| {
+                        let encoded = serde_json::to_vec_pretty(&b)
+                            .map_err(|e| format!("encode feedback: {e}"))?;
+                        std::fs::write(&out_path, encoded)
+                            .map_err(|e| format!("write {}: {e}", out_path.display()))
+                    }) {
+                    Ok(()) => {
+                        self.output = format!(
+                            "Saved redacted feedback bundle to {} (no raw transcripts, nothing uploaded).",
+                            out_path.display()
+                        );
+                    }
+                    Err(e) => {
+                        self.output = format!("Feedback export failed: {e}");
                     }
                 }
                 return ScreenAction::Continue;

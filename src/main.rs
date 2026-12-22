@@ -113,6 +113,8 @@ enum Command {
         output: PathBuf,
         scope: Scope,
         home: Option<PathBuf>,
+        note: Option<String>,
+        stdout: bool,
     },
     Doctor {
         scope: Scope,
@@ -365,38 +367,24 @@ fn run(arguments: impl Iterator<Item = OsString>) -> Result<ExitCode, String> {
             output,
             scope,
             home,
+            note,
+            stdout,
         } => {
             let (home, _) = scan_inputs(home, None)?;
-            let end = scan::window_end(None)?;
-            let result = analysis::scan(&home, end, &scope)?;
-            let bundle = serde_json::json!({
-                "gentrail_version": env!("CARGO_PKG_VERSION"),
-                "scope": scope.name(),
-                "summary": result.summary_json(),
-                "diagnostics": gentrail_local::diagnostics::ConfigDiagnostics::collect(&home),
-                "recommendations": result.recommendations.iter().map(|r| serde_json::json!({
-                    "id": r.id,
-                    "title": r.title,
-                    "agent": r.agent,
-                    "count": r.count,
-                    "sessions": r.sessions,
-                })).collect::<Vec<_>>(),
-                "tester_feedback": {
-                    "was_this_useful": "",
-                    "would_you_buy_it": "",
-                    "want_saas_version": "",
-                    "notes": ""
-                }
-            });
-            let encoded = serde_json::to_vec_pretty(&bundle)
-                .map_err(|e| format!("encode feedback bundle: {e}"))?;
-            std::fs::write(&output, encoded)
-                .map_err(|e| format!("write feedback bundle {}: {e}", output.display()))?;
-            let msg = format!(
-                "Saved redacted feedback bundle to {} (no raw transcripts, nothing uploaded).\nReview and edit the tester_feedback fields before sharing.\n",
-                output.display()
-            );
-            write_output(msg.as_bytes())?;
+            let bundle = gentrail_local::feedback::build_bundle(&home, &scope, note.as_deref())?;
+            if stdout {
+                write_json(&bundle)?;
+            } else {
+                let encoded = serde_json::to_vec_pretty(&bundle)
+                    .map_err(|e| format!("encode feedback bundle: {e}"))?;
+                std::fs::write(&output, encoded)
+                    .map_err(|e| format!("write feedback bundle {}: {e}", output.display()))?;
+                let msg = format!(
+                    "Saved redacted feedback bundle to {} (no raw transcripts, nothing uploaded).\nReview and edit the tester_feedback fields before sharing.\n",
+                    output.display()
+                );
+                write_output(msg.as_bytes())?;
+            }
         }
         Command::Scan {
             home,
@@ -1625,6 +1613,8 @@ fn parse_feedback(raw_args: &[OsString]) -> Result<Command, String> {
     let mut output = PathBuf::from("gentrail-feedback.json");
     let mut scope = None;
     let mut home = None;
+    let mut note = None;
+    let mut stdout = false;
     let mut i = 0;
     while i < raw_args.len() {
         let arg = raw_args[i].to_str().ok_or("non-UTF-8 argument")?;
@@ -1643,6 +1633,17 @@ fn parse_feedback(raw_args: &[OsString]) -> Result<Command, String> {
                         .to_owned(),
                 );
             }
+            "--note" => {
+                i += 1;
+                note = Some(
+                    raw_args
+                        .get(i)
+                        .and_then(|s| s.to_str())
+                        .ok_or("--note requires text")?
+                        .to_owned(),
+                );
+            }
+            "--stdout" | "--json" => stdout = true,
             "--home" => {
                 i += 1;
                 home = Some(PathBuf::from(
@@ -1657,6 +1658,8 @@ fn parse_feedback(raw_args: &[OsString]) -> Result<Command, String> {
         output,
         scope: Scope::resolve(scope.as_deref().unwrap_or("user"))?,
         home,
+        note,
+        stdout,
     })
 }
 
