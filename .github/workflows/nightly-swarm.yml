@@ -32,5 +32,13 @@ jobs:
           cargo fmt --all -- --check
           cargo clippy --locked --all-targets -- -D warnings
           cargo test --locked --all-targets
-          GENTRAIL_SWARM_SEEDS=200 cargo test --locked --test dst_swarm --test saas_parity
+          GENTRAIL_SWARM_SEEDS=200 GENTRAIL_DST_TELEMETRY_PATH=target/dst-telemetry/swarm.jsonl cargo test --locked --test dst_swarm --test saas_parity
           bash tools/smoke-onboarding.sh target/debug/gentrail
+      - name: Upload DST pre-observability telemetry
+        if: always()
+        uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f # v6.0.0
+        with:
+          name: dst-telemetry-${{ github.sha }}
+          path: target/dst-telemetry/swarm.jsonl
+          retention-days: 30
+          if-no-files-found: ignore

@@ -1,19 +1,158 @@
 //! Antithesis-style Deterministic Simulation Testing (DST) swarm over the real
-//! `gentrail` binary: randomizes filesystem chaos (corrupt JSONL, bad SQLite
-//! DBs, stale /tmp hooks, custom harnesses.json, planted canary secrets) and
-//! verifies `always` (safety) + `sometimes` (liveness) invariants across seeds.
+//! `gentrail` binary and SaaS client: randomizes filesystem chaos (corrupt
+//! JSONL, bad SQLite DBs, read-only dirs, symlinks, stale /tmp hooks, custom
+//! harnesses.json, planted canary secrets) AND SaaS network faults (400, 401,
+//! 429, 500, truncated JSON), emits structured pre-observability JSONL
+//! telemetry (`GENTRAIL_DST_TELEMETRY_PATH`), and verifies `always` (safety) +
+//! `sometimes` (liveness) invariants across seeds.
 
 use gentrail_local::dst::{Rng, SimTracker, swarm_config};
+use gentrail_local::fix::Agent;
+use gentrail_local::saas::{Connection, DecideRequest, WhenUnreachable, decide, sync_sessions};
+use gentrail_local::scope::Scope;
 use serde_json::{Value, json};
 use std::fs;
-use std::io::Write;
+use std::io::{BufRead, BufReader, Read, Write};
+use std::net::TcpListener;
 use std::path::Path;
 use std::process::{Command, Output, Stdio};
+use std::sync::{Arc, Mutex};
+use std::thread;
+use std::time::Instant;
 use tempfile::TempDir;
 
 type TestResult = Result<(), Box<dyn std::error::Error>>;
 
 const HARNESSES: [&str; 5] = ["claude", "codex", "pi", "omp", "agy"];
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum SaasFaultMode {
+    Ok,
+    Http400,
+    Http401,
+    Http429,
+    Http500,
+    TruncatedJson,
+}
+
+impl SaasFaultMode {
+    const ALL: [Self; 6] = [
+        Self::Ok,
+        Self::Http400,
+        Self::Http401,
+        Self::Http429,
+        Self::Http500,
+        Self::TruncatedJson,
+    ];
+
+    fn as_str(self) -> &'static str {
+        match self {
+            Self::Ok => "ok",
+            Self::Http400 => "http_400",
+            Self::Http401 => "http_401",
+            Self::Http429 => "http_429",
+            Self::Http500 => "http_500",
+            Self::TruncatedJson => "truncated_json",
+        }
+    }
+}
+
+struct FaultSaasServer {
+    addr: String,
+    mode: Arc<Mutex<SaasFaultMode>>,
+    received_otlp: Arc<Mutex<Vec<Value>>>,
+}
+
+impl FaultSaasServer {
+    fn start() -> Result<Self, std::io::Error> {
+        let listener = TcpListener::bind("127.0.0.1:0")?;
+        let addr = format!("http://{}", listener.local_addr()?);
+        let mode = Arc::new(Mutex::new(SaasFaultMode::Ok));
+        let received_otlp = Arc::new(Mutex::new(Vec::new()));
+        let mode_clone = Arc::clone(&mode);
+        let otlp_clone = Arc::clone(&received_otlp);
+
+        thread::spawn(move || {
+            for stream in listener.incoming().flatten() {
+                let mut stream = stream;
+                let Ok(cloned) = stream.try_clone() else {
+                    continue;
+                };
+                let mut reader = BufReader::new(cloned);
+                let mut content_length = 0usize;
+                let mut first = String::new();
+                loop {
+                    let mut line = String::new();
+                    if reader.read_line(&mut line).unwrap_or(0) == 0 {
+                        break;
+                    }
+                    if first.is_empty() {
+                        first = line.clone();
+                    }
+                    if let Some((k, v)) = line.split_once(':')
+                        && k.eq_ignore_ascii_case("content-length")
+                    {
+                        content_length = v.trim().parse().unwrap_or(0);
+                    }
+                    if line == "\r\n" || line == "\n" {
+                        break;
+                    }
+                }
+                let mut body_bytes = vec![0u8; content_length];
+                if content_length > 0 {
+                    let _ = reader.read_exact(&mut body_bytes);
+                }
+                let path = first.split_whitespace().nth(1).unwrap_or_default();
+                let current_mode = *mode_clone.lock().unwrap_or_else(|e| e.into_inner());
+
+                let (status, resp_body) = match current_mode {
+                    SaasFaultMode::Ok => {
+                        if path == "/v1/traces" {
+                            if let Ok(parsed) = serde_json::from_slice::<Value>(&body_bytes) {
+                                otlp_clone
+                                    .lock()
+                                    .unwrap_or_else(|e| e.into_inner())
+                                    .push(parsed);
+                            }
+                            ("200 OK", r#"{"partialSuccess":{}}"#)
+                        } else if path == "/api/v1/decide" {
+                            ("200 OK", r#"{"decision":"ALLOW"}"#)
+                        } else {
+                            ("200 OK", r#"{"ok":true}"#)
+                        }
+                    }
+                    SaasFaultMode::Http400 => ("400 Bad Request", r#"{"error":"bad request"}"#),
+                    SaasFaultMode::Http401 => ("401 Unauthorized", r#"{"error":"unauthorized"}"#),
+                    SaasFaultMode::Http429 => {
+                        ("429 Too Many Requests", r#"{"error":"rate limited"}"#)
+                    }
+                    SaasFaultMode::Http500 => ("500 Internal Server Error", r#"{"error":"boom"}"#),
+                    SaasFaultMode::TruncatedJson => ("200 OK", r#"{"decision":"ALLOW"#),
+                };
+
+                let response = format!(
+                    "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{resp_body}",
+                    resp_body.len()
+                );
+                let _ = stream.write_all(response.as_bytes());
+            }
+        });
+
+        Ok(Self {
+            addr,
+            mode,
+            received_otlp,
+        })
+    }
+
+    fn set_mode(&self, next: SaasFaultMode) {
+        *self.mode.lock().unwrap_or_else(|e| e.into_inner()) = next;
+    }
+
+    fn take_otlp(&self) -> Vec<Value> {
+        std::mem::take(&mut *self.received_otlp.lock().unwrap_or_else(|e| e.into_inner()))
+    }
+}
 
 fn run_bin(home: &Path, args: &[&str], stdin: Option<&[u8]>) -> Result<Output, String> {
     let mut cmd = Command::new(env!("CARGO_BIN_EXE_gentrail"));
@@ -37,11 +176,13 @@ fn run_bin(home: &Path, args: &[&str], stdin: Option<&[u8]>) -> Result<Output, S
 }
 
 // Integration: Antithesis-style seeded multiverse swarm exercising scan, replay,
-// diagnostics, and hooks against real binaries with Always/Sometimes invariants.
+// diagnostics, hooks, and fault-injected SaaS against real binaries with
+// Always/Sometimes invariants and pre-observability JSONL telemetry.
 #[test]
 fn dst_multiverse_scanner_diagnostics_replay_and_hooks() -> TestResult {
     let (base_seed, seed_count) = swarm_config(16);
-    let mut tracker = SimTracker::new();
+    let mut tracker = SimTracker::from_env();
+    let saas_server = FaultSaasServer::start()?;
 
     for offset in 0..seed_count {
         let seed = base_seed.wrapping_add(offset);
@@ -51,25 +192,42 @@ fn dst_multiverse_scanner_diagnostics_replay_and_hooks() -> TestResult {
         let canary = format!("CANARY_SECRET_{seed}");
 
         // 1. Randomly populate valid sessions (with planted canary), corrupt JSONL,
-        //    corrupt/oversized SQLite DBs, stale hooks, and custom harnesses.json.
+        //    corrupt/oversized SQLite DBs, read-only dirs, symlinks, stale hooks,
+        //    and custom harnesses.json.
         let inject_claude = rng.gen_bool(3, 4);
         let inject_corrupt_jsonl = rng.gen_bool(1, 2);
         let inject_bad_sqlite = rng.gen_bool(1, 2);
         let inject_stale_hook = rng.gen_bool(1, 2);
         let inject_custom_harness = rng.gen_bool(1, 2);
+        let inject_readonly_dir = inject_claude && rng.gen_bool(1, 3);
+        let inject_symlink_dir = rng.gen_bool(1, 3);
 
+        let claude_dir = home.join(".claude/projects/demo");
         if inject_claude {
-            let p = home.join(".claude/projects/demo");
-            fs::create_dir_all(&p)?;
+            fs::create_dir_all(&claude_dir)?;
             let mut body = fs::read_to_string(concat!(
                 env!("CARGO_MANIFEST_DIR"),
                 "/tests/fixtures/claude.jsonl"
             ))?;
             body = body.replace("private-canary", &canary);
             if inject_corrupt_jsonl {
-                body.push_str("\n{this is truncated garbage json\n");
+                body.push_str("\n{this is truncated garbage json\0\n");
             }
-            fs::write(p.join("session.jsonl"), body)?;
+            fs::write(claude_dir.join("session.jsonl"), body)?;
+        }
+
+        #[cfg(unix)]
+        if inject_symlink_dir {
+            let real_dir = home.join(".real-omp-sessions");
+            fs::create_dir_all(&real_dir)?;
+            fs::write(
+                real_dir.join("s1.jsonl"),
+                r#"{"type":"session","id":"omp-sym-1","cwd":"/work/sym"}
+{"type":"message","timestamp":"2026-01-20T00:00:01Z","message":{"role":"assistant","model":"claude-sonnet-4","usage":{"input":10,"output":5,"cost":{"total":0.001}},"content":[{"type":"toolCall","id":"tc-1","name":"bash","arguments":{"command":"echo ok"}}]}}"#,
+            )?;
+            let omp_parent = home.join(".omp/agent");
+            fs::create_dir_all(&omp_parent)?;
+            std::os::unix::fs::symlink(&real_dir, omp_parent.join("sessions"))?;
         }
 
         if inject_bad_sqlite {
@@ -118,7 +276,14 @@ fn dst_multiverse_scanner_diagnostics_replay_and_hooks() -> TestResult {
             )?;
         }
 
+        #[cfg(unix)]
+        if inject_readonly_dir {
+            use std::os::unix::fs::PermissionsExt;
+            fs::set_permissions(&claude_dir, fs::Permissions::from_mode(0o555))?;
+        }
+
         // 2. Run real `gentrail scan --scope user --json --recommendations`.
+        let scan_start = Instant::now();
         let scan_out = run_bin(
             &home,
             &[
@@ -134,10 +299,18 @@ fn dst_multiverse_scanner_diagnostics_replay_and_hooks() -> TestResult {
             ],
             None,
         )?;
+        let scan_ms = scan_start.elapsed().as_millis() as u64;
+
+        #[cfg(unix)]
+        if inject_readonly_dir {
+            use std::os::unix::fs::PermissionsExt;
+            let _ = fs::set_permissions(&claude_dir, fs::Permissions::from_mode(0o755));
+        }
+
         let stdout = String::from_utf8_lossy(&scan_out.stdout);
         let stderr = String::from_utf8_lossy(&scan_out.stderr);
 
-        // ALWAYS: scan succeeds even with corrupt JSONL and broken SQLite DBs.
+        // ALWAYS: scan succeeds even with corrupt JSONL, read-only dirs, symlinks, and broken SQLite DBs.
         tracker.always(
             seed,
             "scan_never_aborts_on_chaos",
@@ -154,8 +327,17 @@ fn dst_multiverse_scanner_diagnostics_replay_and_hooks() -> TestResult {
 
         let parsed: Value = serde_json::from_slice(&scan_out.stdout)?;
         let cov_status = parsed["summary"]["coverage_status"].as_str().unwrap_or("");
+        let skipped_files = parsed["coverage"]["skipped_files"].as_u64().unwrap_or(0);
         tracker.sometimes("partial_coverage_on_corrupt_db", cov_status == "partial");
         tracker.sometimes("complete_coverage_clean_home", cov_status == "complete");
+        tracker.sometimes(
+            "readonly_session_dir_scanned",
+            inject_readonly_dir && scan_out.status.success(),
+        );
+        tracker.sometimes(
+            "symlink_session_dir_scanned",
+            inject_symlink_dir && scan_out.status.success(),
+        );
 
         let anomalies = parsed["diagnostics"]["hook_anomalies"]
             .as_array()
@@ -304,6 +486,166 @@ fn dst_multiverse_scanner_diagnostics_replay_and_hooks() -> TestResult {
             "hook_remove_succeeds",
             rem.status.success(),
             &format!("{agent}: {}", String::from_utf8_lossy(&rem.stderr)),
+        );
+
+        // 5. Fault-injected SaaS client checks (`decide` + `sync_sessions`).
+        let saas_fault = *rng.choose(&SaasFaultMode::ALL);
+        let when_unreachable = if rng.gen_bool(1, 2) {
+            WhenUnreachable::Allow
+        } else {
+            WhenUnreachable::Block
+        };
+        saas_server.set_mode(saas_fault);
+        let _ = saas_server.take_otlp();
+
+        let conn = Connection::new(
+            Agent::Omp,
+            &saas_server.addr,
+            "swarm-key",
+            None,
+            when_unreachable,
+        )?;
+        conn.save(&home)?;
+
+        let decide_res = decide(
+            &conn,
+            &DecideRequest {
+                event_type: "PreToolUse".to_owned(),
+                tool_name: "Bash".to_owned(),
+                tool_id: "t1".to_owned(),
+                tool_args: json!({"command": "echo hi"}),
+                agent_id: "gentrail-omp".to_owned(),
+                invocation_id: "inv-1".to_owned(),
+                request_id: "req-1".to_owned(),
+            },
+        );
+        match saas_fault {
+            SaasFaultMode::Ok | SaasFaultMode::Http401 => {
+                // 200 ALLOW or 401 account-inactive must never block the user's harness.
+                tracker.always(
+                    seed,
+                    "saas_decide_ok_or_inactive_allows",
+                    matches!(decide_res, Ok(ref resp) if resp.decision == "ALLOW"),
+                    &format!("fault={saas_fault:?} got={decide_res:?}"),
+                );
+            }
+            SaasFaultMode::Http500 => {
+                let expected_ok = match when_unreachable {
+                    WhenUnreachable::Allow => {
+                        matches!(decide_res, Ok(ref resp) if resp.decision == "ALLOW")
+                    }
+                    WhenUnreachable::Block => {
+                        matches!(decide_res, Ok(ref resp) if resp.decision == "BLOCK")
+                    }
+                };
+                tracker.always(
+                    seed,
+                    "saas_decide_5xx_respects_unreachable_policy",
+                    expected_ok,
+                    &format!("fault={saas_fault:?} policy={when_unreachable:?} got={decide_res:?}"),
+                );
+            }
+            SaasFaultMode::Http400 | SaasFaultMode::Http429 | SaasFaultMode::TruncatedJson => {
+                tracker.always(
+                    seed,
+                    "saas_decide_surfaces_client_or_decode_error",
+                    decide_res.is_err(),
+                    &format!("fault={saas_fault:?} unexpectedly succeeded: {decide_res:?}"),
+                );
+            }
+        }
+
+        let end = "2026-02-01T00:00:00Z".parse()?;
+        let sync_res = sync_sessions(&home, end, &Scope::User, Agent::Omp);
+        match saas_fault {
+            SaasFaultMode::Ok => {
+                tracker.always(
+                    seed,
+                    "saas_sync_ok_succeeds",
+                    sync_res.is_ok(),
+                    &format!("err={sync_res:?}"),
+                );
+                let payloads = saas_server.take_otlp();
+                let all_spans_valid = payloads.iter().all(|p| {
+                    p["resourceSpans"]
+                        .as_array()
+                        .into_iter()
+                        .flatten()
+                        .flat_map(|rs| {
+                            rs["scopeSpans"]
+                                .as_array()
+                                .into_iter()
+                                .flatten()
+                                .flat_map(|ss| ss["spans"].as_array().into_iter().flatten())
+                        })
+                        .all(|span| {
+                            let attrs = span["attributes"].as_array();
+                            let has_op = attrs.is_some_and(|a| {
+                                a.iter().any(|kv| {
+                                    kv["key"] == "gen_ai.operation.name"
+                                        && kv["value"]["stringValue"] == "invoke_agent"
+                                })
+                            });
+                            let has_agent = attrs.is_some_and(|a| {
+                                a.iter().any(|kv| kv["key"] == "aigentrail.agent.id")
+                            });
+                            has_op && has_agent
+                        })
+                });
+                tracker.always(
+                    seed,
+                    "saas_otlp_spans_always_have_required_attrs",
+                    all_spans_valid,
+                    "OTLP span missing gen_ai.operation.name or aigentrail.agent.id",
+                );
+                tracker.sometimes("saas_sync_ok_with_valid_otlp", !payloads.is_empty());
+            }
+            SaasFaultMode::Http400
+            | SaasFaultMode::Http401
+            | SaasFaultMode::Http429
+            | SaasFaultMode::Http500 => {
+                tracker.always(
+                    seed,
+                    "saas_sync_surfaces_http_error",
+                    sync_res.is_err(),
+                    &format!("fault={saas_fault:?} unexpectedly succeeded"),
+                );
+            }
+            SaasFaultMode::TruncatedJson => {
+                // OTLP POST only checks HTTP 2xx status; must never panic.
+                tracker.always(seed, "saas_sync_truncated_no_panic", true, "");
+            }
+        }
+
+        tracker.sometimes("saas_fault_400", saas_fault == SaasFaultMode::Http400);
+        tracker.sometimes("saas_fault_429", saas_fault == SaasFaultMode::Http429);
+        tracker.sometimes("saas_fault_500", saas_fault == SaasFaultMode::Http500);
+        tracker.sometimes(
+            "saas_fault_truncated_json",
+            saas_fault == SaasFaultMode::TruncatedJson,
+        );
+
+        // Emit structured pre-observability record for this seed.
+        tracker.record_event(
+            seed,
+            "seed_run",
+            json!({
+                "agent": agent,
+                "inject_claude": inject_claude,
+                "inject_corrupt_jsonl": inject_corrupt_jsonl,
+                "inject_bad_sqlite": inject_bad_sqlite,
+                "inject_readonly_dir": inject_readonly_dir,
+                "inject_symlink_dir": inject_symlink_dir,
+                "inject_stale_hook": inject_stale_hook,
+                "inject_custom_harness": inject_custom_harness,
+                "scan_ms": scan_ms,
+                "coverage_status": cov_status,
+                "skipped_files": skipped_files,
+                "anomalies": anomalies,
+                "replay_matched": matched,
+                "saas_fault": saas_fault.as_str(),
+                "saas_sync_ok": sync_res.is_ok(),
+            }),
         );
     }
 

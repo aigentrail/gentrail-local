@@ -33,5 +33,6 @@
 !/tests/fixtures/*.jsonl
 !/tests/fixtures/*.sql
 !/tests/fixtures/README.md
+!/tools/dst-query.sh
 !/tools/smoke-onboarding.sh
 /target/
