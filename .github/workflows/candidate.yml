@@ -105,7 +105,9 @@ jobs:
           home=$(mktemp -d)
           home=$(cd "$home" && pwd -P)
           trap 'rm -rf "$home"' EXIT
-          mkdir -p "$home/.pi/agent"
+          mkdir -p "$home/.claude/projects/demo" "$home/.pi/agent"
+          cp tests/fixtures/claude.jsonl "$home/.claude/projects/demo/session.jsonl"
+          scan=(scan --scope user --as-of 2026-02-01T00:00:00Z --json)
           cli() {
             env -i HOME="$home" PATH="$PATH" PI_CODING_AGENT_DIR="$home/.pi/agent" ./gentrail "$@"
           }
