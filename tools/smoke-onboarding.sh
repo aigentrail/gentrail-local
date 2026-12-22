@@ -41,6 +41,7 @@ screen() {
 }
 
 screen 'Scan with'
+pane send-keys Escape
 pane send-keys t
 screen 'Sample only'
 # The sample must not import any local sessions before approval.
