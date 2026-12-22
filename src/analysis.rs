@@ -72,6 +72,51 @@ impl Analysis {
         item.state == State::Open && !self.ranking.applied.contains(&item.id)
     }
 
+    pub fn summary_json(&self) -> serde_json::Value {
+        let total = self.report.totals();
+        let sessions: u64 = self
+            .sessions_by_agent
+            .values()
+            .copied()
+            .map(u64::from)
+            .sum();
+        let (mut tokens, mut cost_micros) = (0_u64, 0_u64);
+        for m in self.report.projects.values() {
+            tokens = tokens
+                .saturating_add(m.input_tokens)
+                .saturating_add(m.output_tokens)
+                .saturating_add(m.cache_read_tokens);
+            cost_micros = cost_micros.saturating_add(m.estimated_cost_micros);
+        }
+        let unknown = self.report.coverage.unknown_tool_outcomes;
+        let classified = total.tool_calls.saturating_sub(unknown);
+        let skipped = self
+            .report
+            .coverage
+            .bounded
+            .as_ref()
+            .map_or(0, |l| l.skipped_files);
+        let oversized = self
+            .report
+            .coverage
+            .bounded
+            .as_ref()
+            .map_or(0, |l| l.oversized_records);
+        let partial = skipped > 0 || oversized > 0;
+        serde_json::json!({
+            "sessions": sessions,
+            "tasks": total.tasks,
+            "tool_calls": total.tool_calls,
+            "failed_tool_calls": total.failed_tool_calls,
+            "outcomes_classified": classified,
+            "outcomes_unknown": unknown,
+            "tokens": tokens,
+            "estimated_cost_usd": (cost_micros as f64) / 1_000_000.0,
+            "coverage_status": if partial { "partial" } else { "complete" },
+            "skipped_files": skipped,
+        })
+    }
+
     pub(crate) fn open_suggestions(&self) -> usize {
         self.recommendations
             .iter()

@@ -70,7 +70,8 @@ fn write_test_rules(home: &Path) -> TestResult {
 fn per_harness_install_verify_enforce_remove_matrix() -> TestResult {
     for agent in HARNESSES {
         let dir = TempDir::new()?;
-        let home = dir.path();
+        let home = dir.path().canonicalize()?;
+        let home = home.as_path();
         write_test_rules(home)?;
 
         // 1. Install enforce hook for this harness.
@@ -245,7 +246,8 @@ fn pi_and_omp_js_extension_runtime_executes_real_binary() -> TestResult {
         ("omp", ".omp/agent/extensions/gentrail-local-user.js"),
     ] {
         let dir = TempDir::new()?;
-        let home = dir.path();
+        let home = dir.path().canonicalize()?;
+        let home = home.as_path();
         write_test_rules(home)?;
 
         let install = run_gentrail(

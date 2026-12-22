@@ -302,7 +302,31 @@ fn run(arguments: impl Iterator<Item = OsString>) -> Result<ExitCode, String> {
                         .as_bytes(),
                 )?,
                 ScanFormat::Json if recommendations => {
-                    write_json(&analysis::scan(&home, end, &scope)?)?
+                    let started = std::time::Instant::now();
+                    if std::io::stderr().is_terminal() {
+                        let _ = writeln!(
+                            std::io::stderr().lock(),
+                            "gentrail: scanning {} scope...",
+                            scope.name()
+                        );
+                    }
+                    let result = analysis::scan(&home, end, &scope)?;
+                    let summary = result.summary_json();
+                    if std::io::stderr().is_terminal() {
+                        let _ = writeln!(
+                            std::io::stderr().lock(),
+                            "gentrail: scanned {} files in {:.1}s ({} skipped)",
+                            result.report.coverage.files,
+                            started.elapsed().as_secs_f64(),
+                            summary["skipped_files"].as_u64().unwrap_or(0),
+                        );
+                    }
+                    let mut val = serde_json::to_value(&result)
+                        .map_err(|e| format!("serialize scan analysis: {e}"))?;
+                    if let Some(obj) = val.as_object_mut() {
+                        obj.insert("summary".to_owned(), summary);
+                    }
+                    write_json(&val)?
                 }
                 ScanFormat::Json => write_json(&scan::scan_cached(&home, end, &scope)?)?,
             }

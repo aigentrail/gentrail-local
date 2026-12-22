@@ -470,6 +470,7 @@ mod tests {
     use super::*;
     use tempfile::TempDir;
 
+    // Integration: verifies custom harnesses.json loading, hook installation, and generic JSONL scanning.
     #[test]
     fn custom_harness_loads_installs_hook_and_scans_jsonl() -> Result<(), Box<dyn std::error::Error>>
     {

@@ -297,6 +297,7 @@ pub(crate) fn enrich_with_harness(
 mod tests {
     use super::*;
 
+    // Integration: strips markdown fences and normalizes IDs from LLM recommendation JSON.
     #[test]
     fn parse_recommendations_strips_fences_and_normalizes_ids() -> Result<(), String> {
         let raw = r#"

@@ -38,7 +38,8 @@ sessions.
 
 ## Agent-led CLI workflow
 
-Paste this prompt into any coding agent (`claude`, `codex`, `pi`, `omp`, `agy`) to install or upgrade Gentrail and audit your last 30 days:
+Paste this prompt into any coding agent (`claude`, `codex`, `pi`, `omp`, `agy`)
+to install or upgrade Gentrail and audit your last 30 days:
 
 ```text
 Follow https://raw.githubusercontent.com/aigentrail/gentrail-local/main/docs/agent-setup.md to install (or upgrade) Gentrail and run a 30-day scan across all my agent sessions. Summarize my activity, token usage and spend, friction, and the highest-leverage improvements to my harness, tools, AGENTS.md, skills, or hooks with concrete diffs I can apply.
