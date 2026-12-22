@@ -12,6 +12,7 @@ pub mod fix;
 pub mod frustration;
 mod go_regex;
 pub mod guard;
+pub mod harness;
 pub mod history;
 pub mod hook;
 #[cfg(unix)]

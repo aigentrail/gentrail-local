@@ -3,7 +3,7 @@
 //! structured JSON recommendations back into `Analysis`.
 
 use crate::analysis::{Analysis, Recommendation, State};
-use crate::fix::{Agent, InstalledAgent};
+use crate::fix::InstalledAgent;
 use std::io::Write;
 use std::path::Path;
 use std::process::{Command, Stdio};
@@ -108,20 +108,20 @@ pub(crate) fn build_evidence_packet(analysis: &Analysis, home: &Path) -> String 
     }
 
     out.push_str("\n## Session & Config Paths on This Machine (inspect freely)\n");
-    for rel in [
-        ".config/pi/sessions",
-        ".pi/agent/sessions",
-        ".gemini/antigravity-cli/conversations",
-        ".codex/sessions",
-        ".claude/projects",
-        ".omp/agent/sessions",
-        ".config/pi/extensions",
-        ".claude/settings.json",
-        ".config/claude/settings.json",
-    ] {
-        let p = home.join(rel);
-        if p.exists() {
-            out.push_str(&format!("- {}\n", p.display()));
+    if let Ok(registry) = crate::harness::HarnessRegistry::load(home) {
+        for spec in registry.all() {
+            for rel in &spec.sessions.roots {
+                let p = home.join(rel);
+                if p.exists() {
+                    out.push_str(&format!("- {} ({})\n", p.display(), spec.label));
+                }
+            }
+            if let Some(hook) = &spec.hooks {
+                let p = home.join(&hook.config_path);
+                if p.exists() {
+                    out.push_str(&format!("- {} ({} hook)\n", p.display(), spec.label));
+                }
+            }
         }
     }
 
@@ -231,29 +231,14 @@ pub(crate) fn enrich_with_harness(
         return Err("cancelled".into());
     }
     let prompt = build_evidence_packet(analysis, home);
-    let mut cmd = Command::new(&installed.executable);
-    let use_stdin = match installed.agent {
-        Agent::Pi => {
-            cmd.args(["-p", "--no-session", &prompt]);
-            false
-        }
-        Agent::Claude => {
-            cmd.args(["--print", "--no-session-persistence", &prompt]);
-            false
-        }
-        Agent::Omp => {
-            cmd.env("PI_AUTO_QA", "0")
-                .args(["--print", "--no-session", "--no-title", &prompt]);
-            false
-        }
-        Agent::Codex => {
-            cmd.args(["exec", "--ephemeral", "--skip-git-repo-check", "-"]);
-            true
-        }
-        Agent::Agy => {
-            cmd.args(["--mode", "plan", "-p", &prompt]);
-            false
-        }
+    let registry = crate::harness::HarnessRegistry::load(home)
+        .unwrap_or_else(|_| crate::harness::HarnessRegistry::builtins());
+    let (mut cmd, use_stdin) = if let Some(spec) = registry.get(installed.agent.name()) {
+        spec.invoke_command(&installed.executable, &prompt)
+    } else {
+        let mut c = Command::new(&installed.executable);
+        c.arg(&prompt);
+        (c, false)
     };
     cmd.stdin(if use_stdin {
         Stdio::piped()

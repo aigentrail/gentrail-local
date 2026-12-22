@@ -83,12 +83,18 @@ impl Selection {
     }
 
     pub(crate) fn analyze(self, home: &Path, reading: &dyn Fn(Source)) -> Result<Analysis, String> {
-        scan_impl(
+        let mut analysis = scan_impl(
             home,
             self.end,
             &self.scope,
             ScanMode::Analyze(Some(&self), reading),
-        )
+        )?;
+        if let Ok(registry) = crate::harness::HarnessRegistry::load(home) {
+            for spec in registry.custom() {
+                spec.scan_generic_jsonl(home, &mut analysis.report);
+            }
+        }
+        Ok(analysis)
     }
 }
 
