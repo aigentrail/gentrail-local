@@ -546,7 +546,7 @@ dependencies = [
 
 [[package]]
 name = "gentrail-local"
-version = "0.8.4"
+version = "0.8.5"
 dependencies = [
  "aho-corasick",
  "cap-fs-ext",
