@@ -167,17 +167,23 @@ pub fn run(home: &Path, scope: &Scope, online: bool) -> DoctorReport {
         fix_command: None,
     });
 
-    // 5. SaaS connection check (offline by default).
-    let mut connected = Vec::new();
+    // 5. SaaS connection check (offline by default) tracked via BitSet64.
+    let mut connected_mask = crate::structures::BitSet64::EMPTY;
     let mut saas_err: Option<String> = None;
-    for agent in Agent::ALL {
+    for (idx, agent) in Agent::ALL.iter().copied().enumerate() {
         if let Ok(Some(conn)) = Connection::load(home, agent) {
-            connected.push(agent.name());
+            connected_mask.set(idx);
             if online && let Err(e) = saas::verify_access(&conn) {
                 saas_err = Some(format!("{}: {e}", agent.name()));
             }
         }
     }
+    let connected: Vec<&str> = Agent::ALL
+        .iter()
+        .enumerate()
+        .filter(|(idx, _)| connected_mask.contains(*idx))
+        .map(|(_, a)| a.name())
+        .collect();
     let saas_check = if let Some(err) = saas_err {
         DoctorCheck {
             id: "saas",
@@ -185,7 +191,7 @@ pub fn run(home: &Path, scope: &Scope, online: bool) -> DoctorReport {
             summary: format!("SaaS access check failed ({err})"),
             fix_command: Some("gentrail saas login".to_owned()),
         }
-    } else if connected.is_empty() {
+    } else if connected_mask.is_empty() {
         DoctorCheck {
             id: "saas",
             status: CheckStatus::Ok,

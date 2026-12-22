@@ -44,6 +44,7 @@ pub mod saas;
 pub mod scan;
 pub mod scope;
 mod sqlite_snapshot;
+pub mod structures;
 mod test_rule;
 pub mod tui;
 pub mod update;

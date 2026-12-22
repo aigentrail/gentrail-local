@@ -723,6 +723,48 @@ fn dst_multiverse_scanner_diagnostics_replay_and_hooks() -> TestResult {
             saas_fault == SaasFaultMode::TruncatedJson,
         );
 
+        // 6. Exercise RingBuffer, BitSet64, and SlotMap invariants under seeded RNG.
+        let mut ring = gentrail_local::structures::RingBuffer::with_capacity(4);
+        for step in 0..10_u64 {
+            ring.push(step);
+        }
+        tracker.always(
+            seed,
+            "ring_buffer_keeps_newest_bounded",
+            ring.len() == 4 && ring.into_vec() == vec![6, 7, 8, 9],
+            "ring buffer eviction invariant failed",
+        );
+
+        let mut bits = gentrail_local::structures::BitSet64::EMPTY;
+        let b = (rng.next_u64() % 64) as usize;
+        bits.set(b);
+        tracker.always(
+            seed,
+            "bitset_set_and_clear",
+            bits.contains(b) && bits.count() == 1,
+            "bitset set invariant failed",
+        );
+        bits.clear(b);
+        tracker.always(
+            seed,
+            "bitset_clear_empties",
+            bits.is_empty(),
+            "bitset clear invariant failed",
+        );
+
+        let mut slots = gentrail_local::structures::SlotMap::new();
+        let k1 = slots.insert(seed);
+        let removed = slots.remove(k1);
+        let k2 = slots.insert(seed.wrapping_add(1));
+        tracker.always(
+            seed,
+            "slotmap_rejects_stale_handle",
+            removed == Some(seed)
+                && slots.get(k1).is_none()
+                && slots.get(k2) == Some(&seed.wrapping_add(1)),
+            "slotmap generational handle invariant failed",
+        );
+
         // Emit structured pre-observability record for this seed.
         tracker.record_event(
             seed,
