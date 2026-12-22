@@ -1,0 +1,15 @@
+id: no-prod-panic
+valid:
+  - |
+    fn parse(x: &str) -> Result<u32, String> {
+        x.parse::<u32>().map_err(|_| "invalid".into())
+    }
+invalid:
+  - |
+    fn parse(_x: &str) -> u32 {
+        todo!("implement later")
+    }
+  - |
+    fn unsupported() -> ! {
+        unimplemented!()
+    }

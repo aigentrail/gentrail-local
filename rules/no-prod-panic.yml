@@ -1,0 +1,15 @@
+id: no-prod-panic
+language: Rust
+severity: error
+message: >-
+  TigerBeetle/NASA safety invariant: never leave todo!() or unimplemented!() in
+  production code. Handle the case explicitly or return a typed error.
+files:
+  - src/**/*.rs
+ignores:
+  - src/**/*_tests.rs
+rule:
+  kind: macro_invocation
+  has:
+    kind: identifier
+    regex: '^(todo|unimplemented)$'

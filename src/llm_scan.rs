@@ -22,6 +22,8 @@ struct RawRecommendation {
     count: u64,
     #[serde(default)]
     sessions: u32,
+    #[serde(default)]
+    artifact_kind: Option<String>,
     action: String,
 }
 
@@ -146,6 +148,11 @@ pub(crate) fn build_evidence_packet(analysis: &Analysis, home: &Path) -> String 
         hook, or workflow fix that makes the mistake harder to repeat.\n\
         Rank findings in priority order: 1) Safety/PII exposure, 2) Cost/spend waste, 3) Tooling efficiency. \
         Lead each finding with what the agent did, how often it happened, and the concrete impact before the fix.\n\
+        Route each finding to the highest-leverage artifact_kind (never default to more prose when a stronger fix exists):\n\
+        - \"cel_rule\": Safety/PII or destructive commands (include a CEL condition verifiable with `gentrail replay`)\n\
+        - \"tool_or_hook_fix\": Repeated tool-schema, environment (`nix develop`), or stale hook failures\n\
+        - \"skill_md\": Repeated multi-step workflows worth packaging as a reusable SKILL.md playbook\n\
+        - \"agents_md_diff\": Missing project conventions ONLY when not already present in existing instruction files\n\
         Return ONLY a valid JSON array of concrete, high-impact recommendations. \
         Be specific: name exact tools, error messages, files, counts, and commands.\n\n\
         Required JSON schema (output ONLY the JSON array, no surrounding prose):\n\
@@ -153,11 +160,12 @@ pub(crate) fn build_evidence_packet(analysis: &Analysis, home: &Path) -> String 
         [\n\
           {\n\
             \"id\": \"short-kebab-id\",\n\
-            \"title\": \"Specific actionable title (max 68 chars)\",\n\
+            \"title\": \"Problem + impact first (max 68 chars)\",\n\
             \"agent\": \"pi\",\n\
+            \"artifact_kind\": \"cel_rule|tool_or_hook_fix|skill_md|agents_md_diff\",\n\
             \"count\": 52,\n\
             \"sessions\": 13,\n\
-            \"action\": \"Concrete fix with exact tool/file/flag/AGENTS.md change\"\n\
+            \"action\": \"Concrete fix with exact tool/file/CEL/SKILL.md diff\"\n\
           }\n\
         ]\n\
         ```\n",
@@ -196,6 +204,13 @@ pub(crate) fn parse_recommendations(raw: &str) -> Result<Vec<Recommendation>, St
                 }
             })
             .collect();
+        let badge = match item.artifact_kind.as_deref() {
+            Some("cel_rule") => "[CEL rule] ",
+            Some("tool_or_hook_fix") => "[Tool/Hook fix] ",
+            Some("skill_md") => "[SKILL.md] ",
+            Some("agents_md_diff") => "[AGENTS.md] ",
+            _ => "",
+        };
         recs.push(Recommendation {
             id: format!("llm-{}", clean_id.trim_matches('-')),
             title,
@@ -203,7 +218,7 @@ pub(crate) fn parse_recommendations(raw: &str) -> Result<Vec<Recommendation>, St
             count: item.count.max(1),
             sessions: item.sessions.max(1),
             evidence: Vec::new(),
-            action,
+            action: format!("{badge}{action}"),
             state: State::Open,
         });
     }
