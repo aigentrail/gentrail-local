@@ -690,12 +690,29 @@ impl App {
         // Bind the executable to this scan, not a later settings change.
         progress.cancelled = selection.cancelled.clone();
         progress.reviewer = reviewer.map(|agent| fix::select(&fix::reviewers(), Some(agent)));
+        let harness = progress
+            .reviewer
+            .as_ref()
+            .and_then(|res| res.as_ref().ok().cloned());
+        let cancel_flag = selection.cancelled.clone();
         let worker = std::thread::Builder::new()
             .name("gentrail-scan".into())
             .spawn(move || {
-                let result = selection.analyze(&home, &|source| {
+                let mut result = selection.analyze(&home, &|source| {
                     let _ = reading.send(source);
                 });
+                if let Ok(analysis) = &mut result
+                    && let Some(installed) = &harness
+                    && analysis.sessions_by_agent.values().copied().sum::<u32>() > 0
+                {
+                    // Stage 2: enrich pre-scan evidence packet using the user's selected harness.
+                    let _ = crate::llm_scan::enrich_with_harness(
+                        analysis,
+                        installed,
+                        &home,
+                        &cancel_flag,
+                    );
+                }
                 // Quitting may discard the UI result. Redacted history remains local.
                 let _ = sender.send(result);
             });

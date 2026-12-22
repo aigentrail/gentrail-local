@@ -19,6 +19,7 @@ mod hook_files;
 pub mod hooks;
 mod iban_validator_gen;
 mod impact;
+pub(crate) mod llm_scan;
 pub mod mcp;
 mod network;
 pub mod pii;

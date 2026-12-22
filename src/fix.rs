@@ -83,7 +83,7 @@ impl Agent {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct InstalledAgent {
     pub agent: Agent,
-    executable: PathBuf,
+    pub(crate) executable: PathBuf,
 }
 
 /// Inspect PATH without probing executables, shells, version commands, or network services.
