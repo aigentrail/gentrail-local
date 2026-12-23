@@ -133,6 +133,10 @@ impl Connection {
         Ok(())
     }
 
+    pub fn matches_server(&self, server: &str) -> bool {
+        self.endpoint == normalize_endpoint(server, "/api/v1/decide")
+    }
+
     pub fn access_url(&self) -> String {
         let base = self
             .endpoint
@@ -180,6 +184,19 @@ impl Connection {
         if path.exists() && path.is_symlink() {
             return Err("refusing to write connection through symlink".into());
         }
+        let agent = Agent::parse(&self.client)?;
+        if PolicyBundle::path(home, agent).exists()
+            && Self::load(home, agent)
+                .ok()
+                .flatten()
+                .is_none_or(|existing| {
+                    existing.endpoint != self.endpoint
+                        || existing.agent_id != self.agent_id
+                        || existing.api_key != self.api_key
+                })
+        {
+            clear_policy(home, agent)?;
+        }
         let account = format!("{}:{}", hex_id(&home.to_string_lossy(), 8), self.client);
         let mut to_write = self.clone();
         if crate::credstore::store(&account, &self.api_key) {
@@ -217,6 +234,9 @@ impl Connection {
         }
         let mut conn: Self =
             serde_json::from_slice(&raw).map_err(|e| format!("parse connection: {e}"))?;
+        if conn.client != agent.name() {
+            return Err("connection does not match requested agent".into());
+        }
         if conn.api_key == crate::credstore::KEYCHAIN_SENTINEL {
             let account = format!("{}:{}", hex_id(&home.to_string_lossy(), 8), conn.client);
             conn.api_key = crate::credstore::load(&account).ok_or_else(|| {
@@ -244,12 +264,21 @@ impl Connection {
     pub fn remove(home: &Path, agent: Agent) -> Result<bool, String> {
         let account = format!("{}:{}", hex_id(&home.to_string_lossy(), 8), agent.name());
         crate::credstore::delete(&account);
+        clear_policy(home, agent)?;
         let path = connections_dir(home).join(format!("{}.json", agent.name()));
         if !path.exists() {
             return Ok(false);
         }
         fs::remove_file(&path).map_err(|e| format!("remove connection: {e}"))?;
         Ok(true)
+    }
+}
+
+fn clear_policy(home: &Path, agent: Agent) -> Result<(), String> {
+    match fs::remove_file(PolicyBundle::path(home, agent)) {
+        Ok(()) => Ok(()),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(error) => Err(format!("clear previous policy bundle: {error}")),
     }
 }
 
@@ -267,51 +296,84 @@ fn normalize_endpoint(raw: &str, suffix: &str) -> String {
 }
 
 fn validate_url(url: &str) -> Result<(), String> {
-    if url.starts_with("https://") {
-        return Ok(());
-    }
-    if url.starts_with("http://127.0.0.1:")
-        || url.starts_with("http://localhost:")
-        || url.starts_with("http://[::1]:")
+    let uri: ureq::http::Uri = url.parse().map_err(|_| "invalid SaaS endpoint")?;
+    if uri.authority().is_some_and(|a| !a.as_str().contains('@'))
+        && uri.query().is_none()
+        && !url.contains('#')
+        && (uri.scheme_str() == Some("https")
+            || (uri.scheme_str() == Some("http")
+                && matches!(uri.host(), Some("127.0.0.1" | "localhost" | "[::1]"))))
     {
         return Ok(());
     }
-    Err(format!(
-        "endpoint must use https:// (or loopback http:// for local testing): {url}"
-    ))
+    Err("endpoint must use HTTPS or loopback HTTP, without credentials or query strings".into())
+}
+
+fn http_with_timeout(timeout: Duration) -> ureq::Agent {
+    ureq::Agent::config_builder()
+        .timeout_global(Some(timeout))
+        .max_redirects(0)
+        .http_status_as_error(false)
+        .build()
+        .into()
 }
 
 fn http_agent() -> ureq::Agent {
-    ureq::Agent::config_builder()
-        .timeout_global(Some(HTTP_TIMEOUT))
-        .http_status_as_error(false)
-        .build()
-        .into()
+    http_with_timeout(HTTP_TIMEOUT)
 }
 
 fn bulk_http_agent() -> ureq::Agent {
-    ureq::Agent::config_builder()
-        .timeout_global(Some(BULK_HTTP_TIMEOUT))
-        .http_status_as_error(false)
-        .build()
-        .into()
+    http_with_timeout(BULK_HTTP_TIMEOUT)
 }
 
-/// Verifies credentials against `GET <server>/api/v1/access`.
-pub fn verify_access(conn: &Connection) -> Result<(), String> {
+/// Discover the identity bound to the bearer credential when available.
+fn access_agent(conn: &Connection) -> Result<Option<String>, String> {
     conn.validate()?;
     let url = conn.access_url();
-    let resp = http_agent()
+    let mut resp = http_agent()
         .get(&url)
         .header("Authorization", &format!("Bearer {}", conn.api_key))
         .call()
         .map_err(|e| format!("access check failed: {e}"))?;
     let status = resp.status().as_u16();
-    if (200..300).contains(&status) {
-        Ok(())
-    } else {
-        Err(format!("access check rejected with HTTP {status}"))
+    if status != 200 {
+        return Err(format!("access check rejected with HTTP {status}"));
     }
+    let body = resp
+        .body_mut()
+        .with_config()
+        .limit(64 * 1024)
+        .read_to_vec()
+        .map_err(|_| "could not read credential access response")?;
+    let doc: Value =
+        serde_json::from_slice(&body).map_err(|_| "invalid credential access response")?;
+    if !doc.is_object() || doc["ok"] == false {
+        return Err("credential access declined".into());
+    }
+    match doc.get("agent_id") {
+        Some(Value::String(id)) if !id.trim().is_empty() => Ok(Some(id.clone())),
+        None => Ok(None),
+        _ => Err("invalid credential agent identity".into()),
+    }
+}
+
+/// Verifies saved credentials without silently changing agent attribution.
+pub fn verify_access(conn: &Connection) -> Result<(), String> {
+    if let Some(bound) = access_agent(conn)?
+        && bound != conn.agent_id
+    {
+        return Err("credential belongs to another agent. Reconnect before setup".into());
+    }
+    Ok(())
+}
+
+/// Manual API keys can be bound to a custom agent ID by the server.
+pub fn bind_access(conn: &mut Connection) -> Result<(), String> {
+    if let Some(bound) = access_agent(conn)? {
+        conn.agent_id = bound;
+        conn.validate()?;
+    }
+    Ok(())
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -2213,6 +2275,8 @@ struct DesktopBeginResponse {
 struct DesktopCredential {
     api_key: String,
     #[serde(default)]
+    agent_id: Option<String>,
+    #[serde(default)]
     ingest_endpoint: String,
 }
 
@@ -2243,28 +2307,20 @@ pub fn desktop_login(
         .ok()
         .filter(|s| !s.trim().is_empty())
         .unwrap_or_else(|| "local-machine".to_owned());
-    let send_begin = |client: &str| -> Result<ureq::http::Response<ureq::Body>, String> {
-        let begin_body = serde_json::to_vec(&json!({
-            "client": client,
-            "agent_id": format!("gentrail-{}", agent.name()),
-            "device_name": device_name,
-        }))
-        .map_err(|e| format!("encode desktop login request: {e}"))?;
-        http_agent()
-            .post(&format!("{origin}/api/v1/desktop/connections"))
-            .header("Content-Type", "application/json")
-            .send(begin_body)
-            .map_err(|e| format!("desktop login start failed: {e}"))
-    };
-
-    let mut resp = send_begin(agent.name())?;
-    let mut status = resp.status().as_u16();
-    // Older Gentrail servers only allow "claude" and "codex" as the desktop client
-    // field; fall back to "codex" while preserving the real agent_id.
-    if status == 400 && !matches!(agent, Agent::Claude | Agent::Codex) {
-        resp = send_begin("codex")?;
-        status = resp.status().as_u16();
-    }
+    let agent_id = format!("gentrail-{}", agent.name());
+    let begin_body = serde_json::to_vec(&json!({
+        "client": agent.name(),
+        "agent_id": agent_id,
+        "device_name": device_name,
+    }))
+    .map_err(|e| format!("encode desktop login request: {e}"))?;
+    // Never retry as a different client. Approval is specific to this harness.
+    let mut resp = http_agent()
+        .post(&format!("{origin}/api/v1/desktop/connections"))
+        .header("Content-Type", "application/json")
+        .send(begin_body)
+        .map_err(|e| format!("desktop login start failed: {e}"))?;
+    let status = resp.status().as_u16();
     if status != 201 && status != 200 {
         let detail = resp
             .body_mut()
@@ -2340,6 +2396,9 @@ pub fn desktop_login(
                 let cred = parsed
                     .credential
                     .ok_or_else(|| "authorized response missing credential".to_owned())?;
+                if cred.agent_id.as_ref().is_some_and(|id| id != &agent_id) {
+                    return Err("approved credential does not match requested agent".into());
+                }
                 let ingest = if cred.ingest_endpoint.trim().is_empty() {
                     None
                 } else {

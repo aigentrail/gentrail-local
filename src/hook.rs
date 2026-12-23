@@ -81,6 +81,16 @@ struct Evaluation {
 // stdin is one bounded JSON document, terminated by the agent closing its pipe.
 // No input-supplied cwd, path or identity selects a policy or an audit target.
 pub fn agy(scope: &Scope, home: Option<&Path>, mode: Mode, input: &mut impl Read) -> Value {
+    agy_for_agent(scope, home, mode, None, input)
+}
+
+pub fn agy_for_agent(
+    scope: &Scope,
+    home: Option<&Path>,
+    mode: Mode,
+    agent: Option<crate::fix::Agent>,
+    input: &mut impl Read,
+) -> Value {
     let Some(payload) = read_bounded(input)
         .ok()
         .and_then(|bytes| serde_json::from_slice::<Value>(&bytes).ok())
@@ -91,8 +101,12 @@ pub fn agy(scope: &Scope, home: Option<&Path>, mode: Mode, input: &mut impl Read
         return json!({});
     }
     let call = &payload["toolCall"];
-    let event = json!({"hook_event_name":"PreToolUse","tool_name":call["name"],"tool_input":call["args"],"session_id":payload["conversationId"]});
-    match run(scope, home, mode, &mut event.to_string().as_bytes()) {
+    let event = json!({
+        "hook_event_name":"PreToolUse","tool_name":call["name"],"tool_input":call["args"],
+        "session_id":payload["conversationId"],
+        "tool_use_id":call.get("id").or_else(|| payload.get("toolCallId"))
+    });
+    match run_for_agent(scope, home, mode, agent, &mut event.to_string().as_bytes()) {
         Outcome::Block(reason) => json!({"decision":"deny","reason":reason}),
         Outcome::Warn(reason) => json!({"decision":"ask","reason":reason}),
         Outcome::Allow => json!({}),

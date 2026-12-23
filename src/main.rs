@@ -243,7 +243,7 @@ enum Command {
     Saas(SaasAction),
     Setup {
         agent: fix::Agent,
-        server: String,
+        server: Option<String>,
         home: Option<PathBuf>,
     },
 }
@@ -270,6 +270,7 @@ enum SaasAction {
         options: gentrail_local::saas::ImportOptions,
     },
     Status {
+        agent: Option<fix::Agent>,
         home: Option<PathBuf>,
     },
     Disconnect {
@@ -559,39 +560,43 @@ fn run(arguments: impl Iterator<Item = OsString>) -> Result<ExitCode, String> {
                 .or_else(|| std::env::var_os("HOME").map(PathBuf::from))
                 .ok_or("HOME is not set")?;
             let conn = match gentrail_local::saas::Connection::load(&home, agent)? {
-                Some(existing) => existing,
-                None => gentrail_local::saas::desktop_login(&home, agent, &server, |url| {
-                    let _ = writeln!(
-                        std::io::stderr().lock(),
-                        "Open this link in your browser to approve:\n  {url}"
-                    );
-                })?,
+                Some(existing) => {
+                    if server
+                        .as_ref()
+                        .is_some_and(|url| !existing.matches_server(url))
+                    {
+                        return Err("saved connection uses another server. Run saas login for the requested server before setup".into());
+                    }
+                    existing
+                }
+                None => gentrail_local::saas::desktop_login(
+                    &home,
+                    agent,
+                    server.as_deref().unwrap_or("https://app.gentrail.ai"),
+                    |url| {
+                        let _ = writeln!(
+                            std::io::stderr().lock(),
+                            "Open this link in your browser to approve:\n  {url}"
+                        );
+                    },
+                )?,
             };
-            let hook_agent = match agent {
-                fix::Agent::Claude => hooks::Agent::Claude,
-                fix::Agent::Codex => hooks::Agent::Codex,
-                fix::Agent::Pi => hooks::Agent::Pi,
-                fix::Agent::Omp => hooks::Agent::Omp,
-                fix::Agent::Agy => hooks::Agent::Agy,
-            };
-            let _ = hooks::run(
-                hooks::Action::Install,
-                hooks::Selection::One(hook_agent),
-                &Scope::User,
-                Mode::Enforce,
-                Some(&home),
-            );
-            let spans = gentrail_local::saas::sync_sessions(
+            gentrail_local::saas::verify_access(&conn)?;
+            hooks::install_saas(hooks::Agent::parse(agent.name())?, &home)?;
+            let report = gentrail_local::saas::sync_sessions_with_options(
                 &home,
                 std::time::SystemTime::now().into(),
                 &Scope::User,
                 agent,
-            )?;
+                &gentrail_local::saas::ImportOptions::default(),
+                None,
+            )
+            .map_err(|e| format!("SaaS hook configured, history upload failed: {e}"))?;
             let out = format!(
-                "Setup complete for {} ({}): hooks configured, {} trace spans synced.\n",
+                "SaaS hook configured for {} (enforce). Restart the agent and review any trust prompt. History spans: {} ({} sessions resumed).\n",
                 agent.name(),
-                conn.endpoint,
-                spans,
+                report.span_summary(),
+                report.sessions_skipped_resumed,
             );
             write_output(out.as_bytes())?;
         }
@@ -622,14 +627,14 @@ fn run(arguments: impl Iterator<Item = OsString>) -> Result<ExitCode, String> {
                 home,
             } => {
                 let (home, _) = scan_inputs(home, None)?;
-                let conn = gentrail_local::saas::Connection::new(
+                let mut conn = gentrail_local::saas::Connection::new(
                     agent,
                     &server,
                     &api_key,
                     ingest.as_deref(),
                     when_unreachable,
                 )?;
-                gentrail_local::saas::verify_access(&conn)?;
+                gentrail_local::saas::bind_access(&mut conn)?;
                 let path = conn.save(&home)?;
                 write_output(
                     format!(
@@ -680,20 +685,27 @@ fn run(arguments: impl Iterator<Item = OsString>) -> Result<ExitCode, String> {
                     .as_bytes(),
                 )?;
             }
-            SaasAction::Status { home } => {
+            SaasAction::Status { agent, home } => {
                 let (home, _) = scan_inputs(home, None)?;
-                let connections = gentrail_local::saas::Connection::list(&home)?;
+                let connections = match agent {
+                    Some(agent) => gentrail_local::saas::Connection::load(&home, agent)?
+                        .into_iter()
+                        .collect(),
+                    None => gentrail_local::saas::Connection::list(&home)?,
+                };
                 if connections.is_empty() {
                     write_output(b"No SaaS connections configured.\n")?;
                 } else {
                     for conn in connections {
                         write_output(
                             format!(
-                                "{}  {}  (ingest: {}, when_unreachable: {})\n",
+                                "{}  {}  (agent: {}, ingest: {}, when_unreachable: {}, SaaS user hook: {})\n",
                                 conn.client,
                                 conn.endpoint,
+                                conn.agent_id,
                                 conn.trace_url(),
-                                conn.when_unreachable.as_str()
+                                conn.when_unreachable.as_str(),
+                                hooks::saas_status(hooks::Agent::parse(&conn.client)?, &home)
                             )
                             .as_bytes(),
                         )?;
@@ -859,10 +871,14 @@ fn run(arguments: impl Iterator<Item = OsString>) -> Result<ExitCode, String> {
         } => {
             let home = home.or_else(|| std::env::var_os("HOME").map(PathBuf::from));
             if agy {
-                write_json(&hook::agy(
+                if agent.is_some_and(|a| a != fix::Agent::Agy) {
+                    return Err("--agy requires --agent agy".into());
+                }
+                write_json(&hook::agy_for_agent(
                     &scope,
                     home.as_deref(),
                     mode,
+                    agent,
                     &mut std::io::stdin().lock(),
                 ))?;
                 return Ok(ExitCode::SUCCESS);
@@ -1884,7 +1900,7 @@ fn parse_setup(raw_args: &[OsString]) -> Result<Command, String> {
     }
     Ok(Command::Setup {
         agent: agent.ok_or("setup requires --agent")?,
-        server: server.unwrap_or_else(|| "https://app.gentrail.ai".to_owned()),
+        server,
         home,
     })
 }
@@ -2059,7 +2075,7 @@ fn parse_saas(raw_args: &[OsString]) -> Result<Command, String> {
             end,
             options: sync_options,
         })),
-        "status" => Ok(Command::Saas(SaasAction::Status { home })),
+        "status" => Ok(Command::Saas(SaasAction::Status { agent, home })),
         "disconnect" => Ok(Command::Saas(SaasAction::Disconnect {
             agent: agent.ok_or("saas disconnect requires --agent")?,
             home,

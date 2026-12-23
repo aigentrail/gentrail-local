@@ -221,10 +221,18 @@ fn sanitize_tui_error(message: &str) -> String {
 fn saas_status_lines(palette: &Palette, home: &std::path::Path) -> Vec<Line<'static>> {
     let muted = Style::default().fg(palette.muted);
     let mut connected = Vec::new();
+    let mut user_hooks = Vec::new();
     let mut org_rules = Vec::new();
     for agent in fix::Agent::ALL {
         if let Ok(Some(_)) = crate::saas::Connection::load(home, agent) {
             connected.push(agent.name());
+            if let Ok(hook) = hooks::Agent::parse(agent.name()) {
+                user_hooks.push(format!(
+                    "{} {}",
+                    agent.name(),
+                    hooks::saas_status(hook, home)
+                ));
+            }
         }
         if let Ok(Some(bundle)) = crate::saas::PolicyBundle::load(home, agent) {
             for rule in bundle.rules.into_iter().filter(|r| r.enabled) {
@@ -244,13 +252,16 @@ fn saas_status_lines(palette: &Palette, home: &std::path::Path) -> Vec<Line<'sta
         out.push(Line::from(vec![
             Span::styled("SaaS: ", muted),
             Span::styled(
-                format!("Connected ({})", connected.join(", ")),
+                format!("Credentials saved ({})", connected.join(", ")),
                 Style::default()
                     .fg(palette.success)
                     .add_modifier(Modifier::BOLD),
             ),
-            Span::styled(" · enable runtime guards below to enforce org rules", muted),
         ]));
+        out.push(Line::styled(
+            format!("SaaS user hooks: {}", user_hooks.join(", ")),
+            muted,
+        ));
     }
     if !org_rules.is_empty() {
         out.push(Line::default());
@@ -2026,6 +2037,7 @@ impl Screen {
                     Some(status) => (
                         match status.state {
                             hooks::State::Absent => "Not installed",
+                            hooks::State::Configured if status.saas => "SaaS hook",
                             hooks::State::Configured => "Installed",
                             hooks::State::Modified => "Modified",
                         },

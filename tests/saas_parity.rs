@@ -1409,3 +1409,97 @@ fn interrupted_stream_unblocks_scanner_and_preserves_acknowledged_sessions() {
     assert_eq!(rep.spans_created, Some(39 * 3));
     assert_eq!(rep.spans_accepted, 39 * 3);
 }
+
+#[cfg(unix)]
+#[test]
+fn setup_opts_in_per_harness_and_never_claims_an_uninstalled_hook() {
+    for (agent, filename) in [
+        (Agent::Claude, ".claude/settings.json"),
+        (Agent::Codex, ".codex/hooks.json"),
+        (Agent::Pi, ".pi/agent/extensions/gentrail-local-user.js"),
+        (Agent::Omp, ".omp/agent/extensions/gentrail-local-user.js"),
+        (Agent::Agy, ".gemini/config/hooks.json"),
+    ] {
+        let temp = tempfile::tempdir().unwrap();
+        let home = temp.path().canonicalize().unwrap();
+        let run = |args: &[&str]| {
+            Command::new(env!("CARGO_BIN_EXE_gentrail"))
+                .env("HOME", &home)
+                .env("GENTRAIL_CREDSTORE", "file")
+                .current_dir(&home)
+                .args(args)
+                .args(["--agent", agent.name(), "--home"])
+                .arg(&home)
+                .output()
+                .unwrap()
+        };
+        let server = MockServer::start("synthetic-local", "allow");
+        let conn = Connection::new(
+            agent,
+            &server.addr,
+            "synthetic-local",
+            None,
+            WhenUnreachable::Allow,
+        )
+        .unwrap();
+        conn.save(&home).unwrap();
+        let file = home.join(filename);
+
+        // A credential is not consent to start uploading from local hooks.
+        assert!(
+            run(&["hooks", "install", "--mode", "enforce"])
+                .status
+                .success()
+        );
+        let original = fs::read_to_string(&file).unwrap();
+        assert!(!original.contains("--agent"));
+        let local = run(&["saas", "status"]);
+        assert!(String::from_utf8_lossy(&local.stdout).contains("SaaS user hook: local only"));
+        assert!(
+            !run(&["setup", "--url", "http://127.0.0.1:1"])
+                .status
+                .success()
+        );
+        assert_eq!(fs::read_to_string(&file).unwrap(), original);
+
+        if matches!(agent, Agent::Pi | Agent::Omp) {
+            // Migrate a pristine extension generated before call IDs were added.
+            let legacy = original
+                .replace(
+                    "tool_use_id: event.toolCallId ?? event.tool_call_id ?? event.toolUseId, ",
+                    "",
+                )
+                .replace("configuration.timeout ?? 1500", "1500");
+            fs::write(&file, legacy).unwrap();
+        }
+        let setup = run(&["setup", "--url", &server.addr]);
+        assert!(
+            setup.status.success(),
+            "setup {}: {}",
+            agent.name(),
+            String::from_utf8_lossy(&setup.stderr)
+        );
+        let generated = fs::read_to_string(&file).unwrap();
+        assert!(generated.contains("--agent"));
+        assert!(!generated.contains("synthetic-local"));
+        let status: Value = serde_json::from_slice(&run(&["hooks", "status"]).stdout).unwrap();
+        assert_eq!(status[0]["state"], "configured");
+        assert_eq!(status[0]["saas"], true);
+        assert_eq!(status[0]["mode"], "enforce");
+        assert!(run(&["setup"]).status.success());
+        assert_eq!(fs::read_to_string(&file).unwrap(), generated);
+
+        let edited = generated.replacen("--agent", "--other", 1);
+        fs::write(&file, &edited).unwrap();
+        let failed = run(&["setup"]);
+        assert!(!failed.status.success());
+        assert!(failed.stdout.is_empty());
+        assert_eq!(fs::read_to_string(&file).unwrap(), edited);
+        fs::write(&file, generated).unwrap();
+        assert!(run(&["hooks", "remove"]).status.success());
+        assert!(
+            String::from_utf8_lossy(&run(&["saas", "status"]).stdout)
+                .contains("SaaS user hook: not installed")
+        );
+    }
+}

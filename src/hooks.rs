@@ -63,10 +63,31 @@ pub enum State {
     Modified,
 }
 
+/// Local installs never upload merely because an account is added.
+/// Only explicit SaaS setup creates a connected user-scope hook.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Binding {
+    Local(Mode),
+    Saas,
+}
+
+impl Binding {
+    fn mode(self) -> Mode {
+        match self {
+            Self::Local(mode) => mode,
+            Self::Saas => Mode::Enforce,
+        }
+    }
+
+    fn timeout_seconds(self) -> u32 {
+        if self == Self::Saas { 12 } else { 2 }
+    }
+}
+
 pub(crate) struct Update {
     pub(crate) bytes: Option<Vec<u8>>,
     pub(crate) state: State,
-    mode: Option<Mode>,
+    mode: Option<Binding>,
 }
 
 #[derive(Serialize)]
@@ -75,6 +96,49 @@ pub struct Status {
     pub scope: &'static str,
     pub state: State,
     pub mode: Option<Mode>,
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub saas: bool,
+}
+
+pub fn install_saas(agent: Agent, home: &Path) -> Result<(), String> {
+    #[cfg(unix)]
+    {
+        run_unix(
+            Action::Install,
+            Selection::One(agent),
+            &Scope::User,
+            Binding::Saas,
+            Some(home),
+            None,
+            || Ok(()),
+        )
+        .map(drop)
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = (agent, home);
+        Err("SaaS hook installation currently requires Unix".into())
+    }
+}
+
+/// This is a local configuration check, not a network health probe.
+pub fn saas_status(agent: Agent, home: &Path) -> &'static str {
+    match run(
+        Action::Status,
+        Selection::One(agent),
+        &Scope::User,
+        Mode::Enforce,
+        Some(home),
+    )
+    .ok()
+    .and_then(|rows| rows.into_iter().next())
+    {
+        Some(row) if row.saas => "configured",
+        Some(row) if row.state == State::Configured => "local only",
+        Some(row) if row.state == State::Absent => "not installed",
+        Some(_) => "modified",
+        None => "unavailable",
+    }
 }
 
 pub fn run(
@@ -86,7 +150,15 @@ pub fn run(
 ) -> Result<Vec<Status>, String> {
     #[cfg(unix)]
     {
-        run_unix(action, selection, scope, mode, home, None, || Ok(()))
+        run_unix(
+            action,
+            selection,
+            scope,
+            Binding::Local(mode),
+            home,
+            None,
+            || Ok(()),
+        )
     }
     #[cfg(not(unix))]
     {
@@ -136,7 +208,7 @@ impl Activation {
                 Action::Install,
                 Selection::One(agent),
                 scope,
-                mode,
+                Binding::Local(mode),
                 home,
                 Some(previous),
                 finish,
@@ -155,7 +227,7 @@ fn run_unix(
     action: Action,
     selection: Selection,
     scope: &Scope,
-    mode: Mode,
+    requested: Binding,
     home_override: Option<&Path>,
     expected: Option<Option<Mode>>,
     finish: impl FnOnce() -> Result<(), String>,
@@ -194,6 +266,7 @@ fn run_unix(
                 scope: scope.name(),
                 state: pi.state,
                 mode: pi.mode,
+                saas: false,
             });
             continue;
         }
@@ -208,28 +281,18 @@ fn run_unix(
             .transpose()?
             .flatten();
         let marker = format!("gentrail-local-hooks-v1:{}", scope.name());
-        let observe = binding(
-            agent,
-            scope,
-            Mode::Observe,
-            &executable,
-            root,
-            &home,
-            &marker,
-        )?;
-        let enforce = binding(
-            agent,
-            scope,
-            Mode::Enforce,
-            &executable,
-            root,
-            &home,
-            &marker,
-        )?;
-        let desired = match mode {
-            Mode::Observe => &observe,
-            Mode::Enforce => &enforce,
-        };
+        let render = |kind| binding(agent, scope, kind, &executable, root, &home, &marker);
+        let observe = Binding::Local(Mode::Observe);
+        let enforce = Binding::Local(Mode::Enforce);
+        let mut known = vec![(render(observe)?, observe), (render(enforce)?, enforce)];
+        if matches!(scope, Scope::User) {
+            known.push((render(Binding::Saas)?, Binding::Saas));
+        }
+        let desired = known
+            .iter()
+            .find(|(_, kind)| *kind == requested)
+            .map(|(command, _)| command.as_str())
+            .ok_or("SaaS hooks require user scope")?;
         let update = if matches!(agent, Agent::Pi | Agent::Omp) {
             let original = before.as_deref();
             if let Some(bytes) = original
@@ -238,7 +301,7 @@ fn run_unix(
                 return Err("Pi hook filename is occupied by an unowned extension".into());
             }
             let installed_mode =
-                original.and_then(|bytes| pi_mode(bytes, scope, root, &home, &marker));
+                original.and_then(|bytes| pi_mode(bytes, agent, scope, root, &home, &marker));
             let state = if original.is_none() {
                 State::Absent
             } else if installed_mode.is_some() {
@@ -261,29 +324,30 @@ fn run_unix(
                 mode: installed_mode,
             }
         } else if agent == Agent::Agy {
-            let entry = |command: &str| json!({"PreToolUse":[{"matcher":"*","hooks":[{"type":"command","command":command,"timeout":2}]}]});
+            let entry = |command: &str, kind: Binding| json!({"PreToolUse":[{"matcher":"*","hooks":[{"type":"command","command":command,"timeout":kind.timeout_seconds()}]}]});
+            let known: Vec<_> = known
+                .iter()
+                .map(|(command, kind)| (entry(command, *kind), *kind))
+                .collect();
             agy_settings(
                 before.as_deref(),
                 action,
                 &marker,
-                &entry(desired),
-                &[
-                    (entry(&observe), Mode::Observe),
-                    (entry(&enforce), Mode::Enforce),
-                ],
+                &entry(desired, requested),
+                &known,
             )?
         } else {
             rewrite(
                 before.as_deref(),
                 action,
                 desired,
-                &observe,
-                &enforce,
+                requested,
+                &known,
                 &marker,
             )?
         };
         if let Some(previous) = expected
-            && (update.state == State::Modified || previous != update.mode)
+            && (update.state == State::Modified || previous != update.mode.map(Binding::mode))
         {
             return Err("Hook changed. Review this change again.".into());
         }
@@ -298,11 +362,18 @@ fn run_unix(
                 update.state
             },
             mode: if action == Action::Install {
-                Some(mode)
+                Some(requested.mode())
             } else if action == Action::Remove {
                 None
             } else {
-                update.mode
+                update.mode.map(Binding::mode)
+            },
+            saas: match action {
+                Action::Install => requested == Binding::Saas,
+                Action::Remove => false,
+                Action::Status => {
+                    update.state == State::Configured && update.mode == Some(Binding::Saas)
+                }
             },
         });
         if update
@@ -400,35 +471,55 @@ pub(crate) fn target(
     })
 }
 
-fn pi_mode(bytes: &[u8], scope: &Scope, root: &Path, home: &Path, marker: &str) -> Option<Mode> {
+fn pi_mode(
+    bytes: &[u8],
+    agent: Agent,
+    scope: &Scope,
+    root: &Path,
+    home: &Path,
+    marker: &str,
+) -> Option<Binding> {
     let text = std::str::from_utf8(bytes).ok()?;
-    let original = PI_ADAPTER.replace("(event, context)", "(event)").replace(
-        "session_id: context?.sessionManager?.getSessionId?.(), ",
-        "",
-    );
-    let adapter = if text.ends_with(PI_ADAPTER) {
-        PI_ADAPTER
-    } else {
-        &original
-    };
-    let configuration = text
+    let (configuration, adapter) = text
         .strip_prefix(&format!("// {marker}\nconst configuration = "))?
-        .strip_suffix(adapter)?
-        .strip_suffix(";\n")?;
+        .split_once(";\n")?;
     let configuration: Value = serde_json::from_str(configuration).ok()?;
     let executable = Path::new(configuration["executable"].as_str()?);
     validate_path(executable).ok()?;
-    let mode = if configuration["enforce"].as_bool()? {
-        Mode::Enforce
+    let kind = if configuration["arguments"]
+        .as_array()?
+        .iter()
+        .any(|arg| arg == "--agent")
+    {
+        if !matches!(scope, Scope::User) {
+            return None;
+        }
+        Binding::Saas
+    } else if configuration["enforce"].as_bool()? {
+        Binding::Local(Mode::Enforce)
     } else {
-        Mode::Observe
+        Binding::Local(Mode::Observe)
     };
-    (binding(Agent::Pi, scope, mode, executable, root, home, marker)
-        .ok()?
-        .replace(PI_ADAPTER, adapter)
-        .as_bytes()
-        == bytes)
-        .then_some(mode)
+    let expected = binding(agent, scope, kind, executable, root, home, marker).ok()?;
+    if expected == text {
+        return Some(kind);
+    }
+    // Exact legacy local adapters may be upgraded. Never discard user edits.
+    if kind == Binding::Saas {
+        return None;
+    }
+    let previous = PI_ADAPTER
+        .replace(
+            "tool_use_id: event.toolCallId ?? event.tool_call_id ?? event.toolUseId, ",
+            "",
+        )
+        .replace("configuration.timeout ?? 1500", "1500");
+    let original = previous.replace("(event, context)", "(event)").replace(
+        "session_id: context?.sessionManager?.getSessionId?.(), ",
+        "",
+    );
+    ((adapter == previous || adapter == original) && expected.replace(PI_ADAPTER, adapter) == text)
+        .then_some(kind)
 }
 
 pub(super) fn quote(path: &Path) -> Result<String, String> {
@@ -439,15 +530,21 @@ pub(super) fn quote(path: &Path) -> Result<String, String> {
 fn binding(
     agent: Agent,
     scope: &Scope,
-    mode: Mode,
+    kind: Binding,
     executable: &Path,
     root: &Path,
     home: &Path,
     marker: &str,
 ) -> Result<String, String> {
+    let mode = kind.mode();
     if !matches!(agent, Agent::Pi | Agent::Omp) {
+        let target = if kind == Binding::Saas {
+            format!("--agent {} ", agent.name())
+        } else {
+            String::new()
+        };
         return Ok(format!(
-            "cd {} && exec {} hook {}--scope {} --mode {} --home {} # {marker}",
+            "cd {} && exec {} hook {}{target}--scope {} --mode {} --home {} # {marker}",
             quote(root)?,
             quote(executable)?,
             if agent == Agent::Agy { "--agy " } else { "" },
@@ -456,7 +553,22 @@ fn binding(
             quote(home)?
         ));
     }
-    let configuration = json!({"executable":executable,"root":root,"arguments":["hook","--scope",scope.name(),"--mode",mode.name(),"--home",home],"enforce":mode == Mode::Enforce});
+    let mut args = vec![
+        "hook",
+        "--scope",
+        scope.name(),
+        "--mode",
+        mode.name(),
+        "--home",
+        home.to_str().ok_or("invalid hook home")?,
+    ];
+    if kind == Binding::Saas {
+        args.extend(["--agent", agent.name()]);
+    }
+    let mut configuration = json!({"executable":executable,"root":root,"arguments":args,"enforce":mode == Mode::Enforce});
+    if kind == Binding::Saas {
+        configuration["timeout"] = json!(kind.timeout_seconds() * 1000);
+    }
     Ok(format!(
         "// {marker}\nconst configuration = {configuration};\n{}",
         PI_ADAPTER
@@ -469,10 +581,10 @@ const PI_ADAPTER: &str = r#"import { spawnSync } from "node:child_process";
 export default function (pi) {
   pi.on("tool_call", (event, context) => {
     try {
-      const input = JSON.stringify({ session_id: context?.sessionManager?.getSessionId?.(), hook_event_name: "PreToolUse", tool_name: event.toolName, tool_input: event.input });
+      const input = JSON.stringify({ session_id: context?.sessionManager?.getSessionId?.(), tool_use_id: event.toolCallId ?? event.tool_call_id ?? event.toolUseId, hook_event_name: "PreToolUse", tool_name: event.toolName, tool_input: event.input });
       if (Buffer.byteLength(input) > 1048576) return;
       const result = spawnSync(configuration.executable, configuration.arguments, {
-        cwd: configuration.root, input, encoding: "utf8", timeout: 1500,
+        cwd: configuration.root, input, encoding: "utf8", timeout: configuration.timeout ?? 1500,
         maxBuffer: 65536, killSignal: "SIGKILL",
       });
       if (!configuration.enforce || result.error || result.signal) return;
@@ -494,7 +606,7 @@ pub(crate) fn agy_settings(
     action: Action,
     key: &str,
     desired: &Value,
-    known: &[(Value, Mode)],
+    known: &[(Value, Binding)],
 ) -> Result<Update, String> {
     let mut root: Value = match before {
         Some(bytes) => serde_json::from_slice(bytes).map_err(|_| "invalid agy hooks JSON")?,
@@ -541,8 +653,8 @@ fn rewrite(
     before: Option<&[u8]>,
     action: Action,
     desired: &str,
-    observe: &str,
-    enforce: &str,
+    requested: Binding,
+    known: &[(String, Binding)],
     marker: &str,
 ) -> Result<Update, String> {
     let mut root: Value = match before {
@@ -584,13 +696,9 @@ fn rewrite(
                         && command.is_some_and(|command| command.ends_with(&suffix))
                     {
                         owned += 1;
-                        installed_mode = if command == Some(observe) {
-                            Some(Mode::Observe)
-                        } else if command == Some(enforce) {
-                            Some(Mode::Enforce)
-                        } else {
-                            None
-                        };
+                        installed_mode = known.iter().find_map(|(candidate, kind)| {
+                            (handler == &json!({"type":"command","command":candidate,"timeout":kind.timeout_seconds()})).then_some(*kind)
+                        });
                     } else {
                         kept.push(handler.clone());
                     }
@@ -635,6 +743,9 @@ fn rewrite(
             mode: if owned == 1 { installed_mode } else { None },
         });
     }
+    if state == State::Modified {
+        return Err("Review modified Gentrail hook settings before changing them".into());
+    }
     if action == Action::Install {
         let hooks = object
             .entry("hooks")
@@ -647,7 +758,7 @@ fn rewrite(
             .as_array_mut()
             .ok_or("PreToolUse must be an array")?;
         groups.push(
-            json!({"matcher":"*","hooks":[{"type":"command","command":desired,"timeout":2}]}),
+            json!({"matcher":"*","hooks":[{"type":"command","command":desired,"timeout":requested.timeout_seconds()}]}),
         );
     }
     if root == original {
