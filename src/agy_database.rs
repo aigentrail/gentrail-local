@@ -7,7 +7,6 @@ use std::path::Path;
 
 /// Stream rows directly from an on-disk SQLite conversation database in
 /// read-only mode without loading the entire file into memory.
-#[allow(dead_code)]
 pub(crate) fn scan_path(
     path: &Path,
     report: &mut Report,
@@ -18,6 +17,15 @@ pub(crate) fn scan_path(
         path,
         OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX,
     )
+    .or_else(|_| {
+        let uri = format!("file:{}?mode=ro&immutable=1", path.display());
+        Connection::open_with_flags(
+            uri,
+            OpenFlags::SQLITE_OPEN_READ_ONLY
+                | OpenFlags::SQLITE_OPEN_URI
+                | OpenFlags::SQLITE_OPEN_NO_MUTEX,
+        )
+    })
     .map_err(|_| "cannot open conversation database read-only")?;
     scan_connection(connection, report, history, detector)
 }

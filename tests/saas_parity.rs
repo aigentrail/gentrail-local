@@ -181,16 +181,24 @@ fn saas_connection_access_and_omp_otlp_export_work_end_to_end() {
         Some(conn)
     );
 
-    // 3. Sync exports per-session OTLP/HTTP JSON spans for OMP without leaking raw transcript text.
+    // 3. Sync exports per-turn usage records AND individual tool-call observation spans for OMP without leaking raw transcript text.
     let end = "2026-02-01T00:00:00Z".parse().unwrap();
     let spans = sync_sessions(home.path(), end, &Scope::User, Agent::Omp).unwrap();
-    assert!(spans >= 1, "expected per-session OTLP spans, got {spans}");
+    assert!(
+        spans >= 3,
+        "expected usage record + parent/child tool observation spans, got {spans}"
+    );
 
     let received = server.received_otlp.lock().unwrap();
     assert_eq!(received.len(), 1);
     let serialized = serde_json::to_string(&received[0]).unwrap();
-    assert!(serialized.contains("gentrail.session.omp"));
-    assert!(serialized.contains("demo-project"));
+    assert!(serialized.contains("gentrail.usage.record"));
+    assert!(serialized.contains("gen_ai.usage.cache_read.input_tokens"));
+    assert!(serialized.contains("gentrail.usage.cache_read_tokens"));
+    assert!(serialized.contains("gen_ai.usage.cache_creation.input_tokens"));
+    assert!(serialized.contains("execute_tool"));
+    assert!(serialized.contains("openinference.span.kind"));
+    assert!(serialized.contains("aigentrail.tool.count"));
     assert!(serialized.contains("gpt-6.3-astra"));
     assert!(!serialized.contains("secret-canary-text"));
 }

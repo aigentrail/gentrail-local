@@ -679,7 +679,10 @@ fn dst_multiverse_scanner_diagnostics_replay_and_hooks() -> TestResult {
                             let has_op = attrs.is_some_and(|a| {
                                 a.iter().any(|kv| {
                                     kv["key"] == "gen_ai.operation.name"
-                                        && kv["value"]["stringValue"] == "invoke_agent"
+                                        && matches!(
+                                            kv["value"]["stringValue"].as_str(),
+                                            Some("invoke_agent" | "execute_tool")
+                                        )
                                 })
                             });
                             let has_agent = attrs.is_some_and(|a| {

@@ -126,6 +126,7 @@ enum Command {
         agent: fix::Agent,
         dry_run: bool,
         json: bool,
+        window_days: Option<u32>,
         home: Option<PathBuf>,
     },
     Replay {
@@ -326,28 +327,38 @@ fn run(arguments: impl Iterator<Item = OsString>) -> Result<ExitCode, String> {
             agent,
             dry_run,
             json,
+            window_days,
             home,
         } => {
             let (home, _) = scan_inputs(home, None)?;
-            let report = gentrail_local::saas::import_history(&home, agent, dry_run)?;
+            let report = gentrail_local::saas::import_history(&home, agent, dry_run, window_days)?;
+            let window_label = report
+                .window_days
+                .map(|d| format!("last {d}d"))
+                .unwrap_or_else(|| "all history".to_owned());
             if json {
                 write_json(&report)?;
             } else if report.dry_run {
                 write_output(
                     format!(
-                        "Dry run ({}): {} historical session(s) ready to import as OTLP traces.\n",
-                        report.agent, report.sessions_found
+                        "Dry run ({}, {window_label}): {} session(s), {} tool call(s), {} model usage record(s) ready to import.\n",
+                        report.agent,
+                        report.sessions_found,
+                        report.tool_calls_found,
+                        report.usage_records_found,
                     )
                     .as_bytes(),
                 )?;
             } else {
                 write_output(
                     format!(
-                        "Imported {} accepted / {} submitted ({} rejected) last-{}d session(s) for {} in {} batch(es).\n",
+                        "Imported {} accepted / {} submitted ({} rejected) spans ({} tool call(s), {} usage record(s) across {} session(s), {window_label}) for {} in {} batch(es).\n",
                         report.spans_accepted,
                         report.spans_submitted,
                         report.spans_rejected,
-                        report.window_days,
+                        report.tool_calls_found,
+                        report.usage_records_found,
+                        report.sessions_found,
                         report.agent,
                         report.batches_sent
                     )
@@ -405,11 +416,18 @@ fn run(arguments: impl Iterator<Item = OsString>) -> Result<ExitCode, String> {
                 }
             });
             match format {
-                ScanFormat::Text => write_output(
-                    analysis::scan(&home, end, &scope)?
-                        .plain_text(&scope)
-                        .as_bytes(),
-                )?,
+                ScanFormat::Text => {
+                    let mut text = analysis::scan(&home, end, &scope)?.plain_text(&scope);
+                    let any_saas = gentrail_local::saas::Connection::list(&home)
+                        .map(|list| !list.is_empty())
+                        .unwrap_or(false);
+                    if !any_saas {
+                        text.push_str(
+                            "\nOptional: connect to Gentrail SaaS for org dashboards and shared policies with `gentrail saas login`.\n",
+                        );
+                    }
+                    write_output(text.as_bytes())?
+                }
                 ScanFormat::Json if recommendations => {
                     let started = std::time::Instant::now();
                     if std::io::stderr().is_terminal() {
@@ -1540,6 +1558,7 @@ fn parse_history_import(raw_args: &[OsString]) -> Result<Command, String> {
     let mut agent = fix::Agent::Claude;
     let mut dry_run = false;
     let mut json = false;
+    let mut window_days: Option<u32> = Some(30);
     let mut home = None;
     let mut i = 0;
     while i < raw_args.len() {
@@ -1553,6 +1572,18 @@ fn parse_history_import(raw_args: &[OsString]) -> Result<Command, String> {
                     .ok_or("--agent requires a harness name")?;
                 agent = fix::Agent::parse(value)?;
             }
+            "--days" => {
+                i += 1;
+                let value = raw_args
+                    .get(i)
+                    .and_then(|s| s.to_str())
+                    .ok_or("--days requires a non-negative integer")?;
+                let parsed = value
+                    .parse::<u32>()
+                    .map_err(|_| format!("invalid --days value: {value}"))?;
+                window_days = if parsed == 0 { None } else { Some(parsed) };
+            }
+            "--all" => window_days = None,
             "--dry-run" => dry_run = true,
             "--json" => json = true,
             "--home" => {
@@ -1569,6 +1600,7 @@ fn parse_history_import(raw_args: &[OsString]) -> Result<Command, String> {
         agent,
         dry_run,
         json,
+        window_days,
         home,
     })
 }

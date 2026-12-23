@@ -129,6 +129,7 @@ fn saas_status_lines(palette: &Palette, home: &std::path::Path) -> Vec<Line<'sta
                     .fg(palette.success)
                     .add_modifier(Modifier::BOLD),
             ),
+            Span::styled(" · enable runtime guards below to enforce org rules", muted),
         ]));
     }
     if !org_rules.is_empty() {
@@ -934,14 +935,16 @@ impl Screen {
                     .first()
                     .map(|a| a.agent)
                     .unwrap_or(fix::Agent::Claude);
-                match crate::saas::import_history(&configuration.home, agent, false) {
+                match crate::saas::import_history(&configuration.home, agent, false, Some(30)) {
                     Ok(res) => {
                         self.output = format!(
-                            "Imported {} accepted / {} submitted ({} rejected) last-{}d session(s) for {} in {} batch(es).",
+                            "Imported {} accepted / {} submitted ({} rejected) spans ({} tool calls, {} usage records across {} sessions) for {} in {} batch(es).",
                             res.spans_accepted,
                             res.spans_submitted,
                             res.spans_rejected,
-                            res.window_days,
+                            res.tool_calls_found,
+                            res.usage_records_found,
+                            res.sessions_found,
                             res.agent,
                             res.batches_sent
                         );

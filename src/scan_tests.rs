@@ -373,6 +373,7 @@ fn missing_roots_and_graceful_filesystem_bounds() -> Result<(), Box<dyn std::err
     let mut report = empty_report();
     scan_directory(
         &directory,
+        &root,
         DEPTH_MAX,
         Source::Claude,
         &mut report,

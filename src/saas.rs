@@ -585,8 +585,9 @@ pub fn export_otlp_traces(conn: &Connection, report: &Report) -> Result<usize, S
     }
 }
 
-/// Backfills individual historical sessions as per-session OTLP traces for
-/// `agent` to SaaS and refreshes the cached `PolicyBundle` (best-effort, ETag).
+/// Backfills individual historical tool-call observations and per-turn model
+/// usage records for `agent` to SaaS (default last 30 days) and refreshes the
+/// cached `PolicyBundle` (best-effort, ETag).
 pub fn sync_sessions(
     home: &Path,
     _end: DateTime<Utc>,
@@ -595,7 +596,7 @@ pub fn sync_sessions(
 ) -> Result<usize, String> {
     let conn = Connection::load(home, agent)?
         .ok_or_else(|| format!("no SaaS connection configured for {}", agent.name()))?;
-    let report = import_history(home, agent, false)?;
+    let report = import_history(home, agent, false, Some(30))?;
     let existing_etag = PolicyBundle::load(home, agent)
         .ok()
         .flatten()
@@ -610,29 +611,320 @@ pub fn sync_sessions(
 pub struct HistoryImportReport {
     pub agent: String,
     pub dry_run: bool,
-    pub window_days: u32,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub window_days: Option<u32>,
     pub sessions_found: usize,
+    pub tool_calls_found: usize,
+    pub usage_records_found: usize,
     pub spans_submitted: usize,
     pub spans_accepted: usize,
     pub spans_rejected: usize,
     pub batches_sent: usize,
 }
 
-/// Best-effort fire-and-forget OTLP span for a live hook tool call when
+const DROPPED_ARG_KEYS: &[&str] = &[
+    "content",
+    "new_string",
+    "old_string",
+    "newtext",
+    "oldtext",
+    "edits",
+    "prompt",
+    "text",
+    "body",
+    "message",
+    "messages",
+    "html",
+    "markdown",
+    "patch",
+    "input",
+    "code",
+    "description",
+    "notes",
+    "data",
+    "contents",
+    "new_source",
+    "plan",
+    "todos",
+    "question",
+    "questions",
+    "answer",
+    "system_prompt",
+    "instructions",
+    "summary",
+    "comment",
+    "value_text",
+];
+
+fn sanitize_arg_string(raw: &str, max_chars: usize) -> String {
+    let masked = crate::pii::redact(raw).unwrap_or_else(|_| raw.to_owned());
+    let redacted_home = masked
+        .split_whitespace()
+        .map(|tok| {
+            if tok.starts_with("/Users/") || tok.starts_with("/home/") {
+                "~/…".to_owned()
+            } else {
+                tok.to_owned()
+            }
+        })
+        .collect::<Vec<_>>()
+        .join(" ");
+    if redacted_home.chars().count() > max_chars {
+        redacted_home.chars().take(max_chars).collect()
+    } else {
+        redacted_home
+    }
+}
+
+fn sanitize_tool_args(args: &Value) -> Value {
+    let Some(map) = args.as_object() else {
+        return json!({});
+    };
+    let mut out = serde_json::Map::new();
+    for (k, v) in map {
+        if out.len() >= 24 {
+            break;
+        }
+        let lower = k.to_ascii_lowercase();
+        if DROPPED_ARG_KEYS.contains(&lower.as_str()) {
+            continue;
+        }
+        let is_cmd = matches!(
+            lower.as_str(),
+            "command" | "cmd" | "script" | "query" | "sql" | "statement"
+        );
+        let limit = if is_cmd { 400 } else { 160 };
+        match v {
+            Value::String(s) => {
+                out.insert(k.clone(), Value::String(sanitize_arg_string(s, limit)));
+            }
+            Value::Array(arr) if is_cmd => {
+                let joined = arr
+                    .iter()
+                    .filter_map(Value::as_str)
+                    .collect::<Vec<_>>()
+                    .join(" ");
+                out.insert(
+                    k.clone(),
+                    Value::String(sanitize_arg_string(&joined, limit)),
+                );
+            }
+            Value::Number(_) | Value::Bool(_) => {
+                out.insert(k.clone(), v.clone());
+            }
+            _ => {}
+        }
+    }
+    Value::Object(out)
+}
+
+fn parse_timestamp_ns(val: &Value, msg: Option<&Value>, fallback_ns: u64) -> u64 {
+    let raw = val
+        .get("timestamp")
+        .or_else(|| msg.and_then(|m| m.get("timestamp")));
+    if let Some(v) = raw {
+        if let Some(s) = v.as_str()
+            && let Ok(dt) = chrono::DateTime::parse_from_rfc3339(s)
+            && let Some(ns) = dt.timestamp_nanos_opt()
+            && ns > 0
+        {
+            return ns as u64;
+        }
+        if let Some(ms) = v.as_u64() {
+            if ms > 1_000_000_000_000_000 {
+                return ms;
+            }
+            if ms > 1_000_000_000_000 {
+                return ms.saturating_mul(1_000_000);
+            }
+            if ms > 1_000_000_000 {
+                return ms.saturating_mul(1_000_000_000);
+            }
+        }
+    }
+    fallback_ns
+}
+
+/// Build the parent `invoke_agent` + child `execute_tool` / `TOOL` OTLP span
+/// pair matching `product/cli/internal/guard/observation.go` and
+/// `product/ingestion/lambda-authproxy/extract.go`.
+#[allow(clippy::too_many_arguments)]
+fn build_tool_observation_spans(
+    agent_id: &str,
+    client_name: &str,
+    session_id: &str,
+    call_id: &str,
+    tool_name: &str,
+    sanitized_args: &Value,
+    failed: bool,
+    at_ns: u64,
+    extra_attrs: &[Value],
+) -> [Value; 2] {
+    let trace_key =
+        format!("execution\0{client_name}\0history-import\0{agent_id}\0{session_id}\0{call_id}");
+    let trace_id = hex_id(&trace_key, 16);
+    let root_span_id = hex_id(&format!("{trace_id}:Tool observation"), 8);
+    let tool_span_id = hex_id(&format!("{trace_id}\0tool"), 8);
+    let (status_str, status_code, output_text) = if failed {
+        ("error", 2, "Tool reported a failure.")
+    } else {
+        ("ok", 1, "Tool produced a result.")
+    };
+    let args_json = serde_json::to_string(sanitized_args).unwrap_or_else(|_| "{}".to_owned());
+    let at_str = at_ns.to_string();
+
+    let mut root_attrs = vec![
+        attr_str("aigentrail.evidence.kind", "execution"),
+        attr_str("gen_ai.operation.name", "invoke_agent"),
+        attr_str("aigentrail.agent.id", agent_id),
+        attr_str("gen_ai.agent.id", agent_id),
+        attr_str("agent.name", agent_id),
+        attr_str("gen_ai.agent.name", agent_id),
+        attr_str("session.id", session_id),
+        attr_str("source", client_name),
+        attr_str("input.value", &format!("Observed tool: {tool_name}")),
+        attr_str("output.value", output_text),
+        attr_str("aigentrail.invocation.status", status_str),
+        attr_int("aigentrail.tool.count", 1),
+    ];
+    root_attrs.extend(extra_attrs.iter().cloned());
+
+    let root = json!({
+        "traceId": trace_id,
+        "spanId": root_span_id,
+        "name": "Tool observation",
+        "kind": 1,
+        "startTimeUnixNano": at_str,
+        "endTimeUnixNano": at_str,
+        "status": { "code": status_code },
+        "attributes": root_attrs,
+    });
+    let tool = json!({
+        "traceId": trace_id,
+        "spanId": tool_span_id,
+        "parentSpanId": root_span_id,
+        "name": tool_name,
+        "kind": 1,
+        "startTimeUnixNano": at_str,
+        "endTimeUnixNano": at_str,
+        "status": { "code": status_code },
+        "attributes": [
+            attr_str("openinference.span.kind", "TOOL"),
+            attr_str("gen_ai.operation.name", "execute_tool"),
+            attr_str("tool.name", tool_name),
+            attr_str("gen_ai.tool.name", tool_name),
+            attr_str("aigentrail.agent.id", agent_id),
+            attr_str("agent.name", agent_id),
+            attr_str("session.id", session_id),
+            attr_str("gen_ai.tool.call.id", call_id),
+            attr_str("input.value", &args_json),
+            attr_str("output.value", output_text),
+        ],
+    });
+    [root, tool]
+}
+
+/// Build a model usage record span matching `product/cli/internal/guard/usage.go`
+/// and `product/ingestion/lambda-authproxy/extract.go` (`gentrail.usage.record = "true"`).
+#[allow(clippy::too_many_arguments)]
+fn build_usage_record_span(
+    agent_id: &str,
+    client_name: &str,
+    session_id: &str,
+    record_key: &str,
+    model: &str,
+    input: i64,
+    output: i64,
+    cache_read: i64,
+    cache_write_5m: i64,
+    cache_write_1h: i64,
+    at_ns: u64,
+    subagent: bool,
+) -> Value {
+    let total = input + output + cache_read + cache_write_5m + cache_write_1h;
+    let trace_key = format!(
+        "usage\0{client_name}\0history-import\0{agent_id}\0{session_id}\0{record_key}\0{model}"
+    );
+    let trace_id = hex_id(&trace_key, 16);
+    let span_id = hex_id(&format!("{trace_id}:Model usage"), 8);
+    let at_str = at_ns.to_string();
+    let mut attrs = vec![
+        attr_str("aigentrail.evidence.kind", "execution"),
+        attr_str("gen_ai.operation.name", "invoke_agent"),
+        attr_str("aigentrail.agent.id", agent_id),
+        attr_str("gen_ai.agent.id", agent_id),
+        attr_str("agent.name", agent_id),
+        attr_str("gen_ai.agent.name", agent_id),
+        attr_str("session.id", session_id),
+        attr_str("source", client_name),
+        attr_str("input.value", &format!("Model usage: {model}")),
+        attr_str("output.value", &format!("1 model call, {total} tokens")),
+        attr_str("aigentrail.invocation.status", "ok"),
+        attr_str("gentrail.usage.record", "true"),
+        attr_str("gen_ai.request.model", model),
+        attr_int("gentrail.usage.calls", 1),
+        attr_int("gen_ai.usage.input_tokens", input),
+        attr_int("gen_ai.usage.output_tokens", output),
+        attr_int("gentrail.usage.cache_read_tokens", cache_read),
+        attr_int("gen_ai.usage.cache_read.input_tokens", cache_read),
+        attr_int(
+            "gen_ai.usage.cache_creation.input_tokens",
+            cache_write_5m + cache_write_1h,
+        ),
+        attr_int("gentrail.usage.cache_write_5m_tokens", cache_write_5m),
+        attr_int("gentrail.usage.cache_write_1h_tokens", cache_write_1h),
+        attr_int("gen_ai.usage.total_tokens", total),
+    ];
+    if subagent {
+        attrs.push(attr_str("gentrail.usage.subagent", "true"));
+    }
+    json!({
+        "traceId": trace_id,
+        "spanId": span_id,
+        "name": "Model usage",
+        "kind": 1,
+        "startTimeUnixNano": at_str,
+        "endTimeUnixNano": at_str,
+        "attributes": attrs,
+    })
+}
+
+/// Best-effort fire-and-forget OTLP span pair for a live hook tool call when
 /// connected to SaaS (never blocks or fails the hook).
 pub fn emit_tool_call_span(conn: &Connection, req: &DecideRequest, decision: &str, rule: &str) {
     let now_ns = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map(|d| d.as_nanos() as u64)
         .unwrap_or(0);
-    let key = format!("{}:{}:{now_ns}", conn.agent_id, req.tool_name);
-    let trace_id = hex_id(&key, 16);
-    let span_id = hex_id(&format!("{key}:hook"), 8);
     let session_id = if req.invocation_id.is_empty() {
-        trace_id.clone()
+        hex_id(&format!("{}:{now_ns}", conn.agent_id), 16)
     } else {
         req.invocation_id.clone()
     };
+    let call_id = if req.tool_id.is_empty() {
+        format!("hook-{now_ns}")
+    } else {
+        req.tool_id.clone()
+    };
+    let sanitized = sanitize_tool_args(&req.tool_args);
+    let mut extra = vec![
+        attr_str("gentrail.decision", decision),
+        attr_str("gentrail.rule", rule),
+    ];
+    if decision.eq_ignore_ascii_case("BLOCK") {
+        extra.push(attr_int("aigentrail.invocation.blocks", 1));
+    }
+    let spans = build_tool_observation_spans(
+        &conn.agent_id,
+        &conn.client,
+        &session_id,
+        &call_id,
+        &req.tool_name,
+        &sanitized,
+        decision.eq_ignore_ascii_case("BLOCK"),
+        now_ns,
+        &extra,
+    );
     let payload = json!({
         "resourceSpans": [{
             "resource": {
@@ -644,26 +936,8 @@ pub fn emit_tool_call_span(conn: &Connection, req: &DecideRequest, decision: &st
                 ]
             },
             "scopeSpans": [{
-                "scope": { "name": "gentrail.hook", "version": env!("CARGO_PKG_VERSION") },
-                "spans": [{
-                    "traceId": trace_id,
-                    "spanId": span_id,
-                    "name": format!("gentrail.hook.{}", req.tool_name),
-                    "kind": 1,
-                    "startTimeUnixNano": now_ns.to_string(),
-                    "endTimeUnixNano": now_ns.to_string(),
-                    "attributes": [
-                        attr_str("aigentrail.agent.id", &conn.agent_id),
-                        attr_str("gen_ai.agent.id", &conn.agent_id),
-                        attr_str("agent.name", &conn.client),
-                        attr_str("gen_ai.agent.name", &conn.client),
-                        attr_str("session.id", &session_id),
-                        attr_str("gen_ai.operation.name", "invoke_agent"),
-                        attr_str("gentrail.tool_name", &req.tool_name),
-                        attr_str("gentrail.decision", decision),
-                        attr_str("gentrail.rule", rule),
-                    ]
-                }]
+                "scope": { "name": "gentrail.guard", "version": env!("CARGO_PKG_VERSION") },
+                "spans": spans,
             }]
         }]
     });
@@ -676,20 +950,21 @@ pub fn emit_tool_call_span(conn: &Connection, req: &DecideRequest, decision: &st
     }
 }
 
-/// Imports individual historical JSONL sessions for `agent` from the last 30
-/// days as per-session OTLP/HTTP JSON traces (zero raw transcript text). When
-/// `dry_run` is true, counts sessions without making any network calls.
+/// Imports individual historical tool-call observations and per-turn model
+/// usage records for `agent` as OTLP/HTTP JSON traces (zero raw transcript
+/// text). `window_days = Some(30)` limits to the last 30 days; `None` performs
+/// a full historical backfill across all retained sessions.
 pub fn import_history(
     home: &Path,
     agent: Agent,
     dry_run: bool,
+    window_days: Option<u32>,
 ) -> Result<HistoryImportReport, String> {
-    const WINDOW_DAYS: u32 = 30;
-    let cutoff = std::time::SystemTime::now()
-        .checked_sub(std::time::Duration::from_secs(
-            u64::from(WINDOW_DAYS) * 86_400,
-        ))
-        .unwrap_or(std::time::UNIX_EPOCH);
+    let cutoff = window_days.map(|days| {
+        std::time::SystemTime::now()
+            .checked_sub(std::time::Duration::from_secs(u64::from(days) * 86_400))
+            .unwrap_or(std::time::UNIX_EPOCH)
+    });
 
     let conn = if dry_run {
         Connection::load(home, agent).ok().flatten()
@@ -709,31 +984,31 @@ pub fn import_history(
         .unwrap_or_else(|| agent.name().to_owned());
 
     let registry = crate::harness::HarnessRegistry::load(home)?;
-    let mut spans = Vec::new();
+    let mut collected = CollectedImport::default();
     for spec in registry.all() {
         if spec.id != agent.name() || spec.sessions.format != crate::harness::SessionFormat::Jsonl {
             continue;
         }
         for rel in &spec.sessions.roots {
-            collect_session_spans(
+            collect_session_records(
                 &home.join(rel),
-                &spec.id,
                 &agent_id,
                 &client_name,
                 cutoff,
-                &mut spans,
+                &mut collected,
                 0,
             );
         }
     }
 
-    let sessions_found = spans.len();
-    if dry_run || spans.is_empty() {
+    if dry_run || collected.batches.is_empty() {
         return Ok(HistoryImportReport {
             agent: agent.name().to_owned(),
             dry_run,
-            window_days: WINDOW_DAYS,
-            sessions_found,
+            window_days,
+            sessions_found: collected.sessions_found,
+            tool_calls_found: collected.tool_calls_found,
+            usage_records_found: collected.usage_records_found,
             spans_submitted: 0,
             spans_accepted: 0,
             spans_rejected: 0,
@@ -750,57 +1025,34 @@ pub fn import_history(
     let mut spans_submitted = 0usize;
     let mut spans_rejected = 0usize;
     let mut batches_sent = 0usize;
-    for chunk in spans.chunks(50) {
-        let payload = json!({
-            "resourceSpans": [{
-                "resource": {
-                    "attributes": [
-                        attr_str("service.name", "gentrail-local"),
-                        attr_str("service.version", env!("CARGO_PKG_VERSION")),
-                        attr_str("gentrail.agent_id", &conn.agent_id),
-                        attr_str("gentrail.client", &conn.client),
-                    ]
-                },
-                "scopeSpans": [{
-                    "scope": { "name": "gentrail.history_import", "version": env!("CARGO_PKG_VERSION") },
-                    "spans": chunk,
-                }]
-            }]
-        });
-        let body = serde_json::to_vec(&payload).map_err(|e| format!("encode OTLP batch: {e}"))?;
-        let mut resp = http_agent()
-            .post(&conn.trace_url())
-            .header("Content-Type", "application/json")
-            .header("Authorization", &format!("Bearer {}", conn.api_key))
-            .send(body)
-            .map_err(|e| format!("OTLP history import failed: {e}"))?;
-        let status = resp.status().as_u16();
-        if !(200..300).contains(&status) {
-            return Err(format!("OTLP history import rejected with HTTP {status}"));
+
+    // Group atomic trace units (each 1 usage span or 2 linked tool-observation spans)
+    // into ~50-span HTTP batches so parent+child spans always travel together.
+    let mut current_batch: Vec<Value> = Vec::with_capacity(64);
+    for mut unit in collected.batches {
+        if !current_batch.is_empty() && current_batch.len() + unit.len() > 50 {
+            let (sub, rej) = post_otlp_span_batch(&conn, &current_batch)?;
+            spans_submitted += sub;
+            spans_rejected += rej;
+            batches_sent += 1;
+            current_batch.clear();
         }
-        let rejected = resp
-            .body_mut()
-            .with_config()
-            .limit(64 * 1024)
-            .read_to_vec()
-            .ok()
-            .and_then(|b| serde_json::from_slice::<Value>(&b).ok())
-            .and_then(|v| {
-                let r = v.get("partialSuccess")?.get("rejectedSpans")?;
-                r.as_u64()
-                    .or_else(|| r.as_str().and_then(|s| s.parse::<u64>().ok()))
-            })
-            .unwrap_or(0) as usize;
-        spans_submitted += chunk.len();
-        spans_rejected += rejected.min(chunk.len());
+        current_batch.append(&mut unit);
+    }
+    if !current_batch.is_empty() {
+        let (sub, rej) = post_otlp_span_batch(&conn, &current_batch)?;
+        spans_submitted += sub;
+        spans_rejected += rej;
         batches_sent += 1;
     }
 
     Ok(HistoryImportReport {
         agent: agent.name().to_owned(),
         dry_run: false,
-        window_days: WINDOW_DAYS,
-        sessions_found,
+        window_days,
+        sessions_found: collected.sessions_found,
+        tool_calls_found: collected.tool_calls_found,
+        usage_records_found: collected.usage_records_found,
         spans_submitted,
         spans_accepted: spans_submitted.saturating_sub(spans_rejected),
         spans_rejected,
@@ -808,13 +1060,71 @@ pub fn import_history(
     })
 }
 
-fn collect_session_spans(
+fn post_otlp_span_batch(conn: &Connection, spans: &[Value]) -> Result<(usize, usize), String> {
+    let payload = json!({
+        "resourceSpans": [{
+            "resource": {
+                "attributes": [
+                    attr_str("service.name", "gentrail-local"),
+                    attr_str("service.version", env!("CARGO_PKG_VERSION")),
+                    attr_str("gentrail.agent_id", &conn.agent_id),
+                    attr_str("gentrail.client", &conn.client),
+                ]
+            },
+            "scopeSpans": [{
+                "scope": { "name": "gentrail.guard", "version": env!("CARGO_PKG_VERSION") },
+                "spans": spans,
+            }]
+        }]
+    });
+    let body = serde_json::to_vec(&payload).map_err(|e| format!("encode OTLP batch: {e}"))?;
+    let mut resp = http_agent()
+        .post(&conn.trace_url())
+        .header("Content-Type", "application/json")
+        .header("Authorization", &format!("Bearer {}", conn.api_key))
+        .send(body)
+        .map_err(|e| format!("OTLP history import failed: {e}"))?;
+    let status = resp.status().as_u16();
+    if !(200..300).contains(&status) {
+        return Err(format!("OTLP history import rejected with HTTP {status}"));
+    }
+    let rejected = resp
+        .body_mut()
+        .with_config()
+        .limit(64 * 1024)
+        .read_to_vec()
+        .ok()
+        .and_then(|b| serde_json::from_slice::<Value>(&b).ok())
+        .and_then(|v| {
+            let r = v.get("partialSuccess")?.get("rejectedSpans")?;
+            r.as_u64()
+                .or_else(|| r.as_str().and_then(|s| s.parse::<u64>().ok()))
+        })
+        .unwrap_or(0) as usize;
+    Ok((spans.len(), rejected.min(spans.len())))
+}
+
+#[derive(Default)]
+struct CollectedImport {
+    sessions_found: usize,
+    tool_calls_found: usize,
+    usage_records_found: usize,
+    batches: Vec<Vec<Value>>,
+}
+
+struct ParsedToolCall {
+    call_id: String,
+    tool_name: String,
+    args: Value,
+    at_ns: u64,
+}
+
+fn collect_session_records(
     dir: &Path,
-    source_id: &str,
     agent_id: &str,
     client_name: &str,
-    cutoff: std::time::SystemTime,
-    out: &mut Vec<Value>,
+    cutoff: Option<std::time::SystemTime>,
+    out: &mut CollectedImport,
     depth: u8,
 ) {
     if depth > 4 {
@@ -826,35 +1136,40 @@ fn collect_session_spans(
     for entry in entries.flatten() {
         let path = entry.path();
         if path.is_dir() {
-            collect_session_spans(
-                &path,
-                source_id,
-                agent_id,
-                client_name,
-                cutoff,
-                out,
-                depth + 1,
-            );
+            collect_session_records(&path, agent_id, client_name, cutoff, out, depth + 1);
             continue;
         }
         if path.extension().and_then(|e| e.to_str()) != Some("jsonl") {
             continue;
         }
-        if let Ok(meta) = std::fs::metadata(&path)
-            && let Ok(mtime) = meta.modified()
-            && mtime < cutoff
+        let mtime = std::fs::metadata(&path).and_then(|m| m.modified()).ok();
+        if let (Some(c), Some(m)) = (cutoff, mtime)
+            && m < c
         {
             continue;
         }
         let Ok(file) = std::fs::File::open(&path) else {
             continue;
         };
-        let mut tool_calls = 0i64;
-        let mut failed_calls = 0i64;
-        let mut input_tokens = 0i64;
-        let mut output_tokens = 0i64;
-        let mut model: Option<String> = None;
-        let mut project: Option<String> = None;
+        let fallback_ns = mtime
+            .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+            .map(|d| d.as_nanos() as u64)
+            .unwrap_or(0);
+        let fallback_session = path
+            .file_stem()
+            .and_then(|s| s.to_str())
+            .unwrap_or("session")
+            .to_owned();
+        let is_subagent = path
+            .components()
+            .any(|c| c.as_os_str().to_str() == Some("subagents"));
+        let path_key = path.display().to_string();
+
+        let mut session_id = fallback_session;
+        let mut tool_calls: Vec<ParsedToolCall> = Vec::new();
+        let mut failed_ids: std::collections::BTreeSet<String> = std::collections::BTreeSet::new();
+        let mut turn_idx = 0usize;
+        let mut session_has_records = false;
 
         for line in std::io::BufRead::lines(std::io::BufReader::new(file)) {
             let Ok(line) = line else {
@@ -863,82 +1178,158 @@ fn collect_session_spans(
             let Ok(val) = serde_json::from_str::<Value>(&line) else {
                 continue;
             };
-            if project.is_none()
-                && let Some(cwd) = val.get("cwd").and_then(Value::as_str)
-                && let Some(base) = Path::new(cwd).file_name().and_then(|s| s.to_str())
+            if val.get("type").and_then(Value::as_str) == Some("session")
+                && let Some(id) = val.get("id").and_then(Value::as_str)
+                && !id.is_empty()
             {
-                project = Some(base.to_owned());
+                session_id = id.to_owned();
+            } else if let Some(id) = val.get("sessionId").and_then(Value::as_str)
+                && !id.is_empty()
+            {
+                session_id = id.to_owned();
             }
-            if let Some(msg) = val.get("message") {
-                if model.is_none()
-                    && let Some(m) = msg.get("model").and_then(Value::as_str)
+
+            let msg = val.get("message");
+            let at_ns = parse_timestamp_ns(&val, msg, fallback_ns);
+
+            if let Some(msg) = msg {
+                // 1. OMP toolResult line (`role: "toolResult"`, `toolCallId`, `isError`)
+                if msg.get("role").and_then(Value::as_str) == Some("toolResult")
+                    && msg.get("isError").and_then(Value::as_bool) == Some(true)
+                    && let Some(cid) = msg
+                        .get("toolCallId")
+                        .or_else(|| msg.get("tool_use_id"))
+                        .and_then(Value::as_str)
                 {
-                    model = Some(m.to_owned());
+                    failed_ids.insert(cid.to_owned());
                 }
-                if let Some(u) = msg.get("usage") {
-                    input_tokens += u
-                        .get("input")
-                        .or_else(|| u.get("input_tokens"))
-                        .and_then(Value::as_i64)
-                        .unwrap_or(0);
-                    output_tokens += u
-                        .get("output")
-                        .or_else(|| u.get("output_tokens"))
-                        .and_then(Value::as_i64)
-                        .unwrap_or(0);
-                }
+
+                // 2. Content blocks: tool_use / toolCall and Claude tool_result
                 if let Some(blocks) = msg.get("content").and_then(Value::as_array) {
-                    for b in blocks {
+                    for (bidx, b) in blocks.iter().enumerate() {
                         let k = b.get("type").and_then(Value::as_str).unwrap_or("");
-                        if matches!(k, "tool_use" | "toolCall") {
-                            tool_calls += 1;
+                        if matches!(k, "tool_use" | "toolCall")
+                            && let Some(name) = b.get("name").and_then(Value::as_str)
+                        {
+                            let cid = b
+                                .get("id")
+                                .and_then(Value::as_str)
+                                .filter(|s| !s.is_empty())
+                                .map(str::to_owned)
+                                .unwrap_or_else(|| format!("call-{turn_idx}-{bidx}"));
+                            let raw_args = b
+                                .get("arguments")
+                                .or_else(|| b.get("input"))
+                                .cloned()
+                                .unwrap_or_else(|| json!({}));
+                            tool_calls.push(ParsedToolCall {
+                                call_id: cid,
+                                tool_name: name.to_owned(),
+                                args: sanitize_tool_args(&raw_args),
+                                at_ns,
+                            });
+                            session_has_records = true;
+                        } else if k == "tool_result"
+                            && b.get("is_error").and_then(Value::as_bool) == Some(true)
+                            && let Some(cid) = b.get("tool_use_id").and_then(Value::as_str)
+                        {
+                            failed_ids.insert(cid.to_owned());
                         }
                     }
                 }
-                if msg.get("isError").and_then(Value::as_bool) == Some(true) {
-                    failed_calls += 1;
+
+                // 3. Per-turn model usage record (OMP + Claude fields, including cache tokens)
+                if let Some(u) = msg.get("usage") {
+                    let model = msg
+                        .get("model")
+                        .or_else(|| val.get("model"))
+                        .and_then(Value::as_str)
+                        .unwrap_or("")
+                        .trim();
+                    let input = u
+                        .get("input")
+                        .or_else(|| u.get("input_tokens"))
+                        .and_then(Value::as_i64)
+                        .unwrap_or(0)
+                        .max(0);
+                    let output = u
+                        .get("output")
+                        .or_else(|| u.get("output_tokens"))
+                        .and_then(Value::as_i64)
+                        .unwrap_or(0)
+                        .max(0);
+                    let cache_read = u
+                        .get("cacheRead")
+                        .or_else(|| u.get("cache_read_input_tokens"))
+                        .and_then(Value::as_i64)
+                        .unwrap_or(0)
+                        .max(0);
+                    let (cache_write_5m, cache_write_1h) =
+                        if let Some(cc) = u.get("cache_creation").and_then(Value::as_object) {
+                            let w5 = cc
+                                .get("ephemeral_5m_input_tokens")
+                                .and_then(Value::as_i64)
+                                .unwrap_or(0)
+                                .max(0);
+                            let w1 = cc
+                                .get("ephemeral_1h_input_tokens")
+                                .and_then(Value::as_i64)
+                                .unwrap_or(0)
+                                .max(0);
+                            (w5, w1)
+                        } else {
+                            let w = u
+                                .get("cacheWrite")
+                                .or_else(|| u.get("cache_creation_input_tokens"))
+                                .and_then(Value::as_i64)
+                                .unwrap_or(0)
+                                .max(0);
+                            (w, 0)
+                        };
+                    let total = input + output + cache_read + cache_write_5m + cache_write_1h;
+                    if !model.is_empty() && total > 0 {
+                        let span = build_usage_record_span(
+                            agent_id,
+                            client_name,
+                            &session_id,
+                            &format!("import:{path_key}#{turn_idx}"),
+                            model,
+                            input,
+                            output,
+                            cache_read,
+                            cache_write_5m,
+                            cache_write_1h,
+                            at_ns,
+                            is_subagent,
+                        );
+                        out.batches.push(vec![span]);
+                        out.usage_records_found += 1;
+                        session_has_records = true;
+                    }
                 }
             }
+            turn_idx += 1;
         }
 
-        let mtime_ns = std::fs::metadata(&path)
-            .and_then(|m| m.modified())
-            .ok()
-            .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
-            .map(|d| d.as_nanos() as u64)
-            .unwrap_or(0);
-        let key = format!("{agent_id}:{source_id}:{}", path.display());
-        let trace_id = hex_id(&key, 16);
-        let span_id = hex_id(&format!("{key}:span"), 8);
-        let mut attrs = vec![
-            attr_str("aigentrail.agent.id", agent_id),
-            attr_str("gen_ai.agent.id", agent_id),
-            attr_str("agent.name", client_name),
-            attr_str("gen_ai.agent.name", client_name),
-            attr_str("session.id", &trace_id),
-            attr_str("gen_ai.operation.name", "invoke_agent"),
-            attr_str("gentrail.import.kind", "session"),
-            attr_str("gentrail.source", source_id),
-            attr_int("gentrail.tool_calls", tool_calls),
-            attr_int("gentrail.failed_tool_calls", failed_calls),
-            attr_int("gen_ai.usage.input_tokens", input_tokens),
-            attr_int("gen_ai.usage.output_tokens", output_tokens),
-        ];
-        if let Some(m) = model {
-            attrs.push(attr_str("gen_ai.request.model", &m));
+        for tc in tool_calls {
+            let failed = failed_ids.contains(&tc.call_id);
+            let pair = build_tool_observation_spans(
+                agent_id,
+                client_name,
+                &session_id,
+                &tc.call_id,
+                &tc.tool_name,
+                &tc.args,
+                failed,
+                tc.at_ns,
+                &[],
+            );
+            out.batches.push(pair.to_vec());
+            out.tool_calls_found += 1;
         }
-        if let Some(p) = project {
-            attrs.push(attr_str("gentrail.project", &p));
+        if session_has_records {
+            out.sessions_found += 1;
         }
-        out.push(json!({
-            "traceId": trace_id,
-            "spanId": span_id,
-            "name": format!("gentrail.session.{source_id}"),
-            "kind": 1,
-            "startTimeUnixNano": mtime_ns.to_string(),
-            "endTimeUnixNano": mtime_ns.to_string(),
-            "attributes": attrs,
-        }));
     }
 }
 
