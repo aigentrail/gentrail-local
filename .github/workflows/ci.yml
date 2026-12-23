@@ -38,6 +38,9 @@ jobs:
       - name: Clippy
         run: cargo clippy --locked --all-targets -- -D warnings
       - name: Test
+        # Saved test credentials must not land in the runner's keychain.
+        env:
+          GENTRAIL_CREDSTORE: file
         run: cargo test --locked --all-targets
       - name: Onboarding & CLI smoke check
         shell: bash
@@ -59,6 +62,9 @@ jobs:
           cache-bin: false
           save-if: ${{ github.event_name != 'pull_request' && github.ref == 'refs/heads/main' }}
       - name: Test
+        # Saved test credentials must not land in the runner's keychain.
+        env:
+          GENTRAIL_CREDSTORE: file
         run: cargo test --locked --all-targets
       - name: CLI smoke check
         shell: bash

@@ -126,7 +126,7 @@ Without Nix, run these Cargo checks from the repository root:
 
 ```sh
 cargo fmt --all --check
-cargo test --locked -j 8
+GENTRAIL_CREDSTORE=file cargo test --locked -j 8
 cargo clippy --locked --all-targets -j 8 -- -D warnings
 cargo build --release --locked -j 8
 ./target/release/gentrail --help
