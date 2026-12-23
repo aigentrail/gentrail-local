@@ -126,10 +126,20 @@ jobs:
           cat > notes.md <<EOF
           Rolling nightly build from \`main\` (\`${SHA}\`).
 
-          Install or update to nightly:
+          ### Install or update
 
           \`\`\`sh
           curl -fsSL https://raw.githubusercontent.com/aigentrail/gentrail-local/main/install.sh | sh -s -- --nightly
+          \`\`\`
+
+          ### Agent prompt
+
+          Paste this into your coding agent (Claude Code, Codex, pi, OMP, etc.):
+
+          \`\`\`text
+          Install or update Gentrail Local (nightly) by running:
+            curl -fsSL https://raw.githubusercontent.com/aigentrail/gentrail-local/main/install.sh | sh -s -- --nightly
+          Then follow https://raw.githubusercontent.com/aigentrail/gentrail-local/main/docs/agent-setup.md to scan my local sessions and present the top findings ranked by safety, cost, and efficiency.
           \`\`\`
           EOF
           if gh release view nightly --repo "$GH_REPO" >/dev/null 2>&1; then

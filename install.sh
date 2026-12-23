@@ -5,12 +5,23 @@
   set -eu
   umask 077
   channel="${GENTRAIL_CHANNEL:-stable}"
-  for arg in "$@"; do
-    case "$arg" in
+  version=""
+  while [ "$#" -gt 0 ]; do
+    case "$1" in
       --nightly) channel=nightly ;;
       --stable)  channel=stable ;;
-      *) echo "Unknown option: $arg (expected --nightly or --stable)" >&2; exit 1 ;;
+      --version)
+        shift
+        if [ "$#" -eq 0 ]; then
+          echo "--version requires a release tag (e.g. vX.Y.Z)" >&2
+          exit 1
+        fi
+        channel=version
+        version="$1"
+        ;;
+      *) echo "Unknown option: $1 (expected --nightly, --stable, or --version TAG)" >&2; exit 1 ;;
     esac
+    shift
   done
   case "$(uname -s)-$(uname -m)" in
     Darwin-arm64)  target=darwin-arm64;  digest=1a40a286573d2cd61d69f8514510a3966dc0dc1d07b41c7d573c51d2f4f019e9 ;;
@@ -38,14 +49,18 @@
   tmp=$(mktemp -d "$dir/.gentrail.XXXXXXXX")
   trap 'rm -rf "$tmp"' EXIT
   cd "$tmp"
-  if [ "$channel" = nightly ]; then
+  if [ "$channel" = nightly ] || [ "$channel" = version ]; then
+    release_tag="$channel"
+    if [ "$channel" = version ]; then
+      release_tag="$version"
+    fi
     curl -q -fLsS --retry 3 --proto '=https' --proto-redir '=https' -o archive.tar.gz \
-      "https://github.com/aigentrail/gentrail-local/releases/download/nightly/gentrail-$target.tar.gz"
+      "https://github.com/aigentrail/gentrail-local/releases/download/$release_tag/gentrail-$target.tar.gz"
     curl -q -fLsS --retry 3 --proto '=https' --proto-redir '=https' -o SHA256SUMS \
-      "https://github.com/aigentrail/gentrail-local/releases/download/nightly/SHA256SUMS"
+      "https://github.com/aigentrail/gentrail-local/releases/download/$release_tag/SHA256SUMS"
     digest=$(awk -v f="gentrail-$target.tar.gz" '$2 == f { print $1; exit }' SHA256SUMS)
     if [ -z "$digest" ]; then
-      echo "Could not find checksum for gentrail-$target.tar.gz in nightly SHA256SUMS" >&2
+      echo "Could not find checksum for gentrail-$target.tar.gz in $release_tag SHA256SUMS" >&2
       exit 1
     fi
   else
