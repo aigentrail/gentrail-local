@@ -2,7 +2,8 @@
 //! result with native session and call IDs can be joined to a historical call.
 use super::{
     Connection, DecideRequest, DecideResponse, attr_int, attr_str, build_tool_observation_spans,
-    decide_prepared, hex_id, http_with_timeout, sanitize_tool_args, unreachable_response,
+    decide_prepared, hex_id, http_with_timeout, sanitize_tool_args, tool_observation_trace_id,
+    unreachable_response,
 };
 use serde::Deserialize;
 use serde_json::{Value, json, value::RawValue};
@@ -55,6 +56,7 @@ fn failed(response: &Value) -> bool {
 
 pub(crate) struct Check<'a> {
     pub session: String,
+    observation_trace_id: Option<String>,
     request: DecideRequest,
     prepared: &'a [u8],
 }
@@ -71,12 +73,15 @@ impl Event<'_> {
         if self.tool_name.trim().is_empty() || self.tool_name.len() > 256 {
             return None;
         }
-        let session = native_id(self.session_id.as_deref())
-            .map(str::to_owned)
-            .or_else(fresh_id)?;
-        let call = native_id(self.tool_use_id.as_deref())
-            .map(str::to_owned)
-            .or_else(fresh_id)?;
+        let session = native_id(self.session_id.as_deref());
+        let call = native_id(self.tool_use_id.as_deref());
+        // Random fallbacks keep separate attempts distinct, but cannot
+        // correlate a policy check with a later execution.
+        let observation_trace_id = session.zip(call).map(|(session, call)| {
+            tool_observation_trace_id(&conn.agent_id, &conn.client, session, call)
+        });
+        let session = session.map(str::to_owned).or_else(fresh_id)?;
+        let call = call.map(str::to_owned).or_else(fresh_id)?;
         let request_id = hex_id(
             &json!([conn.client, "", conn.agent_id, session, call]).to_string(),
             32,
@@ -99,6 +104,7 @@ impl Event<'_> {
         };
         Some(Check {
             session,
+            observation_trace_id,
             request,
             prepared: prepared.as_bytes(),
         })
@@ -138,7 +144,15 @@ impl Check<'_> {
     }
 
     pub fn report(&self, conn: &Connection, decision: &str, rule: &str, outcome: &str) {
-        report_check(conn, &self.request, &self.session, decision, rule, outcome);
+        report_check(
+            conn,
+            &self.request,
+            &self.session,
+            decision,
+            rule,
+            outcome,
+            self.observation_trace_id.as_deref(),
+        );
     }
 }
 
@@ -149,14 +163,20 @@ pub(super) fn report_check(
     decision: &str,
     rule: &str,
     outcome: &str,
+    observation_trace_id: Option<&str>,
 ) {
     let name = format!("Policy check: {}", req.tool_name);
     let now = now_ns().to_string();
-    let input = json!({
+    let mut input = json!({
         "kind": "policy_check", "tool": req.tool_name, "arguments": sanitize_tool_args(&req.tool_args),
         "request_id": req.request_id, "outcome": outcome, "decision": decision,
         "failure_policy": conn.when_unreachable.as_str()
     });
+    if matches!(decision, "ALLOW" | "WARN")
+        && let Some(id) = observation_trace_id
+    {
+        input["observation_trace_id"] = json!(id);
+    }
     let mut attrs = vec![
         attr_str("aigentrail.evidence.kind", "policy_check"),
         attr_str("agent.name", &conn.agent_id),

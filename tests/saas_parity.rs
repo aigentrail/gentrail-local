@@ -2096,6 +2096,79 @@ fn attribute<'a>(span: &'a Value, key: &str) -> &'a Value {
         .unwrap()["value"]["stringValue"]
 }
 
+fn check_input(payload: &Value) -> Value {
+    let root = &payload["resourceSpans"][0]["scopeSpans"][0]["spans"][0];
+    serde_json::from_str(attribute(root, "input.value").as_str().unwrap()).unwrap()
+}
+
+#[cfg(unix)]
+#[test]
+fn only_correlate_non_blocking_checks_with_native_session_and_call_ids() {
+    use gentrail_local::{hook::run_for_agent, scope::Mode};
+    for mode in ["allow", "warn", "block", "ask"] {
+        let server = MockServer::start("synthetic-link", mode);
+        let tmp = tempfile::tempdir().unwrap();
+        let home = tmp.path();
+        Connection::new(
+            Agent::Omp,
+            &server.addr,
+            "synthetic-link",
+            None,
+            WhenUnreachable::Allow,
+        )
+        .unwrap()
+        .save(home)
+        .unwrap();
+        for (session, call, valid) in [
+            ("native", "one", true),
+            ("native", "two", true),
+            ("", "one", false),
+            ("native", "", false),
+            ("invalid\nsession", "one", false),
+            ("native", "invalid\tcall", false),
+        ] {
+            let event = json!({"session_id":session,"call_id":call,"hook_event_name":"PreToolUse",
+                "tool_name":"bash","tool_input":{"command":"echo test","content":"SENSITIVE_DATA"}})
+            .to_string();
+            let _ = run_for_agent(
+                &Scope::User,
+                Some(home),
+                Mode::Enforce,
+                Some(Agent::Omp),
+                &mut event.as_bytes(),
+            );
+            let posts = server.take_otlp();
+            assert_eq!(posts.len(), 1);
+            let message = check_input(&posts[0]);
+            let serialized = posts[0].to_string();
+            assert!(!serialized.contains("SENSITIVE_DATA"));
+            assert!(!serialized.contains("synthetic-link"));
+            assert!(!serialized.contains("aigentrail.decision."));
+            if valid && matches!(mode, "allow" | "warn") {
+                let target = message["observation_trace_id"].as_str().unwrap();
+                assert_eq!(target.len(), 32);
+                assert!(target.bytes().all(|b| b.is_ascii_hexdigit()));
+                let post = event.replace("PreToolUse", "PostToolUse");
+                let _ = run_for_agent(
+                    &Scope::User,
+                    Some(home),
+                    Mode::Enforce,
+                    Some(Agent::Omp),
+                    &mut post.as_bytes(),
+                );
+                let execution = server.take_otlp();
+                assert_eq!(execution.len(), 1);
+                assert_eq!(
+                    execution[0]["resourceSpans"][0]["scopeSpans"][0]["spans"][0]["traceId"],
+                    target
+                );
+            } else {
+                assert!(message.get("observation_trace_id").is_none());
+            }
+        }
+    }
+}
+
 #[cfg(unix)]
 #[test]
 fn installed_omp_extension_correlates_real_results_and_keeps_distinct_calls_separate() {
@@ -2178,7 +2251,10 @@ fn installed_omp_extension_correlates_real_results_and_keeps_distinct_calls_sepa
     assert_ne!(requests[3]["request_id"], requests[4]["request_id"]);
     let posts = server.take_otlp();
     assert_eq!(posts.len(), 7, "five policy checks, two correlated results");
-    assert!(!serde_json::to_string(&posts).unwrap().contains("PRIVATE_"));
+    let serialized = serde_json::to_string(&posts).unwrap();
+    assert!(!serialized.contains("PRIVATE_"));
+    assert!(!serialized.contains("aigentrail.decision."));
+    assert!(!serialized.contains("synthetic-native"));
     for (i, payload) in posts.iter().enumerate() {
         let spans = payload["resourceSpans"][0]["scopeSpans"][0]["spans"]
             .as_array()
@@ -2203,6 +2279,23 @@ fn installed_omp_extension_correlates_real_results_and_keeps_distinct_calls_sepa
     }
     let tool = |i: usize| &posts[i]["resourceSpans"][0]["scopeSpans"][0]["spans"][1];
     assert_ne!(tool(5)["traceId"], tool(6)["traceId"]);
+    for (before, after) in [(0, 5), (1, 6), (2, 5)] {
+        let check = check_input(&posts[before]);
+        assert_eq!(check["observation_trace_id"], tool(after)["traceId"]);
+        assert!(!check.to_string().contains("native-session-c1"));
+        assert_ne!(
+            requests[before]["invocation_id"],
+            check["observation_trace_id"]
+        );
+        assert!(requests[before].get("observation_trace_id").is_none());
+    }
+    for before in [3, 4] {
+        assert!(
+            check_input(&posts[before])
+                .get("observation_trace_id")
+                .is_none()
+        );
+    }
     assert_eq!(
         attribute(tool(5), "gen_ai.tool.call.id"),
         "native-session-c1"
@@ -2227,6 +2320,10 @@ fn installed_omp_extension_correlates_real_results_and_keeps_distinct_calls_sepa
         .find(|span| span["parentSpanId"].is_string())
         .unwrap();
     assert_eq!(imported["traceId"], tool(5)["traceId"]);
+    assert_eq!(
+        imported["traceId"],
+        check_input(&posts[0])["observation_trace_id"]
+    );
     assert_eq!(imported["spanId"], tool(5)["spanId"]);
     assert_eq!(
         attribute(imported, "gen_ai.tool.call.id"),

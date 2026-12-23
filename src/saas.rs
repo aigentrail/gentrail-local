@@ -1088,6 +1088,19 @@ fn parse_timestamp_ns(val: &Value, msg: Option<&Value>, fallback_ns: u64) -> u64
     fallback_ns
 }
 
+// Stable across the live result hook and later imports of the same call.
+// This identifies an observation only. It conveys no policy authorization.
+fn tool_observation_trace_id(
+    agent_id: &str,
+    client_name: &str,
+    session_id: &str,
+    call_id: &str,
+) -> String {
+    let trace_key =
+        format!("execution\0{client_name}\0history-import\0{agent_id}\0{session_id}\0{call_id}");
+    hex_id(&trace_key, 16)
+}
+
 /// Build the parent `invoke_agent` + child `execute_tool` / `TOOL` OTLP span
 /// pair matching `product/cli/internal/guard/observation.go` and
 /// `product/ingestion/lambda-authproxy/extract.go`.
@@ -1103,9 +1116,7 @@ fn build_tool_observation_spans(
     at_ns: u64,
     extra_attrs: &[Value],
 ) -> [Value; 2] {
-    let trace_key =
-        format!("execution\0{client_name}\0history-import\0{agent_id}\0{session_id}\0{call_id}");
-    let trace_id = hex_id(&trace_key, 16);
+    let trace_id = tool_observation_trace_id(agent_id, client_name, session_id, call_id);
     let root_span_id = hex_id(&format!("{trace_id}:Tool observation"), 8);
     let tool_span_id = hex_id(&format!("{trace_id}\0tool"), 8);
     let (status_str, status_code, output_text) = if failed {
@@ -1237,7 +1248,15 @@ fn build_usage_record_span(
 /// Compatibility entry point for callers that only have a policy decision.
 /// A pre-tool decision must not count as a completed execution.
 pub fn emit_tool_call_span(conn: &Connection, req: &DecideRequest, decision: &str, rule: &str) {
-    live::report_check(conn, req, &req.invocation_id, decision, rule, "unavailable")
+    live::report_check(
+        conn,
+        req,
+        &req.invocation_id,
+        decision,
+        rule,
+        "unavailable",
+        None,
+    )
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
