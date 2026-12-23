@@ -7,6 +7,7 @@ on:
 
 permissions:
   contents: read
+  actions: read
 
 env:
   CARGO_BUILD_JOBS: 8
@@ -44,9 +45,27 @@ jobs:
             GENTRAIL_DST_TELEMETRY_PATH=target/dst-telemetry/swarm.jsonl \
             cargo test --locked --lib tui::tests::dst_tui_frontier_explorer_and_frame_invariants
           bash tools/smoke-onboarding.sh target/debug/gentrail
-      - name: Pre-observability summary and causal correlation report
+      - name: Download previous nightly telemetry for drift comparison
+        if: always()
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          mkdir -p target/dst-prev
+          prev_id=$(gh run list \
+            --repo "${GITHUB_REPOSITORY}" \
+            --workflow nightly-swarm.yml \
+            --status success \
+            --limit 1 \
+            --json databaseId \
+            --jq '.[0].databaseId // empty' || true)
+          if [[ -n "$prev_id" ]]; then
+            gh run download "$prev_id" --repo "${GITHUB_REPOSITORY}" --dir target/dst-prev || true
+          fi
+      - name: Pre-observability summary and cross-night drift report
         if: always() && hashFiles('target/dst-telemetry/swarm.jsonl') != ''
         run: |
+          set -euo pipefail
           {
             echo "## DST Pre-Observability Summary (\`${GITHUB_SHA:0:8}\`)"
             echo '```json'
@@ -58,10 +77,42 @@ jobs:
               violations: ([.[] | select(.kind == "always_violation")] | length),
               binary_size_bytes: ([.[] | select(.kind == "metrics") | .data.binary_size_bytes] | last // 0),
               swarm_wall_ms: ([.[] | select(.kind == "metrics") | .data.swarm_wall_ms] | last // 0),
+              scan_ms_p95: (
+                [.[] | select(.kind == "seed_run") | .data.scan_ms]
+                | sort | if length == 0 then 0 else .[(length * 95 / 100 | floor)] end
+              ),
               frontier_metrics: ([.[] | select(.kind == "frontier_metrics") | .data] | last // null),
               tui_frontier_metrics: ([.[] | select(.kind == "tui_frontier_metrics") | .data] | last // null)
             }' target/dst-telemetry/swarm.jsonl
             echo '```'
+            prev_file=$(find target/dst-prev -name 'swarm.jsonl' -print -quit 2>/dev/null || true)
+            if [[ -n "$prev_file" ]]; then
+              echo "### Cross-Night Drift"
+              echo '```json'
+              jq -n --slurpfile b "$prev_file" --slurpfile c target/dst-telemetry/swarm.jsonl '
+                def summarize($rows): {
+                  commit: ([$rows[] | .commit // "local"] | last // "local"),
+                  violations: ([$rows[] | select(.kind == "always_violation")] | length),
+                  binary_size_bytes: ([$rows[] | select(.kind == "metrics") | .data.binary_size_bytes] | last // 0),
+                  swarm_wall_ms: ([$rows[] | select(.kind == "metrics") | .data.swarm_wall_ms] | last // 0),
+                  distinct_features: ([$rows[] | select(.kind == "frontier_metrics") | .data.distinct_features] | last // 0),
+                  sometimes: ([$rows[] | select(.kind == "summary") | .data.sometimes_hits // {}] | reduce .[] as $m ({}; . + $m))
+                };
+                summarize($b) as $bs | summarize($c) as $cs | {
+                  baseline_commit: $bs.commit,
+                  current_commit: $cs.commit,
+                  delta: {
+                    violations: ($cs.violations - $bs.violations),
+                    binary_size_bytes: ($cs.binary_size_bytes - $bs.binary_size_bytes),
+                    swarm_wall_ms: ($cs.swarm_wall_ms - $bs.swarm_wall_ms),
+                    distinct_features: ($cs.distinct_features - $bs.distinct_features)
+                  },
+                  lost_sometimes_states: (($bs.sometimes | keys) | map(select(($cs.sometimes[.] // 0) == 0))),
+                  new_sometimes_states: (($cs.sometimes | keys) | map(select(($bs.sometimes[.] // 0) == 0)))
+                }
+              '
+              echo '```'
+            fi
           } >> "$GITHUB_STEP_SUMMARY"
       - name: Upload DST pre-observability telemetry
         if: always()
