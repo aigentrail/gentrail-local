@@ -349,13 +349,22 @@ fn access_agent(conn: &Connection) -> Result<Option<String>, String> {
         .map_err(|_| "could not read credential access response")?;
     let doc: Value =
         serde_json::from_slice(&body).map_err(|_| "invalid credential access response")?;
-    if !doc.is_object() || doc["ok"] == false {
+    if !doc.is_object() || doc.get("ok").is_some_and(|ok| ok != true) {
         return Err("credential access declined".into());
+    }
+    // Current servers return the credential's actual grants. Keep the legacy
+    // positive acknowledgement, but never infer access from an empty object.
+    if let Some(permissions) = doc.get("permissions")
+        && !permissions
+            .as_array()
+            .is_some_and(|items| items.iter().any(|p| p == "decide"))
+    {
+        return Err("credential lacks decision access for this hook".into());
     }
     match doc.get("agent_id") {
         Some(Value::String(id)) if !id.trim().is_empty() => Ok(Some(id.clone())),
-        None => Ok(None),
-        _ => Err("invalid credential agent identity".into()),
+        None if doc["ok"] == true => Ok(None),
+        _ => Err("missing or invalid credential agent identity".into()),
     }
 }
 
@@ -778,15 +787,20 @@ pub fn sync_sessions_with_options(
         .ok_or_else(|| format!("no SaaS connection configured for {}", agent.name()))?;
     let report = import_history_in_scope(home, agent, options, on_progress, end.into(), scope)?;
     if !options.dry_run {
-        let existing_etag = PolicyBundle::load(home, agent)
-            .ok()
-            .flatten()
-            .map(|b| b.etag);
-        if let Ok(Some(bundle)) = fetch_policy_bundle(&conn, existing_etag.as_deref()) {
-            let _ = bundle.save(home, agent);
-        }
+        refresh_policy(home, agent, &conn);
     }
     Ok(report)
+}
+
+/// Refresh cached rules independently of any history import.
+pub fn refresh_policy(home: &Path, agent: Agent, conn: &Connection) {
+    let existing_etag = PolicyBundle::load(home, agent)
+        .ok()
+        .flatten()
+        .map(|b| b.etag);
+    if let Ok(Some(bundle)) = fetch_policy_bundle(conn, existing_etag.as_deref()) {
+        let _ = bundle.save(home, agent);
+    }
 }
 
 #[derive(Clone, Debug, Default, Serialize, PartialEq, Eq)]
@@ -1295,7 +1309,7 @@ pub fn import_history_with_options(
     )
 }
 
-pub(crate) fn import_history_in_scope(
+pub fn import_history_in_scope(
     home: &Path,
     agent: Agent,
     options: &ImportOptions,

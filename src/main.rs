@@ -23,14 +23,15 @@ use std::sync::{
 use std::time::{Duration, Instant};
 
 fn main() -> ExitCode {
-    let is_hook = std::env::args_os()
-        .nth(1)
-        .is_some_and(|argument| argument == "hook");
+    let command = std::env::args_os().nth(1);
     match run(std::env::args_os().skip(1)) {
         Ok(status) => status,
-        Err(_) if is_hook => ExitCode::SUCCESS,
+        Err(_) if command.as_deref() == Some("hook".as_ref()) => ExitCode::SUCCESS,
         Err(message) => {
             let _ = writeln!(std::io::stderr().lock(), "gentrail: {message}");
+            if command.as_deref() == Some("setup".as_ref()) {
+                let _ = writeln!(std::io::stderr().lock(), "gentrail setup status: failed");
+            }
             ExitCode::from(2)
         }
     }
@@ -39,9 +40,9 @@ fn main() -> ExitCode {
 const HELP: &str = "Gentrail local edition. Offline by default. No account or service required.
 
 Usage:
-  gentrail setup --agent claude|claude-code|codex|pi|omp|agy [--url HTTPS_URL] [--api-key KEY] [--mode observe|enforce] [--home DIRECTORY]
-  gentrail saas login|connect|sync|status|disconnect --agent claude|codex|pi|omp|agy [--url HTTPS_URL] [--api-key KEY] [--days N|--all] [--strip-args] [--concurrency N] [--batch-size N] [--no-resume] [--reset-cursor] [--home DIRECTORY]
-  gentrail history-import --agent claude|codex|pi|omp|agy [--days N|--all] [--dry-run] [--json] [--strip-args] [--concurrency N] [--batch-size N] [--no-resume] [--reset-cursor] [--home DIRECTORY]
+  gentrail setup --agent claude|claude-code|codex|pi|omp|agy [--url HTTPS_URL] [--mode observe|enforce] [--scope repo|dir|user] [--import yes|no] [--home DIRECTORY]
+  gentrail saas login|connect|sync|status|disconnect --agent claude|codex|pi|omp|agy [--url HTTPS_URL] [--api-key KEY] [--scope repo|dir|user] [--days N|--all] [--strip-args] [--concurrency N] [--batch-size N] [--no-resume] [--reset-cursor] [--home DIRECTORY]
+  gentrail history-import --agent claude|codex|pi|omp|agy [--scope repo|dir|user] [--days N|--all] [--dry-run] [--json] [--strip-args] [--concurrency N] [--batch-size N] [--no-resume] [--reset-cursor] [--home DIRECTORY]
   gentrail replay --expression CEL [--home DIRECTORY]
   gentrail feedback [--output FILE] [--scope repo|dir|user] [--home DIRECTORY]
   gentrail backup NEW_FILE [--home DIRECTORY]
@@ -77,10 +78,14 @@ fix --recommendation ID reviews one open suggestion. --dry-run prints the exact 
 PII counters cover normalized email, SSNs, cards, IBANs, phones and typed placeholders.
 --as-of fixes the exclusive window end for deterministic comparisons.
 The TUI defaults to the nearest Git worktree or current directory. Other commands default to user.
-Mode defaults to observe: record-only, never block, warn, redact, or modify an agent.
+Local rules default to observe. Hosted setup defaults to enforce and installs hooks.
+setup --mode observe reports tool outcomes without enforcing policies.
+setup --import yes uploads the last 30 days of activity for this agent and scope.
+Use --import no to skip history entirely. Omitting the flag previews locally.
+saas login and saas connect save credentials and leave existing hooks unchanged.
 eval binds a JSON event object to e. Evaluation errors are non-matches.
 Explicit eval --mode enforce exits 1 for a match, 0 for a non-match.
-hook reads one PreToolUse JSON event from stdin. Errors fail open.
+hook reads one tool event from stdin. Errors fail open.
 Observe hooks never enforce rules. Enforce: BLOCK exits 2, WARN adds agent context with exit 0.
 status reports invocation settings and capabilities without reading transcripts.
 With no arguments, interactive stdin/stdout launch the TUI. Otherwise help is printed.
@@ -131,6 +136,7 @@ enum Command {
     },
     HistoryImport {
         agent: fix::Agent,
+        scope: Scope,
         options: gentrail_local::saas::ImportOptions,
         json: bool,
         home: Option<PathBuf>,
@@ -243,6 +249,9 @@ enum Command {
     Saas(SaasAction),
     Setup {
         agent: fix::Agent,
+        mode: Mode,
+        scope: Scope,
+        import: Option<bool>,
         server: Option<String>,
         home: Option<PathBuf>,
     },
@@ -333,6 +342,7 @@ fn run(arguments: impl Iterator<Item = OsString>) -> Result<ExitCode, String> {
         }
         Command::HistoryImport {
             agent,
+            scope,
             options,
             json,
             home,
@@ -341,11 +351,13 @@ fn run(arguments: impl Iterator<Item = OsString>) -> Result<ExitCode, String> {
             let show_progress = !json && !options.dry_run && std::io::stderr().is_terminal();
             let progress = TerminalImportProgress::new(show_progress);
             let progress_cb = progress.callback();
-            let result = gentrail_local::saas::import_history_with_options(
+            let result = gentrail_local::saas::import_history_in_scope(
                 &home,
                 agent,
                 &options,
                 progress_cb.as_deref(),
+                std::time::SystemTime::now(),
+                &scope,
             );
             progress.finish();
             let report = result?;
@@ -553,6 +565,9 @@ fn run(arguments: impl Iterator<Item = OsString>) -> Result<ExitCode, String> {
         }
         Command::Setup {
             agent,
+            mode,
+            scope,
+            import,
             server,
             home,
         } => {
@@ -582,23 +597,20 @@ fn run(arguments: impl Iterator<Item = OsString>) -> Result<ExitCode, String> {
                 )?,
             };
             gentrail_local::saas::verify_access(&conn)?;
-            hooks::install_saas(hooks::Agent::parse(agent.name())?, &home)?;
-            let report = gentrail_local::saas::sync_sessions_with_options(
-                &home,
-                std::time::SystemTime::now().into(),
-                &Scope::User,
-                agent,
-                &gentrail_local::saas::ImportOptions::default(),
-                None,
-            )
-            .map_err(|e| format!("SaaS hook configured, history upload failed: {e}"))?;
-            let out = format!(
-                "SaaS hook configured for {} (enforce). Restart the agent and review any trust prompt. History spans: {} ({} sessions resumed).\n",
-                agent.name(),
-                report.span_summary(),
-                report.sessions_skipped_resumed,
-            );
-            write_output(out.as_bytes())?;
+            hooks::install_saas(
+                hooks::Agent::parse(agent.name())?,
+                &scope,
+                mode,
+                Some(&home),
+            )?;
+            write_output(
+                format!(
+                    "SaaS hook configured for {} ({} mode, {} scope). Restart the agent and review any trust prompt.\n",
+                    agent.name(), mode.name(), scope.name()
+                ).as_bytes(),
+            )?;
+            gentrail_local::saas::refresh_policy(&home, agent, &conn);
+            return setup_history(&home, agent, &scope, import);
         }
         Command::Saas(action) => match action {
             SaasAction::Login {
@@ -615,7 +627,11 @@ fn run(arguments: impl Iterator<Item = OsString>) -> Result<ExitCode, String> {
                         "Open this link in your browser to approve:\n  {url}"
                     );
                 })?;
-                let out = format!("Connected {} to {}\n", agent.name(), conn.endpoint);
+                let out = format!(
+                    "Saved credentials for {} at {}. Hook settings unchanged.\n",
+                    agent.name(),
+                    conn.endpoint
+                );
                 write_output(out.as_bytes())?;
             }
             SaasAction::Connect {
@@ -638,7 +654,7 @@ fn run(arguments: impl Iterator<Item = OsString>) -> Result<ExitCode, String> {
                 let path = conn.save(&home)?;
                 write_output(
                     format!(
-                        "Connected {} to {} (saved {})\n",
+                        "Saved credentials for {} at {} ({}). Hook settings unchanged.\n",
                         agent.name(),
                         conn.endpoint,
                         path.display()
@@ -1696,6 +1712,7 @@ fn parse_history_import(raw_args: &[OsString]) -> Result<Command, String> {
     let mut agent = fix::Agent::Claude;
     let mut options = gentrail_local::saas::ImportOptions::default();
     let mut json = false;
+    let mut scope = None;
     let mut home = None;
     let mut i = 0;
     while i < raw_args.len() {
@@ -1708,6 +1725,15 @@ fn parse_history_import(raw_args: &[OsString]) -> Result<Command, String> {
                     .and_then(|s| s.to_str())
                     .ok_or("--agent requires a harness name")?;
                 agent = fix::Agent::parse(value)?;
+            }
+            "--scope" if scope.is_none() => {
+                i += 1;
+                scope = Some(Scope::resolve(
+                    raw_args
+                        .get(i)
+                        .and_then(|s| s.to_str())
+                        .ok_or("--scope requires repo, dir, or user")?,
+                )?);
             }
             "--days" => {
                 i += 1;
@@ -1754,6 +1780,7 @@ fn parse_history_import(raw_args: &[OsString]) -> Result<Command, String> {
     }
     Ok(Command::HistoryImport {
         agent,
+        scope: scope.unwrap_or(Scope::User),
         options,
         json,
         home,
@@ -1852,56 +1879,113 @@ fn parse_feedback(raw_args: &[OsString]) -> Result<Command, String> {
     })
 }
 
-fn parse_setup(raw_args: &[OsString]) -> Result<Command, String> {
-    let args: Vec<String> = raw_args
-        .iter()
-        .map(|s| {
-            s.to_str()
-                .map(str::to_owned)
-                .ok_or("argument must be UTF-8")
-        })
-        .collect::<Result<_, _>>()?;
-    let mut agent: Option<fix::Agent> = None;
-    let mut server: Option<String> = None;
-    let mut home: Option<PathBuf> = None;
-    let mut i = 0;
-    while i < args.len() {
-        let (flag, ignored) = if let Some(rest) = args[i].strip_prefix("--/") {
-            (format!("--{rest}"), true)
-        } else {
-            (args[i].clone(), false)
-        };
-        match flag.as_str() {
-            "--agent" => {
-                i += 1;
-                let value = args.get(i).ok_or("--agent requires a value")?;
-                let parsed = fix::Agent::parse(value)?;
-                if !ignored {
-                    agent = Some(parsed);
-                }
-            }
-            "--server" | "--url" => {
-                i += 1;
-                let value = args.get(i).ok_or("--url requires a value")?;
-                if !ignored {
-                    server = Some(value.clone());
-                }
-            }
-            "--home" => {
-                i += 1;
-                let value = args.get(i).ok_or("--home requires a value")?;
-                if !ignored {
-                    home = Some(PathBuf::from(value));
-                }
-            }
-            other => return Err(format!("unknown setup option: {other}")),
+fn setup_history(
+    home: &Path,
+    agent: fix::Agent,
+    scope: &Scope,
+    import: Option<bool>,
+) -> Result<ExitCode, String> {
+    if import == Some(false) {
+        write_output(b"Skipped history import.\ngentrail setup status: complete\n")?;
+        return Ok(ExitCode::SUCCESS);
+    }
+
+    // Never upload when the caller hasn't explicitly opted in.
+    let options = gentrail_local::saas::ImportOptions {
+        dry_run: import.is_none(),
+        ..Default::default()
+    };
+    let progress = TerminalImportProgress::new(!options.dry_run && std::io::stderr().is_terminal());
+    let progress_cb = progress.callback();
+    let result = gentrail_local::saas::import_history_in_scope(
+        home,
+        agent,
+        &options,
+        progress_cb.as_deref(),
+        std::time::SystemTime::now(),
+        scope,
+    );
+    progress.finish();
+    let report =
+        result.map_err(|e| format!("SaaS hook configured, history processing failed: {e}"))?;
+    if options.dry_run {
+        if report.sessions_found > 0 {
+            write_output(format!(
+                "Last 30 days · Sessions found: {} · Tool calls: {}. No history uploaded.\nRun setup again with --import yes to send model usage and tool calls with masked arguments, or --import no to skip.\ngentrail setup status: needs-import-answer\n",
+                report.sessions_found, report.tool_calls_found,
+            ).as_bytes())?;
+            return Ok(ExitCode::SUCCESS);
         }
-        i += 1;
+        write_output(b"No new sessions found in the last 30 days.\n")?;
+    } else {
+        write_output(
+            format!(
+                "History spans: {}. Sessions resumed: {}.\n",
+                report.span_summary(),
+                report.sessions_skipped_resumed,
+            )
+            .as_bytes(),
+        )?;
+        if report.spans_unverified > 0 {
+            return Err(
+                "The server did not confirm storage. Check the collector before retrying.".into(),
+            );
+        }
+        if report.spans_rejected > 0 {
+            write_output(b"The server rejected some history. Review the rejected spans before retrying.\ngentrail setup status: import-partial\n")?;
+            return Ok(ExitCode::from(2));
+        }
+    }
+    write_output(b"gentrail setup status: complete\n")?;
+    Ok(ExitCode::SUCCESS)
+}
+
+fn parse_setup(raw_args: &[OsString]) -> Result<Command, String> {
+    let mut agent = None;
+    let mut server = None;
+    let mut home = None;
+    let mut mode = None;
+    let mut scope = None;
+    let mut import = None;
+    let mut args = raw_args.iter();
+    while let Some(arg) = args.next() {
+        let (ignored, flag) = strip_commented_flag(arg.to_str().ok_or("argument must be UTF-8")?);
+        let value = args
+            .next()
+            .and_then(|s| s.to_str())
+            .ok_or_else(|| format!("{flag} requires a value"))?;
+        if ignored {
+            continue;
+        }
+        match flag.as_str() {
+            "--agent" if agent.is_none() => agent = Some(fix::Agent::parse(value)?),
+            "--server" | "--url" if server.is_none() => server = Some(value.to_owned()),
+            "--home" if home.is_none() => home = Some(PathBuf::from(value)),
+            "--scope" if scope.is_none() => scope = Some(Scope::resolve(value)?),
+            "--mode" if mode.is_none() => {
+                mode = Some(match value {
+                    "observe" => Mode::Observe,
+                    "enforce" => Mode::Enforce,
+                    _ => return Err("--mode must be observe or enforce".into()),
+                });
+            }
+            "--import" if import.is_none() => {
+                import = Some(match value {
+                    "yes" => true,
+                    "no" => false,
+                    _ => return Err("--import must be yes or no".into()),
+                });
+            }
+            other => return Err(format!("unknown or repeated setup option: {other}")),
+        }
     }
     Ok(Command::Setup {
         agent: agent.ok_or("setup requires --agent")?,
         server,
         home,
+        mode: mode.unwrap_or(Mode::Enforce),
+        scope: scope.unwrap_or(Scope::User),
+        import,
     })
 }
 

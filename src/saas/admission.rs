@@ -191,6 +191,7 @@ pub(super) fn decision(
     {
         response.decision = "BLOCK".into();
         response.rule = "admission-unconfirmed".into();
+        response.outcome = "unavailable".into();
         response.message = "Gentrail could not confirm authorization for this attempt. Check its status before trying again.".into();
     }
     Ok(response)

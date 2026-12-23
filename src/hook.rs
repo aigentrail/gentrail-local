@@ -137,8 +137,8 @@ fn run_checked(
     input: &mut impl Read,
 ) -> Result<Outcome, String> {
     let raw_input = read_bounded(input)?;
-    let connected = match (scope, mode, home, agent) {
-        (Scope::User, Mode::Enforce, Some(home), Some(agent)) => {
+    let connected = match (home, agent) {
+        (Some(home), Some(agent)) => {
             serde_json::from_slice::<crate::saas::live::Event<'_>>(&raw_input)
                 .ok()
                 .map(|event| (home, agent, event))
@@ -205,7 +205,7 @@ fn run_checked(
     let Some((home, agent, event)) = connected else {
         return Ok(local_outcome);
     };
-    if event.hook_event_name != "PreToolUse" {
+    if mode != Mode::Enforce || event.hook_event_name != "PreToolUse" {
         return Ok(local_outcome);
     }
     let mut combined = local_outcome;

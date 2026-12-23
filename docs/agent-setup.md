@@ -47,25 +47,51 @@ Or launch the interactive TUI:
 gentrail --scope user
 ```
 
-## 3. Optional: connect to a Gentrail workspace
+## 3. Optional workspace connection
 
-If the user provides a Gentrail server URL (such as `https://dev.gentrail.ai`):
+Ask which agent and workspace to connect. Check `gentrail setup --help` for
+`--mode` and `--import` before using the setup commands below. Older releases
+can install enforcing hooks and start a history upload automatically.
+
+To save credentials without installing hooks or uploading history, open the
+approval link printed by the first command and approve it in your browser.
+Replace the agent name and server URL with your own.
 
 ```sh
-gentrail setup --agent <claude|claude-code|codex|pi|omp|agy> --url <SERVER_URL>
+gentrail saas login --agent omp --url <SERVER_URL>
+gentrail saas status --agent omp
 ```
 
-- This starts a browser device-approval flow, prints an approval URL, saves the
-  connection locally with `0600` permissions, installs observe-mode hooks, and
-  syncs the org policy bundle.
-- If the user provides an API key directly instead of browser approval:
-  ```sh
-  gentrail saas connect --agent <agent> --url <SERVER_URL> --api-key <API_KEY>
-  ```
-- Verify the connection status without printing any secrets:
-  ```sh
-  gentrail saas status --agent <agent>
-  ```
+`saas status` checks local configuration. It lists saved credentials and the
+user-level hook state separately. Existing hooks keep their configuration when
+you sign in. If a connected hook is already installed, it can use the new
+credentials.
+
+Only install a live hook when explicitly requested. To report future tool
+results for the current Git repository while keeping enforcement off, run
+
+```sh
+gentrail setup --agent omp --url <SERVER_URL> --scope repo --mode observe --import no
+gentrail hooks status --agent omp --scope repo
+```
+
+- Choose `claude` (also `claude-code`), `codex`, `pi`, `omp` or `agy`. Restart
+  the agent and review its trust prompt. Setup can start browser approval if
+  there are no saved credentials.
+- `--scope user` is the default. Use `--scope dir` for the current directory or
+  `--scope repo` for its Git repository. Scope also limits the history import.
+  Check project configuration before sharing it.
+- Setup defaults to `--mode enforce`, which can block tool calls.
+  `--mode observe` reports identifiable results and skips online decisions.
+  Reports can include masked tool arguments, such as commands and paths.
+- `--import no` skips reading history. Omitting this flag previews the last 30
+  days locally. Use `--import yes` only with explicit approval to upload model
+  usage, tool names, outcomes and masked arguments. For a history import without
+  hooks or with arguments removed, see
+  [Workspace sync](guide.md#workspace-sync).
+- Review the final setup status. `needs-import-answer` leaves history local. If
+  an upload fails, check the receipt before retrying. The hook may already be
+  installed.
 
 ## 4. Optional: install local hooks (offline)
 
@@ -102,6 +128,7 @@ Report back to the user with:
 
 1. Installed `gentrail --version` and binary path (`command -v gentrail`).
 2. Scan summary (sessions, tool calls, failed calls, and top 3 recommendations).
-3. If SaaS setup was requested: `gentrail saas status --agent <agent>` output
-   (never print API keys or tokens).
-4. Any errors encountered verbatim.
+3. If a workspace connection was requested, report `saas status` and the
+   selected scope's `hooks status` separately. Include the final setup status
+   and import counts if applicable.
+4. Any errors, with credentials and approval links removed.

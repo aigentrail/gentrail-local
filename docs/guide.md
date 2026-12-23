@@ -209,6 +209,57 @@ Restart the agent and review its native trust prompt. Remove with
 mode does not block calls. Enforcement requires rules, fails open on operational
 errors, and is not a sandbox.
 
+## Workspace sync
+
+You can save credentials, import past activity and install a live hook
+independently. Replace `omp` with `claude`, `codex`, `pi` or `agy` as needed.
+Use the URL for your own workspace.
+
+```sh
+gentrail saas login --agent omp --url <SERVER_URL>
+gentrail saas status --agent omp
+```
+
+Open the approval link and confirm the agent in your browser. An API key can
+also be saved with `gentrail saas connect`. Neither command changes hook files
+or uploads history. Already connected hooks can use the saved credentials.
+`saas status` reads local settings only.
+
+To review recent activity for your current repository, run
+
+```sh
+gentrail history-import --agent omp --scope repo --strip-args --dry-run
+```
+
+To upload these sessions without tool arguments, run
+
+```sh
+gentrail history-import --agent omp --scope repo --strip-args
+```
+
+The default is 30 days and user scope. Both `history-import` and `saas sync`
+support `--scope user|repo|dir`, `--days N` and `--all`. Sync also refreshes
+cached policy rules. The importer skips unchanged, acknowledged files on retry.
+A legacy server may return no storage receipt. Unverified or rejected spans
+prevent checkpointing their sessions. Accepted spans may include replays of
+earlier data. Dashboard summaries can update later.
+
+For live reporting, first check that `gentrail setup --help` lists `--import`
+and `--mode`. To enable reporting for this repository without reading history,
+run
+
+```sh
+gentrail setup --agent omp --url <SERVER_URL> --scope repo --mode observe --import no
+gentrail hooks status --agent omp --scope repo
+```
+
+Restart the agent and review its trust prompt. Setup defaults to enforcement and
+can block calls. Observe mode skips online decisions and reports results when
+the harness supplies session and call IDs. History import can fill gaps if live
+reporting failed or identifiers were missing. Separate local data protection
+hooks have their own status. To stop live reporting, run
+`gentrail hooks remove --agent omp --scope repo` and restart the agent.
+
 ## Back up and restore Local
 
 Close the TUI first. Back up to a **new file** in a private directory:
@@ -305,8 +356,8 @@ a network service or manage deployments.
   interchangeable with local token maps.
 - Local hooks evaluate rules on this machine. They don’t replace a connected
   agent’s server policy checks.
-- Keep the Go CLI for `serve`, snapshots, account setup and deployment
-  management. Local `update` updates the executable, not a deployment.
+- Keep the Go CLI for `serve`, snapshots and deployment management. Local
+  `update` updates the executable, not a deployment.
 
 ## What can leave your machine?
 
@@ -322,6 +373,13 @@ Gentrail runs offline by default. These actions have separate opt-in boundaries:
   harness still has its own permissions and may read files or contact its
   provider. Inline discussion uses the native CLI with restricted permissions
   instead.
+- **Workspace sync.** A connected hook can send identifiers, tool names,
+  shortened and masked arguments, policy checks and outcomes. History imports
+  may also include model names, token counts and timestamps. Command text and
+  paths can still contain sensitive data. Use `--strip-args` on `history-import`
+  or `saas sync` to omit arguments. Hosted setup installs hooks. History upload
+  during setup requires `--import yes`. Use `--import no` to skip the history
+  scan. Omitting the flag previews history locally.
 - **Summary upload:** `gentrail connect` saves and previews aggregate JSON
   locally. Upload requires an explicit HTTPS endpoint and confirmation, or
   `--yes`. `gentrail connect --dry-run --output summary.json` writes a preview

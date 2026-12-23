@@ -64,23 +64,26 @@ pub enum State {
 }
 
 /// Local installs never upload merely because an account is added.
-/// Only explicit SaaS setup creates a connected user-scope hook.
+/// Only explicit SaaS setup creates a connected hook in the selected scope.
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Binding {
     Local(Mode),
-    Saas,
+    Saas(Mode),
 }
 
 impl Binding {
     fn mode(self) -> Mode {
         match self {
-            Self::Local(mode) => mode,
-            Self::Saas => Mode::Enforce,
+            Self::Local(mode) | Self::Saas(mode) => mode,
         }
     }
 
+    fn is_saas(self) -> bool {
+        matches!(self, Self::Saas(_))
+    }
+
     fn timeout_seconds(self) -> u32 {
-        if self == Self::Saas { 12 } else { 2 }
+        if self.is_saas() { 12 } else { 2 }
     }
 }
 
@@ -100,15 +103,20 @@ pub struct Status {
     pub saas: bool,
 }
 
-pub fn install_saas(agent: Agent, home: &Path) -> Result<(), String> {
+pub fn install_saas(
+    agent: Agent,
+    scope: &Scope,
+    mode: Mode,
+    home: Option<&Path>,
+) -> Result<(), String> {
     #[cfg(unix)]
     {
         run_unix(
             Action::Install,
             Selection::One(agent),
-            &Scope::User,
-            Binding::Saas,
-            Some(home),
+            scope,
+            Binding::Saas(mode),
+            home,
             None,
             || Ok(()),
         )
@@ -116,7 +124,7 @@ pub fn install_saas(agent: Agent, home: &Path) -> Result<(), String> {
     }
     #[cfg(not(unix))]
     {
-        let _ = (agent, home);
+        let _ = (agent, scope, mode, home);
         Err("SaaS hook installation currently requires Unix".into())
     }
 }
@@ -133,7 +141,8 @@ pub fn saas_status(agent: Agent, home: &Path) -> &'static str {
     .ok()
     .and_then(|rows| rows.into_iter().next())
     {
-        Some(row) if row.saas => "configured",
+        Some(row) if row.saas && row.mode == Some(Mode::Observe) => "configured (observe)",
+        Some(row) if row.saas => "configured (enforce)",
         Some(row) if row.state == State::Configured => "local only",
         Some(row) if row.state == State::Absent => "not installed",
         Some(_) => "modified",
@@ -285,14 +294,14 @@ fn run_unix(
         let observe = Binding::Local(Mode::Observe);
         let enforce = Binding::Local(Mode::Enforce);
         let mut known = vec![(render(observe)?, observe), (render(enforce)?, enforce)];
-        if matches!(scope, Scope::User) {
-            known.push((render(Binding::Saas)?, Binding::Saas));
+        for kind in [Binding::Saas(Mode::Enforce), Binding::Saas(Mode::Observe)] {
+            known.push((render(kind)?, kind));
         }
         let desired = known
             .iter()
             .find(|(_, kind)| *kind == requested)
             .map(|(command, _)| command.as_str())
-            .ok_or("SaaS hooks require user scope")?;
+            .ok_or("unsupported hook configuration")?;
         let update = if matches!(agent, Agent::Pi | Agent::Omp) {
             let original = before.as_deref();
             if let Some(bytes) = original
@@ -326,7 +335,7 @@ fn run_unix(
         } else if agent == Agent::Agy {
             let entry = |command: &str, kind: Binding| {
                 let group = json!([{"matcher":"*","hooks":[{"type":"command","command":command,"timeout":kind.timeout_seconds()}]}]);
-                if kind == Binding::Saas {
+                if kind.is_saas() {
                     json!({"PreToolUse": group, "PostToolUse": group})
                 } else {
                     json!({"PreToolUse": group})
@@ -353,14 +362,14 @@ fn run_unix(
                 &marker,
                 "PreToolUse",
             )?;
-            if requested == Binding::Saas || plan.mode == Some(Binding::Saas) {
+            if requested.is_saas() || plan.mode.is_some_and(Binding::is_saas) {
                 let events: &[&str] = if agent == Agent::Claude {
                     &["PostToolUse", "PostToolUseFailure"]
                 } else {
                     &["PostToolUse"]
                 };
                 for event in events {
-                    let event_action = if action == Action::Install && requested != Binding::Saas {
+                    let event_action = if action == Action::Install && !requested.is_saas() {
                         Action::Remove
                     } else {
                         action
@@ -374,7 +383,7 @@ fn run_unix(
                         &marker,
                         event,
                     )?;
-                    if action == Action::Status && post.mode != Some(Binding::Saas) {
+                    if action == Action::Status && post.mode != plan.mode {
                         plan.state = State::Modified;
                     }
                     plan.bytes = post.bytes;
@@ -405,10 +414,10 @@ fn run_unix(
                 update.mode.map(Binding::mode)
             },
             saas: match action {
-                Action::Install => requested == Binding::Saas,
+                Action::Install => requested.is_saas(),
                 Action::Remove => false,
                 Action::Status => {
-                    update.state == State::Configured && update.mode == Some(Binding::Saas)
+                    update.state == State::Configured && update.mode.is_some_and(Binding::is_saas)
                 }
             },
         });
@@ -522,26 +531,26 @@ fn pi_mode(
     let configuration: Value = serde_json::from_str(configuration).ok()?;
     let executable = Path::new(configuration["executable"].as_str()?);
     validate_path(executable).ok()?;
+    let mode = if configuration["enforce"].as_bool()? {
+        Mode::Enforce
+    } else {
+        Mode::Observe
+    };
     let kind = if configuration["arguments"]
         .as_array()?
         .iter()
         .any(|arg| arg == "--agent")
     {
-        if !matches!(scope, Scope::User) {
-            return None;
-        }
-        Binding::Saas
-    } else if configuration["enforce"].as_bool()? {
-        Binding::Local(Mode::Enforce)
+        Binding::Saas(mode)
     } else {
-        Binding::Local(Mode::Observe)
+        Binding::Local(mode)
     };
     let expected = binding(agent, scope, kind, executable, root, home, marker).ok()?;
     if expected == text {
         return Some(kind);
     }
     // Exact legacy local adapters may be upgraded. Never discard user edits.
-    if kind == Binding::Saas {
+    if kind.is_saas() {
         return None;
     }
     let previous = PI_ADAPTER
@@ -574,7 +583,7 @@ fn binding(
 ) -> Result<String, String> {
     let mode = kind.mode();
     if !matches!(agent, Agent::Pi | Agent::Omp) {
-        let target = if kind == Binding::Saas {
+        let target = if kind.is_saas() {
             format!("--agent {} ", agent.name())
         } else {
             String::new()
@@ -598,14 +607,14 @@ fn binding(
         "--home",
         home.to_str().ok_or("invalid hook home")?,
     ];
-    if kind == Binding::Saas {
+    if kind.is_saas() {
         args.extend(["--agent", agent.name()]);
     }
     let mut configuration = json!({"executable":executable,"root":root,"arguments":args,"enforce":mode == Mode::Enforce});
-    if kind == Binding::Saas {
+    if kind.is_saas() {
         configuration["timeout"] = json!(kind.timeout_seconds() * 1000);
     }
-    let adapter = if kind == Binding::Saas {
+    let adapter = if kind.is_saas() {
         let body = PI_ADAPTER
             .strip_suffix("}\n")
             .ok_or("invalid extension template")?;

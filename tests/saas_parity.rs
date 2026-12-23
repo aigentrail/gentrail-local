@@ -111,10 +111,14 @@ impl MockServer {
                         r#"{"error":"unauthorized"}"#.to_owned(),
                     )
                 } else if method == "GET" && path == "/api/v1/access" {
-                    let access = if decide_mode == "native" {
-                        json!({"agent_id":"bound-agent","organization_id":"org"})
-                    } else {
-                        json!({"ok":true})
+                    let access = match decide_mode {
+                        "native" => {
+                            json!({"agent_id":"bound-agent","organization_id":"org","permissions":["decide"]})
+                        }
+                        "empty-access" => json!({}),
+                        "missing-grants" => json!({"agent_id":"gentrail-omp","permissions":[]}),
+                        "unbound" => json!({"organization_id":"org","permissions":["decide"]}),
+                        _ => json!({"ok":true}),
                     };
                     ("200 OK".to_owned(), Vec::new(), access.to_string())
                 } else if method == "POST" && path == "/api/v1/decide" {
@@ -1531,7 +1535,7 @@ fn setup_opts_in_per_harness_and_never_claims_an_uninstalled_hook() {
                 .replace("configuration.timeout ?? 1500", "1500");
             fs::write(&file, legacy).unwrap();
         }
-        let setup = run(&["setup", "--url", &server.addr]);
+        let setup = run(&["setup", "--url", &server.addr, "--import", "no"]);
         assert!(
             setup.status.success(),
             "setup {}: {}",
@@ -1545,7 +1549,11 @@ fn setup_opts_in_per_harness_and_never_claims_an_uninstalled_hook() {
         assert_eq!(status[0]["state"], "configured");
         assert_eq!(status[0]["saas"], true);
         assert_eq!(status[0]["mode"], "enforce");
-        assert!(run(&["setup"]).status.success());
+        let omitted = run(&["setup"]);
+        assert!(omitted.status.success());
+        assert!(
+            String::from_utf8_lossy(&omitted.stdout).ends_with("gentrail setup status: complete\n")
+        );
         assert_eq!(fs::read_to_string(&file).unwrap(), generated);
 
         let edited = generated.replacen("--agent", "--other", 1);
@@ -1553,6 +1561,9 @@ fn setup_opts_in_per_harness_and_never_claims_an_uninstalled_hook() {
         let failed = run(&["setup"]);
         assert!(!failed.status.success());
         assert!(failed.stdout.is_empty());
+        assert!(
+            String::from_utf8_lossy(&failed.stderr).ends_with("gentrail setup status: failed\n")
+        );
         assert_eq!(fs::read_to_string(&file).unwrap(), edited);
         fs::write(&file, generated).unwrap();
         assert!(run(&["hooks", "remove"]).status.success());
@@ -1560,6 +1571,223 @@ fn setup_opts_in_per_harness_and_never_claims_an_uninstalled_hook() {
             String::from_utf8_lossy(&run(&["saas", "status"]).stdout)
                 .contains("SaaS user hook: not installed")
         );
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn setup_keeps_history_opt_in_and_scoped_and_reports_the_servers_receipt() {
+    let server = MockServer::start("synthetic-scope", "allow");
+    let temp = tempfile::tempdir().unwrap();
+    let home = temp.path().canonicalize().unwrap();
+    let project = home.join("project");
+    fs::create_dir_all(project.join(".git")).unwrap();
+    let history = home.join(".omp/agent/sessions");
+    for (id, cwd) in [("included", &project), ("unrelated", &home)] {
+        let name = format!("{id}.jsonl");
+        write_omp_session(&history, &name, id, id);
+        let now = (chrono::DateTime::<chrono::Utc>::from(std::time::SystemTime::now())
+            - chrono::Duration::seconds(3))
+        .to_rfc3339();
+        let input = fs::read_to_string(history.join(&name))
+            .unwrap()
+            .replace("/tmp/demo", cwd.to_str().unwrap())
+            .replace("2026-01-10T00:01:00Z", &now);
+        fs::write(history.join(&name), input).unwrap();
+    }
+    Connection::new(
+        Agent::Omp,
+        &server.addr,
+        "synthetic-scope",
+        None,
+        WhenUnreachable::Allow,
+    )
+    .unwrap()
+    .save(&home)
+    .unwrap();
+    let run = |args: &[&str]| {
+        Command::new(env!("CARGO_BIN_EXE_gentrail"))
+            .env("HOME", &home)
+            .env("GENTRAIL_CREDSTORE", "file")
+            .current_dir(&project)
+            .args(args)
+            .args(["--agent", "omp", "--home"])
+            .arg(&home)
+            .output()
+            .unwrap()
+    };
+    for invalid in [
+        vec!["setup", "--import", "true"],
+        vec!["setup", "--import", "no", "--import", "yes"],
+        vec!["setup", "--mode", "on"],
+        vec!["setup", "--scope", "unknown"],
+        vec!["setup", "--scope", "dir", "--scope", "user"],
+        vec!["setup", "--api-key", "unsupported"],
+    ] {
+        let failed = run(&invalid);
+        assert!(!failed.status.success());
+        assert!(
+            String::from_utf8_lossy(&failed.stderr).ends_with("gentrail setup status: failed\n")
+        );
+    }
+    assert!(!home.join(".omp/agent/extensions").exists());
+
+    // A malformed cursor would refuse a read. --import no must not open it.
+    let cursor = home.join(".gentrail/history-import-state.json");
+    fs::create_dir_all(&cursor).unwrap();
+    let setup = |args: &[&str]| {
+        let result = run(&[&["setup", "--scope", "dir", "--mode", "observe"][..], args].concat());
+        (
+            result.status.success(),
+            String::from_utf8(result.stdout).unwrap(),
+            String::from_utf8(result.stderr).unwrap(),
+        )
+    };
+    let (ok, out, err) = setup(&["--import", "no"]);
+    assert!(ok, "{err}");
+    assert!(out.contains("observe mode, dir scope"));
+    assert!(out.ends_with("gentrail setup status: complete\n"));
+    assert!(
+        project
+            .join(".omp/extensions/gentrail-local-dir.js")
+            .exists()
+    );
+    assert!(!home.join(".omp/agent/extensions").exists());
+    fs::remove_dir(&cursor).unwrap();
+
+    let (ok, out, err) = setup(&[]);
+    assert!(ok, "{err}");
+    assert!(out.contains("Sessions found: 1 · Tool calls: 1"), "{out}");
+    assert!(out.ends_with("gentrail setup status: needs-import-answer\n"));
+    for scope in ["dir", "repo"] {
+        let preview = run(&["history-import", "--dry-run", "--scope", scope, "--json"]);
+        assert!(preview.status.success());
+        let json: Value = serde_json::from_slice(&preview.stdout).unwrap();
+        assert_eq!(json["sessions_found"], 1);
+    }
+    assert!(!cursor.exists());
+    assert!(server.received_otlp.lock().unwrap().is_empty());
+    server.queue_trace_response("200 OK", &[], "{}");
+    let (ok, out, err) = setup(&["--import", "yes"]);
+    assert!(!ok);
+    assert!(out.contains("3 unverified"));
+    assert!(err.ends_with("gentrail setup status: failed\n"));
+    server.queue_trace_response(
+        "200 OK",
+        &[("Gentrail-Accepted-Spans", "2")],
+        r#"{"partialSuccess":{"rejectedSpans":"1"}}"#,
+    );
+    let (ok, out, _) = setup(&["--import", "yes"]);
+    assert!(!ok);
+    assert!(out.ends_with("gentrail setup status: import-partial\n"));
+    let (ok, out, err) = setup(&["--import", "yes"]);
+    assert!(ok, "{err}");
+    assert!(out.contains("3 submitted, 3 accepted, 0 rejected"));
+    assert!(out.ends_with("gentrail setup status: complete\n"));
+    let (ok, out, err) = setup(&["--import", "yes"]);
+    assert!(ok, "{err}");
+    assert!(out.contains("Sessions resumed: 1"));
+    let captured = server.received_otlp.lock().unwrap();
+    assert_eq!(captured.len(), 3);
+    for req in captured.iter() {
+        assert!(req.to_string().contains("included"));
+        assert!(!req.to_string().contains("unrelated"));
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn observed_project_hook_only_reports_results_and_never_enforces() {
+    let server = MockServer::start("synthetic-observe", "block");
+    let temp = tempfile::tempdir().unwrap();
+    let home = temp.path().canonicalize().unwrap();
+    let project = home.join("project");
+    fs::create_dir_all(project.join(".git")).unwrap();
+    Connection::new(
+        Agent::Omp,
+        &server.addr,
+        "synthetic-observe",
+        None,
+        WhenUnreachable::Block,
+    )
+    .unwrap()
+    .save(&home)
+    .unwrap();
+    let run = |args: &[&str]| {
+        Command::new(env!("CARGO_BIN_EXE_gentrail"))
+            .env("HOME", &home)
+            .env("GENTRAIL_CREDSTORE", "file")
+            .current_dir(&project)
+            .args(args)
+            .args(["--scope", "repo", "--agent", "omp", "--home"])
+            .arg(&home)
+            .output()
+            .unwrap()
+    };
+    let installed = run(&["setup", "--mode", "observe", "--import", "no"]);
+    assert!(
+        installed.status.success(),
+        "{}",
+        String::from_utf8_lossy(&installed.stderr)
+    );
+    let status: Value = serde_json::from_slice(&run(&["hooks", "status"]).stdout).unwrap();
+    assert_eq!(status[0]["mode"], "observe");
+    assert_eq!(status[0]["saas"], true);
+    if !Command::new("node")
+        .arg("--version")
+        .output()
+        .is_ok_and(|out| out.status.success())
+    {
+        return;
+    }
+    let script = r#"
+        import {readFileSync} from "node:fs";
+        const source = readFileSync(".omp/extensions/gentrail-local-repo.js");
+        const extension = await import("data:text/javascript;base64," + source.toString("base64"));
+        const handlers = {};
+        extension.default({on(name, handler) { handlers[name] = handler; }});
+        const ctx = {sessionManager:{getSessionId:()=>"observed-session"}};
+        const event = {toolName:"bash", toolCallId:"observed-call", input:{command:"echo ok"}};
+        if (await handlers.tool_call(event,ctx)) throw new Error("observed call was affected");
+        await handlers.tool_result({...event,isError:true,content:"PRIVATE_RESULT"},ctx);
+    "#;
+    let out = Command::new("node")
+        .env("HOME", &home)
+        .env("GENTRAIL_CREDSTORE", "file")
+        .current_dir(&project)
+        .args(["--input-type=module", "-e", script])
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert!(server.decisions.lock().unwrap().is_empty());
+    let reports = server.received_otlp.lock().unwrap();
+    assert_eq!(reports.len(), 1);
+    let spans = reports[0]["resourceSpans"][0]["scopeSpans"][0]["spans"]
+        .as_array()
+        .unwrap();
+    assert_eq!(spans.len(), 2);
+    assert!(reports[0].to_string().contains("observed-call"));
+    assert!(!reports[0].to_string().contains("PRIVATE_RESULT"));
+}
+
+#[test]
+fn setup_rejects_empty_or_unbound_access_and_missing_hook_permissions() {
+    for mode in ["empty-access", "missing-grants", "unbound", "native"] {
+        let server = MockServer::start("synthetic-grants", mode);
+        let conn = Connection::new(
+            Agent::Omp,
+            &server.addr,
+            "synthetic-grants",
+            None,
+            WhenUnreachable::Allow,
+        )
+        .unwrap();
+        // The native key belongs to a different bound agent here.
+        assert!(verify_access(&conn).is_err(), "{mode}");
     }
 }
 
@@ -1601,6 +1829,9 @@ fn admission_requires_matching_request_origin_and_consumed_reservation() {
             },
             "{mode}"
         );
+        if response.rule == "admission-unconfirmed" {
+            assert_eq!(response.outcome, "unavailable");
+        }
         assert_eq!(
             server.admissions.load(Ordering::Acquire),
             exchanges,
@@ -1633,7 +1864,7 @@ fn installed_omp_extension_correlates_real_results_and_keeps_distinct_calls_sepa
     let home = temp.path().canonicalize().unwrap();
     for args in [
         vec!["saas", "connect", "--api-key", "synthetic-native"],
-        vec!["setup"],
+        vec!["setup", "--mode", "enforce", "--import", "no"],
     ] {
         let out = Command::new(env!("CARGO_BIN_EXE_gentrail"))
             .env("HOME", &home)
