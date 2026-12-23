@@ -139,6 +139,14 @@ impl ToolArgsMode {
 const CEL_INPUT_BYTES_MAX: usize = 4096;
 const SAAS_DEFAULT_ORIGIN: &str = "https://app.gentrail.ai";
 
+fn saas_login_origin() -> String {
+    std::env::var("GENTRAIL_SAAS_URL")
+        .ok()
+        .map(|v| v.trim().to_owned())
+        .filter(|v| !v.is_empty())
+        .unwrap_or_else(|| SAAS_DEFAULT_ORIGIN.to_owned())
+}
+
 pub(super) enum ScreenAction {
     Quit,
     Continue,
@@ -1319,33 +1327,67 @@ impl Screen {
                     initial,
                     "Cannot start history import.",
                     move |sender| {
-                        let result = match crate::saas::import_history(
+                        let options = crate::saas::ImportOptions {
+                            dry_run: window.dry_run(),
+                            window_days: window.window_days(),
+                            strip_args: matches!(tool_args, ToolArgsMode::MetadataOnly),
+                            ..crate::saas::ImportOptions::default()
+                        };
+                        let progress_sender = sender.clone();
+                        let on_progress = |p: crate::saas::ImportProgress| {
+                            let throttle = if p.throttled { " · throttled, backing off" } else { "" };
+                            let rate = if p.elapsed_ms > 0 {
+                                (p.spans_submitted as u128 * 1000) / u128::from(p.elapsed_ms)
+                            } else {
+                                0
+                            };
+                            let _ = progress_sender.try_send(TaskEvent::Progress(format!(
+                                "Importing {} ({}, {}): {}/{} batches · {}/{} spans ({} spans/s) · {} sessions done, {} resumed{}",
+                                agent.name(),
+                                window.label(),
+                                tool_args.label(),
+                                p.batches_completed,
+                                p.batches_total,
+                                p.spans_submitted,
+                                p.spans_total,
+                                rate,
+                                p.sessions_completed,
+                                p.sessions_resumed,
+                                throttle,
+                            )));
+                        };
+                        let result = match crate::saas::import_history_with_options(
                             &home,
                             agent,
-                            window.dry_run(),
-                            window.window_days(),
+                            &options,
+                            Some(&on_progress),
                         ) {
                             Ok(res) if res.dry_run => Ok(format!(
-                                "Dry run ({}, {}, {}): {} session(s), {} tool call(s), {} model usage record(s) ready to import.",
+                                "Dry run ({}, {}, {}): {} session(s) ({} already synced), {} tool call(s), {} model usage record(s) ready to import.",
                                 res.agent,
                                 window.label(),
                                 tool_args.label(),
                                 res.sessions_found,
+                                res.sessions_skipped_resumed,
                                 res.tool_calls_found,
                                 res.usage_records_found,
                             )),
                             Ok(res) => Ok(format!(
-                                "Imported {} accepted / {} submitted ({} rejected) spans ({} tool calls, {} usage records across {} sessions, {}, {}) for {} in {} batch(es).",
+                                "Imported {} accepted / {} submitted ({} rejected) spans across {} sessions ({} resumed, {} tool calls, {} usage records, {}, {}) for {} in {} batch(es) ({} KiB gzip, {} retries, {:.1}s).",
                                 res.spans_accepted,
                                 res.spans_submitted,
                                 res.spans_rejected,
+                                res.sessions_found,
+                                res.sessions_skipped_resumed,
                                 res.tool_calls_found,
                                 res.usage_records_found,
-                                res.sessions_found,
                                 window.label(),
                                 tool_args.label(),
                                 res.agent,
-                                res.batches_sent
+                                res.batches_sent,
+                                res.compressed_bytes_sent.div_ceil(1024),
+                                res.retries,
+                                res.elapsed_ms as f64 / 1000.0,
                             )),
                             Err(e) => Err(format!(
                                 "History import failed ({}): {}",
@@ -1690,10 +1732,11 @@ impl Screen {
                             "Cannot start browser login.",
                             move |sender| {
                                 let url_sender = sender.clone();
+                                let origin = saas_login_origin();
                                 let result = crate::saas::desktop_login(
                                     &home,
                                     agent,
-                                    SAAS_DEFAULT_ORIGIN,
+                                    &origin,
                                     |url| {
                                         let _ = url_sender.try_send(TaskEvent::Progress(format!(
                                             "Open this link in your browser to approve {}:\n  {url}\nWaiting for approval…",
