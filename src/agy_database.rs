@@ -13,19 +13,22 @@ pub(crate) fn scan_path(
     history: &mut Option<Vec<crate::history::Event>>,
     detector: Option<crate::records::ScanDetector>,
 ) -> Result<(), String> {
+    // Open with `mode=ro&immutable=1` first when reading cleanly closed or
+    // oversized DBs so SQLite never tries to create `-shm` or run WAL recovery
+    // (which fails under `PRAGMA query_only=ON` or read-only directories).
+    let uri = format!("file:{}?mode=ro&immutable=1", path.display());
+    if let Ok(connection) = Connection::open_with_flags(
+        &uri,
+        OpenFlags::SQLITE_OPEN_READ_ONLY
+            | OpenFlags::SQLITE_OPEN_URI
+            | OpenFlags::SQLITE_OPEN_NO_MUTEX,
+    ) {
+        return scan_connection(connection, report, history, detector);
+    }
     let connection = Connection::open_with_flags(
         path,
         OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX,
     )
-    .or_else(|_| {
-        let uri = format!("file:{}?mode=ro&immutable=1", path.display());
-        Connection::open_with_flags(
-            uri,
-            OpenFlags::SQLITE_OPEN_READ_ONLY
-                | OpenFlags::SQLITE_OPEN_URI
-                | OpenFlags::SQLITE_OPEN_NO_MUTEX,
-        )
-    })
     .map_err(|_| "cannot open conversation database read-only")?;
     scan_connection(connection, report, history, detector)
 }

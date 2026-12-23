@@ -31,3 +31,5 @@ Total                       0                 0             0                   
 Coverage: 2 files · 12 missing roots · 0 unreadable · 0 unsupported files
 Records: 1 invalid · 0 unsupported · 1 undated
 Outcomes: 1 unmatched · 1 unknown · 1 unresolved
+
+Optional: connect to Gentrail SaaS for org dashboards and shared policies with `gentrail saas login`.
