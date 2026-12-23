@@ -4,6 +4,14 @@
 (
   set -eu
   umask 077
+  channel="${GENTRAIL_CHANNEL:-stable}"
+  for arg in "$@"; do
+    case "$arg" in
+      --nightly) channel=nightly ;;
+      --stable)  channel=stable ;;
+      *) echo "Unknown option: $arg (expected --nightly or --stable)" >&2; exit 1 ;;
+    esac
+  done
   case "$(uname -s)-$(uname -m)" in
     Darwin-arm64)  target=darwin-arm64;  digest=1a40a286573d2cd61d69f8514510a3966dc0dc1d07b41c7d573c51d2f4f019e9 ;;
     Darwin-x86_64) target=darwin-x86_64; digest=10e46b5b5accd5031fde2dd250781bdcf981afd4365c3eb42bebc96eb0a14bd4 ;;
@@ -30,8 +38,20 @@
   tmp=$(mktemp -d "$dir/.gentrail.XXXXXXXX")
   trap 'rm -rf "$tmp"' EXIT
   cd "$tmp"
-  curl -q -fLsS --retry 3 --proto '=https' --proto-redir '=https' -o archive.tar.gz \
-    "https://github.com/aigentrail/gentrail-local/releases/download/v0.8.5/gentrail-$target.tar.gz"
+  if [ "$channel" = nightly ]; then
+    curl -q -fLsS --retry 3 --proto '=https' --proto-redir '=https' -o archive.tar.gz \
+      "https://github.com/aigentrail/gentrail-local/releases/download/nightly/gentrail-$target.tar.gz"
+    curl -q -fLsS --retry 3 --proto '=https' --proto-redir '=https' -o SHA256SUMS \
+      "https://github.com/aigentrail/gentrail-local/releases/download/nightly/SHA256SUMS"
+    digest=$(awk -v f="gentrail-$target.tar.gz" '$2 == f { print $1; exit }' SHA256SUMS)
+    if [ -z "$digest" ]; then
+      echo "Could not find checksum for gentrail-$target.tar.gz in nightly SHA256SUMS" >&2
+      exit 1
+    fi
+  else
+    curl -q -fLsS --retry 3 --proto '=https' --proto-redir '=https' -o archive.tar.gz \
+      "https://github.com/aigentrail/gentrail-local/releases/download/v0.8.5/gentrail-$target.tar.gz"
+  fi
   if command -v sha256sum >/dev/null; then
     printf '%s  archive.tar.gz\n' "$digest" | sha256sum -c -
   else
@@ -41,7 +61,13 @@
   chmod 755 gentrail
   if [ "$existing" = true ]; then
     if cmp -s gentrail "$dir/gentrail"; then
-      printf 'Gentrail Local is already installed. Run: "%s/gentrail"\n' "$dir"
+      printf 'Gentrail Local (%s) is already up to date. Run: "%s/gentrail"\n' "$channel" "$dir"
+      exit 0
+    fi
+    if [ "$channel" = nightly ]; then
+      mv -f gentrail "$dir/gentrail"
+      "$dir/gentrail" --version
+      printf 'Updated Gentrail Local (nightly). Run: "%s/gentrail"\n' "$dir"
       exit 0
     fi
     echo "Existing binary differs. Nothing replaced. If you trust this Local installation, use its update command. Otherwise set GENTRAIL_BIN_DIR to another directory." >&2
@@ -50,5 +76,5 @@
   ./gentrail --version
   ln gentrail "$dir/"
   ln -s gentrail "$dir/gentrail-local"
-  printf 'Installed Gentrail Local. Run: "%s/gentrail"\n' "$dir"
+  printf 'Installed Gentrail Local (%s). Run: "%s/gentrail"\n' "$channel" "$dir"
 )

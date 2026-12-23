@@ -1,0 +1,115 @@
+name: nightly-release
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+env:
+  CARGO_BUILD_JOBS: 8
+  RUSTUP_TOOLCHAIN: 1.99.1
+
+jobs:
+  build-linux:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: ubuntu-24.04
+            target: x86_64-unknown-linux-musl
+            artifact: gentrail-linux-x86_64
+          - os: ubuntu-24.04-arm
+            target: aarch64-unknown-linux-musl
+            artifact: gentrail-linux-aarch64
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Rust toolchain
+        run: rustup toolchain install "$RUSTUP_TOOLCHAIN" --profile minimal --target "${{ matrix.target }}" --no-self-update
+      - name: Native musl toolchain
+        run: sudo apt-get update && sudo apt-get install -y --no-install-recommends musl-tools
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          key: nightly-linux-${{ matrix.target }}
+          cache-bin: false
+      - name: Build and package Linux nightly
+        run: |
+          set -euo pipefail
+          CC=musl-gcc cargo build --locked --release --target "${{ matrix.target }}"
+          mkdir -p dist
+          cp "target/${{ matrix.target }}/release/gentrail" LICENSE dist/
+          tar -C dist -czf "${{ matrix.artifact }}.tar.gz" gentrail LICENSE
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: nightly-${{ matrix.artifact }}
+          path: ${{ matrix.artifact }}.tar.gz
+          retention-days: 7
+
+  build-darwin:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: cachix/install-nix-action@3dc140bfc76c49fbd4dd958429132e3746bcb086 # v31
+      - uses: nix-community/cache-nix-action@7df957e333c1e5da7721f60227dbba6d06080569 # v7.0.0
+        with:
+          primary-key: nix-darwin-${{ hashFiles('flake.lock', 'flake.nix') }}
+          restore-prefixes-first-match: nix-darwin-
+          gc-max-store-size-linux: 4G
+          purge: true
+          purge-primary-key: always
+      - name: Prepare Darwin toolchains
+        run: nix build .#darwinToolchains --out-link darwin-toolchains
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          key: nightly-darwin
+          cache-bin: false
+      - name: Cross-compile Darwin nightly archives
+        run: |
+          set -euo pipefail
+          PATH="$PWD/darwin-toolchains/bin:$PATH"
+          for pair in "aarch64-apple-darwin:arm64:11.0" "x86_64-apple-darwin:x86_64:10.12"; do
+            IFS=: read -r target arch minimum <<< "$pair"
+            cargo build --locked --release --target "$target"
+            mkdir -p "dist-$arch"
+            cp "target/$target/release/gentrail" LICENSE "dist-$arch/"
+            tar -C "dist-$arch" -czf "gentrail-darwin-$arch.tar.gz" gentrail LICENSE
+          done
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: nightly-darwin
+          path: gentrail-darwin-*.tar.gz
+          retention-days: 7
+
+  publish-nightly:
+    needs: [build-linux, build-darwin]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          pattern: nightly-*
+          path: dist
+          merge-multiple: true
+      - name: Publish rolling nightly prerelease
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          cd dist
+          sha256sum gentrail-*.tar.gz > SHA256SUMS
+          NOTES="Rolling nightly build from \`main\` (\`${{ github.sha }}\`). Install with:\n\n\`\`\`sh\ncurl -fsSL https://raw.githubusercontent.com/aigentrail/gentrail-local/main/install.sh | sh -s -- --nightly\n\`\`\`"
+          if gh release view nightly --repo "${{ github.repository }}" >/dev/null 2>&1; then
+            gh release upload nightly gentrail-*.tar.gz SHA256SUMS --clobber --repo "${{ github.repository }}"
+            gh release edit nightly --target "${{ github.sha }}" --notes "$(printf '%b' "$NOTES")" --repo "${{ github.repository }}"
+          else
+            gh release create nightly gentrail-*.tar.gz SHA256SUMS --prerelease --target "${{ github.sha }}" --title "nightly" --notes "$(printf '%b' "$NOTES")" --repo "${{ github.repository }}"
+          fi
