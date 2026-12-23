@@ -64,14 +64,10 @@
       printf 'Gentrail Local (%s) is already up to date. Run: "%s/gentrail"\n' "$channel" "$dir"
       exit 0
     fi
-    if [ "$channel" = nightly ]; then
-      mv -f gentrail "$dir/gentrail"
-      "$dir/gentrail" --version
-      printf 'Updated Gentrail Local (nightly). Run: "%s/gentrail"\n' "$dir"
-      exit 0
-    fi
-    echo "Existing binary differs. Nothing replaced. If you trust this Local installation, use its update command. Otherwise set GENTRAIL_BIN_DIR to another directory." >&2
-    exit 1
+    ./gentrail --version
+    mv -f gentrail "$dir/gentrail"
+    printf 'Updated Gentrail Local (%s). Run: "%s/gentrail"\n' "$channel" "$dir"
+    exit 0
   fi
   ./gentrail --version
   ln gentrail "$dir/"
