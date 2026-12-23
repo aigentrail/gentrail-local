@@ -33,8 +33,36 @@ pub(super) struct Metadata {
     pub created_at: Option<Timestamp>,
     #[prost(message, optional, tag = "4")]
     pub tool_call: Option<ToolCall>,
+    #[prost(string, tag = "12")]
+    pub generation_id: String,
     #[prost(message, optional, tag = "29")]
     pub modified_tool_call: Option<ToolCall>,
+}
+
+#[derive(Clone, PartialEq, prost::Message)]
+pub(super) struct GenMetadataRow {
+    #[prost(message, optional, tag = "1")]
+    pub response: Option<GenModelResponse>,
+    #[prost(string, tag = "4")]
+    pub generation_id: String,
+}
+
+#[derive(Clone, PartialEq, prost::Message)]
+pub(super) struct GenModelResponse {
+    #[prost(message, optional, tag = "4")]
+    pub usage: Option<GenModelUsage>,
+    #[prost(string, tag = "19")]
+    pub model: String,
+}
+
+#[derive(Clone, PartialEq, prost::Message)]
+pub(super) struct GenModelUsage {
+    #[prost(int64, tag = "2")]
+    pub input_tokens: i64,
+    #[prost(int64, tag = "3")]
+    pub output_tokens: i64,
+    #[prost(int64, tag = "5")]
+    pub cache_read_tokens: i64,
 }
 
 #[derive(Clone, PartialEq, prost::Message)]

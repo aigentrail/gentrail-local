@@ -297,6 +297,7 @@ impl JsonStep {
                     nanos: time.timestamp_subsec_nanos() as i32,
                 }),
                 tool_call: metadata.tool_call,
+                generation_id: String::new(),
                 modified_tool_call: metadata.modified_tool_call,
             }),
         })
@@ -354,6 +355,231 @@ fn enum_number(value: &Value, status: bool) -> Result<i32, ()> {
         .iter()
         .find_map(|(variant, number)| (*variant == name).then_some(*number))
         .ok_or(())
+}
+
+#[derive(Clone, Debug)]
+pub(crate) struct AgyModelUsage {
+    pub model: String,
+    pub input_tokens: i64,
+    pub output_tokens: i64,
+    pub cache_read_tokens: i64,
+}
+
+#[derive(Clone, Debug)]
+pub(crate) struct AgyImportToolCall {
+    pub call_id: String,
+    pub tool_name: String,
+    pub raw_args: Value,
+    pub failed: bool,
+    pub at_ns: u64,
+}
+
+#[derive(Clone, Debug)]
+pub(crate) struct AgyImportUsage {
+    pub record_key: String,
+    pub model: String,
+    pub input_tokens: i64,
+    pub output_tokens: i64,
+    pub cache_read_tokens: i64,
+    pub at_ns: u64,
+}
+
+#[derive(Clone, Debug, Default)]
+pub(crate) struct AgyExtractedSession {
+    pub session_id: String,
+    pub tool_calls: Vec<AgyImportToolCall>,
+    pub usage_records: Vec<AgyImportUsage>,
+}
+
+pub(crate) fn decode_step_proto(raw: &[u8]) -> Option<Step> {
+    if raw.len() > RECORD_BYTES_MAX {
+        return None;
+    }
+    Step::decode(raw).ok()
+}
+
+pub(crate) fn decode_step_json(raw: &[u8]) -> Option<Step> {
+    if raw.len() > RECORD_BYTES_MAX {
+        return None;
+    }
+    std::str::from_utf8(raw)
+        .ok()
+        .and_then(|text| serde_json::from_str::<JsonStep>(text).ok())
+        .and_then(|step| step.into_proto().ok())
+}
+
+pub(crate) fn decode_gen_metadata_row(raw: &[u8]) -> Option<(String, AgyModelUsage)> {
+    if raw.len() > RECORD_BYTES_MAX {
+        return None;
+    }
+    let row = proto::GenMetadataRow::decode(raw).ok()?;
+    let resp = row.response?;
+    let model = resp.model.trim().to_owned();
+    let usage = resp.usage?;
+    let input_tokens = usage.input_tokens.max(0);
+    let output_tokens = usage.output_tokens.max(0);
+    let cache_read_tokens = usage.cache_read_tokens.max(0);
+    if model.is_empty() || input_tokens + output_tokens + cache_read_tokens <= 0 {
+        return None;
+    }
+    Some((
+        row.generation_id,
+        AgyModelUsage {
+            model,
+            input_tokens,
+            output_tokens,
+            cache_read_tokens,
+        },
+    ))
+}
+
+fn step_timestamp_ns(step: &Step, fallback_ns: u64) -> u64 {
+    step.metadata
+        .as_ref()
+        .and_then(|m| m.created_at.as_ref())
+        .and_then(|ts| {
+            let nanos = u32::try_from(ts.nanos)
+                .ok()
+                .filter(|n| *n < 1_000_000_000)?;
+            let dt = DateTime::<Utc>::from_timestamp(ts.seconds, nanos)?;
+            dt.timestamp_nanos_opt()
+                .filter(|&n| n > 0)
+                .map(|n| n as u64)
+        })
+        .unwrap_or(fallback_ns)
+}
+
+fn parse_agy_tool_args(call: &proto::ToolCall, parse_args: bool) -> Value {
+    if !parse_args
+        || call.arguments_json.is_empty()
+        || !call.invalid_json_str.is_empty()
+        || !call.invalid_json_err.is_empty()
+    {
+        return serde_json::json!({});
+    }
+    serde_json::from_str::<Value>(&call.arguments_json).unwrap_or_else(|_| serde_json::json!({}))
+}
+
+pub(crate) fn extract_steps_for_import(
+    steps: impl IntoIterator<Item = Step>,
+    fallback_ns: u64,
+    gen_rows: &[(usize, String, AgyModelUsage)],
+    parse_args: bool,
+) -> (Vec<AgyImportToolCall>, Vec<AgyImportUsage>) {
+    use std::collections::BTreeMap;
+
+    let mut call_order: Vec<String> = Vec::new();
+    let mut calls_by_id: BTreeMap<String, (AgyImportToolCall, bool)> = BTreeMap::new();
+    let mut gen_timestamps: BTreeMap<String, u64> = BTreeMap::new();
+
+    for step in steps {
+        let at_ns = step_timestamp_ns(&step, fallback_ns);
+        if let Some(md) = &step.metadata
+            && !md.generation_id.is_empty()
+        {
+            gen_timestamps
+                .entry(md.generation_id.clone())
+                .or_insert(at_ns);
+        }
+
+        let metadata_call = step
+            .metadata
+            .as_ref()
+            .and_then(|m| m.modified_tool_call.as_ref().or(m.tool_call.as_ref()));
+
+        match (step.kind, &step.body) {
+            (15, Some(Body::PlannerResponse(body))) => {
+                for call in &body.tool_calls {
+                    if call.id.is_empty() || call.name.is_empty() {
+                        continue;
+                    }
+                    if calls_by_id.contains_key(&call.id) {
+                        continue;
+                    }
+                    call_order.push(call.id.clone());
+                    calls_by_id.insert(
+                        call.id.clone(),
+                        (
+                            AgyImportToolCall {
+                                call_id: call.id.clone(),
+                                tool_name: call.name.clone(),
+                                raw_args: parse_agy_tool_args(call, parse_args),
+                                failed: false,
+                                at_ns,
+                            },
+                            false,
+                        ),
+                    );
+                }
+            }
+            (_, body) => {
+                let nested_call = match body {
+                    Some(Body::McpTool(mcp)) => mcp.tool_call.as_ref(),
+                    _ => None,
+                };
+                let Some(call) = metadata_call.or(nested_call) else {
+                    continue;
+                };
+                if call.id.is_empty() || call.name.is_empty() {
+                    continue;
+                }
+                let mut failed = step.status == 7;
+                let mut rejected = false;
+                if let Some(Body::RunCommand(cmd)) = body {
+                    rejected = cmd.user_rejected;
+                    failed |= cmd.exit_code.is_some_and(|code| code != 0) || cmd.timed_out;
+                } else if let Some(Body::McpTool(mcp)) = body {
+                    rejected = mcp.user_rejected;
+                }
+                let effective_failed = !rejected && matches!(step.status, 3 | 7) && failed;
+                let entry = AgyImportToolCall {
+                    call_id: call.id.clone(),
+                    tool_name: call.name.clone(),
+                    raw_args: parse_agy_tool_args(call, parse_args),
+                    failed: effective_failed,
+                    at_ns,
+                };
+                if let Some(existing) = calls_by_id.get_mut(&call.id) {
+                    // Executed step replaces any earlier planned call with the actual args/outcome.
+                    *existing = (entry, true);
+                } else {
+                    call_order.push(call.id.clone());
+                    calls_by_id.insert(call.id.clone(), (entry, true));
+                }
+            }
+        }
+    }
+
+    let mut tool_calls = Vec::with_capacity(call_order.len());
+    for id in call_order {
+        if let Some((tc, _)) = calls_by_id.remove(&id) {
+            tool_calls.push(tc);
+        }
+    }
+
+    let mut usage_records = Vec::with_capacity(gen_rows.len());
+    for (row_idx, gen_id, usage) in gen_rows {
+        let at_ns = if !gen_id.is_empty() {
+            gen_timestamps.get(gen_id).copied().unwrap_or(fallback_ns)
+        } else {
+            fallback_ns
+        };
+        let record_key = if !gen_id.is_empty() {
+            format!("gen:{gen_id}#{row_idx}")
+        } else {
+            format!("gen#{row_idx}")
+        };
+        usage_records.push(AgyImportUsage {
+            record_key,
+            model: usage.model.clone(),
+            input_tokens: usage.input_tokens,
+            output_tokens: usage.output_tokens,
+            cache_read_tokens: usage.cache_read_tokens,
+            at_ns,
+        });
+    }
+
+    (tool_calls, usage_records)
 }
 
 #[cfg(test)]

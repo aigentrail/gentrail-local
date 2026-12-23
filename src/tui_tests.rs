@@ -1573,6 +1573,10 @@ fn dst_tui_frontier_explorer_and_frame_invariants() -> Result<(), Box<dyn std::e
         OpenHooks,
         OpenConnect,
         OpenPii,
+        OpenCommandPalette,
+        OpenScopePicker,
+        OpenCustomCel,
+        ReturnRoot,
         TypeChar(char),
         Paste(u8),
         ClickHitTarget(u8),
@@ -1606,6 +1610,10 @@ fn dst_tui_frontier_explorer_and_frame_invariants() -> Result<(), Box<dyn std::e
                 Self::OpenHooks => "open_hooks",
                 Self::OpenConnect => "open_connect",
                 Self::OpenPii => "open_pii",
+                Self::OpenCommandPalette => "open_command_palette",
+                Self::OpenScopePicker => "open_scope_picker",
+                Self::OpenCustomCel => "open_custom_cel",
+                Self::ReturnRoot => "return_root",
                 Self::TypeChar(_) => "type_char",
                 Self::Paste(_) => "paste",
                 Self::ClickHitTarget(_) => "click_hit_target",
@@ -1647,15 +1655,22 @@ fn dst_tui_frontier_explorer_and_frame_invariants() -> Result<(), Box<dyn std::e
                 (200, 50),
             ];
             const TYPE_CHARS: [char; 8] = ['e', '.', 't', 'a', 'b', 's', '/', '_'];
-            match rng.gen_usize(14) {
+            let nav_targets = [
+                Self::OpenHooks,
+                Self::OpenConnect,
+                Self::OpenPii,
+                Self::OpenCommandPalette,
+                Self::OpenScopePicker,
+                Self::OpenCustomCel,
+                Self::ReturnRoot,
+            ];
+            match rng.gen_usize(16) {
                 0 | 1 => {
                     let (w, h) = *rng.choose(&SIZES);
                     Self::Resize(w, h)
                 }
-                2 => Self::OpenHooks,
-                3 => Self::OpenConnect,
-                4 => Self::OpenPii,
-                5 => Self::TypeChar(*rng.choose(&TYPE_CHARS)),
+                2 | 3 => *rng.choose(&nav_targets),
+                4 | 5 => Self::TypeChar(*rng.choose(&TYPE_CHARS)),
                 6 => Self::Paste(rng.gen_usize(3) as u8),
                 7..=9 => Self::ClickHitTarget(rng.gen_usize(32) as u8),
                 _ => Self::Key(*rng.choose(&KEYS)),
@@ -1716,8 +1731,8 @@ fn dst_tui_frontier_explorer_and_frame_invariants() -> Result<(), Box<dyn std::e
         bits
     };
 
-    let (base_seed, raw_seeds) = swarm_config(36);
-    let branch_count = raw_seeds.clamp(32, 200);
+    let (base_seed, raw_seeds) = swarm_config(48);
+    let branch_count = raw_seeds.clamp(48, 200);
     let mut tracker = SimTracker::from_env();
     let mut frontier: Frontier<TuiAction> = Frontier::with_capacity(32);
     let temp = tempfile::TempDir::new()?;
@@ -1765,8 +1780,8 @@ fn dst_tui_frontier_explorer_and_frame_invariants() -> Result<(), Box<dyn std::e
             );
         }
 
-        let mut width: u16 = 100;
-        let mut height: u16 = 30;
+        let mut width: u16 = 120;
+        let mut height: u16 = 32;
         let mut terminal = Terminal::new(TestBackend::new(width, height))?;
         terminal.draw(|frame| app.draw(frame))?;
 
@@ -1782,10 +1797,10 @@ fn dst_tui_frontier_explorer_and_frame_invariants() -> Result<(), Box<dyn std::e
                 }
                 actions
             } else {
-                (0..22).map(|_| TuiAction::random(&mut rng)).collect()
+                (0..24).map(|_| TuiAction::random(&mut rng)).collect()
             }
         } else {
-            (0..22).map(|_| TuiAction::random(&mut rng)).collect()
+            (0..24).map(|_| TuiAction::random(&mut rng)).collect()
         };
 
         let mut executed = Vec::with_capacity(plan.len());
@@ -1820,6 +1835,49 @@ fn dst_tui_frontier_explorer_and_frame_invariants() -> Result<(), Box<dyn std::e
                     app.setup = None;
                     let _ = app.control(Control::Pii);
                 }
+                TuiAction::OpenCommandPalette => {
+                    app.screen = None;
+                    app.settings = None;
+                    app.setup = None;
+                    app.modal = Modal::None;
+                    let _ = app.event(Event::Key(KeyEvent::new(
+                        KeyCode::Char('?'),
+                        KeyModifiers::NONE,
+                    )));
+                    let _ = app.poll();
+                }
+                TuiAction::OpenScopePicker => {
+                    app.screen = None;
+                    app.settings = None;
+                    app.setup = None;
+                    app.modal = Modal::None;
+                    let _ = app.event(Event::Key(KeyEvent::new(
+                        KeyCode::Char('p'),
+                        KeyModifiers::NONE,
+                    )));
+                    let _ = app.poll();
+                }
+                TuiAction::OpenCustomCel => {
+                    app.modal = Modal::None;
+                    app.settings = None;
+                    app.setup = None;
+                    let _ = app.control(Control::Hooks);
+                    for _ in 0..6 {
+                        let _ =
+                            app.event(Event::Key(KeyEvent::new(KeyCode::Down, KeyModifiers::NONE)));
+                    }
+                    let _ = app.event(Event::Key(KeyEvent::new(
+                        KeyCode::Enter,
+                        KeyModifiers::NONE,
+                    )));
+                    let _ = app.poll();
+                }
+                TuiAction::ReturnRoot => {
+                    app.screen = None;
+                    app.settings = None;
+                    app.setup = None;
+                    app.modal = Modal::None;
+                }
                 TuiAction::TypeChar(ch) => {
                     let code = if block_network_confirm {
                         KeyCode::Esc
@@ -1851,8 +1909,8 @@ fn dst_tui_frontier_explorer_and_frame_invariants() -> Result<(), Box<dyn std::e
                                     .collect()
                             })
                             .unwrap_or_default();
-                        let target = if !screen_rects.is_empty() && idx % 2 == 0 {
-                            Some(screen_rects[(usize::from(idx) / 2) % screen_rects.len()])
+                        let target = if !screen_rects.is_empty() && idx % 4 != 3 {
+                            Some(screen_rects[usize::from(idx) % screen_rects.len()])
                         } else {
                             let mut rects = screen_rects;
                             rects.extend(app.targets.nav_pages);

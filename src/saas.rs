@@ -649,6 +649,313 @@ pub struct ImportProgress {
     pub elapsed_ms: u64,
 }
 
+/// Target harness selector for `history-import` and `saas sync`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ImportAgent {
+    One(Agent),
+    All,
+}
+
+impl ImportAgent {
+    pub fn parse(value: &str) -> Result<Self, String> {
+        if value.trim().eq_ignore_ascii_case("all") {
+            Ok(Self::All)
+        } else {
+            Agent::parse(value).map(Self::One)
+        }
+    }
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::One(agent) => agent.name(),
+            Self::All => "all",
+        }
+    }
+
+    pub fn step(self, delta: isize) -> Self {
+        const ALL_TARGETS: [ImportAgent; 6] = [
+            ImportAgent::One(Agent::Claude),
+            ImportAgent::One(Agent::Codex),
+            ImportAgent::One(Agent::Pi),
+            ImportAgent::One(Agent::Omp),
+            ImportAgent::One(Agent::Agy),
+            ImportAgent::All,
+        ];
+        let pos = ALL_TARGETS
+            .iter()
+            .position(|&entry| entry == self)
+            .unwrap_or(0) as isize;
+        let len = ALL_TARGETS.len() as isize;
+        let next = (pos + delta).rem_euclid(len) as usize;
+        ALL_TARGETS[next]
+    }
+}
+
+/// Aggregated report when importing or syncing across all agents (`--agent all`).
+#[derive(Clone, Debug, Default, Serialize, PartialEq, Eq)]
+pub struct MultiHistoryImportReport {
+    pub dry_run: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub window_days: Option<u32>,
+    pub strip_args: bool,
+    pub reports: Vec<HistoryImportReport>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub skipped_unconnected: Vec<(String, usize)>,
+    pub elapsed_ms: u64,
+}
+
+impl MultiHistoryImportReport {
+    pub fn sessions_found(&self) -> usize {
+        self.reports.iter().map(|r| r.sessions_found).sum()
+    }
+
+    pub fn sessions_skipped_resumed(&self) -> usize {
+        self.reports
+            .iter()
+            .map(|r| r.sessions_skipped_resumed)
+            .sum()
+    }
+
+    pub fn tool_calls_found(&self) -> usize {
+        self.reports.iter().map(|r| r.tool_calls_found).sum()
+    }
+
+    pub fn usage_records_found(&self) -> usize {
+        self.reports.iter().map(|r| r.usage_records_found).sum()
+    }
+
+    pub fn spans_submitted(&self) -> usize {
+        self.reports.iter().map(|r| r.spans_submitted).sum()
+    }
+
+    pub fn spans_accepted(&self) -> usize {
+        self.reports.iter().map(|r| r.spans_accepted).sum()
+    }
+
+    pub fn spans_rejected(&self) -> usize {
+        self.reports.iter().map(|r| r.spans_rejected).sum()
+    }
+
+    pub fn batches_sent(&self) -> usize {
+        self.reports.iter().map(|r| r.batches_sent).sum()
+    }
+
+    pub fn retries(&self) -> usize {
+        self.reports.iter().map(|r| r.retries).sum()
+    }
+
+    pub fn compressed_bytes_sent(&self) -> usize {
+        self.reports.iter().map(|r| r.compressed_bytes_sent).sum()
+    }
+}
+
+/// Fast metadata-only count of local session files per built-in harness within
+/// `window_days` (`None` = all history). Never reads transcript contents.
+pub fn discover_local_session_counts(home: &Path, window_days: Option<u32>) -> Vec<(Agent, usize)> {
+    let Ok(registry) = crate::harness::HarnessRegistry::load(home) else {
+        return Vec::new();
+    };
+    let cutoff = window_days.map(|days| {
+        SystemTime::now()
+            .checked_sub(Duration::from_secs(u64::from(days) * 86_400))
+            .unwrap_or(UNIX_EPOCH)
+    });
+    let mut out = Vec::new();
+    for agent in Agent::ALL {
+        let mut count = 0usize;
+        for spec in registry.all() {
+            if spec.id != agent.name() {
+                continue;
+            }
+            for rel in &spec.sessions.roots {
+                count += count_session_files(&home.join(rel), &spec.sessions.format, cutoff, 0);
+            }
+        }
+        if count > 0 {
+            out.push((agent, count));
+        }
+    }
+    out
+}
+
+/// Returns an actionable hint when `agent` has zero local sessions while other
+/// harnesses on this machine do have session history.
+pub fn zero_session_hint(home: &Path, agent: Agent, window_days: Option<u32>) -> Option<String> {
+    let others: Vec<String> = discover_local_session_counts(home, window_days)
+        .into_iter()
+        .filter(|(other, _)| *other != agent)
+        .map(|(other, count)| format!("{} ({count})", other.name()))
+        .collect();
+    if others.is_empty() {
+        return None;
+    }
+    let first_other = discover_local_session_counts(home, window_days)
+        .into_iter()
+        .find(|(other, _)| *other != agent)
+        .map(|(other, _)| other.name())
+        .unwrap_or("all");
+    Some(format!(
+        "Other agents with local sessions: {}. Try --agent {first_other} or --agent all.",
+        others.join(", ")
+    ))
+}
+
+fn count_session_files(
+    dir: &Path,
+    format: &crate::harness::SessionFormat,
+    cutoff: Option<SystemTime>,
+    depth: u8,
+) -> usize {
+    if depth > 4 {
+        return 0;
+    }
+    let Ok(entries) = fs::read_dir(dir) else {
+        return 0;
+    };
+    let mut count = 0usize;
+    for entry in entries.flatten() {
+        let path = entry.path();
+        if path.is_dir() {
+            count += count_session_files(&path, format, cutoff, depth + 1);
+            continue;
+        }
+        let ext = path.extension().and_then(|e| e.to_str());
+        let matches = match format {
+            crate::harness::SessionFormat::Jsonl => ext == Some("jsonl"),
+            crate::harness::SessionFormat::Sqlite => matches!(ext, Some("db" | "jsonl")),
+        };
+        if !matches {
+            continue;
+        }
+        if let Some(c) = cutoff
+            && let Some(mtime) = effective_file_mtime(&path, ext == Some("db"))
+            && mtime < c
+        {
+            continue;
+        }
+        count += 1;
+    }
+    count
+}
+
+fn effective_file_mtime(path: &Path, is_db: bool) -> Option<SystemTime> {
+    let base = fs::metadata(path).and_then(|m| m.modified()).ok();
+    if !is_db {
+        return base;
+    }
+    let wal = fs::metadata(path.with_extension("db-wal"))
+        .and_then(|m| m.modified())
+        .ok();
+    match (base, wal) {
+        (Some(a), Some(b)) => Some(a.max(b)),
+        (Some(a), None) => Some(a),
+        (None, Some(b)) => Some(b),
+        (None, None) => None,
+    }
+}
+
+/// Imports history across all harnesses (`--agent all`). In dry-run mode this
+/// previews every harness. In live mode it uploads every connected harness and
+/// reports unconnected harnesses that have local session files.
+pub fn import_all_history_with_options(
+    home: &Path,
+    options: &ImportOptions,
+    on_progress: Option<&(dyn Fn(Agent, ImportProgress) + Sync)>,
+) -> Result<MultiHistoryImportReport, String> {
+    let started = Instant::now();
+    let local_counts = discover_local_session_counts(home, options.window_days);
+    let mut reports = Vec::new();
+    let mut skipped_unconnected = Vec::new();
+
+    if options.dry_run {
+        for agent in Agent::ALL {
+            let report = import_history_with_options(home, agent, options, None)?;
+            if report.sessions_found > 0 || report.sessions_skipped_resumed > 0 {
+                reports.push(report);
+            }
+        }
+        return Ok(MultiHistoryImportReport {
+            dry_run: true,
+            window_days: options.window_days,
+            strip_args: options.strip_args,
+            reports,
+            skipped_unconnected,
+            elapsed_ms: started.elapsed().as_millis() as u64,
+        });
+    }
+
+    let mut connected_agents = Vec::new();
+    for agent in Agent::ALL {
+        if Connection::load(home, agent)?.is_some() {
+            connected_agents.push(agent);
+        } else if let Some((_, count)) = local_counts.iter().find(|(a, _)| *a == agent) {
+            skipped_unconnected.push((agent.name().to_owned(), *count));
+        }
+    }
+    if connected_agents.is_empty() {
+        if let Some((first, _)) = skipped_unconnected.first() {
+            let list = skipped_unconnected
+                .iter()
+                .map(|(name, n)| format!("{name} ({n})"))
+                .collect::<Vec<_>>()
+                .join(", ");
+            return Err(format!(
+                "no SaaS connections configured. Agents with local sessions: {list}. Run gentrail saas login --agent {first}"
+            ));
+        }
+        return Err(
+            "no SaaS connections configured. Run gentrail saas login --agent <agent>".into(),
+        );
+    }
+
+    for agent in connected_agents {
+        let report = if let Some(cb) = on_progress {
+            let scoped = |p: ImportProgress| cb(agent, p);
+            import_history_with_options(home, agent, options, Some(&scoped))?
+        } else {
+            import_history_with_options(home, agent, options, None)?
+        };
+        reports.push(report);
+    }
+
+    Ok(MultiHistoryImportReport {
+        dry_run: false,
+        window_days: options.window_days,
+        strip_args: options.strip_args,
+        reports,
+        skipped_unconnected,
+        elapsed_ms: started.elapsed().as_millis() as u64,
+    })
+}
+
+/// Syncs sessions and refreshes policy bundles across all connected harnesses.
+pub fn sync_all_sessions_with_options(
+    home: &Path,
+    end: DateTime<Utc>,
+    scope: &Scope,
+    options: &ImportOptions,
+    on_progress: Option<&(dyn Fn(Agent, ImportProgress) + Sync)>,
+) -> Result<MultiHistoryImportReport, String> {
+    let report = import_all_history_with_options(home, options, on_progress)?;
+    if !options.dry_run {
+        for item in &report.reports {
+            if let Ok(agent) = Agent::parse(&item.agent)
+                && let Ok(Some(conn)) = Connection::load(home, agent)
+            {
+                let existing_etag = PolicyBundle::load(home, agent)
+                    .ok()
+                    .flatten()
+                    .map(|b| b.etag);
+                if let Ok(Some(bundle)) = fetch_policy_bundle(&conn, existing_etag.as_deref()) {
+                    let _ = bundle.save(home, agent);
+                }
+            }
+        }
+    }
+    let _ = (end, scope);
+    Ok(report)
+}
+
 /// Backfills individual historical tool-call observations and per-turn model
 /// usage records for `agent` to SaaS (default last 30 days) and refreshes the
 /// cached `PolicyBundle` (best-effort, ETag).
@@ -1248,11 +1555,20 @@ pub fn import_history_with_options(
         resume_scope,
     };
     for spec in registry.all() {
-        if spec.id != agent.name() || spec.sessions.format != crate::harness::SessionFormat::Jsonl {
+        if spec.id != agent.name() {
             continue;
         }
-        for rel in &spec.sessions.roots {
-            collect_session_records(&home.join(rel), &collect_ctx, &mut collected, 0);
+        match spec.sessions.format {
+            crate::harness::SessionFormat::Jsonl => {
+                for rel in &spec.sessions.roots {
+                    collect_session_records(&home.join(rel), &collect_ctx, &mut collected, 0);
+                }
+            }
+            crate::harness::SessionFormat::Sqlite => {
+                for rel in &spec.sessions.roots {
+                    collect_agy_session_records(&home.join(rel), &collect_ctx, &mut collected, 0);
+                }
+            }
         }
     }
 
@@ -1926,6 +2242,8 @@ fn collect_session_records(
         let mut session_units: Vec<Vec<Vec<u8>>> = Vec::new();
         let mut turn_idx = 0usize;
         let mut session_usage_count = 0usize;
+        let mut codex_model = String::new();
+        let mut last_codex_total_tokens: Option<i64> = None;
 
         for line in std::io::BufRead::lines(std::io::BufReader::new(file)) {
             let Ok(line) = line else {
@@ -1934,8 +2252,17 @@ fn collect_session_records(
             let Ok(val) = serde_json::from_str::<Value>(&line) else {
                 continue;
             };
-            if val.get("type").and_then(Value::as_str) == Some("session")
+            let entry_type = val.get("type").and_then(Value::as_str).unwrap_or("");
+            if entry_type == "session"
                 && let Some(id) = val.get("id").and_then(Value::as_str)
+                && !id.is_empty()
+            {
+                session_id = id.to_owned();
+            } else if entry_type == "session_meta"
+                && let Some(id) = val
+                    .get("payload")
+                    .and_then(|p| p.get("id"))
+                    .and_then(Value::as_str)
                 && !id.is_empty()
             {
                 session_id = id.to_owned();
@@ -1945,8 +2272,136 @@ fn collect_session_records(
                 session_id = id.to_owned();
             }
 
+            if entry_type == "turn_context"
+                && let Some(model) = val
+                    .get("payload")
+                    .and_then(|p| p.get("model"))
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                && !model.is_empty()
+            {
+                codex_model = model.to_owned();
+            }
+
             let msg = val.get("message");
             let at_ns = parse_timestamp_ns(&val, msg, fallback_ns);
+
+            // Codex JSONL entries (`response_item` tool calls/outputs and `event_msg` token_count).
+            if let Some(payload) = val.get("payload") {
+                let ptype = payload.get("type").and_then(Value::as_str).unwrap_or("");
+                if entry_type == "response_item" {
+                    if matches!(
+                        ptype,
+                        "function_call" | "custom_tool_call" | "local_shell_call"
+                    ) {
+                        let cid = payload
+                            .get("call_id")
+                            .and_then(Value::as_str)
+                            .filter(|s| !s.is_empty())
+                            .map(str::to_owned)
+                            .unwrap_or_else(|| format!("call-{turn_idx}"));
+                        let name = payload
+                            .get("name")
+                            .and_then(Value::as_str)
+                            .filter(|s| !s.is_empty())
+                            .unwrap_or(ptype);
+                        let args = if ctx.strip_args || !ctx.collect_spans {
+                            json!({})
+                        } else {
+                            let raw_field = match ptype {
+                                "custom_tool_call" => {
+                                    payload.get("input").or_else(|| payload.get("action"))
+                                }
+                                "local_shell_call" => payload.get("action"),
+                                _ => payload.get("arguments"),
+                            };
+                            let parsed_args = match raw_field {
+                                Some(Value::String(s)) => serde_json::from_str::<Value>(s)
+                                    .unwrap_or_else(|_| {
+                                        if s.trim().is_empty() {
+                                            json!({})
+                                        } else {
+                                            json!({ "command": s })
+                                        }
+                                    }),
+                                Some(other) => other.clone(),
+                                None => json!({}),
+                            };
+                            sanitize_tool_args(&parsed_args)
+                        };
+                        tool_calls.push(ParsedToolCall {
+                            call_id: cid,
+                            tool_name: name.to_owned(),
+                            args,
+                            at_ns,
+                        });
+                    } else if matches!(ptype, "function_call_output" | "custom_tool_call_output")
+                        && codex_output_failed(payload.get("output"))
+                        && let Some(cid) = payload.get("call_id").and_then(Value::as_str)
+                        && !cid.is_empty()
+                    {
+                        failed_ids.insert(cid.to_owned());
+                    }
+                } else if entry_type == "event_msg"
+                    && ptype == "token_count"
+                    && let Some(info) = payload.get("info")
+                {
+                    let total_seen = info
+                        .get("total_token_usage")
+                        .and_then(|t| t.get("total_tokens"))
+                        .and_then(Value::as_i64);
+                    let is_dup = total_seen.is_some() && total_seen == last_codex_total_tokens;
+                    if !is_dup && let Some(last) = info.get("last_token_usage") {
+                        let raw_in = last
+                            .get("input_tokens")
+                            .and_then(Value::as_i64)
+                            .unwrap_or(0)
+                            .max(0);
+                        let cache_read = last
+                            .get("cached_input_tokens")
+                            .and_then(Value::as_i64)
+                            .unwrap_or(0)
+                            .max(0);
+                        let input = raw_in.saturating_sub(cache_read);
+                        let output = last
+                            .get("output_tokens")
+                            .and_then(Value::as_i64)
+                            .unwrap_or(0)
+                            .max(0);
+                        let model = info
+                            .get("model")
+                            .and_then(Value::as_str)
+                            .map(str::trim)
+                            .filter(|s| !s.is_empty())
+                            .unwrap_or(codex_model.as_str());
+                        if !model.is_empty() && input + output + cache_read > 0 {
+                            if let Some(t) = total_seen {
+                                last_codex_total_tokens = Some(t);
+                            }
+                            if ctx.collect_spans {
+                                let span = build_usage_record_span(
+                                    ctx.agent_id,
+                                    ctx.client_name,
+                                    &session_id,
+                                    &format!("import:{path_key}#{turn_idx}"),
+                                    model,
+                                    input,
+                                    output,
+                                    cache_read,
+                                    0,
+                                    0,
+                                    at_ns,
+                                    is_subagent,
+                                );
+                                if let Ok(encoded) = serde_json::to_vec(&span) {
+                                    session_units.push(vec![encoded]);
+                                }
+                            }
+                            session_usage_count += 1;
+                        }
+                    }
+                }
+            }
 
             if let Some(msg) = msg {
                 // 1. OMP toolResult line (`role: "toolResult"`, `toolCallId`, `isError`)
@@ -2112,6 +2567,215 @@ fn collect_session_records(
                 for spans in session_units {
                     out.units.push(TraceUnit { session_idx, spans });
                 }
+            }
+        }
+    }
+}
+
+fn codex_output_failed(output: Option<&Value>) -> bool {
+    let Some(val) = output else {
+        return false;
+    };
+    if let Some(code) = val
+        .get("exit_code")
+        .or_else(|| val.get("metadata").and_then(|m| m.get("exit_code")))
+        .and_then(Value::as_i64)
+    {
+        return code != 0;
+    }
+    let Some(text) = val.as_str() else {
+        return false;
+    };
+    if let Ok(parsed) = serde_json::from_str::<Value>(text)
+        && let Some(code) = parsed
+            .get("exit_code")
+            .or_else(|| parsed.get("metadata").and_then(|m| m.get("exit_code")))
+            .and_then(Value::as_i64)
+    {
+        return code != 0;
+    }
+    for line in text.lines().take(4) {
+        if let Some(rest) = line.strip_prefix("Process exited with code ")
+            && let Some(num) = rest.split_whitespace().next()
+            && let Ok(code) = num.parse::<i64>()
+        {
+            return code != 0;
+        }
+    }
+    false
+}
+
+fn db_file_fingerprint(
+    path: &Path,
+    meta: &fs::Metadata,
+    spans_accepted: usize,
+) -> Option<FileFingerprint> {
+    let is_db = path.extension().and_then(|e| e.to_str()) == Some("db");
+    let mtime = effective_file_mtime(path, is_db)?;
+    let dur = mtime.duration_since(UNIX_EPOCH).ok()?;
+    let wal_len = if is_db {
+        fs::metadata(path.with_extension("db-wal"))
+            .ok()
+            .map(|m| m.len())
+            .unwrap_or(0)
+    } else {
+        0
+    };
+    Some(FileFingerprint {
+        mtime_secs: dur.as_secs(),
+        mtime_nanos: dur.subsec_nanos(),
+        byte_len: meta.len().saturating_add(wal_len),
+        spans_accepted,
+    })
+}
+
+fn db_fingerprint_matches(existing: &FileFingerprint, path: &Path, meta: &fs::Metadata) -> bool {
+    let Some(current) = db_file_fingerprint(path, meta, existing.spans_accepted) else {
+        return false;
+    };
+    existing.mtime_secs == current.mtime_secs
+        && existing.mtime_nanos == current.mtime_nanos
+        && existing.byte_len == current.byte_len
+}
+
+fn collect_agy_session_records(
+    dir: &Path,
+    ctx: &CollectContext<'_>,
+    out: &mut CollectedImport,
+    depth: u8,
+) {
+    if depth > 4 {
+        return;
+    }
+    let Ok(entries) = fs::read_dir(dir) else {
+        return;
+    };
+    let mut paths: Vec<PathBuf> = entries.flatten().map(|entry| entry.path()).collect();
+    paths.sort();
+
+    for path in paths {
+        if path.is_dir() {
+            collect_agy_session_records(&path, ctx, out, depth + 1);
+            continue;
+        }
+        let ext = path.extension().and_then(|e| e.to_str());
+        let is_db = ext == Some("db");
+        if !is_db && ext != Some("jsonl") {
+            continue;
+        }
+        let Ok(meta) = fs::metadata(&path) else {
+            continue;
+        };
+        let mtime = effective_file_mtime(&path, is_db);
+        if let (Some(c), Some(m)) = (ctx.cutoff, mtime)
+            && m < c
+        {
+            continue;
+        }
+        let path_key = path.display().to_string();
+        if let Some(existing) = ctx.resume_scope.and_then(|scope| scope.get(&path_key))
+            && db_fingerprint_matches(existing, &path, &meta)
+        {
+            out.sessions_skipped_resumed += 1;
+            continue;
+        }
+        let fallback_ns = mtime
+            .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
+            .map(|d| d.as_nanos() as u64)
+            .unwrap_or(0);
+        let parse_args = ctx.collect_spans && !ctx.strip_args;
+
+        let extracted = if is_db {
+            match crate::agy_database::extract_session_from_db(&path, fallback_ns, parse_args) {
+                Ok(session) => session,
+                Err(_) => continue,
+            }
+        } else {
+            let Ok(file) = fs::File::open(&path) else {
+                continue;
+            };
+            let steps: Vec<_> = std::io::BufRead::lines(std::io::BufReader::new(file))
+                .map_while(Result::ok)
+                .filter_map(|line| crate::agy::decode_step_json(line.as_bytes()))
+                .collect();
+            let (tool_calls, usage_records) =
+                crate::agy::extract_steps_for_import(steps, fallback_ns, &[], parse_args);
+            let session_id = path
+                .file_stem()
+                .and_then(|s| s.to_str())
+                .unwrap_or("session")
+                .to_owned();
+            crate::agy::AgyExtractedSession {
+                session_id,
+                tool_calls,
+                usage_records,
+            }
+        };
+
+        let session_tool_count = extracted.tool_calls.len();
+        let session_usage_count = extracted.usage_records.len();
+        if session_tool_count == 0 && session_usage_count == 0 {
+            continue;
+        }
+
+        let mut session_units: Vec<Vec<Vec<u8>>> = Vec::new();
+        if ctx.collect_spans {
+            for usage in extracted.usage_records {
+                let span = build_usage_record_span(
+                    ctx.agent_id,
+                    ctx.client_name,
+                    &extracted.session_id,
+                    &format!("import:{path_key}#{}", usage.record_key),
+                    &usage.model,
+                    usage.input_tokens,
+                    usage.output_tokens,
+                    usage.cache_read_tokens,
+                    0,
+                    0,
+                    usage.at_ns,
+                    false,
+                );
+                if let Ok(encoded) = serde_json::to_vec(&span) {
+                    session_units.push(vec![encoded]);
+                }
+            }
+            for tc in extracted.tool_calls {
+                let args = if ctx.strip_args {
+                    json!({})
+                } else {
+                    sanitize_tool_args(&tc.raw_args)
+                };
+                let pair = build_tool_observation_spans(
+                    ctx.agent_id,
+                    ctx.client_name,
+                    &extracted.session_id,
+                    &tc.call_id,
+                    &tc.tool_name,
+                    &args,
+                    tc.failed,
+                    tc.at_ns,
+                    &[],
+                );
+                if let (Ok(root_bytes), Ok(tool_bytes)) =
+                    (serde_json::to_vec(&pair[0]), serde_json::to_vec(&pair[1]))
+                {
+                    session_units.push(vec![root_bytes, tool_bytes]);
+                }
+            }
+        }
+
+        out.usage_records_found += session_usage_count;
+        out.tool_calls_found += session_tool_count;
+        out.sessions_found += 1;
+        if ctx.collect_spans && !session_units.is_empty() {
+            let session_idx = out.sessions.len();
+            let total_spans: usize = session_units.iter().map(Vec::len).sum();
+            out.sessions.push(SessionMeta {
+                path_key,
+                fingerprint: db_file_fingerprint(&path, &meta, total_spans),
+            });
+            for spans in session_units {
+                out.units.push(TraceUnit { session_idx, spans });
             }
         }
     }

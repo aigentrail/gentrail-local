@@ -1212,3 +1212,197 @@ fn history_import_multi_batch_session_only_checkpoints_when_all_batches_clean() 
     assert_eq!(rep3.sessions_found, 0);
     assert_eq!(rep3.batches_sent, 0);
 }
+
+#[test]
+fn history_import_supports_agy_sqlite_wal_codex_jsonl_and_all_agents() {
+    use gentrail_local::saas::{
+        discover_local_session_counts, import_all_history_with_options, zero_session_hint,
+    };
+
+    let server = MockServer::start("multi-harness-key", "allow");
+    let home = tempfile::tempdir().unwrap();
+
+    // 1. Native Antigravity SQLite conversation DB (WAL mode + trajectory_meta + gen_metadata + steps).
+    let agy_dir = home.path().join(".gemini/antigravity-cli/conversations");
+    fs::create_dir_all(&agy_dir).unwrap();
+    let db_path = agy_dir.join("conv-wal.db");
+    {
+        let db = rusqlite::Connection::open(&db_path).unwrap();
+        db.execute_batch("PRAGMA journal_mode=WAL; PRAGMA wal_autocheckpoint=0;")
+            .unwrap();
+        db.execute_batch(include_str!("fixtures/agy.sql")).unwrap();
+        db.execute_batch(
+            "CREATE TABLE trajectory_meta (trajectory_id TEXT PRIMARY KEY);
+             INSERT INTO trajectory_meta VALUES ('agy-traj-42');
+             CREATE TABLE gen_metadata (idx INTEGER PRIMARY KEY, data BLOB);",
+        )
+        .unwrap();
+        // Minimal hand-encoded protobuf for GenMetadataRow:
+        // field 4 (generation_id) = "gen-1"
+        // field 1 (response): field 19 (model) = "gemini-2.5-pro", field 4 (usage): f2=1200, f3=300, f5=5000
+        let mut usage = Vec::new();
+        usage.extend_from_slice(&[0x10, 0xb0, 0x09]); // f2 = 1200
+        usage.extend_from_slice(&[0x18, 0xac, 0x02]); // f3 = 300
+        usage.extend_from_slice(&[0x28, 0x88, 0x27]); // f5 = 5000
+        let mut resp = Vec::new();
+        resp.push(0x22); // f4 len-delimited
+        resp.push(usage.len() as u8);
+        resp.extend_from_slice(&usage);
+        let model = b"gemini-2.5-pro";
+        resp.extend_from_slice(&[0x9a, 0x01, model.len() as u8]); // f19 string
+        resp.extend_from_slice(model);
+        let mut row = Vec::new();
+        row.push(0x0a); // f1 len-delimited
+        row.push(resp.len() as u8);
+        row.extend_from_slice(&resp);
+        let gen_id = b"gen-1";
+        row.extend_from_slice(&[0x22, gen_id.len() as u8]); // f4 string
+        row.extend_from_slice(gen_id);
+        db.execute("INSERT INTO gen_metadata VALUES (0, ?1)", [row])
+            .unwrap();
+    }
+
+    // 2. Codex JSONL session (session_meta, turn_context, function_call, function_call_output exit 2, token_count).
+    let codex_dir = home.path().join(".codex/sessions/2026/05/01");
+    fs::create_dir_all(&codex_dir).unwrap();
+    let codex_jsonl = [
+        json!({"timestamp":"2026-05-01T00:00:00Z","type":"session_meta","payload":{"id":"codex-sess-7"}}).to_string(),
+        json!({"timestamp":"2026-05-01T00:00:01Z","type":"turn_context","payload":{"model":"gpt-5.4"}}).to_string(),
+        json!({"timestamp":"2026-05-01T00:00:02Z","type":"response_item","payload":{"type":"function_call","call_id":"cx-1","name":"exec_command","arguments":"{\"cmd\":\"echo /home/alice/secret user@example.com\"}"}}).to_string(),
+        json!({"timestamp":"2026-05-01T00:00:03Z","type":"response_item","payload":{"type":"function_call_output","call_id":"cx-1","output":"Process exited with code 2\nfailed"}}).to_string(),
+        json!({"timestamp":"2026-05-01T00:00:04Z","type":"event_msg","payload":{"type":"token_count","info":{"last_token_usage":{"input_tokens":2000,"cached_input_tokens":800,"output_tokens":400},"total_token_usage":{"total_tokens":2400}}}}).to_string(),
+        // Duplicate token_count with same total_tokens must not double-count.
+        json!({"timestamp":"2026-05-01T00:00:05Z","type":"event_msg","payload":{"type":"token_count","info":{"last_token_usage":{"input_tokens":2000,"cached_input_tokens":800,"output_tokens":400},"total_token_usage":{"total_tokens":2400}}}}).to_string(),
+    ]
+    .join("\n");
+    fs::write(codex_dir.join("rollout-1.jsonl"), codex_jsonl + "\n").unwrap();
+
+    // Discovery and zero-session hint detect both codex and agy when querying omp.
+    let counts = discover_local_session_counts(home.path(), None);
+    assert!(counts.contains(&(Agent::Codex, 1)));
+    assert!(counts.contains(&(Agent::Agy, 1)));
+    let hint = zero_session_hint(home.path(), Agent::Omp, None).unwrap();
+    assert!(hint.contains("codex (1)"));
+    assert!(hint.contains("agy (1)"));
+
+    // Dry run across --agent all previews both codex and agy.
+    let dry_all = import_all_history_with_options(
+        home.path(),
+        &ImportOptions {
+            dry_run: true,
+            window_days: None,
+            ..ImportOptions::default()
+        },
+        None,
+    )
+    .unwrap();
+    assert_eq!(dry_all.reports.len(), 2);
+    assert_eq!(dry_all.sessions_found(), 2);
+    assert_eq!(dry_all.tool_calls_found(), 4); // 3 from agy.sql + 1 from codex
+    assert_eq!(dry_all.usage_records_found(), 2); // 1 from agy gen_metadata + 1 deduped from codex
+
+    // Connect only agy -> --agent all uploads agy and reports codex as skipped_unconnected.
+    let agy_conn = Connection::new(
+        Agent::Agy,
+        &server.addr,
+        "multi-harness-key",
+        None,
+        WhenUnreachable::Allow,
+    )
+    .unwrap();
+    agy_conn.save(home.path()).unwrap();
+
+    let live_opts = ImportOptions {
+        dry_run: false,
+        window_days: None,
+        retry_base_ms: 0,
+        ..ImportOptions::default()
+    };
+    let live_agy_only = import_all_history_with_options(home.path(), &live_opts, None).unwrap();
+    assert_eq!(live_agy_only.reports.len(), 1);
+    assert_eq!(live_agy_only.reports[0].agent, "agy");
+    assert_eq!(live_agy_only.reports[0].tool_calls_found, 3);
+    assert_eq!(live_agy_only.reports[0].usage_records_found, 1);
+    assert_eq!(live_agy_only.reports[0].spans_accepted, 7); // 3*2 tool spans + 1 usage span
+    assert_eq!(
+        live_agy_only.skipped_unconnected,
+        vec![("codex".to_owned(), 1)]
+    );
+    let agy_otlp = serde_json::to_string(&server.take_otlp()).unwrap();
+    assert!(agy_otlp.contains("agy-traj-42"));
+    assert!(agy_otlp.contains("gemini-2.5-pro"));
+    assert!(agy_otlp.contains("run_command"));
+
+    // Second run resumes agy (0 batches) and uploads codex once connected.
+    let codex_conn = Connection::new(
+        Agent::Codex,
+        &server.addr,
+        "multi-harness-key",
+        None,
+        WhenUnreachable::Allow,
+    )
+    .unwrap();
+    codex_conn.save(home.path()).unwrap();
+
+    let live_both = import_all_history_with_options(home.path(), &live_opts, None).unwrap();
+    assert!(live_both.skipped_unconnected.is_empty());
+    let agy_rep = live_both.reports.iter().find(|r| r.agent == "agy").unwrap();
+    assert_eq!(agy_rep.sessions_skipped_resumed, 1);
+    assert_eq!(agy_rep.batches_sent, 0);
+    let codex_rep = live_both
+        .reports
+        .iter()
+        .find(|r| r.agent == "codex")
+        .unwrap();
+    assert_eq!(codex_rep.sessions_found, 1);
+    assert_eq!(codex_rep.tool_calls_found, 1);
+    assert_eq!(codex_rep.usage_records_found, 1);
+    assert_eq!(codex_rep.spans_accepted, 3);
+    let codex_otlp = serde_json::to_string(&server.take_otlp()).unwrap();
+    assert!(codex_otlp.contains("codex-sess-7"));
+    assert!(codex_otlp.contains("gpt-5.4"));
+    assert!(codex_otlp.contains("exec_command"));
+    assert!(codex_otlp.contains("\"error\""));
+    assert!(!codex_otlp.contains("/home/alice/"));
+    assert!(!codex_otlp.contains("user@example.com"));
+
+    // CLI `--agent omp --dry-run` prints the cross-agent hint, and `--agent all --dry-run --json` works.
+    let bin = env!("CARGO_BIN_EXE_gentrail");
+    let omp_out = std::process::Command::new(bin)
+        .env("HOME", home.path())
+        .env("GENTRAIL_CREDSTORE", "file")
+        .args([
+            "history-import",
+            "--agent",
+            "omp",
+            "--all",
+            "--dry-run",
+            "--home",
+            &home.path().to_string_lossy(),
+        ])
+        .output()
+        .unwrap();
+    assert!(omp_out.status.success());
+    let omp_stdout = String::from_utf8_lossy(&omp_out.stdout);
+    assert!(omp_stdout.contains("Other agents with local sessions"));
+    assert!(omp_stdout.contains("agy (1)"));
+
+    let all_out = std::process::Command::new(bin)
+        .env("HOME", home.path())
+        .env("GENTRAIL_CREDSTORE", "file")
+        .args([
+            "history-import",
+            "--agent",
+            "all",
+            "--all",
+            "--dry-run",
+            "--json",
+            "--home",
+            &home.path().to_string_lossy(),
+        ])
+        .output()
+        .unwrap();
+    assert!(all_out.status.success());
+    let all_json: Value = serde_json::from_slice(&all_out.stdout).unwrap();
+    assert_eq!(all_json["reports"].as_array().map(Vec::len), Some(2));
+}
