@@ -39,21 +39,6 @@ fn now_ns() -> u64 {
         .as_nanos() as u64
 }
 
-fn failed(response: &Value) -> bool {
-    response["isError"] == true
-        || response["is_error"] == true
-        || response["success"] == false
-        || ["exit_code", "exitCode"]
-            .iter()
-            .any(|key| response[key].as_i64().is_some_and(|code| code != 0))
-        || match &response["error"] {
-            Value::Null | Value::Bool(false) => false,
-            Value::String(s) => !s.trim().is_empty(),
-            Value::Object(o) => !o.is_empty(),
-            _ => true,
-        }
-}
-
 pub(crate) struct Check<'a> {
     pub session: String,
     observation_trace_id: Option<String>,
@@ -121,7 +106,8 @@ impl Event<'_> {
         if self.tool_name.trim().is_empty() || self.tool_name.len() > 256 {
             return;
         }
-        let is_error = self.hook_event_name == "PostToolUseFailure" || failed(&self.tool_response);
+        let is_error =
+            self.hook_event_name == "PostToolUseFailure" || super::tool_failed(&self.tool_response);
         let spans = build_tool_observation_spans(
             &conn.agent_id,
             &conn.client,
@@ -129,7 +115,7 @@ impl Event<'_> {
             call,
             &self.tool_name,
             &self.args(),
-            is_error,
+            super::ToolOutcome::result(is_error),
             now_ns(),
             &[],
         );

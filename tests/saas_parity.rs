@@ -2416,3 +2416,172 @@ fn installed_omp_extension_correlates_real_results_and_keeps_distinct_calls_sepa
         attribute(tool(5), "gen_ai.tool.call.id")
     );
 }
+
+fn observed_tools(server: &MockServer) -> Vec<Value> {
+    let mut spans = Vec::new();
+    for batch in server.take_otlp() {
+        spans.extend(
+            batch["resourceSpans"][0]["scopeSpans"][0]["spans"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .filter(|span| {
+                    !span["attributes"]
+                        .as_array()
+                        .unwrap()
+                        .iter()
+                        .any(|a| a["key"] == "gentrail.usage.record")
+                })
+                .cloned(),
+        );
+    }
+    spans
+}
+
+fn assert_observation(pair: &[Value], id: &str, expected: &str) {
+    let (code, output) = match expected {
+        "unknown" => (0, "No tool result was recorded."),
+        "ok" => (1, "Tool produced a result."),
+        "error" => (2, "Tool reported a failure."),
+        other => panic!("unexpected status {other}"),
+    };
+    assert_eq!(pair.len(), 2);
+    assert_eq!(pair[0]["traceId"], pair[1]["traceId"]);
+    assert_eq!(pair[0]["spanId"], pair[1]["parentSpanId"]);
+    assert_eq!(
+        attribute(&pair[0], "aigentrail.invocation.status"),
+        expected
+    );
+    for span in pair {
+        assert_eq!(attribute(span, "gen_ai.tool.call.id"), id);
+        assert_eq!(attribute(span, "output.value"), output);
+        assert_eq!(span["status"]["code"], code);
+    }
+}
+
+#[test]
+fn import_retains_resultless_calls_and_correlates_late_results_across_checkpoints() {
+    let server = MockServer::start("synthetic-late", "allow");
+    let tmp = tempfile::tempdir().unwrap();
+    let home = tmp.path();
+    let dir = home.join(".omp/agent/sessions");
+    let path = dir.join("open.jsonl");
+    write_omp_session(&dir, "open.jsonl", "same-session", "echo ok");
+    Connection::new(
+        Agent::Omp,
+        &server.addr,
+        "synthetic-late",
+        None,
+        WhenUnreachable::Allow,
+    )
+    .unwrap()
+    .save(home)
+    .unwrap();
+    let opts = ImportOptions {
+        window_days: None,
+        ..Default::default()
+    };
+    let import = || import_history_with_options(home, Agent::Omp, &opts, None).unwrap();
+    assert_eq!(import().tool_calls_found, 1);
+    let pending = observed_tools(&server);
+    assert_observation(&pending, "same-session-c1", "unknown");
+    assert_eq!(import().sessions_skipped_resumed, 1);
+    assert!(server.take_otlp().is_empty());
+
+    // An appended result reopens that file without changing any tool identity.
+    // Repeated success notifications cannot erase explicit failure evidence.
+    let mut file = fs::OpenOptions::new().append(true).open(&path).unwrap();
+    for failed in [true, false] {
+        writeln!(
+            file,
+            "{}",
+            json!({"type":"message","timestamp":"2026-01-10T00:01:01Z","message":{
+            "role":"toolResult","toolCallId":"same-session-c1","isError":failed,
+            "content":"PRIVATE_OUTPUT"}})
+        )
+        .unwrap();
+    }
+    drop(file);
+    assert_eq!(import().tool_calls_found, 1);
+    let completed = observed_tools(&server);
+    assert_observation(&completed, "same-session-c1", "error");
+    for (a, b) in pending.iter().zip(&completed) {
+        for key in ["traceId", "spanId", "startTimeUnixNano"] {
+            assert_eq!(a[key], b[key]);
+        }
+        assert!(!b.to_string().contains("PRIVATE_OUTPUT"));
+    }
+    assert_eq!(import().sessions_skipped_resumed, 1);
+    assert!(server.take_otlp().is_empty());
+}
+
+#[test]
+fn codex_output_objects_and_encoded_results_distinguish_failure_success_and_unknown() {
+    let server = MockServer::start("synthetic-outcomes", "allow");
+    let tmp = tempfile::tempdir().unwrap();
+    let home = tmp.path();
+    Connection::new(
+        Agent::Codex,
+        &server.addr,
+        "synthetic-outcomes",
+        None,
+        WhenUnreachable::Allow,
+    )
+    .unwrap()
+    .save(home)
+    .unwrap();
+    let dir = home.join(".codex/sessions");
+    fs::create_dir_all(&dir).unwrap();
+    let mut file = fs::File::create(dir.join("results.jsonl")).unwrap();
+    let cases = [
+        ("error", json!({"isError":true,"text":"PRIVATE_OUTPUT"})),
+        ("error", json!({"success":false})),
+        (
+            "error",
+            json!(r#"{"is_error":true,"value":"PRIVATE_OUTPUT"}"#),
+        ),
+        ("error", json!(r#"{"success":false}"#)),
+        ("error", json!({"metadata":{"exit_code":2}})),
+        ("ok", json!({"success":true})),
+        (
+            "ok",
+            json!("Process exited with code 0\nOutput:\nProcess exited with code 1"),
+        ),
+        ("unknown", Value::Null),
+    ];
+    for (idx, (_, output)) in cases.iter().enumerate() {
+        let id = format!("call-{idx}");
+        for payload in [
+            json!({"type":"function_call","name":"exec_command","call_id":id,"arguments":"{}"}),
+            json!({"type":"function_call_output","call_id":id,"output":output}),
+        ] {
+            writeln!(
+                file,
+                "{}",
+                json!({"timestamp":"2026-01-10T00:01:00Z","type":"response_item","payload":payload})
+            )
+            .unwrap();
+        }
+    }
+    drop(file);
+    let opts = ImportOptions {
+        window_days: None,
+        ..Default::default()
+    };
+    let report = import_history_with_options(home, Agent::Codex, &opts, None).unwrap();
+    assert_eq!(report.tool_calls_found, cases.len());
+    let captured = observed_tools(&server);
+    assert_eq!(captured.len(), cases.len() * 2);
+    for (idx, (expected, _)) in cases.iter().enumerate() {
+        assert_observation(
+            &captured[2 * idx..2 * idx + 2],
+            &format!("call-{idx}"),
+            expected,
+        );
+    }
+    assert!(
+        !serde_json::to_string(&captured)
+            .unwrap()
+            .contains("PRIVATE_OUTPUT")
+    );
+}

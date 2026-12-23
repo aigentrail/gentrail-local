@@ -127,18 +127,26 @@ impl Rollout {
                 }))
             }
             ("response_item", "function_call_output" | "custom_tool_call_output") if selected => {
-                let status = p["output"]
-                    .get("exit_code")
-                    .and_then(Value::as_i64)
-                    .or_else(|| {
-                        p["output"]
-                            .pointer("/metadata/exit_code")
-                            .and_then(Value::as_i64)
-                    })
-                    .or_else(|| crate::records::exit_code(p.get("output")));
-                let failed = status.is_some_and(|code| code != 0)
-                    || p["is_error"] == true
-                    || p["status"] == "failed";
+                // Native tools may use an MCP result object or serialize that
+                // object into a string. Never export the output itself.
+                let raw = &p["output"];
+                let decoded = raw
+                    .as_str()
+                    .filter(|s| s.trim_start().starts_with('{'))
+                    .and_then(|s| serde_json::from_str::<Value>(s).ok());
+                let result = decoded.as_ref().unwrap_or(raw);
+                let failed = super::tool_failed(p)
+                    || super::tool_failed(result)
+                    || crate::records::exit_code(p.get("output")).is_some_and(|code| code != 0);
+                if !failed
+                    && raw.is_null()
+                    && p["status"] != "completed"
+                    && p["success"] != true
+                    && p["is_error"] != false
+                    && p["isError"] != false
+                {
+                    return None;
+                }
                 Some(json!({"role": "toolResult", "toolCallId": p["call_id"], "isError": failed}))
             }
             _ => None,

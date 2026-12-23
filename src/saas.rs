@@ -1088,6 +1088,59 @@ fn parse_timestamp_ns(val: &Value, msg: Option<&Value>, fallback_ns: u64) -> u64
     fallback_ns
 }
 
+// Tool request and result records can be separated by a sync boundary.
+// A missing result does not establish success or failure.
+#[derive(Clone, Copy, Debug, Default, Eq, Ord, PartialEq, PartialOrd)]
+enum ToolOutcome {
+    #[default]
+    Unknown,
+    Succeeded,
+    Failed,
+}
+
+impl ToolOutcome {
+    fn result(failed: bool) -> Self {
+        if failed {
+            Self::Failed
+        } else {
+            Self::Succeeded
+        }
+    }
+
+    fn record(outcomes: &mut BTreeMap<String, Self>, call: &str, result: &Value) {
+        let current = outcomes.entry(call.to_owned()).or_default();
+        // Duplicate result notifications must not erase a recorded failure.
+        *current = (*current).max(Self::result(tool_failed(result)));
+    }
+
+    fn status(self) -> (&'static str, u8, &'static str) {
+        match self {
+            Self::Unknown => ("unknown", 0, "No tool result was recorded."),
+            Self::Succeeded => ("ok", 1, "Tool produced a result."),
+            Self::Failed => ("error", 2, "Tool reported a failure."),
+        }
+    }
+}
+
+fn tool_failed(response: &Value) -> bool {
+    response["isError"] == true
+        || response["is_error"] == true
+        || response["success"] == false
+        || matches!(response["status"].as_str(), Some("failed" | "error"))
+        || ["exit_code", "exitCode"].iter().any(|key| {
+            response[key].as_i64().is_some_and(|code| code != 0)
+                || response["metadata"][key]
+                    .as_i64()
+                    .is_some_and(|code| code != 0)
+        })
+        || match &response["error"] {
+            Value::Null | Value::Bool(false) => false,
+            Value::String(s) => !s.trim().is_empty(),
+            Value::Object(o) => !o.is_empty(),
+            _ => true,
+        }
+}
+
 // Stable across the live result hook and later imports of the same call.
 // This identifies an observation only. It conveys no policy authorization.
 fn tool_observation_trace_id(
@@ -1112,18 +1165,14 @@ fn build_tool_observation_spans(
     call_id: &str,
     tool_name: &str,
     sanitized_args: &Value,
-    failed: bool,
+    outcome: ToolOutcome,
     at_ns: u64,
     extra_attrs: &[Value],
 ) -> [Value; 2] {
     let trace_id = tool_observation_trace_id(agent_id, client_name, session_id, call_id);
     let root_span_id = hex_id(&format!("{trace_id}:Tool observation"), 8);
     let tool_span_id = hex_id(&format!("{trace_id}\0tool"), 8);
-    let (status_str, status_code, output_text) = if failed {
-        ("error", 2, "Tool reported a failure.")
-    } else {
-        ("ok", 1, "Tool produced a result.")
-    };
+    let (status_str, status_code, output_text) = outcome.status();
     let args_json = serde_json::to_string(sanitized_args).unwrap_or_else(|_| "{}".to_owned());
     let at_str = at_ns.to_string();
 
@@ -1134,6 +1183,7 @@ fn build_tool_observation_spans(
         attr_str("gen_ai.agent.id", agent_id),
         attr_str("agent.name", agent_id),
         attr_str("gen_ai.agent.name", agent_id),
+        attr_str("gen_ai.tool.call.id", call_id),
         attr_str("session.id", session_id),
         attr_str("source", client_name),
         attr_str("input.value", &format!("Observed tool: {tool_name}")),
@@ -1946,7 +1996,7 @@ fn collect_session_records(
         let mut assistant_ids = BTreeSet::new();
         let mut seen_tools = BTreeSet::new();
         let mut tool_calls: Vec<ParsedToolCall> = Vec::new();
-        let mut failed_ids: BTreeSet<String> = BTreeSet::new();
+        let mut outcomes = BTreeMap::new();
         let mut session_units: Vec<Vec<Vec<u8>>> = Vec::new();
         let mut turn_idx = 0usize;
         let mut session_usage_count = 0usize;
@@ -1992,13 +2042,13 @@ fn collect_session_records(
             if let Some(msg) = native.as_ref().or_else(|| val.get("message")) {
                 // 1. OMP toolResult line (`role: "toolResult"`, `toolCallId`, `isError`)
                 if msg.get("role").and_then(Value::as_str) == Some("toolResult")
-                    && msg.get("isError").and_then(Value::as_bool) == Some(true)
                     && let Some(cid) = msg
                         .get("toolCallId")
                         .or_else(|| msg.get("tool_use_id"))
+                        .or_else(|| msg.get("tool_call_id"))
                         .and_then(Value::as_str)
                 {
-                    failed_ids.insert(cid.to_owned());
+                    ToolOutcome::record(&mut outcomes, cid, msg);
                 }
 
                 // 2. Content blocks: tool_use / toolCall and Claude tool_result
@@ -2034,10 +2084,9 @@ fn collect_session_records(
                                 at_ns,
                             });
                         } else if k == "tool_result"
-                            && b.get("is_error").and_then(Value::as_bool) == Some(true)
                             && let Some(cid) = b.get("tool_use_id").and_then(Value::as_str)
                         {
-                            failed_ids.insert(cid.to_owned());
+                            ToolOutcome::record(&mut outcomes, cid, b);
                         }
                     }
                 }
@@ -2134,7 +2183,7 @@ fn collect_session_records(
         let session_tool_count = tool_calls.len();
         if ctx.collect_spans {
             for tc in tool_calls {
-                let failed = failed_ids.contains(&tc.call_id);
+                let outcome = outcomes.get(&tc.call_id).copied().unwrap_or_default();
                 let pair = build_tool_observation_spans(
                     ctx.agent_id,
                     ctx.client_name,
@@ -2142,7 +2191,7 @@ fn collect_session_records(
                     &tc.call_id,
                     &tc.tool_name,
                     &tc.args,
-                    failed,
+                    outcome,
                     tc.at_ns,
                     &[],
                 );
