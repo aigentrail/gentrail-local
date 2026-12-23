@@ -1,0 +1,45 @@
+name: sync-prices
+
+on:
+  schedule:
+    - cron: '0 8 * * 1'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  sync:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    permissions:
+      contents: write
+      pull-requests: write
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - name: Sync model prices from models.dev
+        run: |
+          set -euo pipefail
+          bash tools/sync-model-prices.sh
+          rustfmt src/model_prices_gen.rs
+      - name: Open PR if pricing changed
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          if git diff --quiet src/model_prices_gen.rs; then
+            echo "Model prices are up to date."
+            exit 0
+          fi
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          branch="chore/sync-model-prices"
+          git checkout -B "$branch"
+          git add src/model_prices_gen.rs
+          git commit -m "chore: sync model prices from models.dev"
+          git push -f origin "$branch"
+          if ! gh pr list --head "$branch" --state open --json number --jq '.[0].number' | grep -q .; then
+            gh pr create --title "chore: sync model prices from models.dev" \
+              --body "Automated model list-price refresh from https://models.dev/api.json." \
+              --head "$branch" --base main
+          fi

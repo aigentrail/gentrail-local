@@ -36,4 +36,5 @@
 !/tests/fixtures/README.md
 !/tools/dst-query.sh
 !/tools/smoke-onboarding.sh
+!/tools/sync-model-prices.sh
 /target/

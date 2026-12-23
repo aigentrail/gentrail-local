@@ -372,11 +372,13 @@ impl RecordState {
                     .filter(|v| v.is_finite() && *v >= 0.0)
                     .map(|usd| (usd * 1_000_000.0).round() as u64)
                     .unwrap_or_else(|| {
-                        // Conservative blended estimate: $3/1M in, $15/1M out, $0.30/1M cache read, $3.75/1M cache write.
-                        (input.saturating_mul(3))
-                            .saturating_add(output.saturating_mul(15))
-                            .saturating_add(cache / 3)
-                            .saturating_add(cache_write.saturating_mul(4))
+                        crate::model_prices::estimate_cost_micros(
+                            msg.model.as_deref(),
+                            input,
+                            output,
+                            cache,
+                            cache_write,
+                        )
                     });
                 self.session_metrics.estimated_cost_micros = self
                     .session_metrics

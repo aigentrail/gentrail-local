@@ -768,6 +768,22 @@ fn dst_multiverse_scanner_diagnostics_replay_and_hooks() -> TestResult {
             "slotmap generational handle invariant failed",
         );
 
+        // 7. Verify synced models.dev pricing lookup across Anthropic, OpenAI, Google, and provider prefixes.
+        let sample_model = *rng.choose(&[
+            "claude-opus-5-5",
+            "anthropic/claude-sonnet-4.6",
+            "openai/gpt-6.1-sol",
+            "gpt-5.4",
+            "google/gemini-2.5-pro",
+            "deepseek-v4-pro",
+        ]);
+        tracker.always(
+            seed,
+            "model_price_lookup_covers_major_providers",
+            gentrail_local::model_prices::lookup(sample_model).is_some(),
+            &format!("missing synced price for {sample_model}"),
+        );
+
         // Emit structured pre-observability record for this seed.
         tracker.record_event(
             seed,

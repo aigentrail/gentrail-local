@@ -28,6 +28,7 @@ mod iban_validator_gen;
 mod impact;
 pub(crate) mod llm_scan;
 pub mod mcp;
+pub mod model_prices;
 mod network;
 pub mod pii;
 mod pii_normalize;
