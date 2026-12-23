@@ -206,9 +206,6 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - os: macos-latest
-            arch: arm64
-            minimum: '11.0'
           - os: macos-15-intel
             arch: x86_64
             minimum: '10.12'
@@ -272,7 +269,7 @@ jobs:
       - *upload
 
   publish:
-    needs: [linux, macos]
+    needs: [linux, darwin, macos]
     runs-on: ubuntu-24.04
     timeout-minutes: 10
     permissions:
@@ -286,6 +283,11 @@ jobs:
           pattern: candidate-*
           path: dist
           merge-multiple: true
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: unverified-darwin
+          pattern: gentrail-darwin-arm64.tar.gz
+          path: dist
       - uses: sigstore/cosign-installer@881c63bd87e38389154debd8331404ce7ca8a3ab # v4.1.4
       - name: Checksums and Sigstore signing
         working-directory: dist
