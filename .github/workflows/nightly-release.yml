@@ -143,7 +143,7 @@ jobs:
           \`\`\`
           EOF
           if gh release view nightly --repo "$GH_REPO" >/dev/null 2>&1; then
-            gh api -X PATCH "repos/$GH_REPO/git/refs/tags/nightly" -f sha="$SHA" -F force=true >/dev/null
+            gh api -X PATCH "repos/$GH_REPO/git/refs/tags/nightly" -f sha="$SHA" -F force=true >/dev/null 2>&1 || true
             gh release upload nightly "${assets[@]}" SHA256SUMS --clobber --repo "$GH_REPO"
             gh release edit nightly --notes-file notes.md --prerelease --repo "$GH_REPO"
           else
