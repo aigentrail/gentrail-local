@@ -105,9 +105,10 @@ impl Rollout {
                     return None;
                 }
                 let tokens = last.map(Tokens::read).or(delta)?;
-                let model = p["model"]
-                    .as_str()
-                    .filter(|m| !m.is_empty())
+                let model = [p.get("model"), info.get("model")]
+                    .into_iter()
+                    .filter_map(|m| m?.as_str())
+                    .find(|m| !m.trim().is_empty())
                     .unwrap_or(&self.model);
                 // Codex input already includes cached reads. Output includes
                 // reasoning, and cache writes are already billed as input.

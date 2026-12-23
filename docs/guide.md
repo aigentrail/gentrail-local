@@ -240,6 +240,14 @@ gentrail history-import --agent omp --scope repo --strip-args
 The default is 30 days and user scope. Both `history-import` and `saas sync`
 support `--scope user|repo|dir`, `--days N` and `--all`. Sync also refreshes
 cached policy rules. The importer skips unchanged, acknowledged files on retry.
+
+Use `--agent all` with either command to process every connected agent in turn.
+The report names agents that have local sessions but no connection. If one agent
+fails, the others still finish and the command exits with code `2`. Antigravity
+conversations don’t record a project directory, so they need `--scope user`. A
+conversation that can’t be read in full counts as incomplete and is tried again
+on the next run.
+
 If an upload stops partway through, `history-import --json` reports
 `status: interrupted` and the counts confirmed so far. An unacknowledged
 batch may already be stored. Repeat the import with the same window and scope

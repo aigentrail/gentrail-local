@@ -312,16 +312,16 @@ fn connect_and_hooks_cli_parity_and_streaming_tasks() -> Result<(), Box<dyn std:
 
     // 2. Default SaaS agent precedence: connected -> installed -> Claude.
     assert_eq!(
-        select_default_saas_agent(home.path(), &[]),
-        fix::Agent::Claude
+        select_default_saas_agent(home.path(), &[], false),
+        crate::saas::ImportAgent::One(fix::Agent::Claude)
     );
     let installed_omp = vec![fix::InstalledAgent {
         agent: fix::Agent::Omp,
         executable: home.path().join("omp"),
     }];
     assert_eq!(
-        select_default_saas_agent(home.path(), &installed_omp),
-        fix::Agent::Omp
+        select_default_saas_agent(home.path(), &installed_omp, false),
+        crate::saas::ImportAgent::One(fix::Agent::Omp)
     );
     let conn = crate::saas::Connection::new(
         fix::Agent::Pi,
@@ -332,13 +332,16 @@ fn connect_and_hooks_cli_parity_and_streaming_tasks() -> Result<(), Box<dyn std:
     )?;
     conn.save(home.path())?;
     assert_eq!(
-        select_default_saas_agent(home.path(), &installed_omp),
-        fix::Agent::Pi
+        select_default_saas_agent(home.path(), &installed_omp, false),
+        crate::saas::ImportAgent::One(fix::Agent::Pi)
     );
 
     // 3. Page::Connect indices 0..=10, cyclers, Update 3-option confirmation, Disconnect, dry-run import, and feedback export.
     let mut connect = Screen::new(Page::Connect, &config);
-    assert_eq!(connect.saas_agent, fix::Agent::Pi);
+    assert_eq!(
+        connect.saas_agent,
+        crate::saas::ImportAgent::One(fix::Agent::Pi)
+    );
     let cmds = connect.commands();
     assert_eq!(cmds.len(), 11);
     assert!(matches!(cmds[0].1, Command::Preview));
@@ -374,7 +377,10 @@ fn connect_and_hooks_cli_parity_and_streaming_tasks() -> Result<(), Box<dyn std:
 
     // Cycle SaaS agent, History window (to Dry run 30 days), and Tool arguments (to Metadata only), then run async import + feedback.
     connect.activate(Command::SaasAgent, &config, &ScanState::Idle);
-    assert_eq!(connect.saas_agent, fix::Agent::Omp);
+    assert_eq!(
+        connect.saas_agent,
+        crate::saas::ImportAgent::One(fix::Agent::Omp)
+    );
     connect.activate(Command::HistoryWindow, &config, &ScanState::Idle);
     assert_eq!(connect.history_window, HistoryWindow::AllHistory);
     connect.activate(Command::HistoryWindow, &config, &ScanState::Idle);

@@ -3,9 +3,17 @@
 //! export (`POST /v1/traces`) across all five harnesses (including OMP).
 
 mod admission;
+mod conversations;
 pub(crate) mod live;
+mod multi;
 mod receipts;
 mod upload;
+
+pub use multi::{
+    ImportAgent, InterruptedImport, MultiHistoryImportReport, discover_local_session_counts,
+    empty_import_hint, import_all_history_in_scope, import_all_history_with_options,
+    sync_all_sessions_with_options, zero_session_hint,
+};
 
 use crate::{fix::Agent, report::Report, scope::Scope};
 use chrono::{DateTime, Utc};
@@ -877,6 +885,10 @@ pub fn refresh_policy(home: &Path, agent: Agent, conn: &Connection) {
     }
 }
 
+fn is_zero(n: &usize) -> bool {
+    *n == 0
+}
+
 #[derive(Clone, Debug, Default, Serialize, PartialEq, Eq)]
 pub struct HistoryImportReport {
     pub agent: String,
@@ -899,12 +911,27 @@ pub struct HistoryImportReport {
     pub batches_sent: usize,
     pub strip_args: bool,
     pub sessions_skipped_resumed: usize,
+    /// Session files that could not be read in full. Never checkpointed.
+    #[serde(skip_serializing_if = "is_zero")]
+    pub sessions_incomplete: usize,
     pub retries: usize,
     pub compressed_bytes_sent: usize,
     pub elapsed_ms: u64,
 }
 
 impl HistoryImportReport {
+    /// Sessions imported by this run, then those left out of it.
+    pub fn session_summary(&self) -> String {
+        let mut summary = format!("{} session(s)", self.sessions_found);
+        if self.sessions_skipped_resumed > 0 {
+            summary.push_str(&format!(", {} resumed", self.sessions_skipped_resumed));
+        }
+        if self.sessions_incomplete > 0 {
+            summary.push_str(&format!(", {} incomplete", self.sessions_incomplete));
+        }
+        summary
+    }
+
     /// Ingest acknowledgements describe storage, not dashboard freshness.
     pub fn span_summary(&self) -> String {
         let mut summary = format!(
@@ -966,6 +993,11 @@ const DROPPED_ARG_KEYS: &[&str] = &[
     "valuetext",
     "inputtext",
     "patchtext",
+    // Antigravity file edits.
+    "codecontent",
+    "replacementcontent",
+    "targetcontent",
+    "instruction",
 ];
 
 static HEREDOC_RE: OnceLock<Option<regex::Regex>> = OnceLock::new();
@@ -1565,6 +1597,7 @@ pub fn import_history_in_scope(
     report.tool_calls_found = collected.tool_calls_found;
     report.usage_records_found = collected.usage_records_found;
     report.sessions_skipped_resumed = collected.sessions_skipped_resumed;
+    report.sessions_incomplete = collected.sessions_incomplete;
     report.strip_args = options.strip_args;
     report.elapsed_ms = started.elapsed().as_millis() as u64;
     Ok(report)
@@ -1581,9 +1614,7 @@ fn collect(
         ..CollectedImport::default()
     };
     for spec in registry.all() {
-        if spec.id != ctx.agent.name()
-            || spec.sessions.format != crate::harness::SessionFormat::Jsonl
-        {
+        if spec.id != ctx.agent.name() {
             continue;
         }
         // Some installations link their session root to another directory
@@ -1596,8 +1627,16 @@ fn collect(
             let Ok(resolved) = root.canonicalize() else {
                 continue;
             };
-            if resolved.starts_with(&canonical_home) && resolved != canonical_home {
-                collect_session_records(&root, ctx, &mut collected, 0)?;
+            if !resolved.starts_with(&canonical_home) || resolved == canonical_home {
+                continue;
+            }
+            match spec.sessions.format {
+                crate::harness::SessionFormat::Jsonl => {
+                    collect_session_records(&root, ctx, &mut collected, 0)?;
+                }
+                crate::harness::SessionFormat::Sqlite => {
+                    conversations::collect(&root, ctx, &mut collected)?;
+                }
             }
         }
     }
@@ -1869,6 +1908,7 @@ struct SessionMeta {
 struct CollectedImport {
     sessions_found: usize,
     sessions_skipped_resumed: usize,
+    sessions_incomplete: usize,
     tool_calls_found: usize,
     usage_records_found: usize,
     writer: Option<upload::Writer>,
