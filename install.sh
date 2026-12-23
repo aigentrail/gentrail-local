@@ -6,6 +6,7 @@
   umask 077
   channel="${GENTRAIL_CHANNEL:-stable}"
   version=""
+  manifest_digest=""
   while [ "$#" -gt 0 ]; do
     case "$1" in
       --nightly) channel=nightly ;;
@@ -19,10 +20,36 @@
         channel=version
         version="$1"
         ;;
-      *) echo "Unknown option: $1 (expected --nightly, --stable, or --version TAG)" >&2; exit 1 ;;
+      --checksums-sha256)
+        shift
+        if [ "$#" -eq 0 ] || ! printf '%s' "$1" | LC_ALL=C grep -Eq '^[a-f0-9]{64}$' || [ "${#1}" -ne 64 ]; then
+          echo "--checksums-sha256 requires a 64-character lowercase SHA-256 digest." >&2
+          exit 1
+        fi
+        manifest_digest="$1"
+        ;;
+      *) echo "Unknown option: $1 (expected --nightly, --stable, --version TAG or --checksums-sha256 HEX)" >&2; exit 1 ;;
     esac
     shift
   done
+  if [ -n "$manifest_digest" ] && [ "$channel" != version ]; then
+    echo "--checksums-sha256 requires --version TAG." >&2
+    exit 1
+  fi
+  if [ "$channel" = version ]; then
+    case "$version" in
+      ""|*[!0-9a-zA-Z._-]*|.*)
+        echo "Invalid release tag." >&2
+        exit 1 ;;
+    esac
+  fi
+  verify_digest() {
+    if command -v sha256sum >/dev/null; then
+      printf '%s  %s\n' "$1" "$2" | sha256sum -c -
+    else
+      printf '%s  %s\n' "$1" "$2" | shasum -a 256 -c -
+    fi
+  }
   case "$(uname -s)-$(uname -m)" in
     Darwin-arm64)  target=darwin-arm64;  digest=1a40a286573d2cd61d69f8514510a3966dc0dc1d07b41c7d573c51d2f4f019e9 ;;
     Darwin-x86_64) target=darwin-x86_64; digest=10e46b5b5accd5031fde2dd250781bdcf981afd4365c3eb42bebc96eb0a14bd4 ;;
@@ -58,20 +85,19 @@
       "https://github.com/aigentrail/gentrail-local/releases/download/$release_tag/gentrail-$target.tar.gz"
     curl -q -fLsS --retry 3 --proto '=https' --proto-redir '=https' -o SHA256SUMS \
       "https://github.com/aigentrail/gentrail-local/releases/download/$release_tag/SHA256SUMS"
-    digest=$(awk -v f="gentrail-$target.tar.gz" '$2 == f { print $1; exit }' SHA256SUMS)
-    if [ -z "$digest" ]; then
-      echo "Could not find checksum for gentrail-$target.tar.gz in $release_tag SHA256SUMS" >&2
+    if [ -n "$manifest_digest" ]; then
+      verify_digest "$manifest_digest" SHA256SUMS
+    fi
+    digest=$(awk -v f="gentrail-$target.tar.gz" '$2 == f { print $1 }' SHA256SUMS)
+    if [ "${#digest}" -ne 64 ] || ! printf '%s' "$digest" | LC_ALL=C grep -Eq '^[a-f0-9]{64}$'; then
+      echo "Expected a single SHA-256 digest for gentrail-$target.tar.gz in $release_tag SHA256SUMS." >&2
       exit 1
     fi
   else
     curl -q -fLsS --retry 3 --proto '=https' --proto-redir '=https' -o archive.tar.gz \
       "https://github.com/aigentrail/gentrail-local/releases/download/v0.8.5/gentrail-$target.tar.gz"
   fi
-  if command -v sha256sum >/dev/null; then
-    printf '%s  archive.tar.gz\n' "$digest" | sha256sum -c -
-  else
-    printf '%s  archive.tar.gz\n' "$digest" | shasum -a 256 -c -
-  fi
+  verify_digest "$digest" archive.tar.gz
   tar -xzf archive.tar.gz gentrail
   chmod 755 gentrail
   if [ "$existing" = true ]; then
