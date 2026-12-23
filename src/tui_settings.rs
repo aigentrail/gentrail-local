@@ -509,8 +509,6 @@ impl Settings {
                     ),
                     Line::raw(""),
                     Line::styled(selected_field.3, muted),
-                    Line::raw(""),
-                    Line::styled("Press Enter to edit.", Style::default().fg(palette.accent)),
                 ])
                 .wrap(Wrap { trim: true }),
                 inner,
