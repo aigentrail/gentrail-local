@@ -1369,8 +1369,19 @@ fn collect(
         {
             continue;
         }
+        // Some installations link their session root to another directory
+        // under HOME. Never follow that link outside the selected home.
+        let canonical_home = home
+            .canonicalize()
+            .map_err(|_| "cannot resolve import home")?;
         for rel in &spec.sessions.roots {
-            collect_session_records(&home.join(rel), ctx, &mut collected, 0)?;
+            let root = home.join(rel);
+            let Ok(resolved) = root.canonicalize() else {
+                continue;
+            };
+            if resolved.starts_with(&canonical_home) && resolved != canonical_home {
+                collect_session_records(&root, ctx, &mut collected, 0)?;
+            }
         }
     }
     if let Some(writer) = collected.writer.take() {
@@ -1711,7 +1722,7 @@ fn collect_session_records(
     out: &mut CollectedImport,
     depth: u8,
 ) -> Result<(), String> {
-    if depth > 4 || dir.is_symlink() {
+    if depth > 4 {
         return Ok(());
     }
     let Ok(entries) = fs::read_dir(dir) else {

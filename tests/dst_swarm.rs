@@ -571,6 +571,9 @@ fn dst_multiverse_scanner_diagnostics_replay_and_hooks() -> TestResult {
                 "history-import",
                 "--agent",
                 "omp",
+                // This fixture uses a fixed date. Exercise rolling windows
+                // separately with the clock-relative frontier fixtures.
+                "--all",
                 "--dry-run",
                 "--json",
                 "--home",
