@@ -107,6 +107,7 @@ Upload requires an explicit HTTPS endpoint and confirmation (or --yes). --dry-ru
 update explicitly checks aigentrail/gentrail-local releases and installs only a newer binary verified against SHA256SUMS.
 update --check and the TUI update action check version metadata only. No automatic update checks.
 history-import and saas sync upload redacted gzipped OTLP batches with resumable checkpoints. --strip-args sends metadata only without tool arguments.
+Both commands print a report and exit 2 for rejected spans. Missing receipts are reported as unverified.
 ";
 
 const INPUT_BYTES_MAX: u64 = 1 << 20;
@@ -396,6 +397,9 @@ fn run(arguments: impl Iterator<Item = OsString>) -> Result<ExitCode, String> {
                     )
                     .as_bytes(),
                 )?;
+            }
+            if report.spans_rejected > 0 {
+                return Ok(ExitCode::from(2));
             }
         }
         Command::Replay {
@@ -699,6 +703,9 @@ fn run(arguments: impl Iterator<Item = OsString>) -> Result<ExitCode, String> {
                     )
                     .as_bytes(),
                 )?;
+                if report.spans_rejected > 0 {
+                    return Ok(ExitCode::from(2));
+                }
             }
             SaasAction::Status { agent, home } => {
                 let explicit_home = home.is_some();
@@ -1926,14 +1933,14 @@ fn setup_history(
             )
             .as_bytes(),
         )?;
+        if report.spans_rejected > 0 {
+            write_output(b"The server rejected some history. Review the rejected spans before retrying.\ngentrail setup status: import-partial\n")?;
+            return Ok(ExitCode::from(2));
+        }
         if report.spans_unverified > 0 {
             return Err(
                 "The server did not confirm storage. Check the collector before retrying.".into(),
             );
-        }
-        if report.spans_rejected > 0 {
-            write_output(b"The server rejected some history. Review the rejected spans before retrying.\ngentrail setup status: import-partial\n")?;
-            return Ok(ExitCode::from(2));
         }
     }
     write_output(b"gentrail setup status: complete\n")?;

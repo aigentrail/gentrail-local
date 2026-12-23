@@ -240,9 +240,11 @@ gentrail history-import --agent omp --scope repo --strip-args
 The default is 30 days and user scope. Both `history-import` and `saas sync`
 support `--scope user|repo|dir`, `--days N` and `--all`. Sync also refreshes
 cached policy rules. The importer skips unchanged, acknowledged files on retry.
-A legacy server may return no storage receipt. Unverified or rejected spans
-prevent checkpointing their sessions. Accepted spans may include replays of
-earlier data. Dashboard summaries can update later.
+When a server rejects spans, both commands print the report and exit with code
+`2`. A legacy server may return no storage receipt. Both commands label these
+spans unverified and exit normally if there are no rejections. Unverified or
+rejected spans prevent checkpointing their sessions. Accepted spans may include
+replays of earlier data. Dashboard summaries can update later.
 
 For live reporting, first check that `gentrail setup --help` lists `--import`
 and `--mode`. To enable reporting for this repository without reading history,

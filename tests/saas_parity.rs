@@ -2700,3 +2700,89 @@ fn live_and_historical_arguments_share_the_same_privacy_boundary() {
         assert!(!serde_json::to_string(&spans).unwrap().contains("PRIVATE_"));
     }
 }
+
+#[cfg(unix)]
+#[test]
+fn cli_reports_partial_receipts_before_exiting_nonzero_and_keeps_legacy_compatibility() {
+    let server = MockServer::start("synthetic-partial", "allow");
+    let temp = tempfile::tempdir().unwrap();
+    let home = temp.path().canonicalize().unwrap();
+    write_omp_session(
+        &home.join(".omp/agent/sessions"),
+        "partial.jsonl",
+        "partial",
+        "echo safe",
+    );
+    Connection::new(
+        Agent::Omp,
+        &server.addr,
+        "synthetic-partial",
+        None,
+        WhenUnreachable::Allow,
+    )
+    .unwrap()
+    .save(&home)
+    .unwrap();
+    let run = |args: &[&str]| {
+        isolated_command(env!("CARGO_BIN_EXE_gentrail"), &home)
+            .args(args)
+            .args(["--agent", "omp", "--all", "--home"])
+            .arg(&home)
+            .output()
+            .unwrap()
+    };
+    let rejected = r#"{"partialSuccess":{"rejectedSpans":"1"}}"#;
+    for args in [
+        &["history-import", "--json"][..],
+        &["history-import"],
+        &["saas", "sync"],
+    ] {
+        server.queue_trace_response("200 OK", &[("Gentrail-Accepted-Spans", "2")], rejected);
+        let partial = run(args);
+        assert_eq!(partial.status.code(), Some(2), "{partial:?}");
+        if args.contains(&"--json") {
+            let json: Value = serde_json::from_slice(&partial.stdout).unwrap();
+            assert_eq!(json["spans_submitted"], 3);
+            assert_eq!(json["spans_accepted"], 2);
+            assert_eq!(json["spans_rejected"], 1);
+        } else {
+            assert!(
+                String::from_utf8_lossy(&partial.stdout)
+                    .contains("3 submitted, 2 accepted, 1 rejected")
+            );
+        }
+
+        // A legacy OTLP server can identify a rejection even when it cannot
+        // confirm writes for the remaining spans.
+        server.queue_trace_response("200 OK", &[], rejected);
+        let missing = run(args);
+        assert_eq!(missing.status.code(), Some(2), "{missing:?}");
+        let output = String::from_utf8_lossy(&missing.stdout);
+        if args.contains(&"--json") {
+            let json: Value = serde_json::from_str(&output).unwrap();
+            assert_eq!(json["spans_rejected"], 1);
+            assert_eq!(json["spans_unverified"], 2);
+        } else {
+            assert!(output.contains("1 rejected, 2 unverified"));
+        }
+
+        server.queue_trace_response("200 OK", &[], "{}");
+        let legacy = run(args);
+        assert!(legacy.status.success(), "{legacy:?}");
+        if args.contains(&"--json") {
+            let json: Value = serde_json::from_slice(&legacy.stdout).unwrap();
+            assert_eq!(json["spans_unverified"], 3);
+        } else {
+            assert!(String::from_utf8_lossy(&legacy.stdout).contains("3 unverified"));
+        }
+    }
+    let clean = run(&["history-import"]);
+    assert!(clean.status.success(), "{clean:?}");
+    assert!(String::from_utf8_lossy(&clean.stdout).contains("3 submitted, 3 accepted, 0 rejected"));
+    let resumed = run(&["saas", "sync"]);
+    assert!(resumed.status.success(), "{resumed:?}");
+    assert!(
+        String::from_utf8_lossy(&resumed.stdout).contains("1 sessions resumed"),
+        "{resumed:?}"
+    );
+}
