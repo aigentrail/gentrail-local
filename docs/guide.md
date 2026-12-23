@@ -253,6 +253,10 @@ gentrail setup --agent omp --url <SERVER_URL> --scope repo --mode observe --impo
 gentrail hooks status --agent omp --scope repo
 ```
 
+User-level hook setup and status honor `CLAUDE_CONFIG_DIR`, `CODEX_HOME` and
+`PI_CODING_AGENT_DIR`. An explicit `--home` takes priority. These hook locations
+do not change which session directories are eligible for history imports.
+
 Restart the agent and review its trust prompt. Setup defaults to enforcement and
 can block calls. Observe mode skips online decisions and reports results when
 the harness supplies session and call IDs. History import can fill gaps if live

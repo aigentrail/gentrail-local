@@ -220,9 +220,10 @@ fn sanitize_tui_error(message: &str) -> String {
 
 fn saas_status_lines(
     palette: &Palette,
-    home: &std::path::Path,
+    configuration: &Configuration,
     selected: fix::Agent,
 ) -> Vec<Line<'static>> {
+    let home = &configuration.home;
     let muted = Style::default().fg(palette.muted);
     let mut connected = Vec::new();
     let mut user_hooks = Vec::new();
@@ -235,7 +236,7 @@ fn saas_status_lines(
                 user_hooks.push(format!(
                     "{} {}",
                     agent.name(),
-                    hooks::saas_status(hook, home)
+                    hooks::saas_status(hook, configuration.hook_home())
                 ));
             }
             if selected == agent
@@ -2106,11 +2107,7 @@ impl Screen {
                         Span::styled(" rule triggers", muted),
                     ]));
                 }
-                lines.extend(saas_status_lines(
-                    palette,
-                    &configuration.home,
-                    self.saas_agent,
-                ));
+                lines.extend(saas_status_lines(palette, configuration, self.saas_agent));
             }
         }
         if self.page == Page::Activity
@@ -2303,11 +2300,7 @@ impl Screen {
             lines.push(line.style(style));
         }
         if self.page == Page::Connect && self.confirmation.is_none() {
-            lines.extend(saas_status_lines(
-                palette,
-                &configuration.home,
-                self.saas_agent,
-            ));
+            lines.extend(saas_status_lines(palette, configuration, self.saas_agent));
         }
         if self.page == Page::Hooks && self.confirmation.is_none() && self.editing {
             lines.push(Line::default());

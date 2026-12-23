@@ -1721,6 +1721,97 @@ fn interrupted_stream_unblocks_scanner_and_preserves_acknowledged_sessions() {
 }
 
 #[cfg(unix)]
+fn isolated_command(program: &str, home: &std::path::Path) -> Command {
+    let mut command = Command::new(program);
+    command
+        .env_clear()
+        .current_dir(home)
+        .env("HOME", home)
+        .env("TMPDIR", std::env::temp_dir())
+        .env("PATH", std::env::var_os("PATH").unwrap_or_default())
+        .env("GENTRAIL_CREDSTORE", "file");
+    command
+}
+
+#[cfg(unix)]
+#[test]
+fn hosted_hooks_respect_custom_agent_directories_unless_home_is_explicit() {
+    let server = MockServer::start("synthetic-config", "allow");
+    for (agent, variable, file, default) in [
+        (
+            Agent::Claude,
+            "CLAUDE_CONFIG_DIR",
+            "settings.json",
+            ".claude",
+        ),
+        (Agent::Codex, "CODEX_HOME", "hooks.json", ".codex"),
+        (
+            Agent::Pi,
+            "PI_CODING_AGENT_DIR",
+            "extensions/gentrail-local-user.js",
+            ".pi/agent",
+        ),
+        (
+            Agent::Omp,
+            "PI_CODING_AGENT_DIR",
+            "extensions/gentrail-local-user.js",
+            ".omp/agent",
+        ),
+    ] {
+        let temp = tempfile::tempdir().unwrap();
+        let home = temp.path().canonicalize().unwrap();
+        let custom = home.join("custom");
+        let run = |args: &[&str], explicit: bool| {
+            let mut cmd = isolated_command(env!("CARGO_BIN_EXE_gentrail"), &home);
+            cmd.env(variable, &custom)
+                .args(args)
+                .args(["--agent", agent.name()]);
+            if explicit {
+                cmd.arg("--home").arg(&home);
+            }
+            let output = cmd.output().unwrap();
+            assert!(
+                output.status.success(),
+                "{}",
+                String::from_utf8_lossy(&output.stderr)
+            );
+            String::from_utf8(output.stdout).unwrap()
+        };
+        run(
+            &[
+                "saas",
+                "connect",
+                "--url",
+                &server.addr,
+                "--api-key",
+                "synthetic-config",
+            ],
+            false,
+        );
+        assert!(!custom.exists());
+        run(&["setup", "--mode", "observe", "--import", "no"], false);
+        assert!(!home.join(default).exists());
+        let custom_config = fs::read_to_string(custom.join(file)).unwrap();
+        assert!(custom_config.contains("--agent"));
+        assert!(!custom_config.contains("synthetic-config"));
+        assert!(run(&["saas", "status"], false).contains("configured (observe)"));
+        assert!(run(&["saas", "status"], true).contains("not installed"));
+        run(&["setup", "--mode", "enforce", "--import", "no"], true);
+        assert!(home.join(default).join(file).is_file());
+        assert!(run(&["saas", "status"], true).contains("configured (enforce)"));
+        assert_eq!(
+            fs::read_to_string(custom.join(file)).unwrap(),
+            custom_config
+        );
+        run(&["hooks", "remove"], true);
+        assert!(run(&["saas", "status"], false).contains("configured (observe)"));
+        run(&["hooks", "remove"], false);
+        assert!(run(&["saas", "status"], false).contains("not installed"));
+    }
+    assert!(server.received_otlp.lock().unwrap().is_empty());
+}
+
+#[cfg(unix)]
 #[test]
 fn setup_opts_in_per_harness_and_never_claims_an_uninstalled_hook() {
     for (agent, filename) in [
@@ -1980,7 +2071,7 @@ fn observed_project_hook_only_reports_results_and_never_enforces() {
     let status: Value = serde_json::from_slice(&run(&["hooks", "status"]).stdout).unwrap();
     assert_eq!(status[0]["mode"], "observe");
     assert_eq!(status[0]["saas"], true);
-    if !Command::new("node")
+    if !isolated_command("node", &home)
         .arg("--version")
         .output()
         .is_ok_and(|out| out.status.success())
@@ -1998,9 +2089,7 @@ fn observed_project_hook_only_reports_results_and_never_enforces() {
         if (await handlers.tool_call(event,ctx)) throw new Error("observed call was affected");
         await handlers.tool_result({...event,isError:true,content:"PRIVATE_RESULT"},ctx);
     "#;
-    let out = Command::new("node")
-        .env("HOME", &home)
-        .env("GENTRAIL_CREDSTORE", "file")
+    let out = isolated_command("node", &home)
         .current_dir(&project)
         .args(["--input-type=module", "-e", script])
         .output()
@@ -2172,7 +2261,9 @@ fn only_correlate_non_blocking_checks_with_native_session_and_call_ids() {
 #[cfg(unix)]
 #[test]
 fn installed_omp_extension_correlates_real_results_and_keeps_distinct_calls_separate() {
-    if !Command::new("node")
+    let temp = tempfile::tempdir().unwrap();
+    let home = temp.path().canonicalize().unwrap();
+    if !isolated_command("node", &home)
         .arg("--version")
         .output()
         .is_ok_and(|out| out.status.success())
@@ -2180,8 +2271,6 @@ fn installed_omp_extension_correlates_real_results_and_keeps_distinct_calls_sepa
         return;
     }
     let server = MockServer::start("synthetic-native", "native");
-    let temp = tempfile::tempdir().unwrap();
-    let home = temp.path().canonicalize().unwrap();
     for args in [
         vec!["saas", "connect", "--api-key", "synthetic-native"],
         vec!["setup", "--mode", "enforce", "--import", "no"],
@@ -2218,10 +2307,7 @@ fn installed_omp_extension_correlates_real_results_and_keeps_distinct_calls_sepa
              input:{command:"echo ok"}, content:"PRIVATE_RESULT"},ctx);
         }
     "#;
-    let out = Command::new("node")
-        .current_dir(&home)
-        .env("HOME", &home)
-        .env("GENTRAIL_CREDSTORE", "file")
+    let out = isolated_command("node", &home)
         .args(["--input-type=module", "-e", script])
         .output()
         .unwrap();

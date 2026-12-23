@@ -130,13 +130,13 @@ pub fn install_saas(
 }
 
 /// This is a local configuration check, not a network health probe.
-pub fn saas_status(agent: Agent, home: &Path) -> &'static str {
+pub fn saas_status(agent: Agent, home: Option<&Path>) -> &'static str {
     match run(
         Action::Status,
         Selection::One(agent),
         &Scope::User,
         Mode::Enforce,
-        Some(home),
+        home,
     )
     .ok()
     .and_then(|rows| rows.into_iter().next())

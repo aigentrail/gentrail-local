@@ -571,9 +571,8 @@ fn run(arguments: impl Iterator<Item = OsString>) -> Result<ExitCode, String> {
             server,
             home,
         } => {
-            let home = home
-                .or_else(|| std::env::var_os("HOME").map(PathBuf::from))
-                .ok_or("HOME is not set")?;
+            let explicit_home = home.is_some();
+            let (home, _) = scan_inputs(home, None)?;
             let mut conn = match gentrail_local::saas::Connection::load(&home, agent)? {
                 Some(existing) => {
                     if server
@@ -601,7 +600,7 @@ fn run(arguments: impl Iterator<Item = OsString>) -> Result<ExitCode, String> {
                 hooks::Agent::parse(agent.name())?,
                 &scope,
                 mode,
-                Some(&home),
+                explicit_home.then_some(home.as_path()),
             )?;
             write_output(
                 format!(
@@ -702,6 +701,7 @@ fn run(arguments: impl Iterator<Item = OsString>) -> Result<ExitCode, String> {
                 )?;
             }
             SaasAction::Status { agent, home } => {
+                let explicit_home = home.is_some();
                 let (home, _) = scan_inputs(home, None)?;
                 let connections = match agent {
                     Some(agent) => gentrail_local::saas::Connection::load(&home, agent)?
@@ -721,7 +721,7 @@ fn run(arguments: impl Iterator<Item = OsString>) -> Result<ExitCode, String> {
                                 conn.agent_id,
                                 conn.trace_url(),
                                 conn.when_unreachable.as_str(),
-                                hooks::saas_status(hooks::Agent::parse(&conn.client)?, &home)
+                                hooks::saas_status(hooks::Agent::parse(&conn.client)?, explicit_home.then_some(home.as_path()))
                             )
                             .as_bytes(),
                         )?;
