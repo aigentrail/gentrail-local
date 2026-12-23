@@ -2170,13 +2170,19 @@ fn codex_import_observes_native_rollouts_scope_and_event_time() -> TestResult {
         call("2026-12-21T11:59:59Z", "old-call"),
         usage("2026-12-21T11:59:59Z", 1250),
         usage(start, 1250),
+        json!({"timestamp":now,"type":"event_msg","payload":{"type":"user_message","message":"DO_NOT_UPLOAD"}}),
         call(now, "c1"),
         json!({"timestamp":now,"type":"response_item","payload":{"type":"function_call_output","call_id":"c1","output":"Process exited with code 7\nOutput:\nDO_NOT_UPLOAD"}}),
         usage(now, 2500),
         usage(now, 2500),
         json!({"timestamp":now,"type":"response_item","payload":{"type":"custom_tool_call","call_id":"c2","name":"apply_patch","input":"DO_NOT_UPLOAD"}}),
         json!({"timestamp":now,"type":"response_item","payload":{"type":"custom_tool_call_output","call_id":"c2","output":"Process exited with code 0\nOutput:\nProcess exited with code 1"}}),
-        usage("2026-12-22T11:02:10Z", 3750),
+        json!({"timestamp":now,"type":"turn_context","payload":{"model":"gpt-6.3-astra","turn_id":"private-turn"}}),
+        {
+            let mut rec = usage("2026-12-22T11:02:10Z", 3750);
+            rec["timestamp"] = json!((end - chrono::Duration::minutes(1)).timestamp_micros());
+            rec
+        },
         call(later, "future-call"),
     ];
     let data = events

@@ -1086,16 +1086,17 @@ fn parse_timestamp_ns(val: &Value, msg: Option<&Value>, fallback_ns: u64) -> u64
         {
             return ns as u64;
         }
-        if let Some(ms) = v.as_u64() {
-            if ms > 1_000_000_000_000_000 {
-                return ms;
-            }
-            if ms > 1_000_000_000_000 {
-                return ms.saturating_mul(1_000_000);
-            }
-            if ms > 1_000_000_000 {
-                return ms.saturating_mul(1_000_000_000);
-            }
+        // Session writers use seconds, milliseconds, microseconds or
+        // nanoseconds. A microsecond timestamp mistaken for ns lands in 1970.
+        if let Some(epoch) = v.as_u64().or_else(|| v.as_str()?.parse::<u64>().ok()) {
+            let scale = match epoch {
+                100_000_000_000_000_000.. => 1,
+                100_000_000_000_000.. => 1_000,
+                100_000_000_000.. => 1_000_000,
+                1_000_000_000.. => 1_000_000_000,
+                _ => return fallback_ns,
+            };
+            return epoch.saturating_mul(scale);
         }
     }
     fallback_ns
@@ -1915,7 +1916,12 @@ fn timestamp_ns(time: SystemTime) -> u64 {
 // continues the current task. Never use the prompt text for identification.
 fn observe_turn(record: &Value, index: usize, turn: &mut Option<String>) {
     let payload = &record["payload"];
-    if record["type"] == "turn_context"
+    let event = record["type"] == "event_msg";
+    if event && (payload["type"] == "task_complete" || payload["type"] == "turn_aborted") {
+        *turn = None;
+        return;
+    }
+    if (record["type"] == "turn_context" || (event && payload["type"] == "task_started"))
         && let Some(id) = payload["turn_id"].as_str().filter(|s| !s.is_empty())
     {
         *turn = Some(format!("codex:{id}"));
@@ -1927,7 +1933,13 @@ fn observe_turn(record: &Value, index: usize, turn: &mut Option<String>) {
             || msg["content"]
                 .as_array()
                 .is_some_and(|blocks| blocks.iter().any(|b| b["type"] == "text")));
-    if has_prompt || (record["type"] == "event_msg" && payload["type"] == "user_message") {
+    // Codex may repeat turn_context before each model request. Preserve
+    // its explicit ID across the user_message that belongs to this turn.
+    if has_prompt
+        || (event
+            && payload["type"] == "user_message"
+            && !turn.as_deref().is_some_and(|id| id.starts_with("codex:")))
+    {
         *turn = Some(format!("prompt:{index}"));
     }
 }
