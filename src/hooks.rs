@@ -324,7 +324,14 @@ fn run_unix(
                 mode: installed_mode,
             }
         } else if agent == Agent::Agy {
-            let entry = |command: &str, kind: Binding| json!({"PreToolUse":[{"matcher":"*","hooks":[{"type":"command","command":command,"timeout":kind.timeout_seconds()}]}]});
+            let entry = |command: &str, kind: Binding| {
+                let group = json!([{"matcher":"*","hooks":[{"type":"command","command":command,"timeout":kind.timeout_seconds()}]}]);
+                if kind == Binding::Saas {
+                    json!({"PreToolUse": group, "PostToolUse": group})
+                } else {
+                    json!({"PreToolUse": group})
+                }
+            };
             let known: Vec<_> = known
                 .iter()
                 .map(|(command, kind)| (entry(command, *kind), *kind))
@@ -337,14 +344,43 @@ fn run_unix(
                 &known,
             )?
         } else {
-            rewrite(
+            let mut plan = rewrite(
                 before.as_deref(),
                 action,
                 desired,
                 requested,
                 &known,
                 &marker,
-            )?
+                "PreToolUse",
+            )?;
+            if requested == Binding::Saas || plan.mode == Some(Binding::Saas) {
+                let events: &[&str] = if agent == Agent::Claude {
+                    &["PostToolUse", "PostToolUseFailure"]
+                } else {
+                    &["PostToolUse"]
+                };
+                for event in events {
+                    let event_action = if action == Action::Install && requested != Binding::Saas {
+                        Action::Remove
+                    } else {
+                        action
+                    };
+                    let post = rewrite(
+                        plan.bytes.as_deref(),
+                        event_action,
+                        desired,
+                        requested,
+                        &known,
+                        &marker,
+                        event,
+                    )?;
+                    if action == Action::Status && post.mode != Some(Binding::Saas) {
+                        plan.state = State::Modified;
+                    }
+                    plan.bytes = post.bytes;
+                }
+            }
+            plan
         };
         if let Some(previous) = expected
             && (update.state == State::Modified || previous != update.mode.map(Binding::mode))
@@ -569,9 +605,16 @@ fn binding(
     if kind == Binding::Saas {
         configuration["timeout"] = json!(kind.timeout_seconds() * 1000);
     }
+    let adapter = if kind == Binding::Saas {
+        let body = PI_ADAPTER
+            .strip_suffix("}\n")
+            .ok_or("invalid extension template")?;
+        format!("{body}{PI_RESULTS}")
+    } else {
+        PI_ADAPTER.to_owned()
+    };
     Ok(format!(
-        "// {marker}\nconst configuration = {configuration};\n{}",
-        PI_ADAPTER
+        "// {marker}\nconst configuration = {configuration};\n{adapter}"
     ))
 }
 
@@ -595,6 +638,28 @@ export default function (pi) {
       }
     } catch {
       // Observe and operational failures must never block a tool call.
+    }
+  });
+}
+"#;
+
+// Result content can contain arbitrary private text. Forward only identity,
+// parameters and an explicit outcome. Result hooks cannot change a decision.
+const PI_RESULTS: &str = r#"  pi.on("tool_result", (event, context) => {
+    try {
+      const input = JSON.stringify({
+        session_id: context?.sessionManager?.getSessionId?.(),
+        tool_use_id: event.toolCallId ?? event.tool_call_id ?? event.toolUseId,
+        hook_event_name: event.isError ? "PostToolUseFailure" : "PostToolUse",
+        tool_name: event.toolName, tool_input: event.input,
+      });
+      if (Buffer.byteLength(input) > 1048576) return;
+      spawnSync(configuration.executable, configuration.arguments, {
+        cwd: configuration.root, input, encoding: "utf8", timeout: 1500,
+        maxBuffer: 65536, killSignal: "SIGKILL",
+      });
+    } catch {
+      // A reporting failure must never change a tool's result.
     }
   });
 }
@@ -656,6 +721,7 @@ fn rewrite(
     requested: Binding,
     known: &[(String, Binding)],
     marker: &str,
+    event: &str,
 ) -> Result<Update, String> {
     let mut root: Value = match before {
         Some(bytes) => serde_json::from_slice(bytes).map_err(|_| "invalid agent settings JSON")?,
@@ -675,8 +741,8 @@ fn rewrite(
         let hooks = hooks
             .as_object_mut()
             .ok_or("agent hooks must be an object")?;
-        if let Some(groups) = hooks.get_mut("PreToolUse") {
-            let groups = groups.as_array_mut().ok_or("PreToolUse must be an array")?;
+        if let Some(groups) = hooks.get_mut(event) {
+            let groups = groups.as_array_mut().ok_or("hook event must be an array")?;
             let mut emptied = Vec::new();
             for (index, group) in groups.iter_mut().enumerate() {
                 let group = group
@@ -721,7 +787,7 @@ fn rewrite(
                     keep
                 });
                 if groups.is_empty() {
-                    hooks.remove("PreToolUse");
+                    hooks.remove(event);
                 }
                 if hooks.is_empty() {
                     object.remove("hooks");
@@ -753,10 +819,10 @@ fn rewrite(
             .as_object_mut()
             .ok_or("agent hooks must be an object")?;
         let groups = hooks
-            .entry("PreToolUse")
+            .entry(event)
             .or_insert_with(|| json!([]))
             .as_array_mut()
-            .ok_or("PreToolUse must be an array")?;
+            .ok_or("hook event must be an array")?;
         groups.push(
             json!({"matcher":"*","hooks":[{"type":"command","command":desired,"timeout":requested.timeout_seconds()}]}),
         );

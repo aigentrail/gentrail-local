@@ -28,6 +28,8 @@ type ScriptedTraceResponse = (String, Vec<(String, String)>, String);
 struct MockServer {
     addr: String,
     received_otlp: Arc<Mutex<Vec<Value>>>,
+    decisions: Arc<Mutex<Vec<Value>>>,
+    admissions: Arc<AtomicUsize>,
     gzipped_batches: Arc<AtomicUsize>,
     trace_responses: Arc<Mutex<VecDeque<ScriptedTraceResponse>>>,
 }
@@ -40,6 +42,10 @@ impl MockServer {
         let gzipped_batches = Arc::new(AtomicUsize::new(0));
         let trace_responses: Arc<Mutex<VecDeque<ScriptedTraceResponse>>> =
             Arc::new(Mutex::new(VecDeque::new()));
+        let decisions = Arc::new(Mutex::new(Vec::new()));
+        let sent = Arc::clone(&decisions);
+        let admissions = Arc::new(AtomicUsize::new(0));
+        let exchanged = Arc::clone(&admissions);
         let otlp_clone = Arc::clone(&received_otlp);
         let gz_clone = Arc::clone(&gzipped_batches);
         let scripted_clone = Arc::clone(&trace_responses);
@@ -105,9 +111,35 @@ impl MockServer {
                         r#"{"error":"unauthorized"}"#.to_owned(),
                     )
                 } else if method == "GET" && path == "/api/v1/access" {
-                    ("200 OK".to_owned(), Vec::new(), r#"{"ok":true}"#.to_owned())
+                    let access = if decide_mode == "native" {
+                        json!({"agent_id":"bound-agent","organization_id":"org"})
+                    } else {
+                        json!({"ok":true})
+                    };
+                    ("200 OK".to_owned(), Vec::new(), access.to_string())
                 } else if method == "POST" && path == "/api/v1/decide" {
+                    let decision: Value = serde_json::from_str(&body).unwrap();
+                    sent.lock().unwrap().push(decision.clone());
                     let (st, b) = match decide_mode {
+                        "native" | "foreign-link" | "wrong-id" | "mismatch" | "missing-admission" | "gate" => {
+                            let id = decision["request_id"].as_str().unwrap();
+                            let mut response = json!({
+                                "request_id": id,
+                                "decision":"ALLOW","outcome":"verified",
+                                "admission":{"required":true,"protocol":"operation_v1",
+                                    "proposal_hash":"a".repeat(64),
+                                    "reserve_url":format!("/api/v1/decisions/{id}/admission")
+                                }
+                            });
+                            match decide_mode {
+                                "foreign-link" => response["admission"]["reserve_url"] = json!("https://invalid.example.test/other"),
+                                "wrong-id" => response["request_id"] = json!("wrong"),
+                                "missing-admission" => { response.as_object_mut().unwrap().remove("admission"); }
+                                "gate" => response["decision"] = json!("GATE"),
+                                _ => {}
+                            }
+                            ("200 OK", response.to_string())
+                        }
                         "block" => (
                             "200 OK",
                             r#"{"decision":"BLOCK","rule":"no-rm-rf","message":"Blocked by org policy"}"#
@@ -123,6 +155,31 @@ impl MockServer {
                         _ => ("200 OK", r#"{"decision":"ALLOW"}"#.to_owned()),
                     };
                     (st.to_owned(), Vec::new(), b)
+                } else if method == "POST" && path.starts_with("/api/v1/decisions/") {
+                    let id = path.split('/').nth(4).unwrap();
+                    exchanged.fetch_add(1, Ordering::AcqRel);
+                    let consume = path.ends_with("/consume");
+                    let received: Value = serde_json::from_str(&body).unwrap();
+                    assert_eq!(received["proposal_hash"], "a".repeat(64));
+                    let digest = if consume && decide_mode == "mismatch" {
+                        "c"
+                    } else {
+                        "b"
+                    };
+                    let now = std::time::SystemTime::now()
+                        .duration_since(std::time::UNIX_EPOCH)
+                        .unwrap()
+                        .as_secs();
+                    let result = json!({
+                        "outcome":"verified", "execution_authorized":consume,
+                        "consume_url":format!("/api/v1/decisions/{id}/admission/consume"),
+                        "reservation":{
+                            "request_id": id, "policy_digest":digest.repeat(64),
+                            "state": if consume {"consumed"} else {"reserved"},
+                            "expires_at": now + if consume {10} else {20}
+                        }
+                    });
+                    ("200 OK".to_string(), Vec::new(), result.to_string())
                 } else if method == "POST" && path == "/v1/traces" {
                     if is_gzip {
                         gz_clone.fetch_add(1, Ordering::Relaxed);
@@ -174,6 +231,8 @@ impl MockServer {
         Self {
             addr,
             received_otlp,
+            decisions,
+            admissions,
             gzipped_batches,
             trace_responses,
         }
@@ -1502,4 +1561,197 @@ fn setup_opts_in_per_harness_and_never_claims_an_uninstalled_hook() {
                 .contains("SaaS user hook: not installed")
         );
     }
+}
+
+#[test]
+fn admission_requires_matching_request_origin_and_consumed_reservation() {
+    let req = DecideRequest {
+        event_type: "tool_call".into(),
+        tool_name: "bash".into(),
+        tool_id: String::new(),
+        tool_args: json!({"command":"echo ok"}),
+        agent_id: "gentrail-omp".into(),
+        invocation_id: "a".repeat(32),
+        request_id: "b".repeat(64),
+    };
+    for (mode, exchanges) in [
+        ("native", 2),
+        ("foreign-link", 0),
+        ("wrong-id", 0),
+        ("missing-admission", 0),
+        ("mismatch", 2),
+        ("gate", 0),
+    ] {
+        let server = MockServer::start("synthetic-key", mode);
+        let conn = Connection::new(
+            Agent::Omp,
+            &server.addr,
+            "synthetic-key",
+            None,
+            WhenUnreachable::Allow,
+        )
+        .unwrap();
+        let response = decide(&conn, &req).unwrap();
+        assert_eq!(
+            response.parsed_decision(),
+            if mode == "native" {
+                Decision::Allow
+            } else {
+                Decision::Block
+            },
+            "{mode}"
+        );
+        assert_eq!(
+            server.admissions.load(Ordering::Acquire),
+            exchanges,
+            "{mode}"
+        );
+    }
+}
+
+fn attribute<'a>(span: &'a Value, key: &str) -> &'a Value {
+    &span["attributes"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|item| item["key"] == key)
+        .unwrap()["value"]["stringValue"]
+}
+
+#[cfg(unix)]
+#[test]
+fn installed_omp_extension_correlates_real_results_and_keeps_distinct_calls_separate() {
+    if !Command::new("node")
+        .arg("--version")
+        .output()
+        .is_ok_and(|out| out.status.success())
+    {
+        return;
+    }
+    let server = MockServer::start("synthetic-native", "native");
+    let temp = tempfile::tempdir().unwrap();
+    let home = temp.path().canonicalize().unwrap();
+    for args in [
+        vec!["saas", "connect", "--api-key", "synthetic-native"],
+        vec!["setup"],
+    ] {
+        let out = Command::new(env!("CARGO_BIN_EXE_gentrail"))
+            .env("HOME", &home)
+            .env("GENTRAIL_CREDSTORE", "file")
+            .current_dir(&home)
+            .args(args)
+            .args(["--agent", "omp", "--url", &server.addr, "--home"])
+            .arg(&home)
+            .output()
+            .unwrap();
+        assert!(
+            out.status.success(),
+            "{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+    }
+    let script = r#"
+        import {readFileSync} from "node:fs";
+        const source = readFileSync(".omp/agent/extensions/gentrail-local-user.js");
+        const extension = await import("data:text/javascript;base64," + source.toString("base64"));
+        const handlers = {};
+        extension.default({on(name, handler) { handlers[name] = handler; }});
+        const ctx = {sessionManager:{getSessionId:()=>"native-session"}};
+        for (const toolCallId of ["native-session-c1", "second", "native-session-c1", undefined, undefined]) {
+          const event = {toolName:"bash", toolCallId, input:{command:"echo ok",content:"PRIVATE_CONTENT",api_token:"PRIVATE_TOKEN"}};
+          const check = await handlers.tool_call(event,ctx);
+          if (check?.block) throw new Error(check.reason);
+        }
+        for (const toolCallId of ["native-session-c1","second", undefined]) {
+          await handlers.tool_result({toolName:"bash", toolCallId, isError: toolCallId === "second",
+             input:{command:"echo ok"}, content:"PRIVATE_RESULT"},ctx);
+        }
+    "#;
+    let out = Command::new("node")
+        .current_dir(&home)
+        .env("HOME", &home)
+        .env("GENTRAIL_CREDSTORE", "file")
+        .args(["--input-type=module", "-e", script])
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let requests = server.decisions.lock().unwrap().clone();
+    assert_eq!(requests.len(), 5);
+    assert_eq!(server.admissions.load(Ordering::Acquire), 10);
+    for req in &requests {
+        assert_eq!(req["agent_id"], "bound-agent");
+        assert_eq!(req["tool_id"], "");
+        assert_eq!(req["event_type"], "tool_call");
+        assert_eq!(req["tool_args"], json!({"command":"echo ok"}));
+        assert_eq!(req["admission_protocol"], "operation_v1");
+        assert_eq!(req["request_id"].as_str().unwrap().len(), 64);
+        assert_eq!(req["invocation_id"].as_str().unwrap().len(), 32);
+        assert_eq!(req["execution_commitment"].as_str().unwrap().len(), 64);
+    }
+    assert_eq!(
+        requests[0], requests[2],
+        "a replay must have the same identity"
+    );
+    assert_ne!(requests[0]["request_id"], requests[1]["request_id"]);
+    assert_ne!(requests[3]["request_id"], requests[4]["request_id"]);
+    let posts = server.take_otlp();
+    assert_eq!(posts.len(), 7, "five policy checks, two correlated results");
+    assert!(!serde_json::to_string(&posts).unwrap().contains("PRIVATE_"));
+    for (i, payload) in posts.iter().enumerate() {
+        let spans = payload["resourceSpans"][0]["scopeSpans"][0]["spans"]
+            .as_array()
+            .unwrap();
+        assert_eq!(attribute(&spans[0], "session.id"), "native-session");
+        assert_eq!(attribute(&spans[0], "aigentrail.agent.id"), "bound-agent");
+        if i < 5 {
+            assert_eq!(spans.len(), 1);
+            assert_eq!(
+                attribute(&spans[0], "aigentrail.evidence.kind"),
+                "policy_check"
+            );
+            assert_eq!(spans[0]["traceId"], requests[i]["invocation_id"]);
+        } else {
+            assert_eq!(spans.len(), 2);
+            assert_eq!(
+                attribute(&spans[0], "aigentrail.evidence.kind"),
+                "execution"
+            );
+            assert_eq!(spans[1]["status"]["code"], if i == 5 { 1 } else { 2 });
+        }
+    }
+    let tool = |i: usize| &posts[i]["resourceSpans"][0]["scopeSpans"][0]["spans"][1];
+    assert_ne!(tool(5)["traceId"], tool(6)["traceId"]);
+    assert_eq!(
+        attribute(tool(5), "gen_ai.tool.call.id"),
+        "native-session-c1"
+    );
+    // A future backfill for the same native call keeps all deduplication IDs.
+    write_omp_session(
+        &home.join(".omp/agent/sessions"),
+        "demo.jsonl",
+        "native-session",
+        "echo ok",
+    );
+    let options = ImportOptions {
+        window_days: None,
+        ..ImportOptions::default()
+    };
+    import_history_with_options(&home, Agent::Omp, &options, None).unwrap();
+    let history = server.take_otlp();
+    let imported = history[0]["resourceSpans"][0]["scopeSpans"][0]["spans"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|span| span["parentSpanId"].is_string())
+        .unwrap();
+    assert_eq!(imported["traceId"], tool(5)["traceId"]);
+    assert_eq!(imported["spanId"], tool(5)["spanId"]);
+    assert_eq!(
+        attribute(imported, "gen_ai.tool.call.id"),
+        attribute(tool(5), "gen_ai.tool.call.id")
+    );
 }

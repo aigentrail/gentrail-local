@@ -2,6 +2,8 @@
 //! verification, `/api/v1/decide` policy enforcement, and OTLP/HTTP JSON trace
 //! export (`POST /v1/traces`) across all five harnesses (including OMP).
 
+mod admission;
+pub(crate) mod live;
 mod receipts;
 mod upload;
 
@@ -398,16 +400,19 @@ pub enum Decision {
 impl Decision {
     pub fn parse(raw: &str) -> Self {
         match raw.trim().to_ascii_uppercase().as_str() {
-            "BLOCK" | "DENY" => Self::Block,
+            "ALLOW" => Self::Allow,
+            "BLOCK" | "DENY" | "GATE" => Self::Block,
             "WARN" => Self::Warn,
             "ASK" | "APPROVAL" => Self::Ask,
-            _ => Self::Allow,
+            _ => Self::Block,
         }
     }
 }
 
 #[derive(Clone, Debug, Deserialize)]
 pub struct DecideResponse {
+    #[serde(default)]
+    pub outcome: String,
     #[serde(default)]
     pub rule_id: String,
     #[serde(default)]
@@ -428,9 +433,20 @@ impl DecideResponse {
 
 /// Calls `POST /api/v1/decide` and applies the connection's `WhenUnreachable` policy on outage/5xx.
 pub fn decide(conn: &Connection, req: &DecideRequest) -> Result<DecideResponse, String> {
+    let prepared = serde_json::to_vec(&req.tool_args).map_err(|_| "invalid prepared arguments")?;
+    decide_prepared(conn, req, &prepared)
+}
+
+fn decide_prepared(
+    conn: &Connection,
+    req: &DecideRequest,
+    prepared: &[u8],
+) -> Result<DecideResponse, String> {
     conn.validate()?;
-    let body = serde_json::to_vec(req).map_err(|e| format!("encode decide request: {e}"))?;
-    let result = http_agent()
+    let body = admission::proposal(conn, req, prepared)?;
+    // Three exchanges plus short best-effort reporting fit the native hook deadline.
+    let http = http_with_timeout(Duration::from_secs(3));
+    let result = http
         .post(&conn.endpoint)
         .header("Content-Type", "application/json")
         .header("Authorization", &format!("Bearer {}", conn.api_key))
@@ -454,6 +470,7 @@ pub fn decide(conn: &Connection, req: &DecideRequest) -> Result<DecideResponse, 
     if matches!(status, 401 | 403 | 410) {
         // Account/org deleted or key revoked: go silent instead of spamming or blocking.
         return Ok(DecideResponse {
+            outcome: "unavailable".into(),
             rule_id: String::new(),
             revision_id: String::new(),
             decision: "ALLOW".into(),
@@ -470,12 +487,13 @@ pub fn decide(conn: &Connection, req: &DecideRequest) -> Result<DecideResponse, 
         .limit(DECIDE_RESPONSE_BYTES_MAX as u64)
         .read_to_vec()
         .map_err(|e| format!("read decide response: {e}"))?;
-    serde_json::from_slice(&bytes).map_err(|e| format!("decode decide response: {e}"))
+    admission::decision(&http, conn, req, &bytes)
 }
 
 fn unreachable_response(policy: WhenUnreachable, detail: &str) -> DecideResponse {
     match policy {
         WhenUnreachable::Allow => DecideResponse {
+            outcome: "unavailable".into(),
             rule_id: String::new(),
             revision_id: String::new(),
             decision: "ALLOW".into(),
@@ -483,6 +501,7 @@ fn unreachable_response(policy: WhenUnreachable, detail: &str) -> DecideResponse
             message: format!("Gentrail SaaS unreachable ({detail}), allowed by policy."),
         },
         WhenUnreachable::Block => DecideResponse {
+            outcome: "unavailable".into(),
             rule_id: String::new(),
             revision_id: String::new(),
             decision: "BLOCK".into(),
@@ -888,7 +907,7 @@ fn sanitize_arg_string(raw: &str, max_chars: usize) -> String {
     if let Some(re) = cached_regex(&TILDE_PATH_RE, r#"~(/[^\s"']*)+"#) {
         value = re.replace_all(&value, "~/…").into_owned();
     }
-    let masked = crate::pii::redact(&value).unwrap_or(value);
+    let masked = crate::pii::redact(&value).unwrap_or_else(|_| "[redacted]".into());
     if masked.chars().count() > max_chars {
         masked.chars().take(max_chars).collect()
     } else {
@@ -906,7 +925,23 @@ fn sanitize_tool_args(args: &Value) -> Value {
             break;
         }
         let lower = k.to_ascii_lowercase();
-        if DROPPED_ARG_KEYS.contains(&lower.as_str()) {
+        let compact = lower.replace(['-', '_'], "");
+        if DROPPED_ARG_KEYS.contains(&lower.as_str())
+            || k.len() > 128
+            || [
+                "password",
+                "passwd",
+                "authorization",
+                "cookie",
+                "apikey",
+                "token",
+                "secret",
+                "privatekey",
+                "credential",
+            ]
+            .iter()
+            .any(|key| compact.contains(key))
+        {
             continue;
         }
         let is_cmd = matches!(
@@ -1111,65 +1146,10 @@ fn build_usage_record_span(
     })
 }
 
-/// Best-effort fire-and-forget OTLP span pair for a live hook tool call when
-/// connected to SaaS (never blocks or fails the hook).
+/// Compatibility entry point for callers that only have a policy decision.
+/// A pre-tool decision must not count as a completed execution.
 pub fn emit_tool_call_span(conn: &Connection, req: &DecideRequest, decision: &str, rule: &str) {
-    let now_ns = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map(|d| d.as_nanos() as u64)
-        .unwrap_or(0);
-    let session_id = if req.invocation_id.is_empty() {
-        hex_id(&format!("{}:{now_ns}", conn.agent_id), 16)
-    } else {
-        req.invocation_id.clone()
-    };
-    let call_id = if req.tool_id.is_empty() {
-        format!("hook-{now_ns}")
-    } else {
-        req.tool_id.clone()
-    };
-    let sanitized = sanitize_tool_args(&req.tool_args);
-    let mut extra = vec![
-        attr_str("gentrail.decision", decision),
-        attr_str("gentrail.rule", rule),
-    ];
-    if decision.eq_ignore_ascii_case("BLOCK") {
-        extra.push(attr_int("aigentrail.invocation.blocks", 1));
-    }
-    let spans = build_tool_observation_spans(
-        &conn.agent_id,
-        &conn.client,
-        &session_id,
-        &call_id,
-        &req.tool_name,
-        &sanitized,
-        decision.eq_ignore_ascii_case("BLOCK"),
-        now_ns,
-        &extra,
-    );
-    let payload = json!({
-        "resourceSpans": [{
-            "resource": {
-                "attributes": [
-                    attr_str("service.name", "gentrail-local"),
-                    attr_str("service.version", env!("CARGO_PKG_VERSION")),
-                    attr_str("gentrail.agent_id", &conn.agent_id),
-                    attr_str("gentrail.client", &conn.client),
-                ]
-            },
-            "scopeSpans": [{
-                "scope": { "name": "gentrail.guard", "version": env!("CARGO_PKG_VERSION") },
-                "spans": spans,
-            }]
-        }]
-    });
-    if let Ok(body) = serde_json::to_vec(&payload) {
-        let _ = http_agent()
-            .post(&conn.trace_url())
-            .header("Content-Type", "application/json")
-            .header("Authorization", &format!("Bearer {}", conn.api_key))
-            .send(body);
-    }
+    live::report_check(conn, req, &req.invocation_id, decision, rule, "unavailable")
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]

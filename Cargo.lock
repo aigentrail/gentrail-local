@@ -549,6 +549,7 @@ name = "gentrail-local"
 version = "0.8.7"
 dependencies = [
  "aho-corasick",
+ "aws-lc-rs",
  "cap-fs-ext",
  "cap-std",
  "cel",
