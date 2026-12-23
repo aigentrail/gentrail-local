@@ -1,0 +1,147 @@
+//! Convert native Codex rollout events into the same tool/usage records as
+//! message-based harnesses. Never forward prompts, tool output or patch text.
+use serde_json::{Value, json};
+
+#[derive(Default)]
+pub(super) struct Rollout {
+    model: String,
+    total: i64,
+    previous: Option<Tokens>,
+}
+
+#[derive(Clone, Copy, Default)]
+struct Tokens {
+    input: i64,
+    cached: i64,
+    output: i64,
+    write: i64,
+}
+
+impl Tokens {
+    fn read(u: &Value) -> Self {
+        let count = |k: &str| u[k].as_i64().unwrap_or_default().max(0);
+        Self {
+            input: count("input_tokens"),
+            cached: count("cached_input_tokens"),
+            output: count("output_tokens"),
+            write: count("cache_write_input_tokens"),
+        }
+    }
+
+    fn difference(self, prev: Self) -> Self {
+        Self {
+            input: (self.input - prev.input).max(0),
+            cached: (self.cached - prev.cached).max(0),
+            output: (self.output - prev.output).max(0),
+            write: (self.write - prev.write).max(0),
+        }
+    }
+}
+
+fn args(payload: &Value) -> Value {
+    let args = payload.get("arguments").or_else(|| payload.get("action"));
+    let parsed;
+    let raw = match args {
+        Some(Value::String(raw)) => {
+            parsed = serde_json::from_str::<Value>(raw).unwrap_or_default();
+            &parsed
+        }
+        Some(obj) => obj,
+        None => return json!({}),
+    };
+    // Codex MCP tools accept arbitrary fields. Only pass recognized command
+    // fields to the normal redactor. In particular never forward raw inputs.
+    let mut out = serde_json::Map::new();
+    for key in ["cmd", "command", "sql", "query", "statement"] {
+        if let Some(v) = raw.get(key) {
+            out.insert(key.into(), v.clone());
+        }
+    }
+    Value::Object(out)
+}
+
+impl Rollout {
+    /// Always observe metadata and cumulative counters, including pre-window
+    /// events. Repeated token_count notifications do not represent new calls.
+    pub(super) fn message(
+        &mut self,
+        record: &Value,
+        selected: bool,
+        include_args: bool,
+    ) -> Option<Value> {
+        let kind = record["type"].as_str()?;
+        let p = &record["payload"];
+        match (kind, p["type"].as_str().unwrap_or_default()) {
+            ("turn_context", _) => {
+                if let Some(model) = p["model"].as_str().filter(|s| !s.is_empty()) {
+                    self.model = model.to_owned();
+                }
+                None
+            }
+            ("event_msg", "token_count") => {
+                let info = p["info"].as_object()?;
+                let last = info.get("last_token_usage").filter(|u| u.is_object());
+                let cumulative = info.get("total_token_usage").filter(|u| u.is_object());
+                let mut delta = None;
+                if let Some(totals) = cumulative {
+                    let t = Tokens::read(totals);
+                    let total = totals["total_tokens"]
+                        .as_i64()
+                        .unwrap_or_else(|| t.input.saturating_add(t.output));
+                    if total > 0 {
+                        if total <= self.total {
+                            return None;
+                        }
+                        self.total = total;
+                        // A first cumulative value may include prior turns or a
+                        // resumed context. Only infer a delta with a baseline.
+                        delta = self.previous.replace(t).map(|prev| t.difference(prev));
+                    }
+                }
+                if !selected {
+                    return None;
+                }
+                let tokens = last.map(Tokens::read).or(delta)?;
+                let model = p["model"]
+                    .as_str()
+                    .filter(|m| !m.is_empty())
+                    .unwrap_or(&self.model);
+                // Codex input already includes cached reads. Output includes
+                // reasoning, and cache writes are already billed as input.
+                let cached = tokens.cached.min(tokens.input);
+                Some(json!({
+                    "role": "assistant", "model": model,
+                    "usage": {"input": tokens.input - cached, "output": tokens.output,
+                              "cacheRead": cached, "cacheWrite": tokens.write}
+                }))
+            }
+            ("response_item", op @ ("function_call" | "custom_tool_call" | "local_shell_call"))
+                if selected =>
+            {
+                let name = p["name"].as_str().filter(|n| !n.is_empty()).unwrap_or(op);
+                let input = if include_args { args(p) } else { json!({}) };
+                Some(json!({
+                    "role": "assistant",
+                    "content": [{"type": "toolCall", "name": name,
+                                 "id": p["call_id"], "arguments": input}]
+                }))
+            }
+            ("response_item", "function_call_output" | "custom_tool_call_output") if selected => {
+                let status = p["output"]
+                    .get("exit_code")
+                    .and_then(Value::as_i64)
+                    .or_else(|| {
+                        p["output"]
+                            .pointer("/metadata/exit_code")
+                            .and_then(Value::as_i64)
+                    })
+                    .or_else(|| crate::records::exit_code(p.get("output")));
+                let failed = status.is_some_and(|code| code != 0)
+                    || p["is_error"] == true
+                    || p["status"] == "failed";
+                Some(json!({"role": "toolResult", "toolCallId": p["call_id"], "isError": failed}))
+            }
+            _ => None,
+        }
+    }
+}

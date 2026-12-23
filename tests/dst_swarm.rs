@@ -187,8 +187,33 @@ impl FaultSaasServer {
                     SaasFaultMode::TruncatedJson => ("200 OK", "", r#"{"decision":"ALLOW"#),
                 };
 
+                let receipt = if path == "/v1/traces"
+                    && matches!(
+                        current_mode,
+                        SaasFaultMode::Ok | SaasFaultMode::PartialReject
+                    ) {
+                    let decoded =
+                        serde_json::from_slice::<Value>(&decoded_bytes).unwrap_or_default();
+                    let n: usize = decoded["resourceSpans"]
+                        .as_array()
+                        .into_iter()
+                        .flatten()
+                        .flat_map(|resource| {
+                            resource["scopeSpans"].as_array().into_iter().flatten()
+                        })
+                        .map(|scope| scope["spans"].as_array().map_or(0, Vec::len))
+                        .sum();
+                    let rejected =
+                        usize::from(matches!(current_mode, SaasFaultMode::PartialReject));
+                    format!(
+                        "Gentrail-Accepted-Spans: {}\r\n",
+                        n.saturating_sub(rejected)
+                    )
+                } else {
+                    String::new()
+                };
                 let response = format!(
-                    "HTTP/1.1 {status}\r\nContent-Type: application/json\r\n{extra_headers}Content-Length: {}\r\nConnection: close\r\n\r\n{resp_body}",
+                    "HTTP/1.1 {status}\r\nContent-Type: application/json\r\n{extra_headers}{receipt}Content-Length: {}\r\nConnection: close\r\n\r\n{resp_body}",
                     resp_body.len()
                 );
                 let _ = stream.write_all(response.as_bytes());
@@ -1087,7 +1112,7 @@ impl SimAction {
 
 struct WorldState {
     sessions: BTreeMap<u8, GeneratedSession>,
-    checkpointed_slots: BTreeSet<u8>,
+    checkpointed_slots: BTreeSet<(u8, bool)>,
     modified_after_checkpoint: BTreeSet<u8>,
     has_corrupt_noise: bool,
     has_closed_wal: bool,
@@ -1110,6 +1135,12 @@ impl WorldState {
             features: BitSet64::EMPTY,
             last_captured_otlp: Vec::new(),
         }
+    }
+
+    fn invalidate_slot(&mut self, slot: u8) -> bool {
+        let old_len = self.checkpointed_slots.len();
+        self.checkpointed_slots.retain(|(s, _)| *s != slot);
+        self.checkpointed_slots.len() != old_len
     }
 
     fn expected_in_window(&self, all_history: bool) -> (usize, usize, i64, bool) {
@@ -1145,7 +1176,7 @@ impl WorldState {
             if !all_history && s.day_offset >= 30 {
                 continue;
             }
-            if self.checkpointed_slots.contains(&slot) {
+            if self.checkpointed_slots.contains(&(slot, all_history)) {
                 skipped_resumed += 1;
                 continue;
             }
@@ -1405,7 +1436,7 @@ fn execute_sim_action(
             };
             write_omp_session_file(home, *slot, &sess, secret_email, dropped_canary)?;
             world.sessions.insert(*slot, sess);
-            if world.checkpointed_slots.remove(slot) {
+            if world.invalidate_slot(*slot) {
                 world.modified_after_checkpoint.insert(*slot);
             }
             world.features.set(0);
@@ -1436,7 +1467,7 @@ fn execute_sim_action(
             if let Some(m) = prev_mtime {
                 let _ = file.set_modified(m);
             }
-            if world.checkpointed_slots.remove(slot) {
+            if world.invalidate_slot(*slot) {
                 world.modified_after_checkpoint.insert(*slot);
             }
             world.has_corrupt_noise = true;
@@ -1658,7 +1689,7 @@ fn execute_sim_action(
                     }
                     let mut reuploaded_modified = false;
                     for slot in &pending_slots {
-                        world.checkpointed_slots.insert(*slot);
+                        world.checkpointed_slots.insert((*slot, *all_history));
                         if world.modified_after_checkpoint.remove(slot) {
                             reuploaded_modified = true;
                         }
@@ -1680,7 +1711,12 @@ fn execute_sim_action(
                         let decode_errs = once["decode_errors"].as_array().map_or(0, Vec::len);
                         let dropped = once["dropped_spans"].as_u64().unwrap_or(99);
                         let conflicts = once["identity_conflicts"].as_u64().unwrap_or(99);
-                        let o_tasks = once["tasks"].as_u64().unwrap_or(0) as usize;
+                        // Older oracles reported tool invocations under "tasks".
+                        let invocations = once["invocations"]
+                            .as_u64()
+                            .or_else(|| once["tasks"].as_u64())
+                            .unwrap_or(0) as usize;
+                        let home_tasks = once["home_tasks"].as_u64();
                         let o_calls = once["tool_calls"].as_u64().unwrap_or(0) as usize;
                         let o_tokens = once["tokens"].as_i64().unwrap_or(0);
                         let o_spend = once["spend_usd"].as_f64().unwrap_or(0.0);
@@ -1690,7 +1726,8 @@ fn execute_sim_action(
                             decode_errs == 0
                                 && dropped == 0
                                 && conflicts == 0
-                                && o_tasks == exp_calls
+                                && invocations == exp_calls
+                                && home_tasks.is_none_or(|n| n == exp_sessions as u64)
                                 && o_calls == exp_calls
                                 && o_tokens == exp_tokens
                                 && (!has_main_priced || o_spend > 0.0),
@@ -2093,5 +2130,147 @@ fn dst_stateful_frontier_conservation_and_oracle() -> TestResult {
         }),
     );
     tracker.finish();
+    Ok(())
+}
+
+#[test]
+fn codex_import_observes_native_rollouts_scope_and_event_time() -> TestResult {
+    use gentrail_local::saas::{ImportOptions, sync_sessions_with_options};
+    let tmp = TempDir::new()?;
+    let server = FaultSaasServer::start()?;
+    Connection::new(
+        Agent::Codex,
+        &server.addr,
+        "fixture",
+        None,
+        WhenUnreachable::Block,
+    )?
+    .save(tmp.path())?;
+    let dir = tmp.path().join(".codex/sessions/2026/12/22");
+    fs::create_dir_all(&dir)?;
+    let start = "2026-12-21T12:00:00Z";
+    let now = "2026-12-22T11:01:10Z";
+    let later = "2026-12-22T12:30:00Z";
+    let end = "2026-12-22T12:00:00Z".parse::<chrono::DateTime<chrono::Utc>>()?;
+    let usage = |at: &str, total: i64| {
+        json!({"timestamp":at,"type":"event_msg","payload":{
+        "type":"token_count","info":{"last_token_usage":{"input_tokens":1000,"cached_input_tokens":400,"output_tokens":250,"reasoning_output_tokens":100},
+        "total_token_usage":{"total_tokens":total}}}})
+    };
+    let call = |at: &str, id: &str| {
+        json!({"timestamp":at,"type":"response_item","payload":{
+        "type":"function_call","name":"exec_command","arguments":r#"{"cmd":"echo ok","body":"DO_NOT_UPLOAD","password":"DO_NOT_UPLOAD"}"#,"call_id":id}})
+    };
+    let events = [
+        json!({"timestamp":start, "type":"session_meta","payload":{"id":"rollout-session","cwd":"/work/allowed"}}),
+        json!({"timestamp":start,"type":"turn_context","payload":{"model":"gpt-6.3-astra","turn_id":"private-turn"}}),
+        call("2026-12-21T11:59:59Z", "old-call"),
+        usage("2026-12-21T11:59:59Z", 1250),
+        usage(start, 1250),
+        call(now, "c1"),
+        json!({"timestamp":now,"type":"response_item","payload":{"type":"function_call_output","call_id":"c1","output":"Process exited with code 7\nOutput:\nDO_NOT_UPLOAD"}}),
+        usage(now, 2500),
+        usage(now, 2500),
+        json!({"timestamp":now,"type":"response_item","payload":{"type":"custom_tool_call","call_id":"c2","name":"apply_patch","input":"DO_NOT_UPLOAD"}}),
+        json!({"timestamp":now,"type":"response_item","payload":{"type":"custom_tool_call_output","call_id":"c2","output":"Process exited with code 0\nOutput:\nProcess exited with code 1"}}),
+        usage("2026-12-22T11:02:10Z", 3750),
+        call(later, "future-call"),
+    ];
+    let data = events
+        .iter()
+        .map(Value::to_string)
+        .collect::<Vec<_>>()
+        .join("\n");
+    fs::write(dir.join("rollout-good.jsonl"), &data)?;
+    fs::write(
+        dir.join("rollout-out.jsonl"),
+        data.replace("/work/allowed", "/work/allowed-neighbor"),
+    )?;
+    fs::write(
+        dir.join("rollout-mixed.jsonl"),
+        format!(
+            "{data}\n{}",
+            json!({"type":"turn_context","payload":{"cwd":"/work/not-allowed"}})
+        ),
+    )?;
+    let scope = Scope::Dir("/work/allowed".into());
+    let options = ImportOptions {
+        window_days: Some(1),
+        ..Default::default()
+    };
+    let report = sync_sessions_with_options(tmp.path(), end, &scope, Agent::Codex, &options, None)?;
+    assert_eq!(
+        (
+            report.sessions_found,
+            report.tool_calls_found,
+            report.usage_records_found,
+            report.spans_accepted
+        ),
+        (1, 2, 2, 6)
+    );
+    let captured = server.take_otlp();
+    let encoded = serde_json::to_string(&captured)?;
+    for canary in [
+        "DO_NOT_UPLOAD",
+        "old-call",
+        "future-call",
+        "private-turn",
+        "/work/allowed",
+    ] {
+        assert!(!encoded.contains(canary), "unexpected export of {canary}");
+    }
+    assert!(encoded.contains("echo ok"));
+    let spans = captured
+        .iter()
+        .flat_map(|payload| {
+            payload["resourceSpans"][0]["scopeSpans"][0]["spans"]
+                .as_array()
+                .into_iter()
+                .flatten()
+        })
+        .collect::<Vec<_>>();
+    let attr = |span: &Value, key: &str| {
+        span["attributes"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .find(|a| a["key"] == key)
+            .map(|a| a["value"].clone())
+            .unwrap_or_default()
+    };
+    let mut groups = BTreeSet::new();
+    for span in spans {
+        assert_eq!(attr(span, "session.id")["stringValue"], "rollout-session");
+        match span["name"].as_str() {
+            Some("Model usage") => {
+                assert_eq!(attr(span, "gen_ai.usage.input_tokens")["intValue"], "600");
+                assert_eq!(attr(span, "gen_ai.usage.total_tokens")["intValue"], "1250");
+                assert_eq!(
+                    attr(span, "gen_ai.request.model")["stringValue"],
+                    "gpt-6.3-astra"
+                );
+                let key = attr(span, "gentrail.usage.turn_id")["stringValue"]
+                    .as_str()
+                    .unwrap_or_default()
+                    .to_string();
+                assert_eq!(key.len(), 32);
+                groups.insert(key);
+            }
+            Some("exec_command") => assert_eq!(span["status"]["code"], 2),
+            Some("apply_patch") => assert_eq!(span["status"]["code"], 1),
+            _ => {}
+        }
+    }
+    assert_eq!(groups.len(), 1);
+    // The earlier end must not mark a file containing future calls complete.
+    let later = sync_sessions_with_options(
+        tmp.path(),
+        end + chrono::Duration::hours(1),
+        &scope,
+        Agent::Codex,
+        &options,
+        None,
+    )?;
+    assert_eq!(later.tool_calls_found, 3);
     Ok(())
 }

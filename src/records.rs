@@ -1016,7 +1016,7 @@ fn output_text(raw: Option<&Value>) -> String {
     }
 }
 
-fn exit_code(raw: Option<&Value>) -> Option<i64> {
+pub(crate) fn exit_code(raw: Option<&Value>) -> Option<i64> {
     #[derive(Default, Deserialize)]
     #[serde(default)]
     struct ExitStatus {

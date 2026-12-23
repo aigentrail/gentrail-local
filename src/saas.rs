@@ -990,6 +990,7 @@ fn build_usage_record_span(
     client_name: &str,
     session_id: &str,
     record_key: &str,
+    turn_id: &str,
     model: &str,
     input: i64,
     output: i64,
@@ -1019,6 +1020,7 @@ fn build_usage_record_span(
         attr_str("output.value", &format!("1 model call, {total} tokens")),
         attr_str("aigentrail.invocation.status", "ok"),
         attr_str("gentrail.usage.record", "true"),
+        attr_str("gentrail.usage.turn_id", turn_id),
         attr_str("gen_ai.request.model", model),
         attr_int("gentrail.usage.calls", 1),
         attr_int("gen_ai.usage.input_tokens", input),
@@ -1672,13 +1674,44 @@ struct ParsedToolCall {
     at_ns: u64,
 }
 
+#[path = "saas_rollout.rs"]
+mod rollout;
+
+fn timestamp_ns(time: SystemTime) -> u64 {
+    time.duration_since(UNIX_EPOCH)
+        .ok()
+        .and_then(|duration| u64::try_from(duration.as_nanos()).ok())
+        .unwrap_or(0)
+}
+
+// A prompt starts a task. A tool result may also have the user role, but it
+// continues the current task. Never use the prompt text for identification.
+fn observe_turn(record: &Value, index: usize, turn: &mut Option<String>) {
+    let payload = &record["payload"];
+    if record["type"] == "turn_context"
+        && let Some(id) = payload["turn_id"].as_str().filter(|s| !s.is_empty())
+    {
+        *turn = Some(format!("codex:{id}"));
+        return;
+    }
+    let msg = &record["message"];
+    let has_prompt = msg["role"] == "user"
+        && (msg["content"].is_string()
+            || msg["content"]
+                .as_array()
+                .is_some_and(|blocks| blocks.iter().any(|b| b["type"] == "text")));
+    if has_prompt || (record["type"] == "event_msg" && payload["type"] == "user_message") {
+        *turn = Some(format!("prompt:{index}"));
+    }
+}
+
 fn collect_session_records(
     dir: &Path,
     ctx: &CollectContext<'_>,
     out: &mut CollectedImport,
     depth: u8,
 ) -> Result<(), String> {
-    if depth > 4 {
+    if depth > 4 || dir.is_symlink() {
         return Ok(());
     }
     let Ok(entries) = fs::read_dir(dir) else {
@@ -1687,7 +1720,20 @@ fn collect_session_records(
     let mut paths: Vec<PathBuf> = entries.flatten().map(|entry| entry.path()).collect();
     paths.sort();
 
-    for path in paths {
+    let end_ns = timestamp_ns(ctx.end);
+    let start_ns = ctx.cutoff.map(timestamp_ns).unwrap_or(0);
+    let source = match ctx.agent {
+        Agent::Codex => crate::report::Source::Codex,
+        Agent::Claude => crate::report::Source::Claude,
+        Agent::Pi => crate::report::Source::Pi,
+        Agent::Omp => crate::report::Source::Omp,
+        Agent::Agy => crate::report::Source::Agy,
+    };
+
+    'files: for path in paths {
+        if path.is_symlink() {
+            continue;
+        }
         if path.is_dir() {
             collect_session_records(&path, ctx, out, depth + 1)?;
             continue;
@@ -1698,13 +1744,14 @@ fn collect_session_records(
         let Ok(meta) = fs::metadata(&path) else {
             continue;
         };
-        let mtime = meta.modified().ok();
-        if let (Some(c), Some(m)) = (ctx.cutoff, mtime)
-            && m < c
-        {
+        if !meta.is_file() {
             continue;
         }
-        let path_key = path.display().to_string();
+        // mtime is only a fallback for undated events: appending one call
+        // must not import the entire lifetime of a long-running session.
+        let mtime = meta.modified().ok();
+        let path_text = path.display().to_string();
+        let path_key = hex_id(&path_text, 32);
         if let Some(existing) = ctx.resume_scope.and_then(|scope| scope.get(&path_key))
             && fingerprint_matches(existing, &meta)
         {
@@ -1728,6 +1775,12 @@ fn collect_session_records(
             .any(|c| c.as_os_str().to_str() == Some("subagents"));
 
         let mut session_id = fallback_session;
+        let mut admitted = matches!(ctx.scope, Scope::User);
+        let mut contains_future = false;
+        let mut codex = rollout::Rollout::default();
+        let mut turn = None;
+        let mut assistant_ids = BTreeSet::new();
+        let mut seen_tools = BTreeSet::new();
         let mut tool_calls: Vec<ParsedToolCall> = Vec::new();
         let mut failed_ids: BTreeSet<String> = BTreeSet::new();
         let mut session_units: Vec<Vec<Vec<u8>>> = Vec::new();
@@ -1735,27 +1788,44 @@ fn collect_session_records(
         let mut session_usage_count = 0usize;
 
         for line in std::io::BufRead::lines(std::io::BufReader::new(file)) {
-            let Ok(line) = line else {
-                continue;
-            };
+            let line = line.map_err(|_| "could not read a session record")?;
             let Ok(val) = serde_json::from_str::<Value>(&line) else {
                 continue;
             };
-            if val.get("type").and_then(Value::as_str) == Some("session")
-                && let Some(id) = val.get("id").and_then(Value::as_str)
-                && !id.is_empty()
-            {
-                session_id = id.to_owned();
-            } else if let Some(id) = val.get("sessionId").and_then(Value::as_str)
-                && !id.is_empty()
-            {
+            // Count every well-formed line, including out-of-window records,
+            // so reimporting a larger window preserves usage trace IDs.
+            let record_idx = turn_idx;
+            turn_idx += 1;
+            if !matches!(ctx.scope, Scope::User) {
+                match ctx.scope.includes_session(line.as_bytes(), source) {
+                    Ok(Some(true)) => admitted = true,
+                    // Do not upload a mixed or ambiguously attributed file.
+                    Ok(Some(false)) | Err(_) => continue 'files,
+                    Ok(None) if !admitted => continue,
+                    Ok(None) => {}
+                }
+            }
+            let id = match val["type"].as_str() {
+                Some("session") => val["id"].as_str(),
+                Some("session_meta") => val["payload"]["id"].as_str(),
+                _ => val["sessionId"].as_str(),
+            };
+            if let Some(id) = id.filter(|id| !id.is_empty()) {
                 session_id = id.to_owned();
             }
-
-            let msg = val.get("message");
-            let at_ns = parse_timestamp_ns(&val, msg, fallback_ns);
-
-            if let Some(msg) = msg {
+            observe_turn(&val, record_idx, &mut turn);
+            let at_ns = parse_timestamp_ns(&val, val.get("message"), fallback_ns);
+            let selected = at_ns >= start_ns && at_ns <= end_ns;
+            contains_future |= at_ns > end_ns;
+            let native = if ctx.agent == Agent::Codex {
+                codex.message(&val, selected, !ctx.strip_args && ctx.collect_spans)
+            } else {
+                None
+            };
+            if !selected {
+                continue;
+            }
+            if let Some(msg) = native.as_ref().or_else(|| val.get("message")) {
                 // 1. OMP toolResult line (`role: "toolResult"`, `toolCallId`, `isError`)
                 if msg.get("role").and_then(Value::as_str) == Some("toolResult")
                     && msg.get("isError").and_then(Value::as_bool) == Some(true)
@@ -1779,7 +1849,10 @@ fn collect_session_records(
                                 .and_then(Value::as_str)
                                 .filter(|s| !s.is_empty())
                                 .map(str::to_owned)
-                                .unwrap_or_else(|| format!("call-{turn_idx}-{bidx}"));
+                                .unwrap_or_else(|| format!("call-{record_idx}-{bidx}"));
+                            if !seen_tools.insert(cid.clone()) {
+                                continue;
+                            }
                             let args = if ctx.strip_args || !ctx.collect_spans {
                                 json!({})
                             } else {
@@ -1853,14 +1926,28 @@ fn collect_session_records(
                                 .max(0);
                             (w, 0)
                         };
-                    let total = input + output + cache_read + cache_write_5m + cache_write_1h;
-                    if !model.is_empty() && total > 0 {
+                    let total = [input, output, cache_read, cache_write_5m, cache_write_1h]
+                        .into_iter()
+                        .try_fold(0i64, i64::checked_add);
+                    if !model.is_empty() && total.is_some_and(|n| n > 0) {
+                        // Claude can repeat usage on several content blocks
+                        // belonging to the same assistant message.
+                        if ctx.agent == Agent::Claude
+                            && let Some(id) = msg["id"].as_str().filter(|id| !id.is_empty())
+                            && !assistant_ids.insert(id.to_owned())
+                        {
+                            continue;
+                        }
                         if ctx.collect_spans {
+                            let key = format!("import:{path_text}#{record_idx}");
+                            let group = turn.as_deref().unwrap_or(&key);
+                            let turn_id = hex_id(&format!("{session_id}\0{group}"), 16);
                             let span = build_usage_record_span(
                                 ctx.agent_id,
                                 ctx.client_name,
                                 &session_id,
-                                &format!("import:{path_key}#{turn_idx}"),
+                                &key,
+                                &turn_id,
                                 model,
                                 input,
                                 output,
@@ -1878,7 +1965,6 @@ fn collect_session_records(
                     }
                 }
             }
-            turn_idx += 1;
         }
 
         let session_tool_count = tool_calls.len();
@@ -1914,7 +2000,11 @@ fn collect_session_records(
                 out.add_session(
                     SessionMeta {
                         path_key,
-                        fingerprint: file_fingerprint(&meta, total_spans),
+                        fingerprint: if contains_future {
+                            None
+                        } else {
+                            file_fingerprint(&meta, total_spans)
+                        },
                     },
                     session_units,
                 )?;
