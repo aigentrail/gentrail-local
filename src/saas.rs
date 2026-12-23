@@ -2,6 +2,19 @@
 //! verification, `/api/v1/decide` policy enforcement, and OTLP/HTTP JSON trace
 //! export (`POST /v1/traces`) across all five harnesses (including OMP).
 
+mod admission;
+mod conversations;
+pub(crate) mod live;
+mod multi;
+mod receipts;
+mod upload;
+
+pub use multi::{
+    ImportAgent, InterruptedImport, MultiHistoryImportReport, discover_local_session_counts,
+    empty_import_hint, import_all_history_in_scope, import_all_history_with_options,
+    sync_all_sessions_with_options, zero_session_hint,
+};
+
 use crate::{fix::Agent, report::Report, scope::Scope};
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
@@ -56,6 +69,8 @@ impl WhenUnreachable {
 pub struct Connection {
     pub client: String,
     pub agent_id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub org_id: Option<String>,
     pub endpoint: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub ingest_endpoint: Option<String>,
@@ -77,6 +92,7 @@ impl Connection {
         let mut conn = Self {
             client: agent.name().to_owned(),
             agent_id: format!("gentrail-{}", agent.name()),
+            org_id: None,
             endpoint: server.trim().to_owned(),
             ingest_endpoint: ingest.map(|s| s.trim().to_owned()),
             api_key: api_key.trim().to_owned(),
@@ -105,6 +121,13 @@ impl Connection {
         if self.agent_id.is_empty() || self.agent_id.len() > 200 {
             return Err("agent_id must contain 1 to 200 characters".into());
         }
+        if self
+            .org_id
+            .as_ref()
+            .is_some_and(|id| id.trim().is_empty() || id.len() > 256)
+        {
+            return Err("invalid credential organization identity".into());
+        }
         validate_url(&self.endpoint)?;
         if let Some(ingest) = &self.ingest_endpoint {
             validate_url(ingest)?;
@@ -128,6 +151,10 @@ impl Connection {
             return Err("connection config exceeds 64 KiB limit".into());
         }
         Ok(())
+    }
+
+    pub fn matches_server(&self, server: &str) -> bool {
+        self.endpoint == normalize_endpoint(server, "/api/v1/decide")
     }
 
     pub fn access_url(&self) -> String {
@@ -160,6 +187,24 @@ impl Connection {
         format!("{base}/v1/traces")
     }
 
+    // A late policy response for an old account must never become active
+    // when the same harness signs in to another workspace.
+    fn policy_cache_id(&self) -> String {
+        let mut hash = Sha256::new();
+        for part in [
+            self.client.as_str(),
+            &self.endpoint,
+            &self.trace_url(),
+            &self.agent_id,
+            self.org_id.as_deref().unwrap_or_default(),
+            &self.api_key,
+        ] {
+            hash.update((part.len() as u64).to_be_bytes());
+            hash.update(part.as_bytes());
+        }
+        format!("{:x}", hash.finalize())
+    }
+
     pub fn save(&self, home: &Path) -> Result<PathBuf, String> {
         self.validate()?;
         let gentrail_dir = home.join(".gentrail");
@@ -177,6 +222,15 @@ impl Connection {
         if path.exists() && path.is_symlink() {
             return Err("refusing to write connection through symlink".into());
         }
+        let agent = Agent::parse(&self.client)?;
+        if PolicyBundle::path(home, agent).exists()
+            && Self::load(home, agent)
+                .ok()
+                .flatten()
+                .is_none_or(|existing| existing.policy_cache_id() != self.policy_cache_id())
+        {
+            clear_policy(home, agent)?;
+        }
         let account = format!("{}:{}", hex_id(&home.to_string_lossy(), 8), self.client);
         let mut to_write = self.clone();
         if crate::credstore::store(&account, &self.api_key) {
@@ -184,19 +238,7 @@ impl Connection {
         }
         let payload = serde_json::to_vec_pretty(&to_write)
             .map_err(|e| format!("serialize connection: {e}"))?;
-        let tmp = dir.join(format!(".{}.json.tmp", self.client));
-        let mut file = fs::File::create(&tmp).map_err(|e| format!("create temp file: {e}"))?;
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            file.set_permissions(fs::Permissions::from_mode(0o600))
-                .map_err(|e| format!("chmod connection file: {e}"))?;
-        }
-        file.write_all(&payload)
-            .map_err(|e| format!("write connection: {e}"))?;
-        file.sync_all()
-            .map_err(|e| format!("sync connection: {e}"))?;
-        fs::rename(&tmp, &path).map_err(|e| format!("commit connection: {e}"))?;
+        write_private_file(&path, &payload)?;
         Ok(path)
     }
 
@@ -214,6 +256,9 @@ impl Connection {
         }
         let mut conn: Self =
             serde_json::from_slice(&raw).map_err(|e| format!("parse connection: {e}"))?;
+        if conn.client != agent.name() {
+            return Err("connection does not match requested agent".into());
+        }
         if conn.api_key == crate::credstore::KEYCHAIN_SENTINEL {
             let account = format!("{}:{}", hex_id(&home.to_string_lossy(), 8), conn.client);
             conn.api_key = crate::credstore::load(&account).ok_or_else(|| {
@@ -241,12 +286,49 @@ impl Connection {
     pub fn remove(home: &Path, agent: Agent) -> Result<bool, String> {
         let account = format!("{}:{}", hex_id(&home.to_string_lossy(), 8), agent.name());
         crate::credstore::delete(&account);
+        clear_policy(home, agent)?;
         let path = connections_dir(home).join(format!("{}.json", agent.name()));
         if !path.exists() {
             return Ok(false);
         }
         fs::remove_file(&path).map_err(|e| format!("remove connection: {e}"))?;
         Ok(true)
+    }
+}
+
+fn write_private_file(path: &Path, bytes: &[u8]) -> Result<(), String> {
+    static SEQUENCE: AtomicUsize = AtomicUsize::new(0);
+    let tmp = path.with_extension(format!(
+        "{}.{}.tmp",
+        std::process::id(),
+        SEQUENCE.fetch_add(1, Ordering::Relaxed)
+    ));
+    let mut options = fs::OpenOptions::new();
+    options.create_new(true).write(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.mode(0o600);
+    }
+    let mut file = options
+        .open(&tmp)
+        .map_err(|e| format!("create temporary configuration: {e}"))?;
+    if let Err(e) = file
+        .write_all(bytes)
+        .and_then(|()| file.sync_all())
+        .and_then(|()| fs::rename(&tmp, path))
+    {
+        let _ = fs::remove_file(&tmp);
+        return Err(format!("save configuration: {e}"));
+    }
+    Ok(())
+}
+
+fn clear_policy(home: &Path, agent: Agent) -> Result<(), String> {
+    match fs::remove_file(PolicyBundle::path(home, agent)) {
+        Ok(()) => Ok(()),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(error) => Err(format!("clear previous policy bundle: {error}")),
     }
 }
 
@@ -264,51 +346,123 @@ fn normalize_endpoint(raw: &str, suffix: &str) -> String {
 }
 
 fn validate_url(url: &str) -> Result<(), String> {
-    if url.starts_with("https://") {
-        return Ok(());
-    }
-    if url.starts_with("http://127.0.0.1:")
-        || url.starts_with("http://localhost:")
-        || url.starts_with("http://[::1]:")
+    let uri: ureq::http::Uri = url.parse().map_err(|_| "invalid SaaS endpoint")?;
+    if uri.authority().is_some_and(|a| !a.as_str().contains('@'))
+        && uri.query().is_none()
+        && !url.contains('#')
+        && (uri.scheme_str() == Some("https")
+            || (uri.scheme_str() == Some("http")
+                && matches!(uri.host(), Some("127.0.0.1" | "localhost" | "[::1]"))))
     {
         return Ok(());
     }
-    Err(format!(
-        "endpoint must use https:// (or loopback http:// for local testing): {url}"
-    ))
+    Err("endpoint must use HTTPS or loopback HTTP, without credentials or query strings".into())
+}
+
+fn http_with_timeout(timeout: Duration) -> ureq::Agent {
+    ureq::Agent::config_builder()
+        .timeout_global(Some(timeout))
+        .max_redirects(0)
+        .http_status_as_error(false)
+        .build()
+        .into()
 }
 
 fn http_agent() -> ureq::Agent {
-    ureq::Agent::config_builder()
-        .timeout_global(Some(HTTP_TIMEOUT))
-        .http_status_as_error(false)
-        .build()
-        .into()
+    http_with_timeout(HTTP_TIMEOUT)
 }
 
 fn bulk_http_agent() -> ureq::Agent {
-    ureq::Agent::config_builder()
-        .timeout_global(Some(BULK_HTTP_TIMEOUT))
-        .http_status_as_error(false)
-        .build()
-        .into()
+    http_with_timeout(BULK_HTTP_TIMEOUT)
 }
 
-/// Verifies credentials against `GET <server>/api/v1/access`.
-pub fn verify_access(conn: &Connection) -> Result<(), String> {
+/// Discover the identity bound to the bearer credential when available.
+struct CredentialAccess {
+    agent_id: Option<String>,
+    org_id: Option<String>,
+}
+
+fn credential_access(conn: &Connection) -> Result<CredentialAccess, String> {
     conn.validate()?;
     let url = conn.access_url();
-    let resp = http_agent()
+    let mut resp = http_agent()
         .get(&url)
         .header("Authorization", &format!("Bearer {}", conn.api_key))
         .call()
         .map_err(|e| format!("access check failed: {e}"))?;
     let status = resp.status().as_u16();
-    if (200..300).contains(&status) {
-        Ok(())
-    } else {
-        Err(format!("access check rejected with HTTP {status}"))
+    if status != 200 {
+        return Err(format!("access check rejected with HTTP {status}"));
     }
+    let body = resp
+        .body_mut()
+        .with_config()
+        .limit(64 * 1024)
+        .read_to_vec()
+        .map_err(|_| "could not read credential access response")?;
+    let doc: Value =
+        serde_json::from_slice(&body).map_err(|_| "invalid credential access response")?;
+    if !doc.is_object() || doc.get("ok").is_some_and(|ok| ok != true) {
+        return Err("credential access declined".into());
+    }
+    // Current servers return the credential's actual grants. Keep the legacy
+    // positive acknowledgement, but never infer access from an empty object.
+    if let Some(permissions) = doc.get("permissions")
+        && !permissions
+            .as_array()
+            .is_some_and(|items| items.iter().any(|p| p == "decide"))
+    {
+        return Err("credential lacks decision access for this hook".into());
+    }
+    let agent_id = match doc.get("agent_id") {
+        Some(Value::String(id)) if !id.trim().is_empty() => Some(id.clone()),
+        None if doc["ok"] == true => None,
+        _ => return Err("missing or invalid credential agent identity".into()),
+    };
+    let org_id = match doc.get("organization_id") {
+        Some(Value::String(id)) if !id.trim().is_empty() && id.len() <= 256 => Some(id.clone()),
+        None => None,
+        _ => return Err("invalid credential organization identity".into()),
+    };
+    if conn.org_id.is_some() && org_id != conn.org_id {
+        return Err("credential belongs to another workspace. Reconnect before setup".into());
+    }
+    Ok(CredentialAccess { agent_id, org_id })
+}
+
+fn verified_access(conn: &Connection) -> Result<CredentialAccess, String> {
+    let access = credential_access(conn)?;
+    if let Some(bound) = access.agent_id.as_ref()
+        && bound != &conn.agent_id
+    {
+        return Err("credential belongs to another agent. Reconnect before setup".into());
+    }
+    Ok(access)
+}
+
+/// Verify saved credentials without changing settings or agent attribution.
+pub fn verify_access(conn: &Connection) -> Result<(), String> {
+    verified_access(conn).map(drop)
+}
+
+/// Explicit setup upgrades legacy credentials that predate organization IDs.
+pub fn verify_setup_access(home: &Path, conn: &mut Connection) -> Result<(), String> {
+    let access = verified_access(conn)?;
+    if conn.org_id.is_none() && access.org_id.is_some() {
+        conn.org_id = access.org_id;
+        conn.save(home)?;
+    }
+    Ok(())
+}
+
+/// Manual API keys can be bound to a custom agent ID by the server.
+pub fn bind_access(conn: &mut Connection) -> Result<(), String> {
+    let access = credential_access(conn)?;
+    if let Some(bound) = access.agent_id {
+        conn.agent_id = bound;
+    }
+    conn.org_id = access.org_id;
+    conn.validate()
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -333,16 +487,19 @@ pub enum Decision {
 impl Decision {
     pub fn parse(raw: &str) -> Self {
         match raw.trim().to_ascii_uppercase().as_str() {
-            "BLOCK" | "DENY" => Self::Block,
+            "ALLOW" => Self::Allow,
+            "BLOCK" | "DENY" | "GATE" => Self::Block,
             "WARN" => Self::Warn,
             "ASK" | "APPROVAL" => Self::Ask,
-            _ => Self::Allow,
+            _ => Self::Block,
         }
     }
 }
 
 #[derive(Clone, Debug, Deserialize)]
 pub struct DecideResponse {
+    #[serde(default)]
+    pub outcome: String,
     #[serde(default)]
     pub rule_id: String,
     #[serde(default)]
@@ -363,9 +520,20 @@ impl DecideResponse {
 
 /// Calls `POST /api/v1/decide` and applies the connection's `WhenUnreachable` policy on outage/5xx.
 pub fn decide(conn: &Connection, req: &DecideRequest) -> Result<DecideResponse, String> {
+    let prepared = serde_json::to_vec(&req.tool_args).map_err(|_| "invalid prepared arguments")?;
+    decide_prepared(conn, req, &prepared)
+}
+
+fn decide_prepared(
+    conn: &Connection,
+    req: &DecideRequest,
+    prepared: &[u8],
+) -> Result<DecideResponse, String> {
     conn.validate()?;
-    let body = serde_json::to_vec(req).map_err(|e| format!("encode decide request: {e}"))?;
-    let result = http_agent()
+    let body = admission::proposal(conn, req, prepared)?;
+    // Three exchanges plus short best-effort reporting fit the native hook deadline.
+    let http = http_with_timeout(Duration::from_secs(3));
+    let result = http
         .post(&conn.endpoint)
         .header("Content-Type", "application/json")
         .header("Authorization", &format!("Bearer {}", conn.api_key))
@@ -389,6 +557,7 @@ pub fn decide(conn: &Connection, req: &DecideRequest) -> Result<DecideResponse, 
     if matches!(status, 401 | 403 | 410) {
         // Account/org deleted or key revoked: go silent instead of spamming or blocking.
         return Ok(DecideResponse {
+            outcome: "unavailable".into(),
             rule_id: String::new(),
             revision_id: String::new(),
             decision: "ALLOW".into(),
@@ -405,12 +574,13 @@ pub fn decide(conn: &Connection, req: &DecideRequest) -> Result<DecideResponse, 
         .limit(DECIDE_RESPONSE_BYTES_MAX as u64)
         .read_to_vec()
         .map_err(|e| format!("read decide response: {e}"))?;
-    serde_json::from_slice(&bytes).map_err(|e| format!("decode decide response: {e}"))
+    admission::decision(&http, conn, req, &bytes)
 }
 
 fn unreachable_response(policy: WhenUnreachable, detail: &str) -> DecideResponse {
     match policy {
         WhenUnreachable::Allow => DecideResponse {
+            outcome: "unavailable".into(),
             rule_id: String::new(),
             revision_id: String::new(),
             decision: "ALLOW".into(),
@@ -418,6 +588,7 @@ fn unreachable_response(policy: WhenUnreachable, detail: &str) -> DecideResponse
             message: format!("Gentrail SaaS unreachable ({detail}), allowed by policy."),
         },
         WhenUnreachable::Block => DecideResponse {
+            outcome: "unavailable".into(),
             rule_id: String::new(),
             revision_id: String::new(),
             decision: "BLOCK".into(),
@@ -587,7 +758,7 @@ pub fn export_otlp_traces(conn: &Connection, report: &Report) -> Result<usize, S
         return Ok(0);
     }
     let body = serde_json::to_vec(&payload).map_err(|e| format!("encode OTLP payload: {e}"))?;
-    let resp = http_agent()
+    let mut resp = http_agent()
         .post(&conn.trace_url())
         .header("Content-Type", "application/json")
         .header("Authorization", &format!("Bearer {}", conn.api_key))
@@ -595,7 +766,7 @@ pub fn export_otlp_traces(conn: &Connection, report: &Report) -> Result<usize, S
         .map_err(|e| format!("OTLP export failed: {e}"))?;
     let status = resp.status().as_u16();
     if (200..300).contains(&status) {
-        Ok(span_count)
+        Ok(receipts::read(&mut resp, span_count)?.accepted)
     } else {
         Err(format!("OTLP ingest rejected with HTTP {status}"))
     }
@@ -649,311 +820,21 @@ pub struct ImportProgress {
     pub elapsed_ms: u64,
 }
 
-/// Target harness selector for `history-import` and `saas sync`.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum ImportAgent {
-    One(Agent),
-    All,
-}
-
-impl ImportAgent {
-    pub fn parse(value: &str) -> Result<Self, String> {
-        if value.trim().eq_ignore_ascii_case("all") {
-            Ok(Self::All)
+impl ImportProgress {
+    /// The uploader starts sending while the scanner is still finding sessions.
+    pub fn counts(&self) -> String {
+        if self.batches_total == 0 {
+            format!(
+                "{} batches, {} spans submitted (scanning)",
+                self.batches_completed, self.spans_submitted
+            )
         } else {
-            Agent::parse(value).map(Self::One)
+            format!(
+                "{}/{} batches, {}/{} spans submitted",
+                self.batches_completed, self.batches_total, self.spans_submitted, self.spans_total
+            )
         }
     }
-
-    pub fn label(self) -> &'static str {
-        match self {
-            Self::One(agent) => agent.name(),
-            Self::All => "all",
-        }
-    }
-
-    pub fn step(self, delta: isize) -> Self {
-        const ALL_TARGETS: [ImportAgent; 6] = [
-            ImportAgent::One(Agent::Claude),
-            ImportAgent::One(Agent::Codex),
-            ImportAgent::One(Agent::Pi),
-            ImportAgent::One(Agent::Omp),
-            ImportAgent::One(Agent::Agy),
-            ImportAgent::All,
-        ];
-        let pos = ALL_TARGETS
-            .iter()
-            .position(|&entry| entry == self)
-            .unwrap_or(0) as isize;
-        let len = ALL_TARGETS.len() as isize;
-        let next = (pos + delta).rem_euclid(len) as usize;
-        ALL_TARGETS[next]
-    }
-}
-
-/// Aggregated report when importing or syncing across all agents (`--agent all`).
-#[derive(Clone, Debug, Default, Serialize, PartialEq, Eq)]
-pub struct MultiHistoryImportReport {
-    pub dry_run: bool,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub window_days: Option<u32>,
-    pub strip_args: bool,
-    pub reports: Vec<HistoryImportReport>,
-    #[serde(skip_serializing_if = "Vec::is_empty")]
-    pub skipped_unconnected: Vec<(String, usize)>,
-    pub elapsed_ms: u64,
-}
-
-impl MultiHistoryImportReport {
-    pub fn sessions_found(&self) -> usize {
-        self.reports.iter().map(|r| r.sessions_found).sum()
-    }
-
-    pub fn sessions_skipped_resumed(&self) -> usize {
-        self.reports
-            .iter()
-            .map(|r| r.sessions_skipped_resumed)
-            .sum()
-    }
-
-    pub fn tool_calls_found(&self) -> usize {
-        self.reports.iter().map(|r| r.tool_calls_found).sum()
-    }
-
-    pub fn usage_records_found(&self) -> usize {
-        self.reports.iter().map(|r| r.usage_records_found).sum()
-    }
-
-    pub fn spans_submitted(&self) -> usize {
-        self.reports.iter().map(|r| r.spans_submitted).sum()
-    }
-
-    pub fn spans_accepted(&self) -> usize {
-        self.reports.iter().map(|r| r.spans_accepted).sum()
-    }
-
-    pub fn spans_rejected(&self) -> usize {
-        self.reports.iter().map(|r| r.spans_rejected).sum()
-    }
-
-    pub fn batches_sent(&self) -> usize {
-        self.reports.iter().map(|r| r.batches_sent).sum()
-    }
-
-    pub fn retries(&self) -> usize {
-        self.reports.iter().map(|r| r.retries).sum()
-    }
-
-    pub fn compressed_bytes_sent(&self) -> usize {
-        self.reports.iter().map(|r| r.compressed_bytes_sent).sum()
-    }
-}
-
-/// Fast metadata-only count of local session files per built-in harness within
-/// `window_days` (`None` = all history). Never reads transcript contents.
-pub fn discover_local_session_counts(home: &Path, window_days: Option<u32>) -> Vec<(Agent, usize)> {
-    let Ok(registry) = crate::harness::HarnessRegistry::load(home) else {
-        return Vec::new();
-    };
-    let cutoff = window_days.map(|days| {
-        SystemTime::now()
-            .checked_sub(Duration::from_secs(u64::from(days) * 86_400))
-            .unwrap_or(UNIX_EPOCH)
-    });
-    let mut out = Vec::new();
-    for agent in Agent::ALL {
-        let mut count = 0usize;
-        for spec in registry.all() {
-            if spec.id != agent.name() {
-                continue;
-            }
-            for rel in &spec.sessions.roots {
-                count += count_session_files(&home.join(rel), &spec.sessions.format, cutoff, 0);
-            }
-        }
-        if count > 0 {
-            out.push((agent, count));
-        }
-    }
-    out
-}
-
-/// Returns an actionable hint when `agent` has zero local sessions while other
-/// harnesses on this machine do have session history.
-pub fn zero_session_hint(home: &Path, agent: Agent, window_days: Option<u32>) -> Option<String> {
-    let others: Vec<String> = discover_local_session_counts(home, window_days)
-        .into_iter()
-        .filter(|(other, _)| *other != agent)
-        .map(|(other, count)| format!("{} ({count})", other.name()))
-        .collect();
-    if others.is_empty() {
-        return None;
-    }
-    let first_other = discover_local_session_counts(home, window_days)
-        .into_iter()
-        .find(|(other, _)| *other != agent)
-        .map(|(other, _)| other.name())
-        .unwrap_or("all");
-    Some(format!(
-        "Other agents with local sessions: {}. Try --agent {first_other} or --agent all.",
-        others.join(", ")
-    ))
-}
-
-fn count_session_files(
-    dir: &Path,
-    format: &crate::harness::SessionFormat,
-    cutoff: Option<SystemTime>,
-    depth: u8,
-) -> usize {
-    if depth > 4 {
-        return 0;
-    }
-    let Ok(entries) = fs::read_dir(dir) else {
-        return 0;
-    };
-    let mut count = 0usize;
-    for entry in entries.flatten() {
-        let path = entry.path();
-        if path.is_dir() {
-            count += count_session_files(&path, format, cutoff, depth + 1);
-            continue;
-        }
-        let ext = path.extension().and_then(|e| e.to_str());
-        let matches = match format {
-            crate::harness::SessionFormat::Jsonl => ext == Some("jsonl"),
-            crate::harness::SessionFormat::Sqlite => matches!(ext, Some("db" | "jsonl")),
-        };
-        if !matches {
-            continue;
-        }
-        if let Some(c) = cutoff
-            && let Some(mtime) = effective_file_mtime(&path, ext == Some("db"))
-            && mtime < c
-        {
-            continue;
-        }
-        count += 1;
-    }
-    count
-}
-
-fn effective_file_mtime(path: &Path, is_db: bool) -> Option<SystemTime> {
-    let base = fs::metadata(path).and_then(|m| m.modified()).ok();
-    if !is_db {
-        return base;
-    }
-    let wal = fs::metadata(path.with_extension("db-wal"))
-        .and_then(|m| m.modified())
-        .ok();
-    match (base, wal) {
-        (Some(a), Some(b)) => Some(a.max(b)),
-        (Some(a), None) => Some(a),
-        (None, Some(b)) => Some(b),
-        (None, None) => None,
-    }
-}
-
-/// Imports history across all harnesses (`--agent all`). In dry-run mode this
-/// previews every harness. In live mode it uploads every connected harness and
-/// reports unconnected harnesses that have local session files.
-pub fn import_all_history_with_options(
-    home: &Path,
-    options: &ImportOptions,
-    on_progress: Option<&(dyn Fn(Agent, ImportProgress) + Sync)>,
-) -> Result<MultiHistoryImportReport, String> {
-    let started = Instant::now();
-    let local_counts = discover_local_session_counts(home, options.window_days);
-    let mut reports = Vec::new();
-    let mut skipped_unconnected = Vec::new();
-
-    if options.dry_run {
-        for agent in Agent::ALL {
-            let report = import_history_with_options(home, agent, options, None)?;
-            if report.sessions_found > 0 || report.sessions_skipped_resumed > 0 {
-                reports.push(report);
-            }
-        }
-        return Ok(MultiHistoryImportReport {
-            dry_run: true,
-            window_days: options.window_days,
-            strip_args: options.strip_args,
-            reports,
-            skipped_unconnected,
-            elapsed_ms: started.elapsed().as_millis() as u64,
-        });
-    }
-
-    let mut connected_agents = Vec::new();
-    for agent in Agent::ALL {
-        if Connection::load(home, agent)?.is_some() {
-            connected_agents.push(agent);
-        } else if let Some((_, count)) = local_counts.iter().find(|(a, _)| *a == agent) {
-            skipped_unconnected.push((agent.name().to_owned(), *count));
-        }
-    }
-    if connected_agents.is_empty() {
-        if let Some((first, _)) = skipped_unconnected.first() {
-            let list = skipped_unconnected
-                .iter()
-                .map(|(name, n)| format!("{name} ({n})"))
-                .collect::<Vec<_>>()
-                .join(", ");
-            return Err(format!(
-                "no SaaS connections configured. Agents with local sessions: {list}. Run gentrail saas login --agent {first}"
-            ));
-        }
-        return Err(
-            "no SaaS connections configured. Run gentrail saas login --agent <agent>".into(),
-        );
-    }
-
-    for agent in connected_agents {
-        let report = if let Some(cb) = on_progress {
-            let scoped = |p: ImportProgress| cb(agent, p);
-            import_history_with_options(home, agent, options, Some(&scoped))?
-        } else {
-            import_history_with_options(home, agent, options, None)?
-        };
-        reports.push(report);
-    }
-
-    Ok(MultiHistoryImportReport {
-        dry_run: false,
-        window_days: options.window_days,
-        strip_args: options.strip_args,
-        reports,
-        skipped_unconnected,
-        elapsed_ms: started.elapsed().as_millis() as u64,
-    })
-}
-
-/// Syncs sessions and refreshes policy bundles across all connected harnesses.
-pub fn sync_all_sessions_with_options(
-    home: &Path,
-    end: DateTime<Utc>,
-    scope: &Scope,
-    options: &ImportOptions,
-    on_progress: Option<&(dyn Fn(Agent, ImportProgress) + Sync)>,
-) -> Result<MultiHistoryImportReport, String> {
-    let report = import_all_history_with_options(home, options, on_progress)?;
-    if !options.dry_run {
-        for item in &report.reports {
-            if let Ok(agent) = Agent::parse(&item.agent)
-                && let Ok(Some(conn)) = Connection::load(home, agent)
-            {
-                let existing_etag = PolicyBundle::load(home, agent)
-                    .ok()
-                    .flatten()
-                    .map(|b| b.etag);
-                if let Ok(Some(bundle)) = fetch_policy_bundle(&conn, existing_etag.as_deref()) {
-                    let _ = bundle.save(home, agent);
-                }
-            }
-        }
-    }
-    let _ = (end, scope);
-    Ok(report)
 }
 
 /// Backfills individual historical tool-call observations and per-turn model
@@ -974,25 +855,38 @@ pub fn sync_sessions(
 /// live progress reporting.
 pub fn sync_sessions_with_options(
     home: &Path,
-    _end: DateTime<Utc>,
-    _scope: &Scope,
+    end: DateTime<Utc>,
+    scope: &Scope,
     agent: Agent,
     options: &ImportOptions,
     on_progress: Option<&(dyn Fn(ImportProgress) + Sync)>,
 ) -> Result<HistoryImportReport, String> {
     let conn = Connection::load(home, agent)?
         .ok_or_else(|| format!("no SaaS connection configured for {}", agent.name()))?;
-    let report = import_history_with_options(home, agent, options, on_progress)?;
+    let report = import_history_in_scope(home, agent, options, on_progress, end.into(), scope)?;
     if !options.dry_run {
-        let existing_etag = PolicyBundle::load(home, agent)
-            .ok()
-            .flatten()
-            .map(|b| b.etag);
-        if let Ok(Some(bundle)) = fetch_policy_bundle(&conn, existing_etag.as_deref()) {
-            let _ = bundle.save(home, agent);
-        }
+        refresh_policy(home, agent, &conn);
     }
     Ok(report)
+}
+
+/// Refresh cached rules independently of any history import.
+pub fn refresh_policy(home: &Path, agent: Agent, conn: &Connection) {
+    let existing_etag = PolicyBundle::load_for(home, agent, Some(conn))
+        .ok()
+        .flatten()
+        .filter(PolicyBundle::is_current)
+        .map(|b| b.etag);
+    // A 304 cannot renew the issue/expiry times of a cached bundle.
+    if let Ok(Some(bundle)) = fetch_policy_bundle(conn, existing_etag.as_deref())
+        && Connection::load(home, agent).ok().flatten().as_ref() == Some(conn)
+    {
+        let _ = bundle.save_for(home, agent, Some(conn));
+    }
+}
+
+fn is_zero(n: &usize) -> bool {
+    *n == 0
 }
 
 #[derive(Clone, Debug, Default, Serialize, PartialEq, Eq)]
@@ -1007,18 +901,61 @@ pub struct HistoryImportReport {
     pub spans_submitted: usize,
     pub spans_accepted: usize,
     pub spans_rejected: usize,
+    /// Submitted spans for which the collector supplied no persistence receipt.
+    pub spans_unverified: usize,
+    /// Present as a pair only when every batch has an exact write breakdown.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub spans_created: Option<usize>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub spans_replayed: Option<usize>,
     pub batches_sent: usize,
     pub strip_args: bool,
     pub sessions_skipped_resumed: usize,
+    /// Session files that could not be read in full. Never checkpointed.
+    #[serde(skip_serializing_if = "is_zero")]
+    pub sessions_incomplete: usize,
     pub retries: usize,
     pub compressed_bytes_sent: usize,
     pub elapsed_ms: u64,
 }
 
+impl HistoryImportReport {
+    /// Sessions imported by this run, then those left out of it.
+    pub fn session_summary(&self) -> String {
+        let mut summary = format!("{} session(s)", self.sessions_found);
+        if self.sessions_skipped_resumed > 0 {
+            summary.push_str(&format!(", {} resumed", self.sessions_skipped_resumed));
+        }
+        if self.sessions_incomplete > 0 {
+            summary.push_str(&format!(", {} incomplete", self.sessions_incomplete));
+        }
+        summary
+    }
+
+    /// Ingest acknowledgements describe storage, not dashboard freshness.
+    pub fn span_summary(&self) -> String {
+        let mut summary = format!(
+            "{} submitted, {} accepted, {} rejected",
+            self.spans_submitted, self.spans_accepted, self.spans_rejected
+        );
+        if let (Some(created), Some(replayed)) = (self.spans_created, self.spans_replayed) {
+            summary.push_str(&format!(", {created} new, {replayed} already stored"));
+        }
+        if self.spans_unverified > 0 {
+            summary.push_str(&format!(
+                ", {} unverified (no server receipt)",
+                self.spans_unverified
+            ));
+        }
+        summary
+    }
+}
+
+// Lowercase letters and digits only, matching the normalized input keys.
 const DROPPED_ARG_KEYS: &[&str] = &[
     "content",
-    "new_string",
-    "old_string",
+    "newstring",
+    "oldstring",
     "newtext",
     "oldtext",
     "edits",
@@ -1036,17 +973,31 @@ const DROPPED_ARG_KEYS: &[&str] = &[
     "notes",
     "data",
     "contents",
-    "new_source",
+    "newsource",
+    "oldsource",
+    "filecontent",
+    "filecontents",
+    "oldcontent",
+    "newcontent",
     "plan",
     "todos",
     "question",
     "questions",
     "answer",
-    "system_prompt",
+    "systemprompt",
+    "userprompt",
+    "systeminstructions",
     "instructions",
     "summary",
     "comment",
-    "value_text",
+    "valuetext",
+    "inputtext",
+    "patchtext",
+    // Antigravity file edits.
+    "codecontent",
+    "replacementcontent",
+    "targetcontent",
+    "instruction",
 ];
 
 static HEREDOC_RE: OnceLock<Option<regex::Regex>> = OnceLock::new();
@@ -1086,7 +1037,7 @@ fn sanitize_arg_string(raw: &str, max_chars: usize) -> String {
     if let Some(re) = cached_regex(&TILDE_PATH_RE, r#"~(/[^\s"']*)+"#) {
         value = re.replace_all(&value, "~/…").into_owned();
     }
-    let masked = crate::pii::redact(&value).unwrap_or(value);
+    let masked = crate::pii::redact(&value).unwrap_or_else(|_| "[redacted]".into());
     if masked.chars().count() > max_chars {
         masked.chars().take(max_chars).collect()
     } else {
@@ -1094,7 +1045,7 @@ fn sanitize_arg_string(raw: &str, max_chars: usize) -> String {
     }
 }
 
-fn sanitize_tool_args(args: &Value) -> Value {
+fn sanitize_tool_args(client: &str, args: &Value) -> Value {
     let Some(map) = args.as_object() else {
         return json!({});
     };
@@ -1103,8 +1054,27 @@ fn sanitize_tool_args(args: &Value) -> Value {
         if out.len() >= 24 {
             break;
         }
+        if k.len() > 128 || (client == "codex" && !rollout::ARG_KEYS.contains(&k.as_str())) {
+            continue;
+        }
         let lower = k.to_ascii_lowercase();
-        if DROPPED_ARG_KEYS.contains(&lower.as_str()) {
+        let compact: String = lower.chars().filter(char::is_ascii_alphanumeric).collect();
+        if compact.is_empty()
+            || DROPPED_ARG_KEYS.contains(&compact.as_str())
+            || [
+                "password",
+                "passwd",
+                "authorization",
+                "cookie",
+                "apikey",
+                "token",
+                "secret",
+                "privatekey",
+                "credential",
+            ]
+            .iter()
+            .any(|key| compact.contains(key))
+        {
             continue;
         }
         let is_cmd = matches!(
@@ -1148,19 +1118,86 @@ fn parse_timestamp_ns(val: &Value, msg: Option<&Value>, fallback_ns: u64) -> u64
         {
             return ns as u64;
         }
-        if let Some(ms) = v.as_u64() {
-            if ms > 1_000_000_000_000_000 {
-                return ms;
-            }
-            if ms > 1_000_000_000_000 {
-                return ms.saturating_mul(1_000_000);
-            }
-            if ms > 1_000_000_000 {
-                return ms.saturating_mul(1_000_000_000);
-            }
+        // Session writers use seconds, milliseconds, microseconds or
+        // nanoseconds. A microsecond timestamp mistaken for ns lands in 1970.
+        if let Some(epoch) = v.as_u64().or_else(|| v.as_str()?.parse::<u64>().ok()) {
+            let scale = match epoch {
+                100_000_000_000_000_000.. => 1,
+                100_000_000_000_000.. => 1_000,
+                100_000_000_000.. => 1_000_000,
+                1_000_000_000.. => 1_000_000_000,
+                _ => return fallback_ns,
+            };
+            return epoch.saturating_mul(scale);
         }
     }
     fallback_ns
+}
+
+// Tool request and result records can be separated by a sync boundary.
+// A missing result does not establish success or failure.
+#[derive(Clone, Copy, Debug, Default, Eq, Ord, PartialEq, PartialOrd)]
+enum ToolOutcome {
+    #[default]
+    Unknown,
+    Succeeded,
+    Failed,
+}
+
+impl ToolOutcome {
+    fn result(failed: bool) -> Self {
+        if failed {
+            Self::Failed
+        } else {
+            Self::Succeeded
+        }
+    }
+
+    fn record(outcomes: &mut BTreeMap<String, Self>, call: &str, result: &Value) {
+        let current = outcomes.entry(call.to_owned()).or_default();
+        // Duplicate result notifications must not erase a recorded failure.
+        *current = (*current).max(Self::result(tool_failed(result)));
+    }
+
+    fn status(self) -> (&'static str, u8, &'static str) {
+        match self {
+            Self::Unknown => ("unknown", 0, "No tool result was recorded."),
+            Self::Succeeded => ("ok", 1, "Tool produced a result."),
+            Self::Failed => ("error", 2, "Tool reported a failure."),
+        }
+    }
+}
+
+fn tool_failed(response: &Value) -> bool {
+    response["isError"] == true
+        || response["is_error"] == true
+        || response["success"] == false
+        || matches!(response["status"].as_str(), Some("failed" | "error"))
+        || ["exit_code", "exitCode"].iter().any(|key| {
+            response[key].as_i64().is_some_and(|code| code != 0)
+                || response["metadata"][key]
+                    .as_i64()
+                    .is_some_and(|code| code != 0)
+        })
+        || match &response["error"] {
+            Value::Null | Value::Bool(false) => false,
+            Value::String(s) => !s.trim().is_empty(),
+            Value::Object(o) => !o.is_empty(),
+            _ => true,
+        }
+}
+
+// Stable across the live result hook and later imports of the same call.
+// This identifies an observation only. It conveys no policy authorization.
+fn tool_observation_trace_id(
+    agent_id: &str,
+    client_name: &str,
+    session_id: &str,
+    call_id: &str,
+) -> String {
+    let trace_key =
+        format!("execution\0{client_name}\0history-import\0{agent_id}\0{session_id}\0{call_id}");
+    hex_id(&trace_key, 16)
 }
 
 /// Build the parent `invoke_agent` + child `execute_tool` / `TOOL` OTLP span
@@ -1174,20 +1211,14 @@ fn build_tool_observation_spans(
     call_id: &str,
     tool_name: &str,
     sanitized_args: &Value,
-    failed: bool,
+    outcome: ToolOutcome,
     at_ns: u64,
     extra_attrs: &[Value],
 ) -> [Value; 2] {
-    let trace_key =
-        format!("execution\0{client_name}\0history-import\0{agent_id}\0{session_id}\0{call_id}");
-    let trace_id = hex_id(&trace_key, 16);
+    let trace_id = tool_observation_trace_id(agent_id, client_name, session_id, call_id);
     let root_span_id = hex_id(&format!("{trace_id}:Tool observation"), 8);
     let tool_span_id = hex_id(&format!("{trace_id}\0tool"), 8);
-    let (status_str, status_code, output_text) = if failed {
-        ("error", 2, "Tool reported a failure.")
-    } else {
-        ("ok", 1, "Tool produced a result.")
-    };
+    let (status_str, status_code, output_text) = outcome.status();
     let args_json = serde_json::to_string(sanitized_args).unwrap_or_else(|_| "{}".to_owned());
     let at_str = at_ns.to_string();
 
@@ -1198,6 +1229,7 @@ fn build_tool_observation_spans(
         attr_str("gen_ai.agent.id", agent_id),
         attr_str("agent.name", agent_id),
         attr_str("gen_ai.agent.name", agent_id),
+        attr_str("gen_ai.tool.call.id", call_id),
         attr_str("session.id", session_id),
         attr_str("source", client_name),
         attr_str("input.value", &format!("Observed tool: {tool_name}")),
@@ -1250,6 +1282,7 @@ fn build_usage_record_span(
     client_name: &str,
     session_id: &str,
     record_key: &str,
+    turn_id: &str,
     model: &str,
     input: i64,
     output: i64,
@@ -1279,6 +1312,7 @@ fn build_usage_record_span(
         attr_str("output.value", &format!("1 model call, {total} tokens")),
         attr_str("aigentrail.invocation.status", "ok"),
         attr_str("gentrail.usage.record", "true"),
+        attr_str("gentrail.usage.turn_id", turn_id),
         attr_str("gen_ai.request.model", model),
         attr_int("gentrail.usage.calls", 1),
         attr_int("gen_ai.usage.input_tokens", input),
@@ -1307,65 +1341,18 @@ fn build_usage_record_span(
     })
 }
 
-/// Best-effort fire-and-forget OTLP span pair for a live hook tool call when
-/// connected to SaaS (never blocks or fails the hook).
+/// Compatibility entry point for callers that only have a policy decision.
+/// A pre-tool decision must not count as a completed execution.
 pub fn emit_tool_call_span(conn: &Connection, req: &DecideRequest, decision: &str, rule: &str) {
-    let now_ns = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map(|d| d.as_nanos() as u64)
-        .unwrap_or(0);
-    let session_id = if req.invocation_id.is_empty() {
-        hex_id(&format!("{}:{now_ns}", conn.agent_id), 16)
-    } else {
-        req.invocation_id.clone()
-    };
-    let call_id = if req.tool_id.is_empty() {
-        format!("hook-{now_ns}")
-    } else {
-        req.tool_id.clone()
-    };
-    let sanitized = sanitize_tool_args(&req.tool_args);
-    let mut extra = vec![
-        attr_str("gentrail.decision", decision),
-        attr_str("gentrail.rule", rule),
-    ];
-    if decision.eq_ignore_ascii_case("BLOCK") {
-        extra.push(attr_int("aigentrail.invocation.blocks", 1));
-    }
-    let spans = build_tool_observation_spans(
-        &conn.agent_id,
-        &conn.client,
-        &session_id,
-        &call_id,
-        &req.tool_name,
-        &sanitized,
-        decision.eq_ignore_ascii_case("BLOCK"),
-        now_ns,
-        &extra,
-    );
-    let payload = json!({
-        "resourceSpans": [{
-            "resource": {
-                "attributes": [
-                    attr_str("service.name", "gentrail-local"),
-                    attr_str("service.version", env!("CARGO_PKG_VERSION")),
-                    attr_str("gentrail.agent_id", &conn.agent_id),
-                    attr_str("gentrail.client", &conn.client),
-                ]
-            },
-            "scopeSpans": [{
-                "scope": { "name": "gentrail.guard", "version": env!("CARGO_PKG_VERSION") },
-                "spans": spans,
-            }]
-        }]
-    });
-    if let Ok(body) = serde_json::to_vec(&payload) {
-        let _ = http_agent()
-            .post(&conn.trace_url())
-            .header("Content-Type", "application/json")
-            .header("Authorization", &format!("Bearer {}", conn.api_key))
-            .send(body);
-    }
+    live::report_check(
+        conn,
+        req,
+        &req.invocation_id,
+        decision,
+        rule,
+        "unavailable",
+        None,
+    )
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -1374,6 +1361,8 @@ struct FileFingerprint {
     mtime_nanos: u32,
     byte_len: u64,
     spans_accepted: usize,
+    #[serde(default)]
+    window_start: Option<Duration>,
 }
 
 type HistoryImportState = BTreeMap<String, BTreeMap<String, FileFingerprint>>;
@@ -1390,6 +1379,7 @@ fn file_fingerprint(meta: &fs::Metadata, spans_accepted: usize) -> Option<FileFi
         mtime_nanos: dur.subsec_nanos(),
         byte_len: meta.len(),
         spans_accepted,
+        window_start: None,
     })
 }
 
@@ -1498,10 +1488,27 @@ pub fn import_history_with_options(
     options: &ImportOptions,
     on_progress: Option<&(dyn Fn(ImportProgress) + Sync)>,
 ) -> Result<HistoryImportReport, String> {
+    import_history_in_scope(
+        home,
+        agent,
+        options,
+        on_progress,
+        SystemTime::now(),
+        &Scope::User,
+    )
+}
+
+pub fn import_history_in_scope(
+    home: &Path,
+    agent: Agent,
+    options: &ImportOptions,
+    on_progress: Option<&(dyn Fn(ImportProgress) + Sync)>,
+    end: SystemTime,
+    scope: &Scope,
+) -> Result<HistoryImportReport, String> {
     let started = Instant::now();
     let cutoff = options.window_days.map(|days| {
-        SystemTime::now()
-            .checked_sub(Duration::from_secs(u64::from(days) * 86_400))
+        end.checked_sub(Duration::from_secs(u64::from(days) * 86_400))
             .unwrap_or(UNIX_EPOCH)
     });
 
@@ -1521,311 +1528,122 @@ pub fn import_history_with_options(
         .as_ref()
         .map(|c| c.client.clone())
         .unwrap_or_else(|| agent.name().to_owned());
-    let scope_key = format!(
-        "{}|{}|{}",
+    // New collector/receipt semantics must not reuse older optimistic cursors.
+    // Bind to the credential too: two users can share agent and endpoint names.
+    // Neither a key nor the local project path is serialized in the scope ID.
+    let mut hash = Sha256::new();
+    for part in [
         agent.name(),
-        conn.as_ref().map(|c| c.trace_url()).unwrap_or_default(),
-        options.strip_args
-    );
-
-    let mut checkpoint_state = if options.resume || options.reset_cursor {
+        &agent_id,
+        &client_name,
+        scope.name(),
+        &conn.as_ref().map(Connection::trace_url).unwrap_or_default(),
+        conn.as_ref().map_or("", |c| c.api_key.as_str()),
+        &format!("{:?}/{}", options.window_days, options.strip_args),
+    ] {
+        hash.update((part.len() as u64).to_be_bytes());
+        hash.update(part.as_bytes());
+    }
+    if let Some(org_id) = conn.as_ref().and_then(|c| c.org_id.as_deref()) {
+        hash.update((org_id.len() as u64).to_be_bytes());
+        hash.update(org_id.as_bytes());
+    }
+    if let Scope::Dir(path) | Scope::Repo(path) = scope {
+        hash.update(path.as_os_str().as_encoded_bytes());
+    }
+    let scope_key = format!("v2:{:x}", hash.finalize());
+    let window_start = cutoff.map(|t| t.duration_since(UNIX_EPOCH).unwrap_or_default());
+    let mut state = if options.resume || options.reset_cursor {
         load_import_state(home)?
     } else {
         BTreeMap::new()
     };
-    let mut checkpoint_dirty = false;
-    if options.reset_cursor && checkpoint_state.remove(&scope_key).is_some() {
-        checkpoint_dirty = true;
-    }
-
-    let resume_scope = if options.resume && !options.reset_cursor {
-        checkpoint_state.get(&scope_key)
-    } else {
-        None
-    };
-
-    let registry = crate::harness::HarnessRegistry::load(home)?;
-    let mut collected = CollectedImport::default();
-    let collect_ctx = CollectContext {
+    let dirty = options.reset_cursor && state.remove(&scope_key).is_some();
+    let resume_scope = state.get(&scope_key).cloned().map(|mut files| {
+        // A backdated --end may expose earlier events in an unchanged file.
+        files.retain(|_, fp| fp.window_start <= window_start);
+        files
+    });
+    let ctx = CollectContext {
+        agent,
+        end,
+        scope,
         agent_id: &agent_id,
         client_name: &client_name,
         cutoff,
         strip_args: options.strip_args,
         collect_spans: !options.dry_run,
-        resume_scope,
+        resume_scope: resume_scope.as_ref(),
     };
-    for spec in registry.all() {
-        if spec.id != agent.name() {
-            continue;
-        }
-        match spec.sessions.format {
-            crate::harness::SessionFormat::Jsonl => {
-                for rel in &spec.sessions.roots {
-                    collect_session_records(&home.join(rel), &collect_ctx, &mut collected, 0);
-                }
-            }
-            crate::harness::SessionFormat::Sqlite => {
-                for rel in &spec.sessions.roots {
-                    collect_agy_session_records(&home.join(rel), &collect_ctx, &mut collected, 0);
-                }
-            }
-        }
-    }
-
-    if options.dry_run || collected.units.is_empty() {
-        if !options.dry_run && checkpoint_dirty {
-            save_import_state(home, &checkpoint_state)?;
-        }
-        return Ok(HistoryImportReport {
-            agent: agent.name().to_owned(),
-            dry_run: options.dry_run,
-            window_days: options.window_days,
-            sessions_found: collected.sessions_found,
-            tool_calls_found: collected.tool_calls_found,
-            usage_records_found: collected.usage_records_found,
-            spans_submitted: 0,
-            spans_accepted: 0,
-            spans_rejected: 0,
-            batches_sent: 0,
-            strip_args: options.strip_args,
-            sessions_skipped_resumed: collected.sessions_skipped_resumed,
-            retries: 0,
-            compressed_bytes_sent: 0,
-            elapsed_ms: started.elapsed().as_millis() as u64,
-        });
-    }
-
-    let Some(conn) = conn else {
-        return Err(format!(
-            "no SaaS connection configured for {}",
-            agent.name()
-        ));
-    };
-
-    let (envelope_prefix, envelope_suffix) = build_otlp_envelope_parts(&conn)?;
-    let batch_spans_cap = options.batch_spans.clamp(1, 1000);
-    let batch_bytes_cap = if options.batch_bytes == 0 {
-        256 * 1024
+    let (mut report, collected) = if options.dry_run {
+        (HistoryImportReport::default(), collect(home, &ctx, None)?)
     } else {
-        options.batch_bytes.min(8 * 1024 * 1024)
+        let conn = conn.as_ref().ok_or("missing SaaS connection")?;
+        upload::Upload {
+            home,
+            conn,
+            options,
+            on_progress,
+            scope_key: &scope_key,
+            window_start,
+            started,
+        }
+        .run(&ctx, state, dirty)?
     };
-    let batches = pack_batches(
-        collected.units,
-        batch_spans_cap,
-        batch_bytes_cap,
-        envelope_prefix.len() + envelope_suffix.len(),
-    );
-
-    let sessions = collected.sessions;
-    let remaining_batches: Vec<AtomicUsize> =
-        (0..sessions.len()).map(|_| AtomicUsize::new(0)).collect();
-    let had_rejection: Vec<AtomicBool> = (0..sessions.len())
-        .map(|_| AtomicBool::new(false))
-        .collect();
-    for batch in &batches {
-        for &sidx in &batch.session_indices {
-            if let Some(counter) = remaining_batches.get(sidx) {
-                counter.fetch_add(1, Ordering::Relaxed);
-            }
-        }
-    }
-
-    let batches_total = batches.len();
-    let spans_total: usize = batches.iter().map(|b| b.spans.len()).sum();
-    let sessions_total = sessions.len();
-    let sessions_resumed = collected.sessions_skipped_resumed;
-    let concurrency = options.concurrency.clamp(1, 16).min(batches_total.max(1));
-    let persist_checkpoints = options.resume || options.reset_cursor;
-
-    let throttle = ThrottleState::new();
-    let next_batch = AtomicUsize::new(0);
-    let batches_completed = AtomicUsize::new(0);
-    let spans_submitted = AtomicUsize::new(0);
-    let spans_accepted = AtomicUsize::new(0);
-    let spans_rejected = AtomicUsize::new(0);
-    let compressed_bytes_sent = AtomicUsize::new(0);
-    let sessions_completed = AtomicUsize::new(0);
-    let first_error: Mutex<Option<String>> = Mutex::new(None);
-    let progress_lock: Mutex<()> = Mutex::new(());
-    let checkpoint_guard = Mutex::new(CheckpointTracker {
-        state: checkpoint_state,
-        unsaved_sessions: 0,
-        dirty: checkpoint_dirty,
-    });
-
-    let emit_progress = |throttled: bool| {
-        if let Some(cb) = on_progress {
-            let _lock = progress_lock.lock().unwrap_or_else(|e| e.into_inner());
-            cb(ImportProgress {
-                batches_completed: batches_completed.load(Ordering::Acquire),
-                batches_total,
-                spans_submitted: spans_submitted.load(Ordering::Acquire),
-                spans_accepted: spans_accepted.load(Ordering::Acquire),
-                spans_total,
-                sessions_completed: sessions_completed.load(Ordering::Acquire),
-                sessions_resumed,
-                sessions_total,
-                retries: throttle.retries.load(Ordering::Acquire),
-                throttled,
-                elapsed_ms: started.elapsed().as_millis() as u64,
-            });
-        }
-    };
-
-    let trace_url = conn.trace_url();
-    let auth_header = format!("Bearer {}", conn.api_key);
-
-    std::thread::scope(|scope| {
-        for _ in 0..concurrency {
-            scope.spawn(|| {
-                let http = bulk_http_agent();
-                loop {
-                    if throttle.abort.load(Ordering::Acquire) {
-                        break;
-                    }
-                    let idx = next_batch.fetch_add(1, Ordering::Relaxed);
-                    let Some(batch) = batches.get(idx) else {
-                        break;
-                    };
-                    if !throttle.wait_if_paused() {
-                        break;
-                    }
-                    let gz_body =
-                        match compress_batch_gzip(&envelope_prefix, &envelope_suffix, &batch.spans)
-                        {
-                            Ok(body) => body,
-                            Err(err) => {
-                                throttle.abort.store(true, Ordering::Release);
-                                let mut slot =
-                                    first_error.lock().unwrap_or_else(|e| e.into_inner());
-                                if slot.is_none() {
-                                    *slot = Some(err);
-                                }
-                                break;
-                            }
-                        };
-
-                    match send_batch_with_retry(
-                        &http,
-                        &trace_url,
-                        &auth_header,
-                        &gz_body,
-                        batch.spans.len(),
-                        idx,
-                        options,
-                        &throttle,
-                        || emit_progress(true),
-                    ) {
-                        Ok(Some((sub, rej))) => {
-                            let acc = sub.saturating_sub(rej);
-                            spans_submitted.fetch_add(sub, Ordering::AcqRel);
-                            spans_accepted.fetch_add(acc, Ordering::AcqRel);
-                            spans_rejected.fetch_add(rej, Ordering::AcqRel);
-                            batches_completed.fetch_add(1, Ordering::AcqRel);
-                            compressed_bytes_sent.fetch_add(gz_body.len(), Ordering::AcqRel);
-
-                            if rej > 0 {
-                                for &sidx in &batch.session_indices {
-                                    if let Some(flag) = had_rejection.get(sidx) {
-                                        flag.store(true, Ordering::Release);
-                                    }
-                                }
-                            }
-
-                            let mut newly_completed_indices = Vec::new();
-                            for &sidx in &batch.session_indices {
-                                if let Some(rem) = remaining_batches.get(sidx)
-                                    && rem.fetch_sub(1, Ordering::AcqRel) == 1
-                                {
-                                    let rejected_any = had_rejection
-                                        .get(sidx)
-                                        .is_some_and(|flag| flag.load(Ordering::Acquire));
-                                    if !rejected_any {
-                                        sessions_completed.fetch_add(1, Ordering::AcqRel);
-                                        newly_completed_indices.push(sidx);
-                                    }
-                                }
-                            }
-
-                            if persist_checkpoints && !newly_completed_indices.is_empty() {
-                                let mut tracker =
-                                    checkpoint_guard.lock().unwrap_or_else(|e| e.into_inner());
-                                for sidx in newly_completed_indices {
-                                    if let Some(meta) = sessions.get(sidx)
-                                        && let Some(fp) = &meta.fingerprint
-                                    {
-                                        tracker
-                                            .state
-                                            .entry(scope_key.clone())
-                                            .or_default()
-                                            .insert(meta.path_key.clone(), fp.clone());
-                                        tracker.unsaved_sessions += 1;
-                                        tracker.dirty = true;
-                                    }
-                                }
-                                if tracker.unsaved_sessions >= CHECKPOINT_FLUSH_EVERY_SESSIONS
-                                    && save_import_state(home, &tracker.state).is_ok()
-                                {
-                                    tracker.unsaved_sessions = 0;
-                                    tracker.dirty = false;
-                                }
-                            }
-
-                            emit_progress(throttle.is_throttled());
-                        }
-                        Ok(None) => break,
-                        Err(err) => {
-                            throttle.abort.store(true, Ordering::Release);
-                            let mut slot = first_error.lock().unwrap_or_else(|e| e.into_inner());
-                            if slot.is_none() {
-                                *slot = Some(err);
-                            }
-                            break;
-                        }
-                    }
-                }
-            });
-        }
-    });
-
-    let err_opt = first_error.lock().unwrap_or_else(|e| e.into_inner()).take();
-    if persist_checkpoints {
-        let tracker = checkpoint_guard.lock().unwrap_or_else(|e| e.into_inner());
-        if tracker.dirty {
-            let save_res = save_import_state(home, &tracker.state);
-            if err_opt.is_none() {
-                save_res?;
-            }
-        }
-    }
-
-    if let Some(err) = err_opt {
-        return Err(err);
-    }
-
-    Ok(HistoryImportReport {
-        agent: agent.name().to_owned(),
-        dry_run: false,
-        window_days: options.window_days,
-        sessions_found: collected.sessions_found,
-        tool_calls_found: collected.tool_calls_found,
-        usage_records_found: collected.usage_records_found,
-        spans_submitted: spans_submitted.load(Ordering::Acquire),
-        spans_accepted: spans_accepted.load(Ordering::Acquire),
-        spans_rejected: spans_rejected.load(Ordering::Acquire),
-        batches_sent: batches_completed.load(Ordering::Acquire),
-        strip_args: options.strip_args,
-        sessions_skipped_resumed: sessions_resumed,
-        retries: throttle.retries.load(Ordering::Acquire),
-        compressed_bytes_sent: compressed_bytes_sent.load(Ordering::Acquire),
-        elapsed_ms: started.elapsed().as_millis() as u64,
-    })
+    report.agent = agent.name().to_owned();
+    report.dry_run = options.dry_run;
+    report.window_days = options.window_days;
+    report.sessions_found = collected.sessions_found;
+    report.tool_calls_found = collected.tool_calls_found;
+    report.usage_records_found = collected.usage_records_found;
+    report.sessions_skipped_resumed = collected.sessions_skipped_resumed;
+    report.sessions_incomplete = collected.sessions_incomplete;
+    report.strip_args = options.strip_args;
+    report.elapsed_ms = started.elapsed().as_millis() as u64;
+    Ok(report)
 }
 
-struct CheckpointTracker {
-    state: HistoryImportState,
-    unsaved_sessions: usize,
-    dirty: bool,
+fn collect(
+    home: &Path,
+    ctx: &CollectContext<'_>,
+    writer: Option<upload::Writer>,
+) -> Result<CollectedImport, String> {
+    let registry = crate::harness::HarnessRegistry::load(home)?;
+    let mut collected = CollectedImport {
+        writer,
+        ..CollectedImport::default()
+    };
+    for spec in registry.all() {
+        if spec.id != ctx.agent.name() {
+            continue;
+        }
+        // Some installations link their session root to another directory
+        // under HOME. Never follow that link outside the selected home.
+        let canonical_home = home
+            .canonicalize()
+            .map_err(|_| "cannot resolve import home")?;
+        for rel in &spec.sessions.roots {
+            let root = home.join(rel);
+            let Ok(resolved) = root.canonicalize() else {
+                continue;
+            };
+            if !resolved.starts_with(&canonical_home) || resolved == canonical_home {
+                continue;
+            }
+            match spec.sessions.format {
+                crate::harness::SessionFormat::Jsonl => {
+                    collect_session_records(&root, ctx, &mut collected, 0)?;
+                }
+                crate::harness::SessionFormat::Sqlite => {
+                    conversations::collect(&root, ctx, &mut collected)?;
+                }
+            }
+        }
+    }
+    if let Some(writer) = collected.writer.take() {
+        writer.finish()?;
+    }
+    Ok(collected)
 }
 
 struct ThrottleState {
@@ -2000,7 +1818,7 @@ fn send_batch_with_retry(
     options: &ImportOptions,
     throttle: &ThrottleState,
     on_throttle: impl Fn(),
-) -> Result<Option<(usize, usize)>, String> {
+) -> Result<Option<receipts::Receipt>, String> {
     for attempt in 0..=options.max_retries {
         if !throttle.wait_if_paused() {
             return Ok(None);
@@ -2015,20 +1833,7 @@ fn send_batch_with_retry(
             Ok(mut resp) => {
                 let status = resp.status().as_u16();
                 if (200..300).contains(&status) {
-                    let rejected = resp
-                        .body_mut()
-                        .with_config()
-                        .limit(64 * 1024)
-                        .read_to_vec()
-                        .ok()
-                        .and_then(|b| serde_json::from_slice::<Value>(&b).ok())
-                        .and_then(|v| {
-                            let r = v.get("partialSuccess")?.get("rejectedSpans")?;
-                            r.as_u64()
-                                .or_else(|| r.as_str().and_then(|s| s.parse::<u64>().ok()))
-                        })
-                        .unwrap_or(0) as usize;
-                    return Ok(Some((span_count, rejected.min(span_count))));
+                    return receipts::read(&mut resp, span_count).map(Some);
                 }
                 if status == 429 {
                     let retry_after = resp
@@ -2060,7 +1865,7 @@ fn send_batch_with_retry(
                     continue;
                 }
                 let _ = resp.body_mut().with_config().limit(16 * 1024).read_to_vec();
-                if matches!(status, 408 | 502 | 503 | 504) {
+                if matches!(status, 408 | 500 | 502 | 503 | 504) {
                     if attempt >= options.max_retries {
                         return Err(format!(
                             "OTLP history import rejected with HTTP {status} after {} retries",
@@ -2099,73 +1904,29 @@ struct SessionMeta {
     fingerprint: Option<FileFingerprint>,
 }
 
-struct TraceUnit {
-    session_idx: usize,
-    spans: Vec<Vec<u8>>,
-}
-
-struct PackedBatch {
-    spans: Vec<Vec<u8>>,
-    session_indices: Vec<usize>,
-}
-
-fn pack_batches(
-    units: Vec<TraceUnit>,
-    max_spans: usize,
-    max_bytes: usize,
-    envelope_overhead: usize,
-) -> Vec<PackedBatch> {
-    let mut batches = Vec::new();
-    let mut current_spans: Vec<Vec<u8>> = Vec::with_capacity(max_spans.min(256));
-    let mut current_sessions: Vec<usize> = Vec::new();
-    let mut current_bytes = envelope_overhead;
-
-    for mut unit in units {
-        let unit_spans = unit.spans.len();
-        if unit_spans == 0 {
-            continue;
-        }
-        let unit_bytes: usize = unit.spans.iter().map(|s| s.len() + 1).sum();
-        if !current_spans.is_empty()
-            && (current_spans.len() + unit_spans > max_spans
-                || current_bytes + unit_bytes > max_bytes)
-        {
-            current_sessions.sort_unstable();
-            current_sessions.dedup();
-            batches.push(PackedBatch {
-                spans: std::mem::take(&mut current_spans),
-                session_indices: std::mem::take(&mut current_sessions),
-            });
-            current_bytes = envelope_overhead;
-        }
-        current_spans.append(&mut unit.spans);
-        current_bytes += unit_bytes;
-        if current_sessions.last() != Some(&unit.session_idx) {
-            current_sessions.push(unit.session_idx);
-        }
-    }
-    if !current_spans.is_empty() {
-        current_sessions.sort_unstable();
-        current_sessions.dedup();
-        batches.push(PackedBatch {
-            spans: current_spans,
-            session_indices: current_sessions,
-        });
-    }
-    batches
-}
-
 #[derive(Default)]
 struct CollectedImport {
     sessions_found: usize,
     sessions_skipped_resumed: usize,
+    sessions_incomplete: usize,
     tool_calls_found: usize,
     usage_records_found: usize,
-    sessions: Vec<SessionMeta>,
-    units: Vec<TraceUnit>,
+    writer: Option<upload::Writer>,
+}
+
+impl CollectedImport {
+    fn add_session(&mut self, meta: SessionMeta, units: Vec<Vec<Vec<u8>>>) -> Result<(), String> {
+        self.writer
+            .as_mut()
+            .ok_or("missing history writer")?
+            .add_session(meta, units)
+    }
 }
 
 struct CollectContext<'a> {
+    agent: Agent,
+    end: SystemTime,
+    scope: &'a Scope,
     agent_id: &'a str,
     client_name: &'a str,
     cutoff: Option<SystemTime>,
@@ -2181,24 +1942,79 @@ struct ParsedToolCall {
     at_ns: u64,
 }
 
+#[path = "saas_rollout.rs"]
+mod rollout;
+
+fn timestamp_ns(time: SystemTime) -> u64 {
+    time.duration_since(UNIX_EPOCH)
+        .ok()
+        .and_then(|duration| u64::try_from(duration.as_nanos()).ok())
+        .unwrap_or(0)
+}
+
+// A prompt starts a task. A tool result may also have the user role, but it
+// continues the current task. Never use the prompt text for identification.
+fn observe_turn(record: &Value, index: usize, turn: &mut Option<String>) {
+    let payload = &record["payload"];
+    let event = record["type"] == "event_msg";
+    if event && (payload["type"] == "task_complete" || payload["type"] == "turn_aborted") {
+        *turn = None;
+        return;
+    }
+    if (record["type"] == "turn_context" || (event && payload["type"] == "task_started"))
+        && let Some(id) = payload["turn_id"].as_str().filter(|s| !s.is_empty())
+    {
+        *turn = Some(format!("codex:{id}"));
+        return;
+    }
+    let msg = &record["message"];
+    let has_prompt = msg["role"] == "user"
+        && (msg["content"].is_string()
+            || msg["content"]
+                .as_array()
+                .is_some_and(|blocks| blocks.iter().any(|b| b["type"] == "text")));
+    // Codex may repeat turn_context before each model request. Preserve
+    // its explicit ID across the user_message that belongs to this turn.
+    if has_prompt
+        || (event
+            && payload["type"] == "user_message"
+            && !turn.as_deref().is_some_and(|id| id.starts_with("codex:")))
+    {
+        *turn = Some(format!("prompt:{index}"));
+    }
+}
+
 fn collect_session_records(
     dir: &Path,
     ctx: &CollectContext<'_>,
     out: &mut CollectedImport,
     depth: u8,
-) {
+) -> Result<(), String> {
     if depth > 4 {
-        return;
+        return Ok(());
     }
     let Ok(entries) = fs::read_dir(dir) else {
-        return;
+        return Ok(());
     };
     let mut paths: Vec<PathBuf> = entries.flatten().map(|entry| entry.path()).collect();
     paths.sort();
 
-    for path in paths {
+    let end_ns = timestamp_ns(ctx.end);
+    let start_ns = ctx.cutoff.map(timestamp_ns).unwrap_or(0);
+    let source = match ctx.agent {
+        Agent::Codex => crate::report::Source::Codex,
+        Agent::Claude => crate::report::Source::Claude,
+        Agent::Pi => crate::report::Source::Pi,
+        Agent::Omp => crate::report::Source::Omp,
+        Agent::Agy => crate::report::Source::Agy,
+    };
+
+    'files: for path in paths {
+        if path.is_symlink() {
+            continue;
+        }
         if path.is_dir() {
-            collect_session_records(&path, ctx, out, depth + 1);
+            collect_session_records(&path, ctx, out, depth + 1)?;
             continue;
         }
         if path.extension().and_then(|e| e.to_str()) != Some("jsonl") {
@@ -2207,13 +2023,14 @@ fn collect_session_records(
         let Ok(meta) = fs::metadata(&path) else {
             continue;
         };
-        let mtime = meta.modified().ok();
-        if let (Some(c), Some(m)) = (ctx.cutoff, mtime)
-            && m < c
-        {
+        if !meta.is_file() {
             continue;
         }
-        let path_key = path.display().to_string();
+        // mtime is only a fallback for undated events: appending one call
+        // must not import the entire lifetime of a long-running session.
+        let mtime = meta.modified().ok();
+        let path_text = path.display().to_string();
+        let path_key = hex_id(&path_text, 32);
         if let Some(existing) = ctx.resume_scope.and_then(|scope| scope.get(&path_key))
             && fingerprint_matches(existing, &meta)
         {
@@ -2237,182 +2054,66 @@ fn collect_session_records(
             .any(|c| c.as_os_str().to_str() == Some("subagents"));
 
         let mut session_id = fallback_session;
+        let mut admitted = matches!(ctx.scope, Scope::User);
+        let mut contains_future = false;
+        let mut codex = rollout::Rollout::default();
+        let mut turn = None;
+        let mut assistant_ids = BTreeSet::new();
+        let mut seen_tools = BTreeSet::new();
         let mut tool_calls: Vec<ParsedToolCall> = Vec::new();
-        let mut failed_ids: BTreeSet<String> = BTreeSet::new();
+        let mut outcomes = BTreeMap::new();
         let mut session_units: Vec<Vec<Vec<u8>>> = Vec::new();
         let mut turn_idx = 0usize;
         let mut session_usage_count = 0usize;
-        let mut codex_model = String::new();
-        let mut last_codex_total_tokens: Option<i64> = None;
 
         for line in std::io::BufRead::lines(std::io::BufReader::new(file)) {
-            let Ok(line) = line else {
-                continue;
-            };
+            let line = line.map_err(|_| "could not read a session record")?;
             let Ok(val) = serde_json::from_str::<Value>(&line) else {
                 continue;
             };
-            let entry_type = val.get("type").and_then(Value::as_str).unwrap_or("");
-            if entry_type == "session"
-                && let Some(id) = val.get("id").and_then(Value::as_str)
-                && !id.is_empty()
-            {
-                session_id = id.to_owned();
-            } else if entry_type == "session_meta"
-                && let Some(id) = val
-                    .get("payload")
-                    .and_then(|p| p.get("id"))
-                    .and_then(Value::as_str)
-                && !id.is_empty()
-            {
-                session_id = id.to_owned();
-            } else if let Some(id) = val.get("sessionId").and_then(Value::as_str)
-                && !id.is_empty()
-            {
-                session_id = id.to_owned();
-            }
-
-            if entry_type == "turn_context"
-                && let Some(model) = val
-                    .get("payload")
-                    .and_then(|p| p.get("model"))
-                    .and_then(Value::as_str)
-                    .map(str::trim)
-                && !model.is_empty()
-            {
-                codex_model = model.to_owned();
-            }
-
-            let msg = val.get("message");
-            let at_ns = parse_timestamp_ns(&val, msg, fallback_ns);
-
-            // Codex JSONL entries (`response_item` tool calls/outputs and `event_msg` token_count).
-            if let Some(payload) = val.get("payload") {
-                let ptype = payload.get("type").and_then(Value::as_str).unwrap_or("");
-                if entry_type == "response_item" {
-                    if matches!(
-                        ptype,
-                        "function_call" | "custom_tool_call" | "local_shell_call"
-                    ) {
-                        let cid = payload
-                            .get("call_id")
-                            .and_then(Value::as_str)
-                            .filter(|s| !s.is_empty())
-                            .map(str::to_owned)
-                            .unwrap_or_else(|| format!("call-{turn_idx}"));
-                        let name = payload
-                            .get("name")
-                            .and_then(Value::as_str)
-                            .filter(|s| !s.is_empty())
-                            .unwrap_or(ptype);
-                        let args = if ctx.strip_args || !ctx.collect_spans {
-                            json!({})
-                        } else {
-                            let raw_field = match ptype {
-                                "custom_tool_call" => {
-                                    payload.get("input").or_else(|| payload.get("action"))
-                                }
-                                "local_shell_call" => payload.get("action"),
-                                _ => payload.get("arguments"),
-                            };
-                            let parsed_args = match raw_field {
-                                Some(Value::String(s)) => serde_json::from_str::<Value>(s)
-                                    .unwrap_or_else(|_| {
-                                        if s.trim().is_empty() {
-                                            json!({})
-                                        } else {
-                                            json!({ "command": s })
-                                        }
-                                    }),
-                                Some(other) => other.clone(),
-                                None => json!({}),
-                            };
-                            sanitize_tool_args(&parsed_args)
-                        };
-                        tool_calls.push(ParsedToolCall {
-                            call_id: cid,
-                            tool_name: name.to_owned(),
-                            args,
-                            at_ns,
-                        });
-                    } else if matches!(ptype, "function_call_output" | "custom_tool_call_output")
-                        && codex_output_failed(payload.get("output"))
-                        && let Some(cid) = payload.get("call_id").and_then(Value::as_str)
-                        && !cid.is_empty()
-                    {
-                        failed_ids.insert(cid.to_owned());
-                    }
-                } else if entry_type == "event_msg"
-                    && ptype == "token_count"
-                    && let Some(info) = payload.get("info")
-                {
-                    let total_seen = info
-                        .get("total_token_usage")
-                        .and_then(|t| t.get("total_tokens"))
-                        .and_then(Value::as_i64);
-                    let is_dup = total_seen.is_some() && total_seen == last_codex_total_tokens;
-                    if !is_dup && let Some(last) = info.get("last_token_usage") {
-                        let raw_in = last
-                            .get("input_tokens")
-                            .and_then(Value::as_i64)
-                            .unwrap_or(0)
-                            .max(0);
-                        let cache_read = last
-                            .get("cached_input_tokens")
-                            .and_then(Value::as_i64)
-                            .unwrap_or(0)
-                            .max(0);
-                        let input = raw_in.saturating_sub(cache_read);
-                        let output = last
-                            .get("output_tokens")
-                            .and_then(Value::as_i64)
-                            .unwrap_or(0)
-                            .max(0);
-                        let model = info
-                            .get("model")
-                            .and_then(Value::as_str)
-                            .map(str::trim)
-                            .filter(|s| !s.is_empty())
-                            .unwrap_or(codex_model.as_str());
-                        if !model.is_empty() && input + output + cache_read > 0 {
-                            if let Some(t) = total_seen {
-                                last_codex_total_tokens = Some(t);
-                            }
-                            if ctx.collect_spans {
-                                let span = build_usage_record_span(
-                                    ctx.agent_id,
-                                    ctx.client_name,
-                                    &session_id,
-                                    &format!("import:{path_key}#{turn_idx}"),
-                                    model,
-                                    input,
-                                    output,
-                                    cache_read,
-                                    0,
-                                    0,
-                                    at_ns,
-                                    is_subagent,
-                                );
-                                if let Ok(encoded) = serde_json::to_vec(&span) {
-                                    session_units.push(vec![encoded]);
-                                }
-                            }
-                            session_usage_count += 1;
-                        }
-                    }
+            // Count every well-formed line, including out-of-window records,
+            // so reimporting a larger window preserves usage trace IDs.
+            let record_idx = turn_idx;
+            turn_idx += 1;
+            if !matches!(ctx.scope, Scope::User) {
+                match ctx.scope.includes_session(line.as_bytes(), source) {
+                    Ok(Some(true)) => admitted = true,
+                    // Do not upload a mixed or ambiguously attributed file.
+                    Ok(Some(false)) | Err(_) => continue 'files,
+                    Ok(None) if !admitted => continue,
+                    Ok(None) => {}
                 }
             }
-
-            if let Some(msg) = msg {
+            let id = match val["type"].as_str() {
+                Some("session") => val["id"].as_str(),
+                Some("session_meta") => val["payload"]["id"].as_str(),
+                _ => val["sessionId"].as_str(),
+            };
+            if let Some(id) = id.filter(|id| !id.is_empty()) {
+                session_id = id.to_owned();
+            }
+            observe_turn(&val, record_idx, &mut turn);
+            let at_ns = parse_timestamp_ns(&val, val.get("message"), fallback_ns);
+            let selected = at_ns >= start_ns && at_ns <= end_ns;
+            contains_future |= at_ns > end_ns;
+            let native = if ctx.agent == Agent::Codex {
+                codex.message(&val, selected, !ctx.strip_args && ctx.collect_spans)
+            } else {
+                None
+            };
+            if !selected {
+                continue;
+            }
+            if let Some(msg) = native.as_ref().or_else(|| val.get("message")) {
                 // 1. OMP toolResult line (`role: "toolResult"`, `toolCallId`, `isError`)
                 if msg.get("role").and_then(Value::as_str) == Some("toolResult")
-                    && msg.get("isError").and_then(Value::as_bool) == Some(true)
                     && let Some(cid) = msg
                         .get("toolCallId")
                         .or_else(|| msg.get("tool_use_id"))
+                        .or_else(|| msg.get("tool_call_id"))
                         .and_then(Value::as_str)
                 {
-                    failed_ids.insert(cid.to_owned());
+                    ToolOutcome::record(&mut outcomes, cid, msg);
                 }
 
                 // 2. Content blocks: tool_use / toolCall and Claude tool_result
@@ -2427,7 +2128,10 @@ fn collect_session_records(
                                 .and_then(Value::as_str)
                                 .filter(|s| !s.is_empty())
                                 .map(str::to_owned)
-                                .unwrap_or_else(|| format!("call-{turn_idx}-{bidx}"));
+                                .unwrap_or_else(|| format!("call-{record_idx}-{bidx}"));
+                            if !seen_tools.insert(cid.clone()) {
+                                continue;
+                            }
                             let args = if ctx.strip_args || !ctx.collect_spans {
                                 json!({})
                             } else {
@@ -2436,7 +2140,7 @@ fn collect_session_records(
                                     .or_else(|| b.get("input"))
                                     .cloned()
                                     .unwrap_or_else(|| json!({}));
-                                sanitize_tool_args(&raw_args)
+                                sanitize_tool_args(ctx.client_name, &raw_args)
                             };
                             tool_calls.push(ParsedToolCall {
                                 call_id: cid,
@@ -2445,10 +2149,9 @@ fn collect_session_records(
                                 at_ns,
                             });
                         } else if k == "tool_result"
-                            && b.get("is_error").and_then(Value::as_bool) == Some(true)
                             && let Some(cid) = b.get("tool_use_id").and_then(Value::as_str)
                         {
-                            failed_ids.insert(cid.to_owned());
+                            ToolOutcome::record(&mut outcomes, cid, b);
                         }
                     }
                 }
@@ -2501,14 +2204,28 @@ fn collect_session_records(
                                 .max(0);
                             (w, 0)
                         };
-                    let total = input + output + cache_read + cache_write_5m + cache_write_1h;
-                    if !model.is_empty() && total > 0 {
+                    let total = [input, output, cache_read, cache_write_5m, cache_write_1h]
+                        .into_iter()
+                        .try_fold(0i64, i64::checked_add);
+                    if !model.is_empty() && total.is_some_and(|n| n > 0) {
+                        // Claude can repeat usage on several content blocks
+                        // belonging to the same assistant message.
+                        if ctx.agent == Agent::Claude
+                            && let Some(id) = msg["id"].as_str().filter(|id| !id.is_empty())
+                            && !assistant_ids.insert(id.to_owned())
+                        {
+                            continue;
+                        }
                         if ctx.collect_spans {
+                            let key = format!("import:{path_text}#{record_idx}");
+                            let group = turn.as_deref().unwrap_or(&key);
+                            let turn_id = hex_id(&format!("{session_id}\0{group}"), 16);
                             let span = build_usage_record_span(
                                 ctx.agent_id,
                                 ctx.client_name,
                                 &session_id,
-                                &format!("import:{path_key}#{turn_idx}"),
+                                &key,
+                                &turn_id,
                                 model,
                                 input,
                                 output,
@@ -2526,13 +2243,12 @@ fn collect_session_records(
                     }
                 }
             }
-            turn_idx += 1;
         }
 
         let session_tool_count = tool_calls.len();
         if ctx.collect_spans {
             for tc in tool_calls {
-                let failed = failed_ids.contains(&tc.call_id);
+                let outcome = outcomes.get(&tc.call_id).copied().unwrap_or_default();
                 let pair = build_tool_observation_spans(
                     ctx.agent_id,
                     ctx.client_name,
@@ -2540,7 +2256,7 @@ fn collect_session_records(
                     &tc.call_id,
                     &tc.tool_name,
                     &tc.args,
-                    failed,
+                    outcome,
                     tc.at_ns,
                     &[],
                 );
@@ -2558,227 +2274,22 @@ fn collect_session_records(
         if session_usage_count > 0 || session_tool_count > 0 {
             out.sessions_found += 1;
             if ctx.collect_spans && !session_units.is_empty() {
-                let session_idx = out.sessions.len();
                 let total_spans: usize = session_units.iter().map(Vec::len).sum();
-                out.sessions.push(SessionMeta {
-                    path_key,
-                    fingerprint: file_fingerprint(&meta, total_spans),
-                });
-                for spans in session_units {
-                    out.units.push(TraceUnit { session_idx, spans });
-                }
+                out.add_session(
+                    SessionMeta {
+                        path_key,
+                        fingerprint: if contains_future {
+                            None
+                        } else {
+                            file_fingerprint(&meta, total_spans)
+                        },
+                    },
+                    session_units,
+                )?;
             }
         }
     }
-}
-
-fn codex_output_failed(output: Option<&Value>) -> bool {
-    let Some(val) = output else {
-        return false;
-    };
-    if let Some(code) = val
-        .get("exit_code")
-        .or_else(|| val.get("metadata").and_then(|m| m.get("exit_code")))
-        .and_then(Value::as_i64)
-    {
-        return code != 0;
-    }
-    let Some(text) = val.as_str() else {
-        return false;
-    };
-    if let Ok(parsed) = serde_json::from_str::<Value>(text)
-        && let Some(code) = parsed
-            .get("exit_code")
-            .or_else(|| parsed.get("metadata").and_then(|m| m.get("exit_code")))
-            .and_then(Value::as_i64)
-    {
-        return code != 0;
-    }
-    for line in text.lines().take(4) {
-        if let Some(rest) = line.strip_prefix("Process exited with code ")
-            && let Some(num) = rest.split_whitespace().next()
-            && let Ok(code) = num.parse::<i64>()
-        {
-            return code != 0;
-        }
-    }
-    false
-}
-
-fn db_file_fingerprint(
-    path: &Path,
-    meta: &fs::Metadata,
-    spans_accepted: usize,
-) -> Option<FileFingerprint> {
-    let is_db = path.extension().and_then(|e| e.to_str()) == Some("db");
-    let mtime = effective_file_mtime(path, is_db)?;
-    let dur = mtime.duration_since(UNIX_EPOCH).ok()?;
-    let wal_len = if is_db {
-        fs::metadata(path.with_extension("db-wal"))
-            .ok()
-            .map(|m| m.len())
-            .unwrap_or(0)
-    } else {
-        0
-    };
-    Some(FileFingerprint {
-        mtime_secs: dur.as_secs(),
-        mtime_nanos: dur.subsec_nanos(),
-        byte_len: meta.len().saturating_add(wal_len),
-        spans_accepted,
-    })
-}
-
-fn db_fingerprint_matches(existing: &FileFingerprint, path: &Path, meta: &fs::Metadata) -> bool {
-    let Some(current) = db_file_fingerprint(path, meta, existing.spans_accepted) else {
-        return false;
-    };
-    existing.mtime_secs == current.mtime_secs
-        && existing.mtime_nanos == current.mtime_nanos
-        && existing.byte_len == current.byte_len
-}
-
-fn collect_agy_session_records(
-    dir: &Path,
-    ctx: &CollectContext<'_>,
-    out: &mut CollectedImport,
-    depth: u8,
-) {
-    if depth > 4 {
-        return;
-    }
-    let Ok(entries) = fs::read_dir(dir) else {
-        return;
-    };
-    let mut paths: Vec<PathBuf> = entries.flatten().map(|entry| entry.path()).collect();
-    paths.sort();
-
-    for path in paths {
-        if path.is_dir() {
-            collect_agy_session_records(&path, ctx, out, depth + 1);
-            continue;
-        }
-        let ext = path.extension().and_then(|e| e.to_str());
-        let is_db = ext == Some("db");
-        if !is_db && ext != Some("jsonl") {
-            continue;
-        }
-        let Ok(meta) = fs::metadata(&path) else {
-            continue;
-        };
-        let mtime = effective_file_mtime(&path, is_db);
-        if let (Some(c), Some(m)) = (ctx.cutoff, mtime)
-            && m < c
-        {
-            continue;
-        }
-        let path_key = path.display().to_string();
-        if let Some(existing) = ctx.resume_scope.and_then(|scope| scope.get(&path_key))
-            && db_fingerprint_matches(existing, &path, &meta)
-        {
-            out.sessions_skipped_resumed += 1;
-            continue;
-        }
-        let fallback_ns = mtime
-            .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
-            .map(|d| d.as_nanos() as u64)
-            .unwrap_or(0);
-        let parse_args = ctx.collect_spans && !ctx.strip_args;
-
-        let extracted = if is_db {
-            match crate::agy_database::extract_session_from_db(&path, fallback_ns, parse_args) {
-                Ok(session) => session,
-                Err(_) => continue,
-            }
-        } else {
-            let Ok(file) = fs::File::open(&path) else {
-                continue;
-            };
-            let steps: Vec<_> = std::io::BufRead::lines(std::io::BufReader::new(file))
-                .map_while(Result::ok)
-                .filter_map(|line| crate::agy::decode_step_json(line.as_bytes()))
-                .collect();
-            let (tool_calls, usage_records) =
-                crate::agy::extract_steps_for_import(steps, fallback_ns, &[], parse_args);
-            let session_id = path
-                .file_stem()
-                .and_then(|s| s.to_str())
-                .unwrap_or("session")
-                .to_owned();
-            crate::agy::AgyExtractedSession {
-                session_id,
-                tool_calls,
-                usage_records,
-            }
-        };
-
-        let session_tool_count = extracted.tool_calls.len();
-        let session_usage_count = extracted.usage_records.len();
-        if session_tool_count == 0 && session_usage_count == 0 {
-            continue;
-        }
-
-        let mut session_units: Vec<Vec<Vec<u8>>> = Vec::new();
-        if ctx.collect_spans {
-            for usage in extracted.usage_records {
-                let span = build_usage_record_span(
-                    ctx.agent_id,
-                    ctx.client_name,
-                    &extracted.session_id,
-                    &format!("import:{path_key}#{}", usage.record_key),
-                    &usage.model,
-                    usage.input_tokens,
-                    usage.output_tokens,
-                    usage.cache_read_tokens,
-                    0,
-                    0,
-                    usage.at_ns,
-                    false,
-                );
-                if let Ok(encoded) = serde_json::to_vec(&span) {
-                    session_units.push(vec![encoded]);
-                }
-            }
-            for tc in extracted.tool_calls {
-                let args = if ctx.strip_args {
-                    json!({})
-                } else {
-                    sanitize_tool_args(&tc.raw_args)
-                };
-                let pair = build_tool_observation_spans(
-                    ctx.agent_id,
-                    ctx.client_name,
-                    &extracted.session_id,
-                    &tc.call_id,
-                    &tc.tool_name,
-                    &args,
-                    tc.failed,
-                    tc.at_ns,
-                    &[],
-                );
-                if let (Ok(root_bytes), Ok(tool_bytes)) =
-                    (serde_json::to_vec(&pair[0]), serde_json::to_vec(&pair[1]))
-                {
-                    session_units.push(vec![root_bytes, tool_bytes]);
-                }
-            }
-        }
-
-        out.usage_records_found += session_usage_count;
-        out.tool_calls_found += session_tool_count;
-        out.sessions_found += 1;
-        if ctx.collect_spans && !session_units.is_empty() {
-            let session_idx = out.sessions.len();
-            let total_spans: usize = session_units.iter().map(Vec::len).sum();
-            out.sessions.push(SessionMeta {
-                path_key,
-                fingerprint: db_file_fingerprint(&path, &meta, total_spans),
-            });
-            for spans in session_units {
-                out.units.push(TraceUnit { session_idx, spans });
-            }
-        }
-    }
+    Ok(())
 }
 
 const POLICY_BUNDLE_BYTES_MAX: usize = 256 * 1024;
@@ -2852,7 +2363,27 @@ pub struct PolicyBundle {
     pub rules: Vec<PolicyBundleRule>,
 }
 
+#[derive(Serialize, Deserialize)]
+struct CachedPolicy<T> {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    cache_id: Option<String>,
+    #[serde(flatten)]
+    bundle: T,
+}
+
 impl PolicyBundle {
+    pub(crate) fn is_current(&self) -> bool {
+        let now = DateTime::<Utc>::from(SystemTime::now());
+        DateTime::parse_from_rfc3339(&self.issued_at).is_ok_and(|issued| issued <= now)
+            && DateTime::parse_from_rfc3339(&self.expires_at).is_ok_and(|expiry| expiry > now)
+    }
+
+    fn belongs_to(&self, conn: Option<&Connection>, agent: Agent) -> bool {
+        conn.is_none_or(|c| {
+            c.client == agent.name() && c.org_id.as_ref().is_none_or(|org| org == &self.org_id)
+        })
+    }
+
     pub fn validate(&self) -> Result<(), String> {
         if self.schema_version != 1 {
             return Err(format!(
@@ -2878,29 +2409,46 @@ impl PolicyBundle {
     }
 
     pub fn save(&self, home: &Path, agent: Agent) -> Result<PathBuf, String> {
+        self.save_for(home, agent, Connection::load(home, agent)?.as_ref())
+    }
+
+    fn save_for(
+        &self,
+        home: &Path,
+        agent: Agent,
+        conn: Option<&Connection>,
+    ) -> Result<PathBuf, String> {
         self.validate()?;
+        if !self.belongs_to(conn, agent) {
+            return Err("policy bundle belongs to another workspace".into());
+        }
         let path = Self::path(home, agent);
         let dir = path
             .parent()
             .ok_or_else(|| "invalid policy bundle path".to_owned())?;
         std::fs::create_dir_all(dir).map_err(|e| format!("create connections dir: {e}"))?;
+        let cached = CachedPolicy {
+            cache_id: conn.map(Connection::policy_cache_id),
+            bundle: self,
+        };
         let bytes =
-            serde_json::to_vec_pretty(self).map_err(|e| format!("encode policy bundle: {e}"))?;
+            serde_json::to_vec_pretty(&cached).map_err(|e| format!("encode policy bundle: {e}"))?;
         if bytes.len() > POLICY_BUNDLE_BYTES_MAX {
             return Err("policy bundle exceeds size limit".into());
         }
-        let tmp = dir.join(format!(".{}-policy-bundle.tmp", agent.name()));
-        std::fs::write(&tmp, &bytes).map_err(|e| format!("write policy bundle: {e}"))?;
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            let _ = std::fs::set_permissions(&tmp, std::fs::Permissions::from_mode(0o600));
-        }
-        std::fs::rename(&tmp, &path).map_err(|e| format!("install policy bundle: {e}"))?;
+        write_private_file(&path, &bytes)?;
         Ok(path)
     }
 
     pub fn load(home: &Path, agent: Agent) -> Result<Option<Self>, String> {
+        Self::load_for(home, agent, Connection::load(home, agent)?.as_ref())
+    }
+
+    pub(crate) fn load_for(
+        home: &Path,
+        agent: Agent,
+        conn: Option<&Connection>,
+    ) -> Result<Option<Self>, String> {
         let path = Self::path(home, agent);
         let meta = match std::fs::symlink_metadata(&path) {
             Ok(m) => m,
@@ -2914,10 +2462,17 @@ impl PolicyBundle {
             return Err("policy bundle exceeds size limit".into());
         }
         let bytes = std::fs::read(&path).map_err(|e| format!("read policy bundle: {e}"))?;
-        let bundle: Self =
+        let cached: CachedPolicy<Self> =
             serde_json::from_slice(&bytes).map_err(|e| format!("decode policy bundle: {e}"))?;
-        bundle.validate()?;
-        Ok(Some(bundle))
+        // Never apply a late response from a previous credential, even if
+        // another sign-in happened between fetching it and writing the file.
+        if cached.cache_id != conn.map(Connection::policy_cache_id)
+            || !cached.bundle.belongs_to(conn, agent)
+        {
+            return Ok(None);
+        }
+        cached.bundle.validate()?;
+        Ok(Some(cached.bundle))
     }
 }
 
@@ -2954,6 +2509,13 @@ pub fn fetch_policy_bundle(
     let bundle: PolicyBundle =
         serde_json::from_slice(&bytes).map_err(|e| format!("decode policy bundle: {e}"))?;
     bundle.validate()?;
+    if conn
+        .org_id
+        .as_ref()
+        .is_some_and(|org| org != &bundle.org_id)
+    {
+        return Err("policy bundle belongs to another workspace".into());
+    }
     Ok(Some(bundle))
 }
 
@@ -2968,6 +2530,10 @@ struct DesktopBeginResponse {
 #[derive(Debug, Deserialize)]
 struct DesktopCredential {
     api_key: String,
+    #[serde(default)]
+    agent_id: Option<String>,
+    #[serde(default)]
+    org_id: Option<String>,
     #[serde(default)]
     ingest_endpoint: String,
 }
@@ -2999,28 +2565,20 @@ pub fn desktop_login(
         .ok()
         .filter(|s| !s.trim().is_empty())
         .unwrap_or_else(|| "local-machine".to_owned());
-    let send_begin = |client: &str| -> Result<ureq::http::Response<ureq::Body>, String> {
-        let begin_body = serde_json::to_vec(&json!({
-            "client": client,
-            "agent_id": format!("gentrail-{}", agent.name()),
-            "device_name": device_name,
-        }))
-        .map_err(|e| format!("encode desktop login request: {e}"))?;
-        http_agent()
-            .post(&format!("{origin}/api/v1/desktop/connections"))
-            .header("Content-Type", "application/json")
-            .send(begin_body)
-            .map_err(|e| format!("desktop login start failed: {e}"))
-    };
-
-    let mut resp = send_begin(agent.name())?;
-    let mut status = resp.status().as_u16();
-    // Older Gentrail servers only allow "claude" and "codex" as the desktop client
-    // field; fall back to "codex" while preserving the real agent_id.
-    if status == 400 && !matches!(agent, Agent::Claude | Agent::Codex) {
-        resp = send_begin("codex")?;
-        status = resp.status().as_u16();
-    }
+    let agent_id = format!("gentrail-{}", agent.name());
+    let begin_body = serde_json::to_vec(&json!({
+        "client": agent.name(),
+        "agent_id": agent_id,
+        "device_name": device_name,
+    }))
+    .map_err(|e| format!("encode desktop login request: {e}"))?;
+    // Never retry as a different client. Approval is specific to this harness.
+    let mut resp = http_agent()
+        .post(&format!("{origin}/api/v1/desktop/connections"))
+        .header("Content-Type", "application/json")
+        .send(begin_body)
+        .map_err(|e| format!("desktop login start failed: {e}"))?;
+    let status = resp.status().as_u16();
     if status != 201 && status != 200 {
         let detail = resp
             .body_mut()
@@ -3096,18 +2654,22 @@ pub fn desktop_login(
                 let cred = parsed
                     .credential
                     .ok_or_else(|| "authorized response missing credential".to_owned())?;
+                if cred.agent_id.as_ref().is_some_and(|id| id != &agent_id) {
+                    return Err("approved credential does not match requested agent".into());
+                }
                 let ingest = if cred.ingest_endpoint.trim().is_empty() {
                     None
                 } else {
                     Some(cred.ingest_endpoint.as_str())
                 };
-                let conn = Connection::new(
+                let mut conn = Connection::new(
                     agent,
                     &format!("{origin}/api/v1/decide"),
                     &cred.api_key,
                     ingest,
                     WhenUnreachable::Allow,
                 )?;
+                conn.org_id = cred.org_id;
                 conn.save(home)?;
                 return Ok(conn);
             }

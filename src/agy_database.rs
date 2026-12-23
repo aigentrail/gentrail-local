@@ -143,9 +143,13 @@ pub(crate) fn extract_session_from_db(
     parse_args: bool,
 ) -> Result<crate::agy::AgyExtractedSession, String> {
     let wal_path = path.with_extension("db-wal");
-    let wal_bytes = std::fs::metadata(&wal_path)
+    let wal = std::fs::metadata(&wal_path)
         .ok()
-        .filter(|m| m.is_file() && m.len() > 0 && m.len() <= crate::scan::FILE_BYTES_MAX)
+        .filter(|m| m.is_file() && m.len() > 0);
+    // Without its journal, the database file can lack the latest rows.
+    let mut stale = wal.is_some();
+    let wal_bytes = wal
+        .filter(|m| m.len() <= crate::scan::FILE_BYTES_MAX)
         .and_then(|_| std::fs::read(&wal_path).ok());
 
     let connection = if let Some(wal) = wal_bytes {
@@ -157,6 +161,7 @@ pub(crate) fn extract_session_from_db(
                 Connection::open_in_memory().map_err(|_| "cannot create conversation reader")?;
             mem.deserialize_read_exact(MAIN_DB, image.as_slice(), image.len(), true)
                 .map_err(|_| "cannot decode conversation database")?;
+            stale = false;
             mem
         } else {
             open_readonly_db(path)?
@@ -165,7 +170,9 @@ pub(crate) fn extract_session_from_db(
         open_readonly_db(path)?
     };
 
-    extract_session_from_connection(connection, path, fallback_ns, parse_args)
+    let mut session = extract_session_from_connection(connection, path, fallback_ns, parse_args)?;
+    session.incomplete |= stale;
+    Ok(session)
 }
 
 fn open_readonly_db(path: &Path) -> Result<Connection, String> {
@@ -221,14 +228,41 @@ fn configure_readonly_connection(connection: &mut Connection) -> Result<(), Stri
     Ok(())
 }
 
-fn has_regular_table(connection: &Connection, name: &str) -> bool {
+fn has_regular_table(connection: &Connection, name: &str) -> Result<bool, String> {
     connection
         .query_row(
             "SELECT EXISTS(SELECT 1 FROM sqlite_schema WHERE type='table' AND name=?1 AND sql NOT LIKE 'CREATE VIRTUAL TABLE%')",
             [name],
             |row| row.get::<_, bool>(0),
         )
-        .unwrap_or(false)
+        .map_err(|_| "cannot inspect conversation database".into())
+}
+
+/// Visit rows in order until `visit` returns false. An absent table is empty.
+/// `Ok(false)` means that reading stopped early, for example at an oversized
+/// value or the query work limit, so a prefix never passes for the session.
+fn read_rows(
+    connection: &Connection,
+    table: &str,
+    sql: &str,
+    mut visit: impl FnMut(&rusqlite::Row<'_>) -> bool,
+) -> Result<bool, String> {
+    if !has_regular_table(connection, table)? {
+        return Ok(true);
+    }
+    let Ok(mut query) = connection.prepare(sql) else {
+        return Ok(false);
+    };
+    let Ok(mut rows) = query.query([]) else {
+        return Ok(false);
+    };
+    loop {
+        match rows.next() {
+            Ok(Some(row)) if visit(row) => {}
+            Ok(None) => return Ok(true),
+            _ => return Ok(false),
+        }
+    }
 }
 
 fn extract_session_from_connection(
@@ -243,7 +277,7 @@ fn extract_session_from_connection(
         .and_then(|s| s.to_str())
         .unwrap_or("session")
         .to_owned();
-    let session_id = if has_regular_table(&connection, "trajectory_meta") {
+    let session_id = if has_regular_table(&connection, "trajectory_meta")? {
         connection
             .query_row(
                 "SELECT trajectory_id FROM trajectory_meta LIMIT 1",
@@ -258,33 +292,34 @@ fn extract_session_from_connection(
     };
 
     let mut gen_rows = Vec::new();
-    if has_regular_table(&connection, "gen_metadata")
-        && let Ok(mut stmt) = connection.prepare("SELECT idx, data FROM gen_metadata ORDER BY idx")
-        && let Ok(mut rows) = stmt.query([])
-    {
-        let mut seq = 0usize;
-        while let Ok(Some(row)) = rows.next() {
+    let mut seq = 0usize;
+    let mut complete = read_rows(
+        &connection,
+        "gen_metadata",
+        "SELECT idx, data FROM gen_metadata ORDER BY idx",
+        |row| {
             if let Ok(rusqlite::types::ValueRef::Blob(bytes)) = row.get_ref(1)
                 && let Some((gen_id, usage)) = crate::agy::decode_gen_metadata_row(bytes)
             {
                 gen_rows.push((seq, gen_id, usage));
             }
             seq += 1;
-        }
-    }
+            true
+        },
+    )?;
 
     let mut steps = Vec::new();
-    if has_regular_table(&connection, "steps")
-        && let Ok(mut stmt) = connection.prepare("SELECT idx, step_payload FROM steps ORDER BY idx")
-        && let Ok(mut rows) = stmt.query([])
-    {
-        let mut previous = None;
-        while let Ok(Some(row)) = rows.next() {
+    let mut previous = None;
+    complete &= read_rows(
+        &connection,
+        "steps",
+        "SELECT idx, step_payload FROM steps ORDER BY idx",
+        |row| {
             let Ok(index) = row.get::<_, i64>(0) else {
-                continue;
+                return true;
             };
             if index < 0 || previous.is_some_and(|prev| index <= prev) {
-                break;
+                return false;
             }
             previous = Some(index);
             if let Ok(rusqlite::types::ValueRef::Blob(bytes)) = row.get_ref(1)
@@ -292,8 +327,9 @@ fn extract_session_from_connection(
             {
                 steps.push(step);
             }
-        }
-    }
+            true
+        },
+    )?;
 
     let (tool_calls, usage_records) =
         crate::agy::extract_steps_for_import(steps, fallback_ns, &gen_rows, parse_args);
@@ -301,5 +337,6 @@ fn extract_session_from_connection(
         session_id,
         tool_calls,
         usage_records,
+        incomplete: !complete,
     })
 }

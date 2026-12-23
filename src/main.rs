@@ -5,7 +5,9 @@ use gentrail_local::{
     activity, analysis,
     cel::Condition,
     cel::Matcher,
-    connect, fix, guard, hook, hooks, pii, presidio, scan,
+    connect, fix, guard, hook, hooks, pii, presidio,
+    saas::ImportAgent,
+    scan,
     scope::{Mode, Scope},
     tui, update,
 };
@@ -23,14 +25,15 @@ use std::sync::{
 use std::time::{Duration, Instant};
 
 fn main() -> ExitCode {
-    let is_hook = std::env::args_os()
-        .nth(1)
-        .is_some_and(|argument| argument == "hook");
+    let command = std::env::args_os().nth(1);
     match run(std::env::args_os().skip(1)) {
         Ok(status) => status,
-        Err(_) if is_hook => ExitCode::SUCCESS,
+        Err(_) if command.as_deref() == Some("hook".as_ref()) => ExitCode::SUCCESS,
         Err(message) => {
             let _ = writeln!(std::io::stderr().lock(), "gentrail: {message}");
+            if command.as_deref() == Some("setup".as_ref()) {
+                let _ = writeln!(std::io::stderr().lock(), "gentrail setup status: failed");
+            }
             ExitCode::from(2)
         }
     }
@@ -39,9 +42,9 @@ fn main() -> ExitCode {
 const HELP: &str = "Gentrail local edition. Offline by default. No account or service required.
 
 Usage:
-  gentrail setup --agent claude|claude-code|codex|pi|omp|agy [--url HTTPS_URL] [--api-key KEY] [--mode observe|enforce] [--home DIRECTORY]
-  gentrail saas login|connect|sync|status|disconnect --agent claude|codex|pi|omp|agy|all [--url HTTPS_URL] [--api-key KEY] [--days N|--all] [--strip-args] [--concurrency N] [--batch-size N] [--no-resume] [--reset-cursor] [--home DIRECTORY]
-  gentrail history-import --agent claude|codex|pi|omp|agy|all [--days N|--all] [--dry-run] [--json] [--strip-args] [--concurrency N] [--batch-size N] [--no-resume] [--reset-cursor] [--home DIRECTORY]
+  gentrail setup --agent claude|claude-code|codex|pi|omp|agy [--url HTTPS_URL] [--mode observe|enforce] [--scope repo|dir|user] [--import yes|no] [--home DIRECTORY]
+  gentrail saas login|connect|sync|status|disconnect --agent claude|codex|pi|omp|agy|all [--url HTTPS_URL] [--api-key KEY] [--scope repo|dir|user] [--days N|--all] [--strip-args] [--concurrency N] [--batch-size N] [--no-resume] [--reset-cursor] [--home DIRECTORY]
+  gentrail history-import --agent claude|codex|pi|omp|agy|all [--scope repo|dir|user] [--days N|--all] [--dry-run] [--json] [--strip-args] [--concurrency N] [--batch-size N] [--no-resume] [--reset-cursor] [--home DIRECTORY]
   gentrail replay --expression CEL [--home DIRECTORY]
   gentrail feedback [--output FILE] [--scope repo|dir|user] [--home DIRECTORY]
   gentrail backup NEW_FILE [--home DIRECTORY]
@@ -77,10 +80,14 @@ fix --recommendation ID reviews one open suggestion. --dry-run prints the exact 
 PII counters cover normalized email, SSNs, cards, IBANs, phones and typed placeholders.
 --as-of fixes the exclusive window end for deterministic comparisons.
 The TUI defaults to the nearest Git worktree or current directory. Other commands default to user.
-Mode defaults to observe: record-only, never block, warn, redact, or modify an agent.
+Local rules default to observe. Hosted setup defaults to enforce and installs hooks.
+setup --mode observe reports tool outcomes without enforcing policies.
+setup --import yes uploads the last 30 days of activity for this agent and scope.
+Use --import no to skip history entirely. Omitting the flag previews locally.
+saas login and saas connect save credentials and leave existing hooks unchanged.
 eval binds a JSON event object to e. Evaluation errors are non-matches.
 Explicit eval --mode enforce exits 1 for a match, 0 for a non-match.
-hook reads one PreToolUse JSON event from stdin. Errors fail open.
+hook reads one tool event from stdin. Errors fail open.
 Observe hooks never enforce rules. Enforce: BLOCK exits 2, WARN adds agent context with exit 0.
 status reports invocation settings and capabilities without reading transcripts.
 With no arguments, interactive stdin/stdout launch the TUI. Otherwise help is printed.
@@ -102,6 +109,7 @@ Upload requires an explicit HTTPS endpoint and confirmation (or --yes). --dry-ru
 update explicitly checks aigentrail/gentrail-local releases and installs only a newer binary verified against SHA256SUMS.
 update --check and the TUI update action check version metadata only. No automatic update checks.
 history-import and saas sync upload redacted gzipped OTLP batches with resumable checkpoints. --strip-args sends metadata only without tool arguments.
+Both commands print a report and exit 2 for rejected spans. Missing receipts are reported as unverified.
 ";
 
 const INPUT_BYTES_MAX: u64 = 1 << 20;
@@ -130,7 +138,8 @@ enum Command {
         json: bool,
     },
     HistoryImport {
-        agent: gentrail_local::saas::ImportAgent,
+        agent: ImportAgent,
+        scope: Scope,
         options: gentrail_local::saas::ImportOptions,
         json: bool,
         home: Option<PathBuf>,
@@ -243,7 +252,10 @@ enum Command {
     Saas(SaasAction),
     Setup {
         agent: fix::Agent,
-        server: String,
+        mode: Mode,
+        scope: Scope,
+        import: Option<bool>,
+        server: Option<String>,
         home: Option<PathBuf>,
     },
 }
@@ -263,13 +275,14 @@ enum SaasAction {
         home: Option<PathBuf>,
     },
     Sync {
-        agent: gentrail_local::saas::ImportAgent,
+        agent: ImportAgent,
         scope: Scope,
         home: Option<PathBuf>,
         end: Option<String>,
         options: gentrail_local::saas::ImportOptions,
     },
     Status {
+        agent: Option<fix::Agent>,
         home: Option<PathBuf>,
     },
     Disconnect {
@@ -332,161 +345,100 @@ fn run(arguments: impl Iterator<Item = OsString>) -> Result<ExitCode, String> {
         }
         Command::HistoryImport {
             agent,
+            scope,
             options,
             json,
             home,
         } => {
             let (home, _) = scan_inputs(home, None)?;
             let show_progress = !json && !options.dry_run && std::io::stderr().is_terminal();
-            let window_label = options
-                .window_days
-                .map(|d| format!("last {d}d"))
-                .unwrap_or_else(|| "all history".to_owned());
-            match agent {
-                gentrail_local::saas::ImportAgent::One(single) => {
-                    let progress = TerminalImportProgress::new(show_progress);
+            // A terminal upload error still has a useful partial receipt. Keep
+            // numeric acknowledgements separate from the diagnostic on stderr.
+            let progress = TerminalImportProgress::new(show_progress);
+            let rejected = match agent {
+                ImportAgent::One(agent) => {
                     let progress_cb = progress.callback(None);
-                    let result = gentrail_local::saas::import_history_with_options(
+                    let last = Mutex::new(None);
+                    let remember = |p: gentrail_local::saas::ImportProgress| {
+                        *last.lock().unwrap_or_else(|e| e.into_inner()) = Some(p);
+                    };
+                    let result = gentrail_local::saas::import_history_in_scope(
                         &home,
-                        single,
+                        agent,
                         &options,
-                        progress_cb.as_deref(),
+                        if json {
+                            Some(&remember)
+                        } else {
+                            progress_cb.as_deref()
+                        },
+                        std::time::SystemTime::now(),
+                        &scope,
                     );
                     progress.finish();
-                    let report = result?;
-                    let resumed_suffix = if report.sessions_skipped_resumed > 0 {
-                        format!(", {} resumed", report.sessions_skipped_resumed)
-                    } else {
-                        String::new()
+                    let report = match result {
+                        Ok(report) => report,
+                        Err(error) => {
+                            if json
+                                && let Some(p) =
+                                    last.into_inner().unwrap_or_else(|e| e.into_inner())
+                            {
+                                write_json(&gentrail_local::saas::InterruptedImport::new(
+                                    agent,
+                                    p,
+                                    String::new(),
+                                ))?;
+                            }
+                            return Err(error);
+                        }
                     };
                     if json {
                         write_json(&report)?;
-                    } else if report.dry_run {
-                        write_output(
-                            format!(
-                                "Dry run ({}, {window_label}): {} session(s){resumed_suffix}, {} tool call(s), {} model usage record(s) ready to import.\n",
-                                report.agent,
-                                report.sessions_found,
-                                report.tool_calls_found,
-                                report.usage_records_found,
-                            )
-                            .as_bytes(),
-                        )?;
-                        if report.sessions_found == 0
-                            && report.sessions_skipped_resumed == 0
-                            && let Some(hint) = gentrail_local::saas::zero_session_hint(
-                                &home,
-                                single,
-                                options.window_days,
-                            )
-                        {
-                            write_output(format!("{hint}\n").as_bytes())?;
-                        }
                     } else {
-                        write_output(
-                            format!(
-                                "Imported {} accepted / {} submitted ({} rejected) spans ({} tool call(s), {} usage record(s) across {} session(s){resumed_suffix}, {window_label}) for {} in {} batch(es).\n",
-                                report.spans_accepted,
-                                report.spans_submitted,
-                                report.spans_rejected,
-                                report.tool_calls_found,
-                                report.usage_records_found,
-                                report.sessions_found,
-                                report.agent,
-                                report.batches_sent
-                            )
-                            .as_bytes(),
-                        )?;
-                        if report.sessions_found == 0
-                            && report.sessions_skipped_resumed == 0
-                            && let Some(hint) = gentrail_local::saas::zero_session_hint(
-                                &home,
-                                single,
-                                options.window_days,
-                            )
-                        {
-                            write_output(format!("{hint}\n").as_bytes())?;
-                        }
+                        write_output(import_text(&report).as_bytes())?;
+                        write_import_hint(&home, agent, &scope, &report)?;
                     }
+                    report.spans_rejected
                 }
-                gentrail_local::saas::ImportAgent::All => {
-                    let progress = TerminalImportProgress::new(show_progress);
+                ImportAgent::All => {
                     let progress_cb = progress.multi_callback();
-                    let result = gentrail_local::saas::import_all_history_with_options(
+                    let result = gentrail_local::saas::import_all_history_in_scope(
                         &home,
                         &options,
                         progress_cb.as_deref(),
+                        std::time::SystemTime::now(),
+                        &scope,
                     );
                     progress.finish();
                     let multi = result?;
                     if json {
                         write_json(&multi)?;
-                    } else if multi.dry_run {
-                        for report in &multi.reports {
-                            let resumed_suffix = if report.sessions_skipped_resumed > 0 {
-                                format!(", {} resumed", report.sessions_skipped_resumed)
-                            } else {
-                                String::new()
-                            };
-                            write_output(
-                                format!(
-                                    "Dry run ({}, {window_label}): {} session(s){resumed_suffix}, {} tool call(s), {} model usage record(s) ready to import.\n",
-                                    report.agent,
-                                    report.sessions_found,
-                                    report.tool_calls_found,
-                                    report.usage_records_found,
-                                )
-                                .as_bytes(),
-                            )?;
-                        }
-                        write_output(
-                            format!(
-                                "Total (all, {window_label}): {} session(s), {} tool call(s), {} model usage record(s) across {} harness(es).\n",
-                                multi.sessions_found(),
-                                multi.tool_calls_found(),
-                                multi.usage_records_found(),
-                                multi.reports.len(),
-                            )
-                            .as_bytes(),
-                        )?;
                     } else {
                         for report in &multi.reports {
-                            let resumed_suffix = if report.sessions_skipped_resumed > 0 {
-                                format!(", {} resumed", report.sessions_skipped_resumed)
-                            } else {
-                                String::new()
-                            };
+                            write_output(import_text(report).as_bytes())?;
+                        }
+                        if multi.dry_run {
                             write_output(
                                 format!(
-                                    "Imported {} accepted / {} submitted ({} rejected) spans ({} tool call(s), {} usage record(s) across {} session(s){resumed_suffix}, {window_label}) for {} in {} batch(es).\n",
-                                    report.spans_accepted,
-                                    report.spans_submitted,
-                                    report.spans_rejected,
-                                    report.tool_calls_found,
-                                    report.usage_records_found,
-                                    report.sessions_found,
-                                    report.agent,
-                                    report.batches_sent,
+                                    "Total (all, {}): {} session(s), {} tool call(s), {} model usage record(s) across {} harness(es).\n",
+                                    window_label(multi.window_days),
+                                    multi.sessions_found(),
+                                    multi.tool_calls_found(),
+                                    multi.usage_records_found(),
+                                    multi.reports.len(),
                                 )
                                 .as_bytes(),
                             )?;
                         }
-                        if !multi.skipped_unconnected.is_empty() {
-                            let list = multi
-                                .skipped_unconnected
-                                .iter()
-                                .map(|(name, n)| format!("{name} ({n})"))
-                                .collect::<Vec<_>>()
-                                .join(", ");
-                            write_output(
-                                format!(
-                                    "Skipped unconnected agents with local sessions: {list}. Connect them with `gentrail saas login --agent <name>`.\n"
-                                )
-                                .as_bytes(),
-                            )?;
-                        }
+                        write_unconnected(&multi)?;
                     }
+                    if let Some(error) = multi.error() {
+                        return Err(error);
+                    }
+                    multi.spans_rejected()
                 }
+            };
+            if rejected > 0 {
+                return Ok(ExitCode::from(2));
             }
         }
         Command::Replay {
@@ -656,48 +608,51 @@ fn run(arguments: impl Iterator<Item = OsString>) -> Result<ExitCode, String> {
         }
         Command::Setup {
             agent,
+            mode,
+            scope,
+            import,
             server,
             home,
         } => {
-            let home = home
-                .or_else(|| std::env::var_os("HOME").map(PathBuf::from))
-                .ok_or("HOME is not set")?;
-            let conn = match gentrail_local::saas::Connection::load(&home, agent)? {
-                Some(existing) => existing,
-                None => gentrail_local::saas::desktop_login(&home, agent, &server, |url| {
-                    let _ = writeln!(
-                        std::io::stderr().lock(),
-                        "Open this link in your browser to approve:\n  {url}"
-                    );
-                })?,
+            let explicit_home = home.is_some();
+            let (home, _) = scan_inputs(home, None)?;
+            let mut conn = match gentrail_local::saas::Connection::load(&home, agent)? {
+                Some(existing) => {
+                    if server
+                        .as_ref()
+                        .is_some_and(|url| !existing.matches_server(url))
+                    {
+                        return Err("saved connection uses another server. Run saas login for the requested server before setup".into());
+                    }
+                    existing
+                }
+                None => gentrail_local::saas::desktop_login(
+                    &home,
+                    agent,
+                    server.as_deref().unwrap_or("https://app.gentrail.ai"),
+                    |url| {
+                        let _ = writeln!(
+                            std::io::stderr().lock(),
+                            "Open this link in your browser to approve:\n  {url}"
+                        );
+                    },
+                )?,
             };
-            let hook_agent = match agent {
-                fix::Agent::Claude => hooks::Agent::Claude,
-                fix::Agent::Codex => hooks::Agent::Codex,
-                fix::Agent::Pi => hooks::Agent::Pi,
-                fix::Agent::Omp => hooks::Agent::Omp,
-                fix::Agent::Agy => hooks::Agent::Agy,
-            };
-            let _ = hooks::run(
-                hooks::Action::Install,
-                hooks::Selection::One(hook_agent),
-                &Scope::User,
-                Mode::Enforce,
-                Some(&home),
-            );
-            let spans = gentrail_local::saas::sync_sessions(
-                &home,
-                std::time::SystemTime::now().into(),
-                &Scope::User,
-                agent,
+            gentrail_local::saas::verify_setup_access(&home, &mut conn)?;
+            hooks::install_saas(
+                hooks::Agent::parse(agent.name())?,
+                &scope,
+                mode,
+                explicit_home.then_some(home.as_path()),
             )?;
-            let out = format!(
-                "Setup complete for {} ({}): hooks configured, {} trace spans synced.\n",
-                agent.name(),
-                conn.endpoint,
-                spans,
-            );
-            write_output(out.as_bytes())?;
+            write_output(
+                format!(
+                    "SaaS hook configured for {} ({} mode, {} scope). Restart the agent and review any trust prompt.\n",
+                    agent.name(), mode.name(), scope.name()
+                ).as_bytes(),
+            )?;
+            gentrail_local::saas::refresh_policy(&home, agent, &conn);
+            return setup_history(&home, agent, &scope, import);
         }
         Command::Saas(action) => match action {
             SaasAction::Login {
@@ -714,7 +669,11 @@ fn run(arguments: impl Iterator<Item = OsString>) -> Result<ExitCode, String> {
                         "Open this link in your browser to approve:\n  {url}"
                     );
                 })?;
-                let out = format!("Connected {} to {}\n", agent.name(), conn.endpoint);
+                let out = format!(
+                    "Saved credentials for {} at {}. Hook settings unchanged.\n",
+                    agent.name(),
+                    conn.endpoint
+                );
                 write_output(out.as_bytes())?;
             }
             SaasAction::Connect {
@@ -726,18 +685,18 @@ fn run(arguments: impl Iterator<Item = OsString>) -> Result<ExitCode, String> {
                 home,
             } => {
                 let (home, _) = scan_inputs(home, None)?;
-                let conn = gentrail_local::saas::Connection::new(
+                let mut conn = gentrail_local::saas::Connection::new(
                     agent,
                     &server,
                     &api_key,
                     ingest.as_deref(),
                     when_unreachable,
                 )?;
-                gentrail_local::saas::verify_access(&conn)?;
+                gentrail_local::saas::bind_access(&mut conn)?;
                 let path = conn.save(&home)?;
                 write_output(
                     format!(
-                        "Connected {} to {} (saved {})\n",
+                        "Saved credentials for {} at {} ({}). Hook settings unchanged.\n",
                         agent.name(),
                         conn.endpoint,
                         path.display()
@@ -755,53 +714,25 @@ fn run(arguments: impl Iterator<Item = OsString>) -> Result<ExitCode, String> {
                 let (home, end) = scan_inputs(home, end)?;
                 let end = scan::window_end(end)?;
                 let show_progress = !options.dry_run && std::io::stderr().is_terminal();
-                match agent {
-                    gentrail_local::saas::ImportAgent::One(single) => {
-                        let progress = TerminalImportProgress::new(show_progress);
+                let progress = TerminalImportProgress::new(show_progress);
+                let rejected = match agent {
+                    ImportAgent::One(agent) => {
                         let progress_cb = progress.callback(None);
                         let result = gentrail_local::saas::sync_sessions_with_options(
                             &home,
                             end,
                             &scope,
-                            single,
+                            agent,
                             &options,
                             progress_cb.as_deref(),
                         );
                         progress.finish();
                         let report = result?;
-                        if report.sessions_skipped_resumed > 0 {
-                            write_output(
-                                format!(
-                                    "Exported {} OTLP span(s) for {} ({} resumed).\n",
-                                    report.spans_accepted,
-                                    single.name(),
-                                    report.sessions_skipped_resumed,
-                                )
-                                .as_bytes(),
-                            )?;
-                        } else {
-                            write_output(
-                                format!(
-                                    "Exported {} OTLP span(s) for {}.\n",
-                                    report.spans_accepted,
-                                    single.name()
-                                )
-                                .as_bytes(),
-                            )?;
-                        }
-                        if report.sessions_found == 0
-                            && report.sessions_skipped_resumed == 0
-                            && let Some(hint) = gentrail_local::saas::zero_session_hint(
-                                &home,
-                                single,
-                                options.window_days,
-                            )
-                        {
-                            write_output(format!("{hint}\n").as_bytes())?;
-                        }
+                        write_output(sync_text(&report).as_bytes())?;
+                        write_import_hint(&home, agent, &scope, &report)?;
+                        report.spans_rejected
                     }
-                    gentrail_local::saas::ImportAgent::All => {
-                        let progress = TerminalImportProgress::new(show_progress);
+                    ImportAgent::All => {
                         let progress_cb = progress.multi_callback();
                         let result = gentrail_local::saas::sync_all_sessions_with_options(
                             &home,
@@ -813,50 +744,41 @@ fn run(arguments: impl Iterator<Item = OsString>) -> Result<ExitCode, String> {
                         progress.finish();
                         let multi = result?;
                         for report in &multi.reports {
-                            let resumed = if report.sessions_skipped_resumed > 0 {
-                                format!(" ({} resumed)", report.sessions_skipped_resumed)
-                            } else {
-                                String::new()
-                            };
-                            write_output(
-                                format!(
-                                    "Exported {} OTLP span(s) for {}{resumed}.\n",
-                                    report.spans_accepted, report.agent
-                                )
-                                .as_bytes(),
-                            )?;
+                            write_output(sync_text(report).as_bytes())?;
                         }
-                        if !multi.skipped_unconnected.is_empty() {
-                            let list = multi
-                                .skipped_unconnected
-                                .iter()
-                                .map(|(name, n)| format!("{name} ({n})"))
-                                .collect::<Vec<_>>()
-                                .join(", ");
-                            write_output(
-                                format!(
-                                    "Skipped unconnected agents with local sessions: {list}.\n"
-                                )
-                                .as_bytes(),
-                            )?;
+                        write_unconnected(&multi)?;
+                        if let Some(error) = multi.error() {
+                            return Err(error);
                         }
+                        multi.spans_rejected()
                     }
+                };
+                if rejected > 0 {
+                    return Ok(ExitCode::from(2));
                 }
             }
-            SaasAction::Status { home } => {
+            SaasAction::Status { agent, home } => {
+                let explicit_home = home.is_some();
                 let (home, _) = scan_inputs(home, None)?;
-                let connections = gentrail_local::saas::Connection::list(&home)?;
+                let connections = match agent {
+                    Some(agent) => gentrail_local::saas::Connection::load(&home, agent)?
+                        .into_iter()
+                        .collect(),
+                    None => gentrail_local::saas::Connection::list(&home)?,
+                };
                 if connections.is_empty() {
                     write_output(b"No SaaS connections configured.\n")?;
                 } else {
                     for conn in connections {
                         write_output(
                             format!(
-                                "{}  {}  (ingest: {}, when_unreachable: {})\n",
+                                "{}  {}  (agent: {}, ingest: {}, when_unreachable: {}, SaaS user hook: {})\n",
                                 conn.client,
                                 conn.endpoint,
+                                conn.agent_id,
                                 conn.trace_url(),
-                                conn.when_unreachable.as_str()
+                                conn.when_unreachable.as_str(),
+                                hooks::saas_status(hooks::Agent::parse(&conn.client)?, explicit_home.then_some(home.as_path()))
                             )
                             .as_bytes(),
                         )?;
@@ -1022,10 +944,14 @@ fn run(arguments: impl Iterator<Item = OsString>) -> Result<ExitCode, String> {
         } => {
             let home = home.or_else(|| std::env::var_os("HOME").map(PathBuf::from));
             if agy {
-                write_json(&hook::agy(
+                if agent.is_some_and(|a| a != fix::Agent::Agy) {
+                    return Err("--agy requires --agent agy".into());
+                }
+                write_json(&hook::agy_for_agent(
                     &scope,
                     home.as_deref(),
                     mode,
+                    agent,
                     &mut std::io::stdin().lock(),
                 ))?;
                 return Ok(ExitCode::SUCCESS);
@@ -1762,6 +1688,73 @@ fn parse_doctor(raw_args: &[OsString]) -> Result<Command, String> {
     })
 }
 
+fn window_label(days: Option<u32>) -> String {
+    days.map_or_else(|| "all history".to_owned(), |d| format!("last {d}d"))
+}
+
+fn import_text(report: &gentrail_local::saas::HistoryImportReport) -> String {
+    let window = window_label(report.window_days);
+    let sessions = report.session_summary();
+    if report.dry_run {
+        format!(
+            "Dry run ({}, {window}): {sessions}, {} tool call(s), {} model usage record(s) ready to import.\n",
+            report.agent, report.tool_calls_found, report.usage_records_found,
+        )
+    } else {
+        format!(
+            "History spans: {} ({} tool call(s), {} usage record(s) across {sessions}, {window}) for {} in {} batch(es).\n",
+            report.span_summary(),
+            report.tool_calls_found,
+            report.usage_records_found,
+            report.agent,
+            report.batches_sent
+        )
+    }
+}
+
+fn sync_text(report: &gentrail_local::saas::HistoryImportReport) -> String {
+    let totals = if report.dry_run {
+        format!(
+            "Dry run: {} tool calls, {} usage records",
+            report.tool_calls_found, report.usage_records_found
+        )
+    } else {
+        format!("OTLP spans: {}", report.span_summary())
+    };
+    let incomplete = match report.sessions_incomplete {
+        0 => String::new(),
+        n => format!(", {n} incomplete"),
+    };
+    format!(
+        "{} · {totals} ({} sessions resumed{incomplete}).\n",
+        report.agent, report.sessions_skipped_resumed
+    )
+}
+
+fn write_import_hint(
+    home: &Path,
+    agent: fix::Agent,
+    scope: &Scope,
+    report: &gentrail_local::saas::HistoryImportReport,
+) -> Result<(), String> {
+    match gentrail_local::saas::empty_import_hint(home, agent, scope, report) {
+        Some(hint) => write_output(format!("{hint}\n").as_bytes()),
+        None => Ok(()),
+    }
+}
+
+fn write_unconnected(multi: &gentrail_local::saas::MultiHistoryImportReport) -> Result<(), String> {
+    match multi.unconnected() {
+        Some(agents) => write_output(
+            format!(
+                "Skipped unconnected agents with local sessions: {agents}. Connect them with `gentrail saas login --agent <name>`.\n"
+            )
+            .as_bytes(),
+        ),
+        None => Ok(()),
+    }
+}
+
 struct TerminalImportProgress {
     enabled: bool,
     drew: AtomicBool,
@@ -1792,7 +1785,7 @@ impl TerminalImportProgress {
             *guard = Some((now, p.throttled));
         }
         let secs = (p.elapsed_ms as f64 / 1000.0).max(0.001);
-        let rate = p.spans_accepted as f64 / secs;
+        let rate = p.spans_submitted as f64 / secs;
         let resumed = if p.sessions_resumed > 0 {
             format!(", {} resumed", p.sessions_resumed)
         } else {
@@ -1812,8 +1805,8 @@ impl TerminalImportProgress {
         let mut stderr = std::io::stderr().lock();
         let _ = write!(
             stderr,
-            "\r\x1b[2K{prefix} {}/{} batch(es), {}/{} span(s) ({rate:.0} spans/s{resumed}){throttle_note}",
-            p.batches_completed, p.batches_total, p.spans_accepted, p.spans_total,
+            "\r\x1b[2K{prefix} {} ({rate:.0} spans/s{resumed}){throttle_note}",
+            p.counts(),
         );
         let _ = stderr.flush();
         self.drew.store(true, Ordering::Release);
@@ -1864,9 +1857,10 @@ fn parse_positive_usize(flag: &str, value: &str) -> Result<usize, String> {
 }
 
 fn parse_history_import(raw_args: &[OsString]) -> Result<Command, String> {
-    let mut agent = gentrail_local::saas::ImportAgent::One(fix::Agent::Claude);
+    let mut agent = ImportAgent::One(fix::Agent::Claude);
     let mut options = gentrail_local::saas::ImportOptions::default();
     let mut json = false;
+    let mut scope = None;
     let mut home = None;
     let mut i = 0;
     while i < raw_args.len() {
@@ -1878,7 +1872,16 @@ fn parse_history_import(raw_args: &[OsString]) -> Result<Command, String> {
                     .get(i)
                     .and_then(|s| s.to_str())
                     .ok_or("--agent requires a harness name or all")?;
-                agent = gentrail_local::saas::ImportAgent::parse(value)?;
+                agent = ImportAgent::parse(value)?;
+            }
+            "--scope" if scope.is_none() => {
+                i += 1;
+                scope = Some(Scope::resolve(
+                    raw_args
+                        .get(i)
+                        .and_then(|s| s.to_str())
+                        .ok_or("--scope requires repo, dir, or user")?,
+                )?);
             }
             "--days" => {
                 i += 1;
@@ -1925,6 +1928,7 @@ fn parse_history_import(raw_args: &[OsString]) -> Result<Command, String> {
     }
     Ok(Command::HistoryImport {
         agent,
+        scope: scope.unwrap_or(Scope::User),
         options,
         json,
         home,
@@ -2023,56 +2027,113 @@ fn parse_feedback(raw_args: &[OsString]) -> Result<Command, String> {
     })
 }
 
-fn parse_setup(raw_args: &[OsString]) -> Result<Command, String> {
-    let args: Vec<String> = raw_args
-        .iter()
-        .map(|s| {
-            s.to_str()
-                .map(str::to_owned)
-                .ok_or("argument must be UTF-8")
-        })
-        .collect::<Result<_, _>>()?;
-    let mut agent: Option<fix::Agent> = None;
-    let mut server: Option<String> = None;
-    let mut home: Option<PathBuf> = None;
-    let mut i = 0;
-    while i < args.len() {
-        let (flag, ignored) = if let Some(rest) = args[i].strip_prefix("--/") {
-            (format!("--{rest}"), true)
-        } else {
-            (args[i].clone(), false)
-        };
-        match flag.as_str() {
-            "--agent" => {
-                i += 1;
-                let value = args.get(i).ok_or("--agent requires a value")?;
-                let parsed = fix::Agent::parse(value)?;
-                if !ignored {
-                    agent = Some(parsed);
-                }
-            }
-            "--server" | "--url" => {
-                i += 1;
-                let value = args.get(i).ok_or("--url requires a value")?;
-                if !ignored {
-                    server = Some(value.clone());
-                }
-            }
-            "--home" => {
-                i += 1;
-                let value = args.get(i).ok_or("--home requires a value")?;
-                if !ignored {
-                    home = Some(PathBuf::from(value));
-                }
-            }
-            other => return Err(format!("unknown setup option: {other}")),
+fn setup_history(
+    home: &Path,
+    agent: fix::Agent,
+    scope: &Scope,
+    import: Option<bool>,
+) -> Result<ExitCode, String> {
+    if import == Some(false) {
+        write_output(b"Skipped history import.\ngentrail setup status: complete\n")?;
+        return Ok(ExitCode::SUCCESS);
+    }
+
+    // Never upload when the caller hasn't explicitly opted in.
+    let options = gentrail_local::saas::ImportOptions {
+        dry_run: import.is_none(),
+        ..Default::default()
+    };
+    let progress = TerminalImportProgress::new(!options.dry_run && std::io::stderr().is_terminal());
+    let progress_cb = progress.callback(None);
+    let result = gentrail_local::saas::import_history_in_scope(
+        home,
+        agent,
+        &options,
+        progress_cb.as_deref(),
+        std::time::SystemTime::now(),
+        scope,
+    );
+    progress.finish();
+    let report =
+        result.map_err(|e| format!("SaaS hook configured, history processing failed: {e}"))?;
+    if options.dry_run {
+        if report.sessions_found > 0 {
+            write_output(format!(
+                "Last 30 days · Sessions found: {} · Tool calls: {}. No history uploaded.\nRun setup again with --import yes to send model usage and tool calls with masked arguments, or --import no to skip.\ngentrail setup status: needs-import-answer\n",
+                report.sessions_found, report.tool_calls_found,
+            ).as_bytes())?;
+            return Ok(ExitCode::SUCCESS);
         }
-        i += 1;
+        write_output(b"No new sessions found in the last 30 days.\n")?;
+    } else {
+        write_output(
+            format!(
+                "History spans: {}. Sessions resumed: {}.\n",
+                report.span_summary(),
+                report.sessions_skipped_resumed,
+            )
+            .as_bytes(),
+        )?;
+        if report.spans_rejected > 0 {
+            write_output(b"The server rejected some history. Review the rejected spans before retrying.\ngentrail setup status: import-partial\n")?;
+            return Ok(ExitCode::from(2));
+        }
+        if report.spans_unverified > 0 {
+            return Err(
+                "The server did not confirm storage. Check the collector before retrying.".into(),
+            );
+        }
+    }
+    write_output(b"gentrail setup status: complete\n")?;
+    Ok(ExitCode::SUCCESS)
+}
+
+fn parse_setup(raw_args: &[OsString]) -> Result<Command, String> {
+    let mut agent = None;
+    let mut server = None;
+    let mut home = None;
+    let mut mode = None;
+    let mut scope = None;
+    let mut import = None;
+    let mut args = raw_args.iter();
+    while let Some(arg) = args.next() {
+        let (ignored, flag) = strip_commented_flag(arg.to_str().ok_or("argument must be UTF-8")?);
+        let value = args
+            .next()
+            .and_then(|s| s.to_str())
+            .ok_or_else(|| format!("{flag} requires a value"))?;
+        if ignored {
+            continue;
+        }
+        match flag.as_str() {
+            "--agent" if agent.is_none() => agent = Some(fix::Agent::parse(value)?),
+            "--server" | "--url" if server.is_none() => server = Some(value.to_owned()),
+            "--home" if home.is_none() => home = Some(PathBuf::from(value)),
+            "--scope" if scope.is_none() => scope = Some(Scope::resolve(value)?),
+            "--mode" if mode.is_none() => {
+                mode = Some(match value {
+                    "observe" => Mode::Observe,
+                    "enforce" => Mode::Enforce,
+                    _ => return Err("--mode must be observe or enforce".into()),
+                });
+            }
+            "--import" if import.is_none() => {
+                import = Some(match value {
+                    "yes" => true,
+                    "no" => false,
+                    _ => return Err("--import must be yes or no".into()),
+                });
+            }
+            other => return Err(format!("unknown or repeated setup option: {other}")),
+        }
     }
     Ok(Command::Setup {
         agent: agent.ok_or("setup requires --agent")?,
-        server: server.unwrap_or_else(|| "https://app.gentrail.ai".to_owned()),
+        server,
         home,
+        mode: mode.unwrap_or(Mode::Enforce),
+        scope: scope.unwrap_or(Scope::User),
+        import,
     })
 }
 
@@ -2088,7 +2149,7 @@ fn parse_saas(raw_args: &[OsString]) -> Result<Command, String> {
     let Some((sub, rest)) = args.split_first() else {
         return Err("saas requires connect, sync, status, or disconnect".into());
     };
-    let mut agent: Option<gentrail_local::saas::ImportAgent> = None;
+    let mut agent: Option<ImportAgent> = None;
     let mut server: Option<String> = None;
     let mut api_key: Option<String> = None;
     let mut ingest: Option<String> = None;
@@ -2110,7 +2171,7 @@ fn parse_saas(raw_args: &[OsString]) -> Result<Command, String> {
             "--agent" => {
                 i += 1;
                 let value = rest.get(i).ok_or("--agent requires a value")?;
-                let parsed = gentrail_local::saas::ImportAgent::parse(value)?;
+                let parsed = ImportAgent::parse(value)?;
                 if !ignored {
                     agent = Some(parsed);
                 }
@@ -2225,8 +2286,8 @@ fn parse_saas(raw_args: &[OsString]) -> Result<Command, String> {
 
     let single_agent = |cmd: &str| -> Result<fix::Agent, String> {
         match agent {
-            Some(gentrail_local::saas::ImportAgent::One(a)) => Ok(a),
-            Some(gentrail_local::saas::ImportAgent::All) => Err(format!(
+            Some(ImportAgent::One(a)) => Ok(a),
+            Some(ImportAgent::All) => Err(format!(
                 "saas {cmd} requires one specific --agent (not all)"
             )),
             None => Err(format!("saas {cmd} requires --agent")),
@@ -2256,7 +2317,14 @@ fn parse_saas(raw_args: &[OsString]) -> Result<Command, String> {
             end,
             options: sync_options,
         })),
-        "status" => Ok(Command::Saas(SaasAction::Status { home })),
+        "status" => Ok(Command::Saas(SaasAction::Status {
+            // Without a specific agent, status lists every connection.
+            agent: match agent {
+                Some(ImportAgent::One(agent)) => Some(agent),
+                Some(ImportAgent::All) | None => None,
+            },
+            home,
+        })),
         "disconnect" => Ok(Command::Saas(SaasAction::Disconnect {
             agent: single_agent("disconnect")?,
             home,

@@ -80,8 +80,10 @@ curl -fsSL https://raw.githubusercontent.com/aigentrail/gentrail-local/main/inst
 - **Custom error rules (`~/.config/gentrail/error_rules.json`):** Extend the
   built-in failure categories (`schema_invalid`, `stale_edit`, `missing_env`,
   `timeout`, `permission`, `provider_or_quota`) with your own patterns.
-- **Optional workspace sync:** Connect to a Gentrail server with
-  `gentrail setup --agent <claude|codex|pi|omp|agy> --url <SERVER_URL>`.
+- **Optional workspace sync.** Use
+  `gentrail saas login --agent omp --url <SERVER_URL>` to save credentials only.
+  See [Workspace sync](docs/guide.md#workspace-sync) for separate choices about
+  live hooks and history imports.
 
 Local analysis works offline with no account or telemetry.
 [Privacy](docs/guide.md#what-can-leave-your-machine) | [Security](SECURITY.md) |

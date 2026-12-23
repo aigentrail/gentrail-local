@@ -28,6 +28,9 @@ type ScriptedTraceResponse = (String, Vec<(String, String)>, String);
 struct MockServer {
     addr: String,
     received_otlp: Arc<Mutex<Vec<Value>>>,
+    decisions: Arc<Mutex<Vec<Value>>>,
+    admissions: Arc<AtomicUsize>,
+    policy_fetches: Arc<Mutex<Vec<bool>>>,
     gzipped_batches: Arc<AtomicUsize>,
     trace_responses: Arc<Mutex<VecDeque<ScriptedTraceResponse>>>,
 }
@@ -40,6 +43,12 @@ impl MockServer {
         let gzipped_batches = Arc::new(AtomicUsize::new(0));
         let trace_responses: Arc<Mutex<VecDeque<ScriptedTraceResponse>>> =
             Arc::new(Mutex::new(VecDeque::new()));
+        let decisions = Arc::new(Mutex::new(Vec::new()));
+        let sent = Arc::clone(&decisions);
+        let policy_fetches = Arc::new(Mutex::new(Vec::new()));
+        let fetches = Arc::clone(&policy_fetches);
+        let admissions = Arc::new(AtomicUsize::new(0));
+        let exchanged = Arc::clone(&admissions);
         let otlp_clone = Arc::clone(&received_otlp);
         let gz_clone = Arc::clone(&gzipped_batches);
         let scripted_clone = Arc::clone(&trace_responses);
@@ -98,21 +107,85 @@ impl MockServer {
                     l.eq_ignore_ascii_case(&format!("authorization: bearer {expected_key}"))
                 });
 
-                let (status, extra_headers, resp_body) = if !auth_ok {
+                let (status, extra_headers, resp_body) = if decide_mode == "login"
+                    && method == "POST"
+                    && path == "/api/v1/desktop/connections"
+                {
+                    let start: Value = serde_json::from_str(&body).unwrap();
+                    assert_eq!(start["client"], "omp");
+                    assert_eq!(start["agent_id"], "gentrail-omp");
+                    ("201 Created".to_owned(),Vec::new(),json!({"device_code":"device","verification_path":"/approve","expires_in":60,"interval":1}).to_string())
+                } else if decide_mode == "login"
+                    && method == "POST"
+                    && path == "/api/v1/desktop/connections/poll"
+                {
+                    let poll: Value = serde_json::from_str(&body).unwrap();
+                    assert_eq!(poll["device_code"], "device");
+                    ("200 OK".to_owned(),Vec::new(),json!({"status":"authorized","credential":{"api_key":expected_key,"agent_id":"gentrail-omp","org_id":"org-policy"}}).to_string())
+                } else if !auth_ok {
                     (
                         "401 Unauthorized".to_owned(),
                         Vec::new(),
                         r#"{"error":"unauthorized"}"#.to_owned(),
                     )
                 } else if method == "GET" && path == "/api/v1/access" {
-                    ("200 OK".to_owned(), Vec::new(), r#"{"ok":true}"#.to_owned())
+                    let access = match decide_mode {
+                        "native" => {
+                            json!({"agent_id":"bound-agent","organization_id":"org","permissions":["decide"]})
+                        }
+                        "login" => {
+                            json!({"agent_id":"gentrail-omp","organization_id":"org-policy","permissions":["decide"]})
+                        }
+                        "empty-access" => json!({}),
+                        "missing-grants" => json!({"agent_id":"gentrail-omp","permissions":[]}),
+                        "unbound" => json!({"organization_id":"org","permissions":["decide"]}),
+                        _ => json!({"ok":true}),
+                    };
+                    ("200 OK".to_owned(), Vec::new(), access.to_string())
+                } else if decide_mode == "login"
+                    && method == "GET"
+                    && path == "/api/v1/policy-bundle"
+                {
+                    let conditional = raw.to_ascii_lowercase().contains("if-none-match:");
+                    fetches.lock().unwrap().push(conditional);
+                    if conditional {
+                        ("304 Not Modified".to_owned(), Vec::new(), String::new())
+                    } else {
+                        (
+                            "200 OK".to_owned(),
+                            Vec::new(),
+                            serde_json::to_string(&fresh_policy()).unwrap(),
+                        )
+                    }
                 } else if method == "POST" && path == "/api/v1/decide" {
+                    let decision: Value = serde_json::from_str(&body).unwrap();
+                    sent.lock().unwrap().push(decision.clone());
                     let (st, b) = match decide_mode {
+                        "native" | "foreign-link" | "wrong-id" | "mismatch" | "missing-admission" | "gate" => {
+                            let id = decision["request_id"].as_str().unwrap();
+                            let mut response = json!({
+                                "request_id": id,
+                                "decision":"ALLOW","outcome":"verified",
+                                "admission":{"required":true,"protocol":"operation_v1",
+                                    "proposal_hash":"a".repeat(64),
+                                    "reserve_url":format!("/api/v1/decisions/{id}/admission")
+                                }
+                            });
+                            match decide_mode {
+                                "foreign-link" => response["admission"]["reserve_url"] = json!("https://invalid.example.test/other"),
+                                "wrong-id" => response["request_id"] = json!("wrong"),
+                                "missing-admission" => { response.as_object_mut().unwrap().remove("admission"); }
+                                "gate" => response["decision"] = json!("GATE"),
+                                _ => {}
+                            }
+                            ("200 OK", response.to_string())
+                        }
                         "block" => (
                             "200 OK",
                             r#"{"decision":"BLOCK","rule":"no-rm-rf","message":"Blocked by org policy"}"#
                                 .to_owned(),
                         ),
+                        "ask" => ("200 OK", json!({"decision":"ASK"}).to_string()),
                         "warn" => (
                             "200 OK",
                             r#"{"decision":"WARN","rule":"check-env","message":"Verify environment"}"#
@@ -123,6 +196,31 @@ impl MockServer {
                         _ => ("200 OK", r#"{"decision":"ALLOW"}"#.to_owned()),
                     };
                     (st.to_owned(), Vec::new(), b)
+                } else if method == "POST" && path.starts_with("/api/v1/decisions/") {
+                    let id = path.split('/').nth(4).unwrap();
+                    exchanged.fetch_add(1, Ordering::AcqRel);
+                    let consume = path.ends_with("/consume");
+                    let received: Value = serde_json::from_str(&body).unwrap();
+                    assert_eq!(received["proposal_hash"], "a".repeat(64));
+                    let digest = if consume && decide_mode == "mismatch" {
+                        "c"
+                    } else {
+                        "b"
+                    };
+                    let now = std::time::SystemTime::now()
+                        .duration_since(std::time::UNIX_EPOCH)
+                        .unwrap()
+                        .as_secs();
+                    let result = json!({
+                        "outcome":"verified", "execution_authorized":consume,
+                        "consume_url":format!("/api/v1/decisions/{id}/admission/consume"),
+                        "reservation":{
+                            "request_id": id, "policy_digest":digest.repeat(64),
+                            "state": if consume {"consumed"} else {"reserved"},
+                            "expires_at": now + if consume {10} else {20}
+                        }
+                    });
+                    ("200 OK".to_string(), Vec::new(), result.to_string())
                 } else if method == "POST" && path == "/v1/traces" {
                     if is_gzip {
                         gz_clone.fetch_add(1, Ordering::Relaxed);
@@ -136,12 +234,19 @@ impl MockServer {
                         }
                         (st, hdrs, resp)
                     } else {
-                        if let Ok(parsed) = serde_json::from_str::<Value>(&body) {
-                            otlp_clone.lock().unwrap().push(parsed);
-                        }
+                        let parsed: Value = serde_json::from_str(&body).unwrap();
+                        let total = parsed["resourceSpans"][0]["scopeSpans"][0]["spans"]
+                            .as_array()
+                            .unwrap()
+                            .len();
+                        otlp_clone.lock().unwrap().push(parsed);
                         (
                             "200 OK".to_owned(),
-                            Vec::new(),
+                            vec![
+                                ("Gentrail-Accepted-Spans".into(), total.to_string()),
+                                ("Gentrail-Created-Spans".into(), total.to_string()),
+                                ("Gentrail-Replayed-Spans".into(), "0".into()),
+                            ],
                             r#"{"partialSuccess":{}}"#.to_owned(),
                         )
                     }
@@ -167,6 +272,9 @@ impl MockServer {
         Self {
             addr,
             received_otlp,
+            decisions,
+            admissions,
+            policy_fetches,
             gzipped_batches,
             trace_responses,
         }
@@ -424,6 +532,215 @@ fn saas_policy_bundle_enforces_org_mandatory_rule_offline() {
         &mut ok_event.as_bytes(),
     );
     assert!(matches!(outcome, Outcome::Allow));
+}
+
+fn fresh_policy() -> gentrail_local::saas::PolicyBundle {
+    let now = chrono::DateTime::<chrono::Utc>::from(std::time::SystemTime::now());
+    serde_json::from_value(json!({
+        "schema_version":1, "bundle_id":"bundle", "org_id":"org-policy", "revision":1,
+        "issued_at": (now - chrono::Duration::minutes(5)).to_rfc3339(),
+        "expires_at": (now + chrono::Duration::hours(1)).to_rfc3339(),
+        "etag":"same-rule-hash", "when_unreachable":"allow",
+        "rules":[{"id":"rule","name":"Local block","tier":"org_mandatory",
+            "execution":"local","action":"BLOCK","enabled":true,
+            "condition":"e.tool_name == \"forbidden\""}],
+    }))
+    .unwrap()
+}
+
+#[cfg(unix)]
+#[test]
+fn only_current_usable_local_rules_can_skip_a_remote_check() {
+    use gentrail_local::{
+        hook::{Outcome, run_for_agent},
+        saas::{PolicyAction, PolicyExecution},
+        scope::Mode,
+    };
+    let temp = tempfile::tempdir().unwrap();
+    let home = temp.path();
+    let server = MockServer::start("synthetic-policy", "block");
+    let mut conn = Connection::new(
+        Agent::Omp,
+        &server.addr,
+        "synthetic-policy",
+        None,
+        WhenUnreachable::Allow,
+    )
+    .unwrap();
+    conn.org_id = Some("org-policy".into());
+    conn.save(home).unwrap();
+    for case in [
+        "fresh",
+        "expired",
+        "invalid-expiry",
+        "empty",
+        "inactive",
+        "parse",
+        "evaluation",
+        "ask",
+        "remote",
+        "expired-block",
+        "broken-and-block",
+    ] {
+        let mut bundle = fresh_policy();
+        match case {
+            "fresh" => {}
+            "expired" | "expired-block" => {
+                bundle.expires_at = bundle.issued_at.clone();
+                if case == "expired-block" {
+                    bundle.rules[0].condition = json!("true");
+                }
+            }
+            "invalid-expiry" => bundle.expires_at = "not-a-timestamp".into(),
+            "empty" => bundle.rules.clear(),
+            "inactive" => bundle.rules[0].enabled = false,
+            "parse" => bundle.rules[0].condition = json!("e.tool_name =="),
+            "evaluation" => bundle.rules[0].condition = json!("e.missing == 1"),
+            "ask" => {
+                bundle.rules[0].condition = json!("true");
+                bundle.rules[0].action = PolicyAction::Ask;
+            }
+            "remote" => {
+                bundle.rules[0].condition = json!("true");
+                bundle.rules[0].execution = PolicyExecution::EscalateRemote;
+            }
+            "broken-and-block" => {
+                let mut broken = bundle.rules[0].clone();
+                broken.id = "bad-rule".into();
+                broken.condition = json!("not valid CEL");
+                bundle.rules[0].condition = json!("true");
+                bundle.rules.insert(0, broken);
+            }
+            _ => unreachable!(),
+        }
+        bundle.save(home, Agent::Omp).unwrap();
+        let input = json!({"hook_event_name":"PreToolUse","tool_name":"bash",
+            "tool_input":{"command":"echo ok"},"session_id":"session","tool_use_id":case})
+        .to_string();
+        let run = |mode| {
+            run_for_agent(
+                &Scope::User,
+                Some(home),
+                mode,
+                Some(Agent::Omp),
+                &mut input.as_bytes(),
+            )
+        };
+        let count = || server.decisions.lock().unwrap().len();
+        let before = count();
+        assert!(matches!(run(Mode::Observe), Outcome::Allow), "{case}");
+        assert_eq!(count(), before, "observe {case}");
+        let result = run(Mode::Enforce);
+        match case {
+            "fresh" => {
+                assert!(matches!(result, Outcome::Allow));
+                assert_eq!(count(), before);
+            }
+            "expired-block" | "broken-and-block" => {
+                assert!(
+                    matches!(result, Outcome::Block(msg) if msg == "Local block"),
+                    "{case}"
+                );
+                assert_eq!(count(), before, "{case}");
+            }
+            _ => {
+                assert!(
+                    matches!(result, Outcome::Block(msg) if msg == "Blocked by org policy"),
+                    "{case}"
+                );
+                assert_eq!(count(), before + 1, "{case}");
+            }
+        }
+    }
+    let asking = MockServer::start("synthetic-policy", "ask");
+    let next = Connection::new(
+        Agent::Omp,
+        &asking.addr,
+        "synthetic-policy",
+        None,
+        WhenUnreachable::Allow,
+    )
+    .unwrap();
+    next.save(home).unwrap();
+    let mut input =
+        br#"{"hook_event_name":"PreToolUse","tool_name":"bash","tool_input":{}}"#.as_slice();
+    let result = run_for_agent(
+        &Scope::User,
+        Some(home),
+        Mode::Enforce,
+        Some(Agent::Omp),
+        &mut input,
+    );
+    assert!(matches!(result,Outcome::Block(msg) if msg.contains("approval")));
+    assert_eq!(asking.decisions.lock().unwrap().len(), 1);
+}
+
+#[test]
+fn login_leaves_hooks_alone_and_cache_is_bound_to_the_current_workspace() {
+    use gentrail_local::saas::{PolicyBundle, refresh_policy};
+    let temp = tempfile::tempdir().unwrap();
+    let home = temp.path().canonicalize().unwrap();
+    let server = MockServer::start("synthetic-login", "login");
+    let out = Command::new(env!("CARGO_BIN_EXE_gentrail"))
+        .env("HOME", &home)
+        .env("GENTRAIL_CREDSTORE", "file")
+        .current_dir(&home)
+        .args([
+            "saas",
+            "login",
+            "--agent",
+            "omp",
+            "--url",
+            &server.addr,
+            "--home",
+        ])
+        .arg(&home)
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert!(String::from_utf8_lossy(&out.stdout).contains("Hook settings unchanged"));
+    assert!(!home.join(".omp").exists());
+    assert!(server.received_otlp.lock().unwrap().is_empty());
+    assert!(server.policy_fetches.lock().unwrap().is_empty());
+    let conn = Connection::load(&home, Agent::Omp).unwrap().unwrap();
+    assert_eq!(conn.org_id.as_deref(), Some("org-policy"));
+    verify_access(&conn).unwrap();
+    let mut expired = fresh_policy();
+    expired.expires_at = expired.issued_at.clone();
+    expired.save(&home, Agent::Omp).unwrap();
+    refresh_policy(&home, Agent::Omp, &conn);
+    let received = PolicyBundle::load(&home, Agent::Omp).unwrap().unwrap();
+    assert_ne!(received.expires_at, expired.expires_at);
+    refresh_policy(&home, Agent::Omp, &conn);
+    assert_eq!(*server.policy_fetches.lock().unwrap(), vec![false, true]);
+
+    let path = PolicyBundle::path(&home, Agent::Omp);
+    let before = fs::read(&path).unwrap();
+    assert!(!String::from_utf8_lossy(&before).contains("synthetic-login"));
+    let mut next = conn.clone();
+    next.org_id = Some("new-org".into());
+    assert!(verify_access(&next).is_err());
+    next.save(&home).unwrap();
+    assert!(!path.exists());
+    // Simulate an old in-flight response racing a sign-in to another org.
+    fs::write(&path, &before).unwrap();
+    assert!(PolicyBundle::load(&home, Agent::Omp).unwrap().is_none());
+    refresh_policy(&home, Agent::Omp, &conn);
+    refresh_policy(&home, Agent::Omp, &next);
+    assert!(PolicyBundle::load(&home, Agent::Omp).unwrap().is_none());
+    assert!(received.save(&home, Agent::Omp).is_err());
+
+    next.org_id = conn.org_id.clone();
+    next.api_key = "another-user".into();
+    next.save(&home).unwrap();
+    fs::write(&path, &before).unwrap();
+    assert!(PolicyBundle::load(&home, Agent::Omp).unwrap().is_none());
+    Connection::remove(&home, Agent::Omp).unwrap();
+    assert!(!path.exists());
 }
 
 #[test]
@@ -763,8 +1080,16 @@ fn history_import_resumes_after_mid_upload_failure_reuploads_modified_and_resets
     conn.save(home.path()).unwrap();
 
     // 1 session = 3 spans -> batch_spans=3, concurrency=1 yields 1 session per batch in sorted order.
-    server.queue_trace_response("200 OK", &[], r#"{"partialSuccess":{}}"#);
-    server.queue_trace_response("200 OK", &[], r#"{"partialSuccess":{}}"#);
+    server.queue_trace_response(
+        "200 OK",
+        &[("Gentrail-Accepted-Spans", "3")],
+        r#"{"partialSuccess":{}}"#,
+    );
+    server.queue_trace_response(
+        "200 OK",
+        &[("Gentrail-Accepted-Spans", "3")],
+        r#"{"partialSuccess":{}}"#,
+    );
     server.queue_trace_response("500 Internal Server Error", &[], r#"{"error":"boom"}"#);
 
     let opts = ImportOptions {
@@ -1121,7 +1446,9 @@ fn cli_history_import_and_saas_sync_support_bulk_flags_over_16_args() {
         "saas sync failed: {}",
         String::from_utf8_lossy(&sync_out.stderr)
     );
-    assert!(String::from_utf8_lossy(&sync_out.stdout).contains("Exported 3 OTLP span(s) for omp"));
+    assert!(String::from_utf8_lossy(&sync_out.stdout).contains(
+        "omp · OTLP spans: 3 submitted, 3 accepted, 0 rejected, 3 new, 0 already stored"
+    ));
     assert_eq!(server.gzipped_count(), 2);
 }
 
@@ -1211,6 +1538,1324 @@ fn history_import_multi_batch_session_only_checkpoints_when_all_batches_clean() 
     assert_eq!(rep3.sessions_skipped_resumed, 1);
     assert_eq!(rep3.sessions_found, 0);
     assert_eq!(rep3.batches_sent, 0);
+}
+
+#[test]
+fn receipts_distinguish_transport_writes_replays_and_refusals_before_checkpointing() {
+    let server = MockServer::start("synthetic-receipts", "allow");
+    let home = tempfile::tempdir().unwrap();
+    write_omp_session(
+        &home.path().join(".omp/agent/sessions"),
+        "receipt.jsonl",
+        "r1",
+        "echo ok",
+    );
+    let conn = Connection::new(
+        Agent::Omp,
+        &server.addr,
+        "synthetic-receipts",
+        None,
+        WhenUnreachable::Allow,
+    )
+    .unwrap();
+    conn.save(home.path()).unwrap();
+    let opts = ImportOptions {
+        window_days: None,
+        concurrency: 1,
+        max_retries: 1,
+        retry_base_ms: 0,
+        ..ImportOptions::default()
+    };
+    let run = || import_history_with_options(home.path(), Agent::Omp, &opts, None);
+    server.queue_trace_response("200 OK", &[], "{}");
+    let legacy = run().unwrap();
+    assert_eq!(legacy.spans_submitted, 3);
+    assert_eq!(legacy.spans_unverified, 3);
+    assert_eq!(legacy.spans_accepted, 0);
+    assert_eq!(legacy.spans_created, None);
+    assert!(legacy.span_summary().contains("3 unverified"));
+
+    for (headers, body) in [
+        (vec![], "bad JSON"),
+        (vec![], r#"{"partialSuccess":{"rejectedSpans":"oops"}}"#),
+        (
+            vec![("Gentrail-Accepted-Spans", "3")],
+            r#"{"partialSuccess":{"rejectedSpans":1}}"#,
+        ),
+        (vec![("Gentrail-Accepted-Spans", "three")], "{}"),
+        (
+            vec![
+                ("Gentrail-Accepted-Spans", "3"),
+                ("Gentrail-Created-Spans", "1"),
+            ],
+            "{}",
+        ),
+        (
+            vec![
+                ("Gentrail-Accepted-Spans", "3"),
+                ("Gentrail-Created-Spans", "1"),
+                ("Gentrail-Replayed-Spans", "1"),
+            ],
+            "{}",
+        ),
+        (
+            vec![
+                ("Gentrail-Accepted-Spans", "3"),
+                ("Gentrail-Accepted-Spans", "3"),
+            ],
+            "{}",
+        ),
+    ] {
+        server.queue_trace_response("200 OK", &headers, body);
+        assert!(
+            run().is_err(),
+            "receipt should be rejected: {headers:?} {body}"
+        );
+    }
+    server.queue_trace_response(
+        "200 OK",
+        &[
+            ("Gentrail-Accepted-Spans", "2"),
+            ("Gentrail-Created-Spans", "2"),
+            ("Gentrail-Replayed-Spans", "0"),
+        ],
+        r#"{"partialSuccess":{"rejectedSpans":"1"}}"#,
+    );
+    let rejected = run().unwrap();
+    assert_eq!(rejected.spans_rejected, 1);
+    assert_eq!(rejected.spans_accepted, 2);
+    assert_eq!(rejected.spans_created, Some(2));
+    assert_eq!(rejected.spans_replayed, Some(0));
+    assert_eq!(rejected.spans_unverified, 0);
+    assert!(
+        !home
+            .path()
+            .join(".gentrail/history-import-state.json")
+            .exists()
+    );
+
+    server.queue_trace_response("500 Internal Server Error", &[], "{}");
+    server.queue_trace_response(
+        "200 OK",
+        &[
+            ("gentrail-accepted-spans", "3"),
+            ("gentrail-created-spans", "1"),
+            ("gentrail-replayed-spans", "2"),
+        ],
+        "{}",
+    );
+    let rep = run().unwrap();
+    assert_eq!(rep.retries, 1);
+    assert_eq!(rep.spans_submitted, 3);
+    assert_eq!(rep.spans_accepted, 3);
+    assert_eq!(rep.spans_created, Some(1));
+    assert_eq!(rep.spans_replayed, Some(2));
+    assert_eq!(rep.spans_rejected, 0);
+    assert_eq!(run().unwrap().sessions_skipped_resumed, 1);
+
+    let state = home.path().join(".gentrail/history-import-state.json");
+    let before = fs::read_to_string(&state).unwrap();
+    assert!(!before.contains("synthetic-receipts"));
+    let preview = ImportOptions {
+        reset_cursor: true,
+        dry_run: true,
+        ..opts.clone()
+    };
+    let dry = import_history_with_options(home.path(), Agent::Omp, &preview, None).unwrap();
+    assert_eq!(dry.sessions_found, 1);
+    assert_eq!(dry.spans_submitted, 0);
+    assert_eq!(fs::read_to_string(&state).unwrap(), before);
+
+    // User A's checkpoint cannot silence uploads when another user connects.
+    let mut other = conn;
+    other.api_key = "another-credential".to_string();
+    other.save(home.path()).unwrap();
+    assert!(run().unwrap_err().contains("401"));
+}
+
+#[test]
+fn interrupted_stream_unblocks_scanner_and_preserves_acknowledged_sessions() {
+    let home = tempfile::tempdir().unwrap();
+    let dir = home.path().join(".omp/agent/sessions");
+    for i in 0..40 {
+        write_omp_session(&dir, &format!("{i:03}.jsonl"), &format!("s{i}"), "echo ok");
+    }
+    let server = MockServer::start("synthetic-stream", "allow");
+    Connection::new(
+        Agent::Omp,
+        &server.addr,
+        "synthetic-stream",
+        None,
+        WhenUnreachable::Allow,
+    )
+    .unwrap()
+    .save(home.path())
+    .unwrap();
+    let opts = ImportOptions {
+        window_days: None,
+        batch_spans: 3,
+        concurrency: 1,
+        max_retries: 0,
+        ..ImportOptions::default()
+    };
+    server.queue_trace_response("200 OK", &[("Gentrail-Accepted-Spans", "3")], "{}");
+    server.queue_trace_response("403 Forbidden", &[], "{}");
+    let error = import_history_with_options(home.path(), Agent::Omp, &opts, None).unwrap_err();
+    assert!(error.contains("403"));
+    let scanning = AtomicBool::new(false);
+    let rep = import_history_with_options(
+        home.path(),
+        Agent::Omp,
+        &opts,
+        Some(&|p| {
+            if p.batches_completed > 0 && p.batches_total == 0 {
+                scanning.store(true, Ordering::Relaxed);
+            }
+        }),
+    )
+    .unwrap();
+    assert!(scanning.load(Ordering::Relaxed));
+    assert_eq!(rep.sessions_skipped_resumed, 1);
+    assert_eq!(rep.spans_created, Some(39 * 3));
+    assert_eq!(rep.spans_accepted, 39 * 3);
+}
+
+#[cfg(unix)]
+fn isolated_command(program: &str, home: &std::path::Path) -> Command {
+    let mut command = Command::new(program);
+    command
+        .env_clear()
+        .current_dir(home)
+        .env("HOME", home)
+        .env("TMPDIR", std::env::temp_dir())
+        .env("PATH", std::env::var_os("PATH").unwrap_or_default())
+        .env("GENTRAIL_CREDSTORE", "file");
+    command
+}
+
+#[cfg(unix)]
+#[test]
+fn hosted_hooks_respect_custom_agent_directories_unless_home_is_explicit() {
+    let server = MockServer::start("synthetic-config", "allow");
+    for (agent, variable, file, default) in [
+        (
+            Agent::Claude,
+            "CLAUDE_CONFIG_DIR",
+            "settings.json",
+            ".claude",
+        ),
+        (Agent::Codex, "CODEX_HOME", "hooks.json", ".codex"),
+        (
+            Agent::Pi,
+            "PI_CODING_AGENT_DIR",
+            "extensions/gentrail-local-user.js",
+            ".pi/agent",
+        ),
+        (
+            Agent::Omp,
+            "PI_CODING_AGENT_DIR",
+            "extensions/gentrail-local-user.js",
+            ".omp/agent",
+        ),
+    ] {
+        let temp = tempfile::tempdir().unwrap();
+        let home = temp.path().canonicalize().unwrap();
+        let custom = home.join("custom");
+        let run = |args: &[&str], explicit: bool| {
+            let mut cmd = isolated_command(env!("CARGO_BIN_EXE_gentrail"), &home);
+            cmd.env(variable, &custom)
+                .args(args)
+                .args(["--agent", agent.name()]);
+            if explicit {
+                cmd.arg("--home").arg(&home);
+            }
+            let output = cmd.output().unwrap();
+            assert!(
+                output.status.success(),
+                "{}",
+                String::from_utf8_lossy(&output.stderr)
+            );
+            String::from_utf8(output.stdout).unwrap()
+        };
+        run(
+            &[
+                "saas",
+                "connect",
+                "--url",
+                &server.addr,
+                "--api-key",
+                "synthetic-config",
+            ],
+            false,
+        );
+        assert!(!custom.exists());
+        run(&["setup", "--mode", "observe", "--import", "no"], false);
+        assert!(!home.join(default).exists());
+        let custom_config = fs::read_to_string(custom.join(file)).unwrap();
+        assert!(custom_config.contains("--agent"));
+        assert!(!custom_config.contains("synthetic-config"));
+        assert!(run(&["saas", "status"], false).contains("configured (observe)"));
+        assert!(run(&["saas", "status"], true).contains("not installed"));
+        run(&["setup", "--mode", "enforce", "--import", "no"], true);
+        assert!(home.join(default).join(file).is_file());
+        assert!(run(&["saas", "status"], true).contains("configured (enforce)"));
+        assert_eq!(
+            fs::read_to_string(custom.join(file)).unwrap(),
+            custom_config
+        );
+        run(&["hooks", "remove"], true);
+        assert!(run(&["saas", "status"], false).contains("configured (observe)"));
+        run(&["hooks", "remove"], false);
+        assert!(run(&["saas", "status"], false).contains("not installed"));
+    }
+    assert!(server.received_otlp.lock().unwrap().is_empty());
+}
+
+#[cfg(unix)]
+#[test]
+fn setup_opts_in_per_harness_and_never_claims_an_uninstalled_hook() {
+    for (agent, filename) in [
+        (Agent::Claude, ".claude/settings.json"),
+        (Agent::Codex, ".codex/hooks.json"),
+        (Agent::Pi, ".pi/agent/extensions/gentrail-local-user.js"),
+        (Agent::Omp, ".omp/agent/extensions/gentrail-local-user.js"),
+        (Agent::Agy, ".gemini/config/hooks.json"),
+    ] {
+        let temp = tempfile::tempdir().unwrap();
+        let home = temp.path().canonicalize().unwrap();
+        let run = |args: &[&str]| {
+            Command::new(env!("CARGO_BIN_EXE_gentrail"))
+                .env("HOME", &home)
+                .env("GENTRAIL_CREDSTORE", "file")
+                .current_dir(&home)
+                .args(args)
+                .args(["--agent", agent.name(), "--home"])
+                .arg(&home)
+                .output()
+                .unwrap()
+        };
+        let server = MockServer::start("synthetic-local", "allow");
+        let conn = Connection::new(
+            agent,
+            &server.addr,
+            "synthetic-local",
+            None,
+            WhenUnreachable::Allow,
+        )
+        .unwrap();
+        conn.save(&home).unwrap();
+        let file = home.join(filename);
+
+        // A credential is not consent to start uploading from local hooks.
+        assert!(
+            run(&["hooks", "install", "--mode", "enforce"])
+                .status
+                .success()
+        );
+        let original = fs::read_to_string(&file).unwrap();
+        assert!(!original.contains("--agent"));
+        let local = run(&["saas", "status"]);
+        assert!(String::from_utf8_lossy(&local.stdout).contains("SaaS user hook: local only"));
+        assert!(
+            !run(&["setup", "--url", "http://127.0.0.1:1"])
+                .status
+                .success()
+        );
+        assert_eq!(fs::read_to_string(&file).unwrap(), original);
+
+        if matches!(agent, Agent::Pi | Agent::Omp) {
+            // Migrate a pristine extension generated before call IDs were added.
+            let legacy = original
+                .replace(
+                    "tool_use_id: event.toolCallId ?? event.tool_call_id ?? event.toolUseId, ",
+                    "",
+                )
+                .replace("configuration.timeout ?? 1500", "1500");
+            fs::write(&file, legacy).unwrap();
+        }
+        let setup = run(&["setup", "--url", &server.addr, "--import", "no"]);
+        assert!(
+            setup.status.success(),
+            "setup {}: {}",
+            agent.name(),
+            String::from_utf8_lossy(&setup.stderr)
+        );
+        let generated = fs::read_to_string(&file).unwrap();
+        assert!(generated.contains("--agent"));
+        assert!(!generated.contains("synthetic-local"));
+        let status: Value = serde_json::from_slice(&run(&["hooks", "status"]).stdout).unwrap();
+        assert_eq!(status[0]["state"], "configured");
+        assert_eq!(status[0]["saas"], true);
+        assert_eq!(status[0]["mode"], "enforce");
+        let omitted = run(&["setup"]);
+        assert!(omitted.status.success());
+        assert!(
+            String::from_utf8_lossy(&omitted.stdout).ends_with("gentrail setup status: complete\n")
+        );
+        assert_eq!(fs::read_to_string(&file).unwrap(), generated);
+
+        let edited = generated.replacen("--agent", "--other", 1);
+        fs::write(&file, &edited).unwrap();
+        let failed = run(&["setup"]);
+        assert!(!failed.status.success());
+        assert!(failed.stdout.is_empty());
+        assert!(
+            String::from_utf8_lossy(&failed.stderr).ends_with("gentrail setup status: failed\n")
+        );
+        assert_eq!(fs::read_to_string(&file).unwrap(), edited);
+        fs::write(&file, generated).unwrap();
+        assert!(run(&["hooks", "remove"]).status.success());
+        assert!(
+            String::from_utf8_lossy(&run(&["saas", "status"]).stdout)
+                .contains("SaaS user hook: not installed")
+        );
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn setup_keeps_history_opt_in_and_scoped_and_reports_the_servers_receipt() {
+    let server = MockServer::start("synthetic-scope", "allow");
+    let temp = tempfile::tempdir().unwrap();
+    let home = temp.path().canonicalize().unwrap();
+    let project = home.join("project");
+    fs::create_dir_all(project.join(".git")).unwrap();
+    let history = home.join(".omp/agent/sessions");
+    for (id, cwd) in [("included", &project), ("unrelated", &home)] {
+        let name = format!("{id}.jsonl");
+        write_omp_session(&history, &name, id, id);
+        let now = (chrono::DateTime::<chrono::Utc>::from(std::time::SystemTime::now())
+            - chrono::Duration::seconds(3))
+        .to_rfc3339();
+        let input = fs::read_to_string(history.join(&name))
+            .unwrap()
+            .replace("/tmp/demo", cwd.to_str().unwrap())
+            .replace("2026-01-10T00:01:00Z", &now);
+        fs::write(history.join(&name), input).unwrap();
+    }
+    Connection::new(
+        Agent::Omp,
+        &server.addr,
+        "synthetic-scope",
+        None,
+        WhenUnreachable::Allow,
+    )
+    .unwrap()
+    .save(&home)
+    .unwrap();
+    let run = |args: &[&str]| {
+        Command::new(env!("CARGO_BIN_EXE_gentrail"))
+            .env("HOME", &home)
+            .env("GENTRAIL_CREDSTORE", "file")
+            .current_dir(&project)
+            .args(args)
+            .args(["--agent", "omp", "--home"])
+            .arg(&home)
+            .output()
+            .unwrap()
+    };
+    for invalid in [
+        vec!["setup", "--import", "true"],
+        vec!["setup", "--import", "no", "--import", "yes"],
+        vec!["setup", "--mode", "on"],
+        vec!["setup", "--scope", "unknown"],
+        vec!["setup", "--scope", "dir", "--scope", "user"],
+        vec!["setup", "--api-key", "unsupported"],
+    ] {
+        let failed = run(&invalid);
+        assert!(!failed.status.success());
+        assert!(
+            String::from_utf8_lossy(&failed.stderr).ends_with("gentrail setup status: failed\n")
+        );
+    }
+    assert!(!home.join(".omp/agent/extensions").exists());
+
+    // A malformed cursor would refuse a read. --import no must not open it.
+    let cursor = home.join(".gentrail/history-import-state.json");
+    fs::create_dir_all(&cursor).unwrap();
+    let setup = |args: &[&str]| {
+        let result = run(&[&["setup", "--scope", "dir", "--mode", "observe"][..], args].concat());
+        (
+            result.status.success(),
+            String::from_utf8(result.stdout).unwrap(),
+            String::from_utf8(result.stderr).unwrap(),
+        )
+    };
+    let (ok, out, err) = setup(&["--import", "no"]);
+    assert!(ok, "{err}");
+    assert!(out.contains("observe mode, dir scope"));
+    assert!(out.ends_with("gentrail setup status: complete\n"));
+    assert!(
+        project
+            .join(".omp/extensions/gentrail-local-dir.js")
+            .exists()
+    );
+    assert!(!home.join(".omp/agent/extensions").exists());
+    fs::remove_dir(&cursor).unwrap();
+
+    let (ok, out, err) = setup(&[]);
+    assert!(ok, "{err}");
+    assert!(out.contains("Sessions found: 1 · Tool calls: 1"), "{out}");
+    assert!(out.ends_with("gentrail setup status: needs-import-answer\n"));
+    for scope in ["dir", "repo"] {
+        let preview = run(&["history-import", "--dry-run", "--scope", scope, "--json"]);
+        assert!(preview.status.success());
+        let json: Value = serde_json::from_slice(&preview.stdout).unwrap();
+        assert_eq!(json["sessions_found"], 1);
+    }
+    assert!(!cursor.exists());
+    assert!(server.received_otlp.lock().unwrap().is_empty());
+    server.queue_trace_response("200 OK", &[], "{}");
+    let (ok, out, err) = setup(&["--import", "yes"]);
+    assert!(!ok);
+    assert!(out.contains("3 unverified"));
+    assert!(err.ends_with("gentrail setup status: failed\n"));
+    server.queue_trace_response(
+        "200 OK",
+        &[("Gentrail-Accepted-Spans", "2")],
+        r#"{"partialSuccess":{"rejectedSpans":"1"}}"#,
+    );
+    let (ok, out, _) = setup(&["--import", "yes"]);
+    assert!(!ok);
+    assert!(out.ends_with("gentrail setup status: import-partial\n"));
+    let (ok, out, err) = setup(&["--import", "yes"]);
+    assert!(ok, "{err}");
+    assert!(out.contains("3 submitted, 3 accepted, 0 rejected"));
+    assert!(out.ends_with("gentrail setup status: complete\n"));
+    let (ok, out, err) = setup(&["--import", "yes"]);
+    assert!(ok, "{err}");
+    assert!(out.contains("Sessions resumed: 1"));
+    let captured = server.received_otlp.lock().unwrap();
+    assert_eq!(captured.len(), 3);
+    for req in captured.iter() {
+        assert!(req.to_string().contains("included"));
+        assert!(!req.to_string().contains("unrelated"));
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn observed_project_hook_only_reports_results_and_never_enforces() {
+    let server = MockServer::start("synthetic-observe", "block");
+    let temp = tempfile::tempdir().unwrap();
+    let home = temp.path().canonicalize().unwrap();
+    let project = home.join("project");
+    fs::create_dir_all(project.join(".git")).unwrap();
+    Connection::new(
+        Agent::Omp,
+        &server.addr,
+        "synthetic-observe",
+        None,
+        WhenUnreachable::Block,
+    )
+    .unwrap()
+    .save(&home)
+    .unwrap();
+    let run = |args: &[&str]| {
+        Command::new(env!("CARGO_BIN_EXE_gentrail"))
+            .env("HOME", &home)
+            .env("GENTRAIL_CREDSTORE", "file")
+            .current_dir(&project)
+            .args(args)
+            .args(["--scope", "repo", "--agent", "omp", "--home"])
+            .arg(&home)
+            .output()
+            .unwrap()
+    };
+    let installed = run(&["setup", "--mode", "observe", "--import", "no"]);
+    assert!(
+        installed.status.success(),
+        "{}",
+        String::from_utf8_lossy(&installed.stderr)
+    );
+    let status: Value = serde_json::from_slice(&run(&["hooks", "status"]).stdout).unwrap();
+    assert_eq!(status[0]["mode"], "observe");
+    assert_eq!(status[0]["saas"], true);
+    if !isolated_command("node", &home)
+        .arg("--version")
+        .output()
+        .is_ok_and(|out| out.status.success())
+    {
+        return;
+    }
+    let script = r#"
+        import {readFileSync} from "node:fs";
+        const source = readFileSync(".omp/extensions/gentrail-local-repo.js");
+        const extension = await import("data:text/javascript;base64," + source.toString("base64"));
+        const handlers = {};
+        extension.default({on(name, handler) { handlers[name] = handler; }});
+        const ctx = {sessionManager:{getSessionId:()=>"observed-session"}};
+        const event = {toolName:"bash", toolCallId:"observed-call", input:{command:"echo ok"}};
+        if (await handlers.tool_call(event,ctx)) throw new Error("observed call was affected");
+        await handlers.tool_result({...event,isError:true,content:"PRIVATE_RESULT"},ctx);
+    "#;
+    let out = isolated_command("node", &home)
+        .current_dir(&project)
+        .args(["--input-type=module", "-e", script])
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert!(server.decisions.lock().unwrap().is_empty());
+    let reports = server.received_otlp.lock().unwrap();
+    assert_eq!(reports.len(), 1);
+    let spans = reports[0]["resourceSpans"][0]["scopeSpans"][0]["spans"]
+        .as_array()
+        .unwrap();
+    assert_eq!(spans.len(), 2);
+    assert!(reports[0].to_string().contains("observed-call"));
+    assert!(!reports[0].to_string().contains("PRIVATE_RESULT"));
+}
+
+#[test]
+fn setup_rejects_empty_or_unbound_access_and_missing_hook_permissions() {
+    for mode in ["empty-access", "missing-grants", "unbound", "native"] {
+        let server = MockServer::start("synthetic-grants", mode);
+        let conn = Connection::new(
+            Agent::Omp,
+            &server.addr,
+            "synthetic-grants",
+            None,
+            WhenUnreachable::Allow,
+        )
+        .unwrap();
+        // The native key belongs to a different bound agent here.
+        assert!(verify_access(&conn).is_err(), "{mode}");
+    }
+}
+
+#[test]
+fn admission_requires_matching_request_origin_and_consumed_reservation() {
+    let req = DecideRequest {
+        event_type: "tool_call".into(),
+        tool_name: "bash".into(),
+        tool_id: String::new(),
+        tool_args: json!({"command":"echo ok"}),
+        agent_id: "gentrail-omp".into(),
+        invocation_id: "a".repeat(32),
+        request_id: "b".repeat(64),
+    };
+    for (mode, exchanges) in [
+        ("native", 2),
+        ("foreign-link", 0),
+        ("wrong-id", 0),
+        ("missing-admission", 0),
+        ("mismatch", 2),
+        ("gate", 0),
+    ] {
+        let server = MockServer::start("synthetic-key", mode);
+        let conn = Connection::new(
+            Agent::Omp,
+            &server.addr,
+            "synthetic-key",
+            None,
+            WhenUnreachable::Allow,
+        )
+        .unwrap();
+        let response = decide(&conn, &req).unwrap();
+        assert_eq!(
+            response.parsed_decision(),
+            if mode == "native" {
+                Decision::Allow
+            } else {
+                Decision::Block
+            },
+            "{mode}"
+        );
+        if response.rule == "admission-unconfirmed" {
+            assert_eq!(response.outcome, "unavailable");
+        }
+        assert_eq!(
+            server.admissions.load(Ordering::Acquire),
+            exchanges,
+            "{mode}"
+        );
+    }
+}
+
+fn attribute<'a>(span: &'a Value, key: &str) -> &'a Value {
+    &span["attributes"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|item| item["key"] == key)
+        .unwrap()["value"]["stringValue"]
+}
+
+fn check_input(payload: &Value) -> Value {
+    let root = &payload["resourceSpans"][0]["scopeSpans"][0]["spans"][0];
+    serde_json::from_str(attribute(root, "input.value").as_str().unwrap()).unwrap()
+}
+
+#[cfg(unix)]
+#[test]
+fn only_correlate_non_blocking_checks_with_native_session_and_call_ids() {
+    use gentrail_local::{hook::run_for_agent, scope::Mode};
+    for mode in ["allow", "warn", "block", "ask"] {
+        let server = MockServer::start("synthetic-link", mode);
+        let tmp = tempfile::tempdir().unwrap();
+        let home = tmp.path();
+        Connection::new(
+            Agent::Omp,
+            &server.addr,
+            "synthetic-link",
+            None,
+            WhenUnreachable::Allow,
+        )
+        .unwrap()
+        .save(home)
+        .unwrap();
+        for (session, call, valid) in [
+            ("native", "one", true),
+            ("native", "two", true),
+            ("", "one", false),
+            ("native", "", false),
+            ("invalid\nsession", "one", false),
+            ("native", "invalid\tcall", false),
+        ] {
+            let event = json!({"session_id":session,"call_id":call,"hook_event_name":"PreToolUse",
+                "tool_name":"bash","tool_input":{"command":"echo test","content":"SENSITIVE_DATA"}})
+            .to_string();
+            let _ = run_for_agent(
+                &Scope::User,
+                Some(home),
+                Mode::Enforce,
+                Some(Agent::Omp),
+                &mut event.as_bytes(),
+            );
+            let posts = server.take_otlp();
+            assert_eq!(posts.len(), 1);
+            let message = check_input(&posts[0]);
+            let serialized = posts[0].to_string();
+            assert!(!serialized.contains("SENSITIVE_DATA"));
+            assert!(!serialized.contains("synthetic-link"));
+            assert!(!serialized.contains("aigentrail.decision."));
+            if valid && matches!(mode, "allow" | "warn") {
+                let target = message["observation_trace_id"].as_str().unwrap();
+                assert_eq!(target.len(), 32);
+                assert!(target.bytes().all(|b| b.is_ascii_hexdigit()));
+                let post = event.replace("PreToolUse", "PostToolUse");
+                let _ = run_for_agent(
+                    &Scope::User,
+                    Some(home),
+                    Mode::Enforce,
+                    Some(Agent::Omp),
+                    &mut post.as_bytes(),
+                );
+                let execution = server.take_otlp();
+                assert_eq!(execution.len(), 1);
+                assert_eq!(
+                    execution[0]["resourceSpans"][0]["scopeSpans"][0]["spans"][0]["traceId"],
+                    target
+                );
+            } else {
+                assert!(message.get("observation_trace_id").is_none());
+            }
+        }
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn installed_omp_extension_correlates_real_results_and_keeps_distinct_calls_separate() {
+    let temp = tempfile::tempdir().unwrap();
+    let home = temp.path().canonicalize().unwrap();
+    if !isolated_command("node", &home)
+        .arg("--version")
+        .output()
+        .is_ok_and(|out| out.status.success())
+    {
+        return;
+    }
+    let server = MockServer::start("synthetic-native", "native");
+    for args in [
+        vec!["saas", "connect", "--api-key", "synthetic-native"],
+        vec!["setup", "--mode", "enforce", "--import", "no"],
+    ] {
+        let out = Command::new(env!("CARGO_BIN_EXE_gentrail"))
+            .env("HOME", &home)
+            .env("GENTRAIL_CREDSTORE", "file")
+            .current_dir(&home)
+            .args(args)
+            .args(["--agent", "omp", "--url", &server.addr, "--home"])
+            .arg(&home)
+            .output()
+            .unwrap();
+        assert!(
+            out.status.success(),
+            "{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+    }
+    let script = r#"
+        import {readFileSync} from "node:fs";
+        const source = readFileSync(".omp/agent/extensions/gentrail-local-user.js");
+        const extension = await import("data:text/javascript;base64," + source.toString("base64"));
+        const handlers = {};
+        extension.default({on(name, handler) { handlers[name] = handler; }});
+        const ctx = {sessionManager:{getSessionId:()=>"native-session"}};
+        for (const toolCallId of ["native-session-c1", "second", "native-session-c1", undefined, undefined]) {
+          const event = {toolName:"bash", toolCallId, input:{command:"echo ok",content:"PRIVATE_CONTENT",api_token:"PRIVATE_TOKEN"}};
+          const check = await handlers.tool_call(event,ctx);
+          if (check?.block) throw new Error(check.reason);
+        }
+        for (const toolCallId of ["native-session-c1","second", undefined]) {
+          await handlers.tool_result({toolName:"bash", toolCallId, isError: toolCallId === "second",
+             input:{command:"echo ok"}, content:"PRIVATE_RESULT"},ctx);
+        }
+    "#;
+    let out = isolated_command("node", &home)
+        .args(["--input-type=module", "-e", script])
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let requests = server.decisions.lock().unwrap().clone();
+    assert_eq!(requests.len(), 5);
+    assert_eq!(server.admissions.load(Ordering::Acquire), 10);
+    for req in &requests {
+        assert_eq!(req["agent_id"], "bound-agent");
+        assert_eq!(req["tool_id"], "");
+        assert_eq!(req["event_type"], "tool_call");
+        assert_eq!(req["tool_args"], json!({"command":"echo ok"}));
+        assert_eq!(req["admission_protocol"], "operation_v1");
+        assert_eq!(req["request_id"].as_str().unwrap().len(), 64);
+        assert_eq!(req["invocation_id"].as_str().unwrap().len(), 32);
+        assert_eq!(req["execution_commitment"].as_str().unwrap().len(), 64);
+    }
+    assert_eq!(
+        requests[0], requests[2],
+        "a replay must have the same identity"
+    );
+    assert_ne!(requests[0]["request_id"], requests[1]["request_id"]);
+    assert_ne!(requests[3]["request_id"], requests[4]["request_id"]);
+    let posts = server.take_otlp();
+    assert_eq!(posts.len(), 7, "five policy checks, two correlated results");
+    let serialized = serde_json::to_string(&posts).unwrap();
+    assert!(!serialized.contains("PRIVATE_"));
+    assert!(!serialized.contains("aigentrail.decision."));
+    assert!(!serialized.contains("synthetic-native"));
+    for (i, payload) in posts.iter().enumerate() {
+        let spans = payload["resourceSpans"][0]["scopeSpans"][0]["spans"]
+            .as_array()
+            .unwrap();
+        assert_eq!(attribute(&spans[0], "session.id"), "native-session");
+        assert_eq!(attribute(&spans[0], "aigentrail.agent.id"), "bound-agent");
+        if i < 5 {
+            assert_eq!(spans.len(), 1);
+            assert_eq!(
+                attribute(&spans[0], "aigentrail.evidence.kind"),
+                "policy_check"
+            );
+            assert_eq!(spans[0]["traceId"], requests[i]["invocation_id"]);
+        } else {
+            assert_eq!(spans.len(), 2);
+            assert_eq!(
+                attribute(&spans[0], "aigentrail.evidence.kind"),
+                "execution"
+            );
+            assert_eq!(spans[1]["status"]["code"], if i == 5 { 1 } else { 2 });
+        }
+    }
+    let tool = |i: usize| &posts[i]["resourceSpans"][0]["scopeSpans"][0]["spans"][1];
+    assert_ne!(tool(5)["traceId"], tool(6)["traceId"]);
+    for (before, after) in [(0, 5), (1, 6), (2, 5)] {
+        let check = check_input(&posts[before]);
+        assert_eq!(check["observation_trace_id"], tool(after)["traceId"]);
+        assert!(!check.to_string().contains("native-session-c1"));
+        assert_ne!(
+            requests[before]["invocation_id"],
+            check["observation_trace_id"]
+        );
+        assert!(requests[before].get("observation_trace_id").is_none());
+    }
+    for before in [3, 4] {
+        assert!(
+            check_input(&posts[before])
+                .get("observation_trace_id")
+                .is_none()
+        );
+    }
+    assert_eq!(
+        attribute(tool(5), "gen_ai.tool.call.id"),
+        "native-session-c1"
+    );
+    // A future backfill for the same native call keeps all deduplication IDs.
+    write_omp_session(
+        &home.join(".omp/agent/sessions"),
+        "demo.jsonl",
+        "native-session",
+        "echo ok",
+    );
+    let options = ImportOptions {
+        window_days: None,
+        ..ImportOptions::default()
+    };
+    import_history_with_options(&home, Agent::Omp, &options, None).unwrap();
+    let history = server.take_otlp();
+    let imported = history[0]["resourceSpans"][0]["scopeSpans"][0]["spans"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|span| span["parentSpanId"].is_string())
+        .unwrap();
+    assert_eq!(imported["traceId"], tool(5)["traceId"]);
+    assert_eq!(
+        imported["traceId"],
+        check_input(&posts[0])["observation_trace_id"]
+    );
+    assert_eq!(imported["spanId"], tool(5)["spanId"]);
+    assert_eq!(
+        attribute(imported, "gen_ai.tool.call.id"),
+        attribute(tool(5), "gen_ai.tool.call.id")
+    );
+}
+
+fn observed_tools(server: &MockServer) -> Vec<Value> {
+    let mut spans = Vec::new();
+    for batch in server.take_otlp() {
+        spans.extend(
+            batch["resourceSpans"][0]["scopeSpans"][0]["spans"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .filter(|span| {
+                    !span["attributes"]
+                        .as_array()
+                        .unwrap()
+                        .iter()
+                        .any(|a| a["key"] == "gentrail.usage.record")
+                })
+                .cloned(),
+        );
+    }
+    spans
+}
+
+fn assert_observation(pair: &[Value], id: &str, expected: &str) {
+    let (code, output) = match expected {
+        "unknown" => (0, "No tool result was recorded."),
+        "ok" => (1, "Tool produced a result."),
+        "error" => (2, "Tool reported a failure."),
+        other => panic!("unexpected status {other}"),
+    };
+    assert_eq!(pair.len(), 2);
+    assert_eq!(pair[0]["traceId"], pair[1]["traceId"]);
+    assert_eq!(pair[0]["spanId"], pair[1]["parentSpanId"]);
+    assert_eq!(
+        attribute(&pair[0], "aigentrail.invocation.status"),
+        expected
+    );
+    for span in pair {
+        assert_eq!(attribute(span, "gen_ai.tool.call.id"), id);
+        assert_eq!(attribute(span, "output.value"), output);
+        assert_eq!(span["status"]["code"], code);
+    }
+}
+
+#[test]
+fn import_retains_resultless_calls_and_correlates_late_results_across_checkpoints() {
+    let server = MockServer::start("synthetic-late", "allow");
+    let tmp = tempfile::tempdir().unwrap();
+    let home = tmp.path();
+    let dir = home.join(".omp/agent/sessions");
+    let path = dir.join("open.jsonl");
+    write_omp_session(&dir, "open.jsonl", "same-session", "echo ok");
+    Connection::new(
+        Agent::Omp,
+        &server.addr,
+        "synthetic-late",
+        None,
+        WhenUnreachable::Allow,
+    )
+    .unwrap()
+    .save(home)
+    .unwrap();
+    let opts = ImportOptions {
+        window_days: None,
+        ..Default::default()
+    };
+    let import = || import_history_with_options(home, Agent::Omp, &opts, None).unwrap();
+    assert_eq!(import().tool_calls_found, 1);
+    let pending = observed_tools(&server);
+    assert_observation(&pending, "same-session-c1", "unknown");
+    assert_eq!(import().sessions_skipped_resumed, 1);
+    assert!(server.take_otlp().is_empty());
+
+    // An appended result reopens that file without changing any tool identity.
+    // Repeated success notifications cannot erase explicit failure evidence.
+    let mut file = fs::OpenOptions::new().append(true).open(&path).unwrap();
+    for failed in [true, false] {
+        writeln!(
+            file,
+            "{}",
+            json!({"type":"message","timestamp":"2026-01-10T00:01:01Z","message":{
+            "role":"toolResult","toolCallId":"same-session-c1","isError":failed,
+            "content":"PRIVATE_OUTPUT"}})
+        )
+        .unwrap();
+    }
+    drop(file);
+    assert_eq!(import().tool_calls_found, 1);
+    let completed = observed_tools(&server);
+    assert_observation(&completed, "same-session-c1", "error");
+    for (a, b) in pending.iter().zip(&completed) {
+        for key in ["traceId", "spanId", "startTimeUnixNano"] {
+            assert_eq!(a[key], b[key]);
+        }
+        assert!(!b.to_string().contains("PRIVATE_OUTPUT"));
+    }
+    assert_eq!(import().sessions_skipped_resumed, 1);
+    assert!(server.take_otlp().is_empty());
+}
+
+#[test]
+fn codex_output_objects_and_encoded_results_distinguish_failure_success_and_unknown() {
+    let server = MockServer::start("synthetic-outcomes", "allow");
+    let tmp = tempfile::tempdir().unwrap();
+    let home = tmp.path();
+    Connection::new(
+        Agent::Codex,
+        &server.addr,
+        "synthetic-outcomes",
+        None,
+        WhenUnreachable::Allow,
+    )
+    .unwrap()
+    .save(home)
+    .unwrap();
+    let dir = home.join(".codex/sessions");
+    fs::create_dir_all(&dir).unwrap();
+    let mut file = fs::File::create(dir.join("results.jsonl")).unwrap();
+    let cases = [
+        ("error", json!({"isError":true,"text":"PRIVATE_OUTPUT"})),
+        ("error", json!({"success":false})),
+        (
+            "error",
+            json!(r#"{"is_error":true,"value":"PRIVATE_OUTPUT"}"#),
+        ),
+        ("error", json!(r#"{"success":false}"#)),
+        ("error", json!({"metadata":{"exit_code":2}})),
+        ("ok", json!({"success":true})),
+        (
+            "ok",
+            json!("Process exited with code 0\nOutput:\nProcess exited with code 1"),
+        ),
+        ("unknown", Value::Null),
+    ];
+    for (idx, (_, output)) in cases.iter().enumerate() {
+        let id = format!("call-{idx}");
+        for payload in [
+            json!({"type":"function_call","name":"exec_command","call_id":id,"arguments":"{}"}),
+            json!({"type":"function_call_output","call_id":id,"output":output}),
+        ] {
+            writeln!(
+                file,
+                "{}",
+                json!({"timestamp":"2026-01-10T00:01:00Z","type":"response_item","payload":payload})
+            )
+            .unwrap();
+        }
+    }
+    drop(file);
+    let opts = ImportOptions {
+        window_days: None,
+        ..Default::default()
+    };
+    let report = import_history_with_options(home, Agent::Codex, &opts, None).unwrap();
+    assert_eq!(report.tool_calls_found, cases.len());
+    let captured = observed_tools(&server);
+    assert_eq!(captured.len(), cases.len() * 2);
+    for (idx, (expected, _)) in cases.iter().enumerate() {
+        assert_observation(
+            &captured[2 * idx..2 * idx + 2],
+            &format!("call-{idx}"),
+            expected,
+        );
+    }
+    assert!(
+        !serde_json::to_string(&captured)
+            .unwrap()
+            .contains("PRIVATE_OUTPUT")
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn live_and_historical_arguments_share_the_same_privacy_boundary() {
+    use gentrail_local::{hook::run_for_agent, scope::Mode};
+    for agent in [Agent::Omp, Agent::Codex] {
+        let server = MockServer::start("synthetic-redaction", "allow");
+        let tmp = tempfile::tempdir().unwrap();
+        let home = tmp.path();
+        Connection::new(
+            agent,
+            &server.addr,
+            "synthetic-redaction",
+            None,
+            WhenUnreachable::Allow,
+        )
+        .unwrap()
+        .save(home)
+        .unwrap();
+        let mut args = json!({"command":"echo ok","cmd":["git","status"],"query":"SELECT 1"});
+        for key in [
+            "newString",
+            "oldString",
+            "new_string",
+            "OLD_STRING",
+            "new.Text",
+            "old-text",
+            "newSource",
+            "new_source",
+            "systemPrompt",
+            "system_prompt",
+            "SYSTEM-PROMPT",
+            "system.prompt",
+            "System Prompt",
+            "valueText",
+            "newContent",
+            "fileContents",
+            "systemInstructions",
+            "inputText",
+            "apiKey",
+            "password",
+            "api.token",
+        ] {
+            args[key] = json!("PRIVATE_ARGUMENT");
+        }
+        if agent == Agent::Codex {
+            for key in [
+                "rawInput",
+                "file_path",
+                "script",
+                "arbitraryMcpField",
+                "PromptFile",
+                "CMD",
+            ] {
+                args[key] = json!("PRIVATE_ARGUMENT");
+            }
+        }
+        for stage in ["PreToolUse", "PostToolUse"] {
+            let event = json!({"hook_event_name":stage,"session_id":"s","tool_name":"bash",
+                "tool_use_id":"id","tool_input":args,"tool_response":{"success":true,"text":"PRIVATE_OUTPUT"}}).to_string();
+            let _ = run_for_agent(
+                &Scope::User,
+                Some(home),
+                Mode::Enforce,
+                Some(agent),
+                &mut event.as_bytes(),
+            );
+        }
+        let expected = json!({"command":"echo ok","cmd":"git status","query":"SELECT 1"});
+        let decisions = server.decisions.lock().unwrap().clone();
+        assert_eq!(decisions.len(), 1);
+        assert_eq!(decisions[0]["tool_args"], expected);
+        assert!(
+            !serde_json::to_string(&decisions)
+                .unwrap()
+                .contains("PRIVATE_")
+        );
+        let posts = server.take_otlp();
+        assert_eq!(posts.len(), 2);
+        assert_eq!(check_input(&posts[0])["arguments"], expected);
+        let live_tool = &posts[1]["resourceSpans"][0]["scopeSpans"][0]["spans"][1];
+        let input = |span: &Value| {
+            serde_json::from_str::<Value>(attribute(span, "input.value").as_str().unwrap()).unwrap()
+        };
+        assert_eq!(input(live_tool), expected);
+        assert!(!serde_json::to_string(&posts).unwrap().contains("PRIVATE_"));
+
+        let timestamp = "2026-01-10T00:01:00Z";
+        let (path, record) = if agent == Agent::Codex {
+            (
+                ".codex/sessions",
+                json!({"type":"response_item","timestamp":timestamp,
+              "payload":{"type":"function_call","name":"bash","call_id":"id","arguments":args.to_string()}}),
+            )
+        } else {
+            (
+                ".omp/agent/sessions",
+                json!({"type":"message","timestamp":timestamp,"message":{
+                "role":"assistant","content":[{"type":"toolCall","name":"bash","id":"id","arguments":args}]}}),
+            )
+        };
+        fs::create_dir_all(home.join(path)).unwrap();
+        fs::write(home.join(path).join("s.jsonl"), record.to_string()).unwrap();
+        let opts = ImportOptions {
+            window_days: None,
+            ..Default::default()
+        };
+        import_history_with_options(home, agent, &opts, None).unwrap();
+        let spans = observed_tools(&server);
+        assert_eq!(spans.len(), 2);
+        assert_eq!(input(&spans[1]), expected);
+        assert_eq!(spans[1]["traceId"], live_tool["traceId"]);
+        assert!(!serde_json::to_string(&spans).unwrap().contains("PRIVATE_"));
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn cli_reports_partial_receipts_before_exiting_nonzero_and_keeps_legacy_compatibility() {
+    let server = MockServer::start("synthetic-partial", "allow");
+    let temp = tempfile::tempdir().unwrap();
+    let home = temp.path().canonicalize().unwrap();
+    write_omp_session(
+        &home.join(".omp/agent/sessions"),
+        "partial.jsonl",
+        "partial",
+        "echo safe",
+    );
+    Connection::new(
+        Agent::Omp,
+        &server.addr,
+        "synthetic-partial",
+        None,
+        WhenUnreachable::Allow,
+    )
+    .unwrap()
+    .save(&home)
+    .unwrap();
+    let run = |args: &[&str]| {
+        isolated_command(env!("CARGO_BIN_EXE_gentrail"), &home)
+            .args(args)
+            .args(["--agent", "omp", "--all", "--home"])
+            .arg(&home)
+            .output()
+            .unwrap()
+    };
+    let rejected = r#"{"partialSuccess":{"rejectedSpans":"1"}}"#;
+    for args in [
+        &["history-import", "--json"][..],
+        &["history-import"],
+        &["saas", "sync"],
+    ] {
+        server.queue_trace_response("200 OK", &[("Gentrail-Accepted-Spans", "2")], rejected);
+        let partial = run(args);
+        assert_eq!(partial.status.code(), Some(2), "{partial:?}");
+        if args.contains(&"--json") {
+            let json: Value = serde_json::from_slice(&partial.stdout).unwrap();
+            assert_eq!(json["spans_submitted"], 3);
+            assert_eq!(json["spans_accepted"], 2);
+            assert_eq!(json["spans_rejected"], 1);
+        } else {
+            assert!(
+                String::from_utf8_lossy(&partial.stdout)
+                    .contains("3 submitted, 2 accepted, 1 rejected")
+            );
+        }
+
+        // A legacy OTLP server can identify a rejection even when it cannot
+        // confirm writes for the remaining spans.
+        server.queue_trace_response("200 OK", &[], rejected);
+        let missing = run(args);
+        assert_eq!(missing.status.code(), Some(2), "{missing:?}");
+        let output = String::from_utf8_lossy(&missing.stdout);
+        if args.contains(&"--json") {
+            let json: Value = serde_json::from_str(&output).unwrap();
+            assert_eq!(json["spans_rejected"], 1);
+            assert_eq!(json["spans_unverified"], 2);
+        } else {
+            assert!(output.contains("1 rejected, 2 unverified"));
+        }
+
+        server.queue_trace_response("200 OK", &[], "{}");
+        let legacy = run(args);
+        assert!(legacy.status.success(), "{legacy:?}");
+        if args.contains(&"--json") {
+            let json: Value = serde_json::from_slice(&legacy.stdout).unwrap();
+            assert_eq!(json["spans_unverified"], 3);
+        } else {
+            assert!(String::from_utf8_lossy(&legacy.stdout).contains("3 unverified"));
+        }
+    }
+    let clean = run(&["history-import"]);
+    assert!(clean.status.success(), "{clean:?}");
+    assert!(String::from_utf8_lossy(&clean.stdout).contains("3 submitted, 3 accepted, 0 rejected"));
+    let resumed = run(&["saas", "sync"]);
+    assert!(resumed.status.success(), "{resumed:?}");
+    assert!(
+        String::from_utf8_lossy(&resumed.stdout).contains("1 sessions resumed"),
+        "{resumed:?}"
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn interrupted_json_reports_only_confirmed_work_and_resumes_the_rest() {
+    let server = MockServer::start("temporary-credential", "allow");
+    let temp = tempfile::tempdir().unwrap();
+    let home = temp.path().canonicalize().unwrap();
+    for name in ["one", "two"] {
+        write_omp_session(
+            &home.join(".omp/agent/sessions"),
+            &format!("{name}.jsonl"),
+            name,
+            "echo safe",
+        );
+    }
+    Connection::new(
+        Agent::Omp,
+        &server.addr,
+        "temporary-credential",
+        None,
+        WhenUnreachable::Allow,
+    )
+    .unwrap()
+    .save(&home)
+    .unwrap();
+    let run = || {
+        isolated_command(env!("CARGO_BIN_EXE_gentrail"), &home)
+            .args([
+                "history-import",
+                "--json",
+                "--all",
+                "--agent",
+                "omp",
+                "--concurrency",
+                "1",
+                "--batch-size",
+                "3",
+                "--home",
+            ])
+            .arg(&home)
+            .output()
+            .unwrap()
+    };
+    let accepted = &[("Gentrail-Accepted-Spans", "3")];
+    server.queue_trace_response("200 OK", accepted, "{}");
+    server.queue_trace_response(
+        "400 Bad Request",
+        &[],
+        r#"{"error":"PRIVATE_SERVER_MESSAGE"}"#,
+    );
+    let first = run();
+    assert_eq!(first.status.code(), Some(2), "{first:?}");
+    let receipt: Value = serde_json::from_slice(&first.stdout).unwrap();
+    assert_eq!(receipt["status"], "interrupted");
+    assert_eq!(receipt["spans_accepted"], 3);
+    assert_eq!(receipt["sessions_completed"], 1);
+    assert_eq!(receipt["batches_completed"], 1);
+    assert!(receipt.get("spans_created").is_none());
+    let error = String::from_utf8_lossy(&first.stderr);
+    assert!(error.contains("400") && error.contains("resume"), "{error}");
+    for value in ["temporary-credential", "PRIVATE_SERVER_MESSAGE"] {
+        assert!(!error.contains(value) && !receipt.to_string().contains(value));
+    }
+    server.queue_trace_response("200 OK", accepted, "{}");
+    let second = run();
+    assert!(second.status.success(), "{second:?}");
+    let receipt: Value = serde_json::from_slice(&second.stdout).unwrap();
+    assert_eq!(receipt["sessions_skipped_resumed"], 1);
+    assert_eq!(receipt["spans_accepted"], 3);
+    assert!(receipt.get("status").is_none());
 }
 
 #[test]
@@ -1405,4 +3050,226 @@ fn history_import_supports_agy_sqlite_wal_codex_jsonl_and_all_agents() {
     assert!(all_out.status.success());
     let all_json: Value = serde_json::from_slice(&all_out.stdout).unwrap();
     assert_eq!(all_json["reports"].as_array().map(Vec::len), Some(2));
+}
+
+#[test]
+fn agy_import_keeps_scope_window_outcomes_and_never_checkpoints_a_partial_read() {
+    use gentrail_local::saas::import_history_in_scope;
+    use std::time::{Duration, SystemTime, UNIX_EPOCH};
+
+    let server = MockServer::start("agy-key", "allow");
+    let home = tempfile::tempdir().unwrap();
+    let root = home.path().join(".gemini/antigravity/conversations");
+    fs::create_dir_all(root.join("backup")).unwrap();
+    let call = |id: &str, args: Value| json!({"id": id, "name": "tool", "argumentsJson": args.to_string()});
+    let step = |second: u32, mut step: Value| {
+        step["metadata"]["createdAt"] = json!(format!("2026-05-01T00:00:{second:02}Z"));
+        step.to_string()
+    };
+    let run = |second: u32, id: &str, status: &str, body: Value| {
+        step(
+            second,
+            json!({"type": "RUN_COMMAND", "status": status, "runCommand": body,
+                   "metadata": {"toolCall": call(id, json!({"CommandLine": "true"}))}}),
+        )
+    };
+    let transcript = [
+        step(0, json!({"type": "USER_INPUT", "status": "DONE", "userInput": {"query": "PRIVATE_PROMPT"}})),
+        step(1, json!({"type": 15, "status": "DONE", "plannerResponse": {"toolCalls": [
+            call("planned", json!({"TargetFile": "a.rs", "CodeContent": "PRIVATE_BODY",
+                                   "ReplacementContent": "PRIVATE_BODY", "TargetContent": "PRIVATE_BODY",
+                                   "Instruction": "PRIVATE_BODY"})),
+            call("failed", json!({"CommandLine": "false"})),
+        ]}})),
+        run(2, "failed", "DONE", json!({"exitCode": 1})),
+        // A repeated notification must not turn the failure into a success.
+        run(3, "failed", "DONE", json!({"exitCode": 0})),
+        run(4, "rejected", "DONE", json!({"userRejected": true})),
+        run(5, "succeeded", "DONE", json!({"exitCode": 0})),
+    ]
+    .join("\n");
+    fs::write(root.join("session.jsonl"), &transcript).unwrap();
+    fs::write(root.join("backup/session.jsonl"), &transcript).unwrap();
+    fs::write(root.join("damaged.db"), "not a database").unwrap();
+    // The last row exceeds the record limit, so only a prefix can be read.
+    let db = rusqlite::Connection::open(root.join("oversized.db")).unwrap();
+    db.execute_batch(include_str!("fixtures/agy.sql")).unwrap();
+    db.execute("INSERT INTO steps VALUES (6, zeroblob(17825792))", [])
+        .unwrap();
+    drop(db);
+
+    Connection::new(
+        Agent::Agy,
+        &server.addr,
+        "agy-key",
+        None,
+        WhenUnreachable::Allow,
+    )
+    .unwrap()
+    .save(home.path())
+    .unwrap();
+    let options = ImportOptions {
+        window_days: None,
+        ..ImportOptions::default()
+    };
+    let import = |end: SystemTime, scope: &Scope| {
+        import_history_in_scope(home.path(), Agent::Agy, &options, None, end, scope).unwrap()
+    };
+
+    // Conversations carry no directory, so a narrower scope selects nothing.
+    let scoped = import(SystemTime::now(), &Scope::Dir(home.path().to_owned()));
+    assert_eq!((scoped.sessions_found, scoped.batches_sent), (0, 0));
+
+    // 2026-05-01T00:00:02Z: later steps wait, and the file stays pending.
+    let early = import(
+        UNIX_EPOCH + Duration::from_secs(1_777_593_602),
+        &Scope::User,
+    );
+    assert_eq!((early.sessions_found, early.tool_calls_found), (1, 2));
+    server.take_otlp();
+
+    let first = import(SystemTime::now(), &Scope::User);
+    assert_eq!(first.sessions_skipped_resumed, 0);
+    assert_eq!(first.sessions_found, 2);
+    assert_eq!(first.sessions_incomplete, 2);
+    assert_eq!(first.tool_calls_found, 7);
+    let spans = observed_tools(&server);
+    let text = serde_json::to_string(&spans).unwrap();
+    assert!(text.contains("a.rs"));
+    assert!(!text.contains("PRIVATE_"), "{text}");
+    for (id, status) in [
+        ("planned", "unknown"),
+        ("failed", "error"),
+        ("rejected", "unknown"),
+        ("succeeded", "ok"),
+    ] {
+        let pair: Vec<_> = spans
+            .iter()
+            .filter(|span| attribute(span, "gen_ai.tool.call.id") == id)
+            .cloned()
+            .collect();
+        assert_observation(&pair, id, status);
+    }
+
+    // Only the fully read conversation is skipped by the next run.
+    let second = import(SystemTime::now(), &Scope::User);
+    assert_eq!(second.sessions_skipped_resumed, 1);
+    assert_eq!((second.sessions_found, second.sessions_incomplete), (1, 2));
+}
+
+#[test]
+fn one_interrupted_agent_neither_hides_nor_blocks_the_others() {
+    use gentrail_local::saas::import_all_history_in_scope;
+
+    let server = MockServer::start("temporary-credential", "allow");
+    let temp = tempfile::tempdir().unwrap();
+    let home = temp.path().canonicalize().unwrap();
+    write_omp_session(
+        &home.join(".omp/agent/sessions"),
+        "one.jsonl",
+        "one",
+        "echo safe",
+    );
+    let codex = home.join(".codex/sessions/2026/01/10");
+    fs::create_dir_all(&codex).unwrap();
+    fs::write(
+        codex.join("rollout.jsonl"),
+        [
+            json!({"timestamp": "2026-01-10T00:00:00Z", "type": "session_meta",
+                   "payload": {"id": "codex-one", "cwd": "/tmp/other"}}),
+            json!({"timestamp": "2026-01-10T00:00:01Z", "type": "response_item",
+                   "payload": {"type": "function_call", "call_id": "c1", "name": "exec_command",
+                               "arguments": "{\"cmd\":\"true\"}"}}),
+        ]
+        .map(|line| line.to_string())
+        .join("\n"),
+    )
+    .unwrap();
+    for agent in [Agent::Codex, Agent::Omp] {
+        Connection::new(
+            agent,
+            &server.addr,
+            "temporary-credential",
+            None,
+            WhenUnreachable::Allow,
+        )
+        .unwrap()
+        .save(&home)
+        .unwrap();
+    }
+
+    // --scope applies to every agent.
+    let preview = import_all_history_in_scope(
+        &home,
+        &ImportOptions {
+            dry_run: true,
+            window_days: None,
+            ..ImportOptions::default()
+        },
+        None,
+        std::time::SystemTime::now(),
+        &Scope::Dir("/tmp/demo".into()),
+    )
+    .unwrap();
+    assert_eq!(preview.reports.len(), 1);
+    assert_eq!(preview.reports[0].agent, "omp");
+
+    let run = |command: &[&str]| {
+        isolated_command(env!("CARGO_BIN_EXE_gentrail"), &home)
+            .args(command)
+            .args(["--agent", "all", "--all", "--home"])
+            .arg(&home)
+            .output()
+            .unwrap()
+    };
+    server.queue_trace_response(
+        "400 Bad Request",
+        &[],
+        r#"{"error":"PRIVATE_SERVER_MESSAGE"}"#,
+    );
+    let first = run(&["history-import", "--json"]);
+    assert_eq!(first.status.code(), Some(2), "{first:?}");
+    let receipt: Value = serde_json::from_slice(&first.stdout).unwrap();
+    assert_eq!(receipt["status"], "interrupted");
+    assert_eq!(receipt["interrupted"][0]["agent"], "codex");
+    assert_eq!(receipt["interrupted"][0]["spans_accepted"], 0);
+    assert_eq!(receipt["reports"][0]["agent"], "omp");
+    assert_eq!(receipt["reports"][0]["spans_accepted"], 3);
+    let error = String::from_utf8_lossy(&first.stderr);
+    assert!(
+        error.contains("codex: ") && error.contains("400"),
+        "{error}"
+    );
+    for value in ["temporary-credential", "PRIVATE_SERVER_MESSAGE"] {
+        assert!(!error.contains(value) && !receipt.to_string().contains(value));
+    }
+
+    // Sync uses the same checkpoints and retries only the interrupted agent.
+    let second = run(&["saas", "sync"]);
+    assert!(second.status.success(), "{second:?}");
+    let output = String::from_utf8_lossy(&second.stdout);
+    assert!(
+        output.contains("codex · OTLP spans: 2 submitted, 2 accepted, 0 rejected"),
+        "{output}"
+    );
+    assert!(
+        output
+            .contains("omp · OTLP spans: 0 submitted, 0 accepted, 0 rejected (1 sessions resumed)"),
+        "{output}"
+    );
+
+    // A refusal by one agent's server still fails the whole command.
+    fs::remove_file(home.join(".gentrail/history-import-state.json")).unwrap();
+    server.queue_trace_response(
+        "200 OK",
+        &[("Gentrail-Accepted-Spans", "0")],
+        r#"{"partialSuccess":{"rejectedSpans":"2"}}"#,
+    );
+    let refused = run(&["history-import"]);
+    assert_eq!(refused.status.code(), Some(2), "{refused:?}");
+    let output = String::from_utf8_lossy(&refused.stdout);
+    assert!(
+        output.contains("2 rejected") && output.contains("for omp"),
+        "{output}"
+    );
 }

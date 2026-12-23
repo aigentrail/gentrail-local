@@ -199,6 +199,38 @@ pub(super) struct Screen {
     pub(super) implementation: Option<Implementation>,
 }
 
+fn import_result(
+    res: &crate::saas::HistoryImportReport,
+    window: HistoryWindow,
+    tool_args: ToolArgsMode,
+) -> String {
+    if res.dry_run {
+        return format!(
+            "Dry run ({}, {}, {}): {}, {} tool call(s), {} model usage record(s) ready to import.",
+            res.agent,
+            window.label(),
+            tool_args.label(),
+            res.session_summary(),
+            res.tool_calls_found,
+            res.usage_records_found,
+        );
+    }
+    format!(
+        "History spans: {} across {} ({} tool calls, {} usage records, {}, {}) for {} in {} batch(es) ({} KiB gzip, {} retries, {:.1}s).",
+        res.span_summary(),
+        res.session_summary(),
+        res.tool_calls_found,
+        res.usage_records_found,
+        window.label(),
+        tool_args.label(),
+        res.agent,
+        res.batches_sent,
+        res.compressed_bytes_sent.div_ceil(1024),
+        res.retries,
+        res.elapsed_ms as f64 / 1000.0,
+    )
+}
+
 fn select_default_saas_agent(
     home: &std::path::Path,
     installed: &[fix::InstalledAgent],
@@ -236,19 +268,33 @@ fn sanitize_tui_error(message: &str) -> String {
     message.replace("; ", ". ").replace(';', ",")
 }
 
-fn saas_status_lines(palette: &Palette, home: &std::path::Path) -> Vec<Line<'static>> {
+fn saas_status_lines(
+    palette: &Palette,
+    configuration: &Configuration,
+    selected: crate::saas::ImportAgent,
+) -> Vec<Line<'static>> {
+    let home = &configuration.home;
     let muted = Style::default().fg(palette.muted);
     let mut connected = Vec::new();
+    let mut user_hooks = Vec::new();
     let mut org_rules = Vec::new();
+    let mut current = false;
     for agent in fix::Agent::ALL {
-        if let Ok(Some(_)) = crate::saas::Connection::load(home, agent) {
+        if let Ok(Some(connection)) = crate::saas::Connection::load(home, agent) {
             connected.push(agent.name());
-        }
-        if let Ok(Some(bundle)) = crate::saas::PolicyBundle::load(home, agent) {
-            for rule in bundle.rules.into_iter().filter(|r| r.enabled) {
-                if !org_rules.iter().any(|(id, _, _, _)| id == &rule.id) {
-                    org_rules.push((rule.id, rule.tier, rule.action, rule.name));
-                }
+            if let Ok(hook) = hooks::Agent::parse(agent.name()) {
+                user_hooks.push(format!(
+                    "{} {}",
+                    agent.name(),
+                    hooks::saas_status(hook, configuration.hook_home())
+                ));
+            }
+            if selected == crate::saas::ImportAgent::One(agent)
+                && let Ok(Some(bundle)) =
+                    crate::saas::PolicyBundle::load_for(home, agent, Some(&connection))
+            {
+                current = bundle.is_current();
+                org_rules = bundle.rules.into_iter().filter(|r| r.enabled).collect();
             }
         }
     }
@@ -262,21 +308,29 @@ fn saas_status_lines(palette: &Palette, home: &std::path::Path) -> Vec<Line<'sta
         out.push(Line::from(vec![
             Span::styled("SaaS: ", muted),
             Span::styled(
-                format!("Connected ({})", connected.join(", ")),
+                format!("Credentials saved ({})", connected.join(", ")),
                 Style::default()
                     .fg(palette.success)
                     .add_modifier(Modifier::BOLD),
             ),
-            Span::styled(" · enable runtime guards below to enforce org rules", muted),
         ]));
+        out.push(Line::styled(
+            format!("SaaS user hooks: {}", user_hooks.join(", ")),
+            muted,
+        ));
     }
     if !org_rules.is_empty() {
         out.push(Line::default());
         out.push(Line::styled(
-            "Org policy bundle (read-only)",
+            format!(
+                "{} organization rules ({})",
+                selected.label(),
+                if current { "cached" } else { "expired" }
+            ),
             section_style(palette),
         ));
-        for (_, tier, action, name) in org_rules.into_iter().take(4) {
+        for rule in org_rules.into_iter().take(4) {
+            let (tier, action, name) = (rule.tier, rule.action, rule.name);
             let tier_label = match tier {
                 crate::saas::PolicyTier::OrgMandatory => "ORG ",
                 crate::saas::PolicyTier::TeamDefault => "TEAM",
@@ -1342,6 +1396,7 @@ impl Screen {
             }
             Command::HistoryImport => {
                 let home = configuration.home.clone();
+                let scope = self.scope.clone();
                 let target = self.saas_agent;
                 let window = self.history_window;
                 let tool_args = self.tool_args;
@@ -1367,187 +1422,92 @@ impl Screen {
                             strip_args: matches!(tool_args, ToolArgsMode::MetadataOnly),
                             ..crate::saas::ImportOptions::default()
                         };
+                        let progress_sender = sender.clone();
+                        let on_progress = |agent: fix::Agent, p: crate::saas::ImportProgress| {
+                            let throttle = if p.throttled { " · throttled, backing off" } else { "" };
+                            let rate = if p.elapsed_ms > 0 {
+                                (p.spans_submitted as u128 * 1000) / u128::from(p.elapsed_ms)
+                            } else {
+                                0
+                            };
+                            let _ = progress_sender.try_send(TaskEvent::Progress(format!(
+                                "Importing {} ({}, {}): {} ({} spans/s) · {} sessions done, {} resumed{}",
+                                agent.name(),
+                                window.label(),
+                                tool_args.label(),
+                                p.counts(),
+                                rate,
+                                p.sessions_completed,
+                                p.sessions_resumed,
+                                throttle,
+                            )));
+                        };
+                        let end = std::time::SystemTime::now();
+                        let failed = |e: String| {
+                            format!(
+                                "History import failed ({}): {}",
+                                tool_args.label(),
+                                sanitize_tui_error(&e)
+                            )
+                        };
                         let result = match target {
                             crate::saas::ImportAgent::One(agent) => {
-                                let progress_sender = sender.clone();
-                                let on_progress = |p: crate::saas::ImportProgress| {
-                                    let throttle = if p.throttled {
-                                        " · throttled, backing off"
-                                    } else {
-                                        ""
-                                    };
-                                    let rate = if p.elapsed_ms > 0 {
-                                        (p.spans_submitted as u128 * 1000) / u128::from(p.elapsed_ms)
-                                    } else {
-                                        0
-                                    };
-                                    let _ = progress_sender.try_send(TaskEvent::Progress(format!(
-                                        "Importing {} ({}, {}): {}/{} batches · {}/{} spans ({} spans/s) · {} sessions done, {} resumed{}",
-                                        agent.name(),
-                                        window.label(),
-                                        tool_args.label(),
-                                        p.batches_completed,
-                                        p.batches_total,
-                                        p.spans_submitted,
-                                        p.spans_total,
-                                        rate,
-                                        p.sessions_completed,
-                                        p.sessions_resumed,
-                                        throttle,
-                                    )));
-                                };
-                                match crate::saas::import_history_with_options(
+                                let on_progress = |p| on_progress(agent, p);
+                                crate::saas::import_history_in_scope(
                                     &home,
                                     agent,
                                     &options,
                                     Some(&on_progress),
-                                ) {
-                                    Ok(res) if res.dry_run => {
-                                        let mut msg = format!(
-                                            "Dry run ({}, {}, {}): {} session(s) ({} already synced), {} tool call(s), {} model usage record(s) ready to import.",
-                                            res.agent,
-                                            window.label(),
-                                            tool_args.label(),
-                                            res.sessions_found,
-                                            res.sessions_skipped_resumed,
-                                            res.tool_calls_found,
-                                            res.usage_records_found,
-                                        );
-                                        if res.sessions_found == 0
-                                            && res.sessions_skipped_resumed == 0
-                                            && let Some(hint) = crate::saas::zero_session_hint(
-                                                &home,
-                                                agent,
-                                                options.window_days,
-                                            )
-                                        {
-                                            msg.push('\n');
-                                            msg.push_str(&hint);
-                                        }
-                                        Ok(msg)
-                                    }
-                                    Ok(res) => {
-                                        let mut msg = format!(
-                                            "Imported {} accepted / {} submitted ({} rejected) spans across {} sessions ({} resumed, {} tool calls, {} usage records, {}, {}) for {} in {} batch(es) ({} KiB gzip, {} retries, {:.1}s).",
-                                            res.spans_accepted,
-                                            res.spans_submitted,
-                                            res.spans_rejected,
-                                            res.sessions_found,
-                                            res.sessions_skipped_resumed,
-                                            res.tool_calls_found,
-                                            res.usage_records_found,
-                                            window.label(),
-                                            tool_args.label(),
-                                            res.agent,
-                                            res.batches_sent,
-                                            res.compressed_bytes_sent.div_ceil(1024),
-                                            res.retries,
-                                            res.elapsed_ms as f64 / 1000.0,
-                                        );
-                                        if res.sessions_found == 0
-                                            && res.sessions_skipped_resumed == 0
-                                            && let Some(hint) = crate::saas::zero_session_hint(
-                                                &home,
-                                                agent,
-                                                options.window_days,
-                                            )
-                                        {
-                                            msg.push('\n');
-                                            msg.push_str(&hint);
-                                        }
-                                        Ok(msg)
-                                    }
-                                    Err(e) => Err(format!(
-                                        "History import failed ({}): {}",
-                                        tool_args.label(),
-                                        sanitize_tui_error(&e)
-                                    )),
-                                }
+                                    end,
+                                    &scope,
+                                )
+                                .map(|res| {
+                                    let hint = crate::saas::empty_import_hint(&home, agent, &scope, &res);
+                                    [Some(import_result(&res, window, tool_args)), hint]
+                                        .into_iter()
+                                        .flatten()
+                                        .collect::<Vec<_>>()
+                                        .join("\n")
+                                })
+                                .map_err(failed)
                             }
-                            crate::saas::ImportAgent::All => {
-                                let progress_sender = sender.clone();
-                                let on_progress =
-                                    |agent: fix::Agent, p: crate::saas::ImportProgress| {
-                                        let throttle = if p.throttled {
-                                            " · throttled, backing off"
-                                        } else {
-                                            ""
-                                        };
-                                        let _ = progress_sender.try_send(TaskEvent::Progress(
-                                            format!(
-                                                "Importing {} ({}, {}): {}/{} batches · {}/{} spans{}",
-                                                agent.name(),
-                                                window.label(),
-                                                tool_args.label(),
-                                                p.batches_completed,
-                                                p.batches_total,
-                                                p.spans_submitted,
-                                                p.spans_total,
-                                                throttle,
-                                            ),
-                                        ));
-                                    };
-                                match crate::saas::import_all_history_with_options(
-                                    &home,
-                                    &options,
-                                    Some(&on_progress),
-                                ) {
-                                    Ok(multi) if multi.dry_run => {
-                                        let mut lines: Vec<String> = multi
-                                            .reports
-                                            .iter()
-                                            .map(|r| {
-                                                format!(
-                                                    "• {}: {} session(s), {} tool call(s), {} usage record(s)",
-                                                    r.agent,
-                                                    r.sessions_found,
-                                                    r.tool_calls_found,
-                                                    r.usage_records_found,
-                                                )
-                                            })
-                                            .collect();
-                                        lines.push(format!(
-                                            "Dry run (all, {}, {}): {} session(s), {} tool call(s), {} model usage record(s) ready to import.",
-                                            window.label(),
-                                            tool_args.label(),
-                                            multi.sessions_found(),
-                                            multi.tool_calls_found(),
-                                            multi.usage_records_found(),
-                                        ));
-                                        Ok(lines.join("\n"))
-                                    }
-                                    Ok(multi) => {
-                                        let mut msg = format!(
-                                            "Imported {} accepted / {} submitted spans across {} sessions ({} resumed) for {} harness(es) in {} batch(es) ({} KiB gzip, {:.1}s).",
-                                            multi.spans_accepted(),
-                                            multi.spans_submitted(),
-                                            multi.sessions_found(),
-                                            multi.sessions_skipped_resumed(),
-                                            multi.reports.len(),
-                                            multi.batches_sent(),
-                                            multi.compressed_bytes_sent().div_ceil(1024),
-                                            multi.elapsed_ms as f64 / 1000.0,
-                                        );
-                                        if !multi.skipped_unconnected.is_empty() {
-                                            let list = multi
-                                                .skipped_unconnected
-                                                .iter()
-                                                .map(|(n, c)| format!("{n} ({c})"))
-                                                .collect::<Vec<_>>()
-                                                .join(", ");
-                                            msg.push_str(&format!(
-                                                "\nSkipped unconnected agents with local sessions: {list}."
-                                            ));
-                                        }
-                                        Ok(msg)
-                                    }
-                                    Err(e) => Err(format!(
-                                        "History import failed ({}): {}",
-                                        tool_args.label(),
-                                        sanitize_tui_error(&e)
-                                    )),
+                            crate::saas::ImportAgent::All => crate::saas::import_all_history_in_scope(
+                                &home,
+                                &options,
+                                Some(&on_progress),
+                                end,
+                                &scope,
+                            )
+                            .map_err(failed)
+                            .and_then(|multi| {
+                                let mut lines: Vec<_> = multi
+                                    .reports
+                                    .iter()
+                                    .map(|res| import_result(res, window, tool_args))
+                                    .collect();
+                                if multi.dry_run {
+                                    lines.push(format!(
+                                        "Total: {} session(s), {} tool call(s), {} model usage record(s) across {} harness(es).",
+                                        multi.sessions_found(),
+                                        multi.tool_calls_found(),
+                                        multi.usage_records_found(),
+                                        multi.reports.len(),
+                                    ));
                                 }
-                            }
+                                if let Some(agents) = multi.unconnected() {
+                                    lines.push(format!(
+                                        "Skipped unconnected agents with local sessions: {agents}."
+                                    ));
+                                }
+                                match multi.error() {
+                                    // Keep what the other agents finished.
+                                    Some(error) => {
+                                        lines.push(failed(error));
+                                        Err(lines.join("\n"))
+                                    }
+                                    None => Ok(lines.join("\n")),
+                                }
+                            }),
                         };
                         let _ = sender.send(TaskEvent::Done(result));
                     },
@@ -2186,6 +2146,7 @@ impl Screen {
                     Some(status) => (
                         match status.state {
                             hooks::State::Absent => "Not installed",
+                            hooks::State::Configured if status.saas => "SaaS hook",
                             hooks::State::Configured => "Installed",
                             hooks::State::Modified => "Modified",
                         },
@@ -2244,7 +2205,7 @@ impl Screen {
                         Span::styled(" rule triggers", muted),
                     ]));
                 }
-                lines.extend(saas_status_lines(palette, &configuration.home));
+                lines.extend(saas_status_lines(palette, configuration, self.saas_agent));
             }
         }
         if self.page == Page::Activity
@@ -2437,7 +2398,7 @@ impl Screen {
             lines.push(line.style(style));
         }
         if self.page == Page::Connect && self.confirmation.is_none() {
-            lines.extend(saas_status_lines(palette, &configuration.home));
+            lines.extend(saas_status_lines(palette, configuration, self.saas_agent));
         }
         if self.page == Page::Hooks && self.confirmation.is_none() && self.editing {
             lines.push(Line::default());
@@ -2586,7 +2547,11 @@ impl Screen {
                 Command::Mode => format!("Mode: {}", mode_label(self.mode)),
                 Command::SaasAgent => format!("SaaS agent: {}", self.saas_agent.label()),
                 Command::HistoryWindow => {
-                    format!("History window: {}", self.history_window.label())
+                    format!(
+                        "History window: {} · {} scope",
+                        self.history_window.label(),
+                        self.scope.name()
+                    )
                 }
                 Command::ToolArgs => format!("Tool arguments: {}", self.tool_args.label()),
                 _ => label.into(),

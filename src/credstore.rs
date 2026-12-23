@@ -2,6 +2,7 @@
 //! Secret Service via `secret-tool`) with transparent fallback to `0600`
 //! connection files in headless/CI environments.
 
+#[cfg(target_os = "linux")]
 use std::io::Write;
 use std::process::{Command, Stdio};
 

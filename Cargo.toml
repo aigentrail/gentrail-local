@@ -12,6 +12,7 @@ path = "src/main.rs"
 
 [dependencies]
 aho-corasick = "1"
+aws-lc-rs = { version = "1", default-features = false }
 cap-fs-ext = "3"
 cap-std = "3"
 crossterm = { version = "0.28", default-features = false, features = [
@@ -41,7 +42,7 @@ rusqlite = { version = "0.44", features = [
   "hooks",
 ] }
 serde = { version = "1", features = ["derive"] }
-serde_json = { version = "1", features = ["arbitrary_precision"] }
+serde_json = { version = "1", features = ["arbitrary_precision", "raw_value"] }
 sha2 = "0.10"
 unicode-normalization = "0.1"
 

@@ -370,7 +370,9 @@ pub(crate) struct AgyImportToolCall {
     pub call_id: String,
     pub tool_name: String,
     pub raw_args: Value,
-    pub failed: bool,
+    /// `None` until a step reports a terminal result. Planned, running and
+    /// rejected calls must not look like successful executions.
+    pub failed: Option<bool>,
     pub at_ns: u64,
 }
 
@@ -382,6 +384,8 @@ pub(crate) struct AgyImportUsage {
     pub output_tokens: i64,
     pub cache_read_tokens: i64,
     pub at_ns: u64,
+    /// Position of the user prompt that led to this model call.
+    pub prompt: Option<usize>,
 }
 
 #[derive(Clone, Debug, Default)]
@@ -389,6 +393,8 @@ pub(crate) struct AgyExtractedSession {
     pub session_id: String,
     pub tool_calls: Vec<AgyImportToolCall>,
     pub usage_records: Vec<AgyImportUsage>,
+    /// Reading stopped early. Import what was read, but never checkpoint it.
+    pub incomplete: bool,
 }
 
 pub(crate) fn decode_step_proto(raw: &[u8]) -> Option<Step> {
@@ -419,7 +425,10 @@ pub(crate) fn decode_gen_metadata_row(raw: &[u8]) -> Option<(String, AgyModelUsa
     let input_tokens = usage.input_tokens.max(0);
     let output_tokens = usage.output_tokens.max(0);
     let cache_read_tokens = usage.cache_read_tokens.max(0);
-    if model.is_empty() || input_tokens + output_tokens + cache_read_tokens <= 0 {
+    let total = input_tokens
+        .checked_add(output_tokens)
+        .and_then(|n| n.checked_add(cache_read_tokens))?;
+    if model.is_empty() || total == 0 {
         return None;
     }
     Some((
@@ -469,17 +478,21 @@ pub(crate) fn extract_steps_for_import(
     use std::collections::BTreeMap;
 
     let mut call_order: Vec<String> = Vec::new();
-    let mut calls_by_id: BTreeMap<String, (AgyImportToolCall, bool)> = BTreeMap::new();
-    let mut gen_timestamps: BTreeMap<String, u64> = BTreeMap::new();
+    let mut calls_by_id: BTreeMap<String, AgyImportToolCall> = BTreeMap::new();
+    let mut generations: BTreeMap<String, (u64, Option<usize>)> = BTreeMap::new();
+    let mut prompt = None;
 
-    for step in steps {
+    for (index, step) in steps.into_iter().enumerate() {
         let at_ns = step_timestamp_ns(&step, fallback_ns);
+        if step.kind == 14 && matches!(step.body, Some(Body::UserInput(_))) {
+            prompt = Some(index);
+        }
         if let Some(md) = &step.metadata
             && !md.generation_id.is_empty()
         {
-            gen_timestamps
+            generations
                 .entry(md.generation_id.clone())
-                .or_insert(at_ns);
+                .or_insert((at_ns, prompt));
         }
 
         let metadata_call = step
@@ -499,16 +512,13 @@ pub(crate) fn extract_steps_for_import(
                     call_order.push(call.id.clone());
                     calls_by_id.insert(
                         call.id.clone(),
-                        (
-                            AgyImportToolCall {
-                                call_id: call.id.clone(),
-                                tool_name: call.name.clone(),
-                                raw_args: parse_agy_tool_args(call, parse_args),
-                                failed: false,
-                                at_ns,
-                            },
-                            false,
-                        ),
+                        AgyImportToolCall {
+                            call_id: call.id.clone(),
+                            tool_name: call.name.clone(),
+                            raw_args: parse_agy_tool_args(call, parse_args),
+                            failed: None,
+                            at_ns,
+                        },
                     );
                 }
             }
@@ -531,20 +541,26 @@ pub(crate) fn extract_steps_for_import(
                 } else if let Some(Body::McpTool(mcp)) = body {
                     rejected = mcp.user_rejected;
                 }
-                let effective_failed = !rejected && matches!(step.status, 3 | 7) && failed;
+                let outcome = (!rejected && matches!(step.status, 3 | 7)).then_some(failed);
                 let entry = AgyImportToolCall {
                     call_id: call.id.clone(),
                     tool_name: call.name.clone(),
                     raw_args: parse_agy_tool_args(call, parse_args),
-                    failed: effective_failed,
+                    failed: outcome,
                     at_ns,
                 };
                 if let Some(existing) = calls_by_id.get_mut(&call.id) {
-                    // Executed step replaces any earlier planned call with the actual args/outcome.
-                    *existing = (entry, true);
+                    // The executed step has the actual arguments. Keep the first
+                    // timestamp, so a later import of the same call matches, and
+                    // never let a repeated step erase a recorded failure.
+                    *existing = AgyImportToolCall {
+                        at_ns: existing.at_ns,
+                        failed: existing.failed.max(outcome),
+                        ..entry
+                    };
                 } else {
                     call_order.push(call.id.clone());
-                    calls_by_id.insert(call.id.clone(), (entry, true));
+                    calls_by_id.insert(call.id.clone(), entry);
                 }
             }
         }
@@ -552,18 +568,17 @@ pub(crate) fn extract_steps_for_import(
 
     let mut tool_calls = Vec::with_capacity(call_order.len());
     for id in call_order {
-        if let Some((tc, _)) = calls_by_id.remove(&id) {
+        if let Some(tc) = calls_by_id.remove(&id) {
             tool_calls.push(tc);
         }
     }
 
     let mut usage_records = Vec::with_capacity(gen_rows.len());
     for (row_idx, gen_id, usage) in gen_rows {
-        let at_ns = if !gen_id.is_empty() {
-            gen_timestamps.get(gen_id).copied().unwrap_or(fallback_ns)
-        } else {
-            fallback_ns
-        };
+        let (at_ns, prompt) = generations
+            .get(gen_id)
+            .copied()
+            .unwrap_or((fallback_ns, None));
         let record_key = if !gen_id.is_empty() {
             format!("gen:{gen_id}#{row_idx}")
         } else {
@@ -576,6 +591,7 @@ pub(crate) fn extract_steps_for_import(
             output_tokens: usage.output_tokens,
             cache_read_tokens: usage.cache_read_tokens,
             at_ns,
+            prompt,
         });
     }
 

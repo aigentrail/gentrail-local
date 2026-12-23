@@ -28,7 +28,7 @@ Buffer {
         "   4. SaaS agent: claude                                                                            ",
         "   5. Connect SaaS (browser login)…                                                                 ",
         "   6. Disconnect SaaS…                                                                              ",
-        "   7. History window: Last 30 days                                                                  ",
+        "   7. History window: Last 30 days · user scope                                                     ",
         "   8. Tool arguments: Filtered & redacted                                                           ",
         "   9. Import session history to SaaS                                                                ",
         "      Export feedback bundle                                                                        ",
