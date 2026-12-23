@@ -1222,7 +1222,7 @@ impl Setup {
                             ]),
                             Line::from(vec![
                                 Span::styled("✓ ", Style::default().fg(palette.success)),
-                                Span::raw("esc cancels between files"),
+                                Span::raw("cancellable between files"),
                             ]),
                         ])
                         .wrap(Wrap { trim: true })
@@ -1250,7 +1250,7 @@ impl Setup {
                             ]),
                             Line::from(vec![
                                 Span::styled("✓ ", Style::default().fg(palette.success)),
-                                Span::raw("esc cancels between files"),
+                                Span::raw("cancellable between files"),
                             ]),
                         ],
                     );

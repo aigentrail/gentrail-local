@@ -1561,7 +1561,7 @@ fn chrome_stability_and_see_tab_focus_invariants(tc: hegel::TestCase) {
     assert_eq!(*opt_dividers.last().unwrap(), bottom_divider);
 }
 
-// Integration: Antithesis-style stateful TUI frontier explorer over random keystrokes, resizes, and frame invariants.
+// Integration: Antithesis-style stateful TUI frontier explorer over random keystrokes, text input, paste, mouse clicks, resizes, and frame invariants.
 #[test]
 fn dst_tui_frontier_explorer_and_frame_invariants() -> Result<(), Box<dyn std::error::Error>> {
     use crate::dst::{Frontier, Rng, SimTracker, swarm_config};
@@ -1570,6 +1570,12 @@ fn dst_tui_frontier_explorer_and_frame_invariants() -> Result<(), Box<dyn std::e
     #[derive(Clone, Copy, Debug)]
     enum TuiAction {
         Key(KeyCode),
+        OpenHooks,
+        OpenConnect,
+        OpenPii,
+        TypeChar(char),
+        Paste(u8),
+        ClickHitTarget(u8),
         Resize(u16, u16),
     }
 
@@ -1583,6 +1589,7 @@ fn dst_tui_frontier_explorer_and_frame_invariants() -> Result<(), Box<dyn std::e
                 Self::Key(KeyCode::Char('?')) => "key_command_palette",
                 Self::Key(KeyCode::Char('p')) => "key_scope_picker",
                 Self::Key(KeyCode::Char('r')) => "key_rescan",
+                Self::Key(KeyCode::Char('e')) => "key_evidence",
                 Self::Key(KeyCode::Char(' ')) => "key_space",
                 Self::Key(KeyCode::Tab) => "key_tab",
                 Self::Key(KeyCode::BackTab) => "key_backtab",
@@ -1592,15 +1599,22 @@ fn dst_tui_frontier_explorer_and_frame_invariants() -> Result<(), Box<dyn std::e
                 Self::Key(KeyCode::Right) => "key_right",
                 Self::Key(KeyCode::Enter) => "key_enter",
                 Self::Key(KeyCode::Esc) => "key_esc",
+                Self::Key(KeyCode::Backspace) => "key_backspace",
                 Self::Key(KeyCode::PageDown) => "key_pagedown",
                 Self::Key(KeyCode::PageUp) => "key_pageup",
                 Self::Key(_) => "key_other",
+                Self::OpenHooks => "open_hooks",
+                Self::OpenConnect => "open_connect",
+                Self::OpenPii => "open_pii",
+                Self::TypeChar(_) => "type_char",
+                Self::Paste(_) => "paste",
+                Self::ClickHitTarget(_) => "click_hit_target",
                 Self::Resize(_, _) => "resize",
             }
         }
 
         fn random(rng: &mut Rng) -> Self {
-            const KEYS: [KeyCode; 18] = [
+            const KEYS: [KeyCode; 20] = [
                 KeyCode::Char('1'),
                 KeyCode::Char('2'),
                 KeyCode::Char('3'),
@@ -1608,6 +1622,7 @@ fn dst_tui_frontier_explorer_and_frame_invariants() -> Result<(), Box<dyn std::e
                 KeyCode::Char('?'),
                 KeyCode::Char('p'),
                 KeyCode::Char('r'),
+                KeyCode::Char('e'),
                 KeyCode::Char(' '),
                 KeyCode::Tab,
                 KeyCode::BackTab,
@@ -1617,6 +1632,7 @@ fn dst_tui_frontier_explorer_and_frame_invariants() -> Result<(), Box<dyn std::e
                 KeyCode::Right,
                 KeyCode::Enter,
                 KeyCode::Esc,
+                KeyCode::Backspace,
                 KeyCode::PageDown,
                 KeyCode::PageUp,
             ];
@@ -1630,11 +1646,19 @@ fn dst_tui_frontier_explorer_and_frame_invariants() -> Result<(), Box<dyn std::e
                 (140, 40),
                 (200, 50),
             ];
-            if rng.gen_bool(1, 5) {
-                let (w, h) = *rng.choose(&SIZES);
-                Self::Resize(w, h)
-            } else {
-                Self::Key(*rng.choose(&KEYS))
+            const TYPE_CHARS: [char; 8] = ['e', '.', 't', 'a', 'b', 's', '/', '_'];
+            match rng.gen_usize(14) {
+                0 | 1 => {
+                    let (w, h) = *rng.choose(&SIZES);
+                    Self::Resize(w, h)
+                }
+                2 => Self::OpenHooks,
+                3 => Self::OpenConnect,
+                4 => Self::OpenPii,
+                5 => Self::TypeChar(*rng.choose(&TYPE_CHARS)),
+                6 => Self::Paste(rng.gen_usize(3) as u8),
+                7..=9 => Self::ClickHitTarget(rng.gen_usize(32) as u8),
+                _ => Self::Key(*rng.choose(&KEYS)),
             }
         }
     }
@@ -1644,10 +1668,18 @@ fn dst_tui_frontier_explorer_and_frame_invariants() -> Result<(), Box<dyn std::e
         if app.settings.is_some() {
             bits.set(3); // Settings
         } else if let Some(screen) = &app.screen {
-            match screen.navigation_control() {
-                Some(Control::Hooks) => bits.set(2),    // Control
-                Some(Control::Activity) => bits.set(0), // See
-                _ => bits.set(1),                       // Optimize
+            match screen.page() {
+                actions::Page::Hooks => bits.set(2),
+                actions::Page::Activity => bits.set(0),
+                actions::Page::Connect => bits.set(12),
+                actions::Page::Pii => bits.set(13),
+                actions::Page::Agent => bits.set(1),
+            }
+            if screen.is_editing() {
+                bits.set(14);
+                if screen.page() == actions::Page::Hooks {
+                    bits.set(15);
+                }
             }
         } else if matches!(app.view, View::Home | View::ScanDetails) {
             bits.set(0); // See
@@ -1678,15 +1710,33 @@ fn dst_tui_frontier_explorer_and_frame_invariants() -> Result<(), Box<dyn std::e
         if width >= 140 {
             bits.set(11);
         }
+        if app.recommendations.showing_preview_evidence() {
+            bits.set(16);
+        }
         bits
     };
 
-    let (base_seed, raw_seeds) = swarm_config(28);
-    let branch_count = raw_seeds.clamp(20, 200);
+    let (base_seed, raw_seeds) = swarm_config(36);
+    let branch_count = raw_seeds.clamp(32, 200);
     let mut tracker = SimTracker::from_env();
-    let mut frontier: Frontier<TuiAction> = Frontier::with_capacity(24);
+    let mut frontier: Frontier<TuiAction> = Frontier::with_capacity(32);
     let temp = tempfile::TempDir::new()?;
+    let rules_dir = temp.path().join(".config/gentrail");
+    std::fs::create_dir_all(&rules_dir)?;
+    std::fs::write(
+        rules_dir.join("rules.json"),
+        r#"{"rules":[{"name":"block-rm","condition":{"cel":"e.tool_name == 'Bash' && e.tool_input.command.contains('rm -rf')"}}]}"#,
+    )?;
     let canary = "TUI_SECRET_CANARY_NEVER_RENDER";
+    const FORBIDDEN_ABOVE_FOOTER: [&str; 6] = [
+        "Press Enter",
+        "Press esc",
+        "↑↓ move",
+        "↑↓ Agent",
+        "esc back",
+        "e evidence",
+    ];
+    const PASTE_SAMPLES: [&str; 3] = ["e.tool_name == 'Bash'", "user@example.com", "demo-project"];
 
     for offset in 0..branch_count {
         let seed = base_seed.wrapping_add(offset);
@@ -1700,40 +1750,145 @@ fn dst_tui_frontier_explorer_and_frame_invariants() -> Result<(), Box<dyn std::e
         let mut app = app(theme);
         app.configuration.home = temp.path().to_path_buf();
         app.configuration.use_agent_dirs = false;
+        if let ScanState::Ready(analysis) = &mut app.scan {
+            analysis.report.projects.insert(
+                "demo-project".into(),
+                crate::report::ProjectMetrics {
+                    sessions: 3,
+                    tool_calls: 24,
+                    input_tokens: 12_000,
+                    output_tokens: 4_000,
+                    estimated_cost_micros: 12_000_000,
+                    duration_ms: 180_000,
+                    ..crate::report::ProjectMetrics::default()
+                },
+            );
+        }
 
         let mut width: u16 = 100;
         let mut height: u16 = 30;
         let mut terminal = Terminal::new(TestBackend::new(width, height))?;
+        terminal.draw(|frame| app.draw(frame))?;
 
         let plan: Vec<TuiAction> = if offset > 0 && rng.gen_bool(1, 2) {
             if let Some(parent) = frontier.pick_branch(&mut rng) {
                 let mut actions = parent.actions;
-                if actions.len() > 14 {
-                    actions.truncate(14);
+                if actions.len() > 16 {
+                    actions.truncate(16);
                 }
-                let extra = 6 + rng.gen_usize(8);
+                let extra = 8 + rng.gen_usize(10);
                 for _ in 0..extra {
                     actions.push(TuiAction::random(&mut rng));
                 }
                 actions
             } else {
-                (0..16).map(|_| TuiAction::random(&mut rng)).collect()
+                (0..22).map(|_| TuiAction::random(&mut rng)).collect()
             }
         } else {
-            (0..16).map(|_| TuiAction::random(&mut rng)).collect()
+            (0..22).map(|_| TuiAction::random(&mut rng)).collect()
         };
 
         let mut executed = Vec::with_capacity(plan.len());
         for (step, action) in plan.iter().copied().enumerate() {
+            let mut did_mouse_click = false;
+            let mut did_paste = false;
+            let block_network_confirm = app
+                .screen
+                .as_ref()
+                .is_some_and(actions::Screen::would_hit_network_on_confirm);
             match action {
                 TuiAction::Resize(w, h) => {
                     width = w;
                     height = h;
                     terminal = Terminal::new(TestBackend::new(width, height))?;
                 }
-                TuiAction::Key(code) => {
+                TuiAction::OpenHooks => {
+                    app.modal = Modal::None;
+                    app.settings = None;
+                    app.setup = None;
+                    let _ = app.control(Control::Hooks);
+                }
+                TuiAction::OpenConnect => {
+                    app.modal = Modal::None;
+                    app.settings = None;
+                    app.setup = None;
+                    let _ = app.control(Control::Connect);
+                }
+                TuiAction::OpenPii => {
+                    app.modal = Modal::None;
+                    app.settings = None;
+                    app.setup = None;
+                    let _ = app.control(Control::Pii);
+                }
+                TuiAction::TypeChar(ch) => {
+                    let code = if block_network_confirm {
+                        KeyCode::Esc
+                    } else {
+                        KeyCode::Char(ch)
+                    };
                     let _ = app.event(Event::Key(KeyEvent::new(code, KeyModifiers::NONE)));
-                    // Drain any non-blocking scan updates without stalling.
+                    let _ = app.poll();
+                }
+                TuiAction::Paste(idx) => {
+                    let sample = PASTE_SAMPLES[usize::from(idx) % PASTE_SAMPLES.len()];
+                    let _ = app.event(Event::Paste(sample.to_owned()));
+                    let _ = app.poll();
+                    did_paste = true;
+                }
+                TuiAction::ClickHitTarget(idx) => {
+                    if block_network_confirm {
+                        let _ =
+                            app.event(Event::Key(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE)));
+                    } else {
+                        let screen_rects: Vec<Rect> = app
+                            .screen
+                            .as_ref()
+                            .map(|screen| {
+                                screen
+                                    .target_rects()
+                                    .into_iter()
+                                    .filter(|rect| !rect.is_empty())
+                                    .collect()
+                            })
+                            .unwrap_or_default();
+                        let target = if !screen_rects.is_empty() && idx % 2 == 0 {
+                            Some(screen_rects[(usize::from(idx) / 2) % screen_rects.len()])
+                        } else {
+                            let mut rects = screen_rects;
+                            rects.extend(app.targets.nav_pages);
+                            rects.push(app.targets.rescan);
+                            rects.push(app.targets.home);
+                            rects.push(app.targets.help);
+                            rects.extend(app.targets.tabs);
+                            rects.extend(
+                                app.targets.controls.iter().flatten().map(|&(rect, _)| rect),
+                            );
+                            rects.extend(app.targets.highlights.iter().map(|&(rect, _)| rect));
+                            rects.retain(|rect| !rect.is_empty());
+                            (!rects.is_empty()).then(|| rects[usize::from(idx) % rects.len()])
+                        };
+                        if let Some(target) = target {
+                            let _ = mouse(
+                                &mut app,
+                                MouseEventKind::Down(MouseButton::Left),
+                                target.x,
+                                target.y,
+                            );
+                            let _ = app.poll();
+                            did_mouse_click = true;
+                        }
+                    }
+                }
+                TuiAction::Key(code) => {
+                    let effective = if block_network_confirm
+                        && matches!(code, KeyCode::Enter | KeyCode::Char(' ' | '1' | '2'))
+                    {
+                        KeyCode::Esc
+                    } else {
+                        code
+                    };
+                    let _ = app.event(Event::Key(KeyEvent::new(effective, KeyModifiers::NONE)));
+                    // Drain any non-blocking scan or screen task updates without stalling.
                     let _ = app.poll();
                 }
             }
@@ -1764,6 +1919,48 @@ fn dst_tui_frontier_explorer_and_frame_invariants() -> Result<(), Box<dyn std::e
                 &format!("step={step} size={width}x{height} empty_or_leaked"),
             );
 
+            // Invariant 3: no inline keybind prompts above the bottom footer row and no malformed ".00$" suffix.
+            let buf = terminal.backend().buffer();
+            let row_str =
+                |y: u16| -> String { (0..width).map(|x| buf[(x, y)].symbol()).collect::<String>() };
+            let footer_row = if height >= 2 && row_str(height - 1).trim().is_empty() {
+                height - 2
+            } else {
+                height.saturating_sub(1)
+            };
+            let mut violation: Option<String> = None;
+            for y in 0..height {
+                let line = row_str(y);
+                if line.contains(".00$") {
+                    violation = Some(format!("malformed currency on row {y}: {}", line.trim()));
+                    break;
+                }
+                if !app.modal.is_commands() && y < footer_row {
+                    for forbidden in FORBIDDEN_ABOVE_FOOTER {
+                        if line.contains(forbidden) {
+                            violation = Some(format!(
+                                "inline keybind {forbidden:?} above footer (row {y}/{footer_row}): {}",
+                                line.trim()
+                            ));
+                            break;
+                        }
+                    }
+                    if violation.is_some() {
+                        break;
+                    }
+                }
+            }
+            tracker.always(
+                seed,
+                "tui_no_inline_keybinds_above_footer",
+                violation.is_none(),
+                &format!(
+                    "step={step} size={width}x{height} {} actions={:?}",
+                    violation.unwrap_or_default(),
+                    executed.iter().map(|a| a.name()).collect::<Vec<_>>()
+                ),
+            );
+
             let feats = tui_features(&app, width);
             let (kept, _score, novel) = frontier.consider(seed, &executed, feats, step as u64);
             tracker.sometimes("tui_frontier_saved_nugget", kept && novel > 0);
@@ -1776,6 +1973,15 @@ fn dst_tui_frontier_explorer_and_frame_invariants() -> Result<(), Box<dyn std::e
             tracker.sometimes("tui_reached_rescan_setup", feats.contains(6));
             tracker.sometimes("tui_reached_narrow_viewport", feats.contains(10));
             tracker.sometimes("tui_reached_wide_viewport", feats.contains(11));
+            tracker.sometimes("tui_reached_connect", feats.contains(12));
+            tracker.sometimes("tui_reached_pii", feats.contains(13));
+            tracker.sometimes("tui_reached_editing", feats.contains(14));
+            tracker.sometimes("tui_reached_custom_cel_edit", feats.contains(15));
+            tracker.sometimes("tui_reached_mouse_click", did_mouse_click);
+            tracker.sometimes("tui_reached_paste", did_paste);
+        }
+        if let Some(screen) = &mut app.screen {
+            screen.wait_idle();
         }
     }
 
@@ -1791,5 +1997,81 @@ fn dst_tui_frontier_explorer_and_frame_invariants() -> Result<(), Box<dyn std::e
         }),
     );
     tracker.finish();
+    Ok(())
+}
+
+// Integration: Verify currency prefix formatting, ScopePicker footer/paste, and Recommendations Evidence card/footer hints.
+#[test]
+fn visual_currency_and_footer_only_keybinds_hold() -> Result<(), Box<dyn std::error::Error>> {
+    let mut app = app(Theme::Dark);
+    if let ScanState::Ready(analysis) = &mut app.scan {
+        analysis.report.projects.insert(
+            "billing-demo".into(),
+            crate::report::ProjectMetrics {
+                sessions: 2,
+                tool_calls: 10,
+                input_tokens: 5_000,
+                output_tokens: 1_500,
+                estimated_cost_micros: 12_340_000,
+                duration_ms: 60_000,
+                ..crate::report::ProjectMetrics::default()
+            },
+        );
+    }
+    let mut wide = Terminal::new(TestBackend::new(140, 40))?;
+    app.view = View::ScanDetails;
+    wide.draw(|frame| app.draw(frame))?;
+    let wide_text = screen_text(&wide);
+    assert!(wide_text.contains("$12.34"));
+    assert!(!wide_text.contains("12.34$"));
+
+    // ScopePicker keeps title clean, accepts paste, and renders keybinds in bottom footer.
+    let mut terminal = Terminal::new(TestBackend::new(100, 24))?;
+    press(&mut app, KeyCode::Char('p'));
+    app.event(Event::Paste("billing".into()));
+    terminal.draw(|frame| app.draw(frame))?;
+    let scope_text = screen_text(&terminal);
+    assert!(scope_text.contains(" Scope "));
+    assert!(scope_text.contains("billing"));
+    assert!(!scope_text.contains(" Scope   ↑↓ move"));
+    let buf = terminal.backend().buffer();
+    let footer_line: String = (0..100).map(|x| buf[(x, 22)].symbol()).collect();
+    assert!(footer_line.contains("↑↓ move  ⏎ select  esc close"));
+    press(&mut app, KeyCode::Esc);
+
+    // Recommendations Evidence toggle uses clean title, removes inline keybind text, and exposes preview hint in footer.
+    if let ScanState::Ready(analysis) = &mut app.scan {
+        analysis
+            .recommendations
+            .push(crate::analysis::Recommendation {
+                id: "evidence-demo".into(),
+                agent: "claude".into(),
+                title: "Verify test command".into(),
+                count: 5,
+                sessions: 2,
+                evidence: vec![crate::analysis::Evidence {
+                    session: "s1".into(),
+                    date: "2026-01-10".into(),
+                    count: 5,
+                }],
+                action: "Run targeted test command".into(),
+                state: crate::analysis::State::Open,
+            });
+    }
+    app.view = View::Recommendations;
+    terminal.draw(|frame| app.draw(frame))?;
+    let preview_text = screen_text(&terminal);
+    assert!(preview_text.contains(" Preview "));
+    assert!(!preview_text.contains(" Preview   e evidence "));
+
+    press(&mut app, KeyCode::Char('e'));
+    terminal.draw(|frame| app.draw(frame))?;
+    let ev_text = screen_text(&terminal);
+    assert!(ev_text.contains(" Evidence "));
+    assert!(!ev_text.contains(" Evidence   esc back "));
+    assert!(!ev_text.contains("Press esc or e to return to Preview"));
+    let buf = terminal.backend().buffer();
+    let ev_footer: String = (0..100).map(|x| buf[(x, 22)].symbol()).collect();
+    assert!(ev_footer.contains("e preview"));
     Ok(())
 }

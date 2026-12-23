@@ -203,6 +203,15 @@ impl ScopePicker {
         self.selected = 0;
     }
 
+    pub(super) fn paste(&mut self, text: &str) {
+        for ch in text.chars() {
+            if !ch.is_control() && self.query.len().saturating_add(ch.len_utf8()) <= 512 {
+                self.query.push(ch);
+            }
+        }
+        self.selected = 0;
+    }
+
     pub(super) fn key(
         &mut self,
         home: &Path,
@@ -367,7 +376,7 @@ impl ScopePicker {
             return;
         }
         let width = area.width.min(72);
-        let height = area.height.min(18);
+        let height = area.height.saturating_sub(2).clamp(4, 18).min(area.height);
         let modal = Rect::new(
             area.x + area.width.saturating_sub(width) / 2,
             area.y + area.height.saturating_sub(height) / 2,
@@ -379,7 +388,7 @@ impl ScopePicker {
             .border_type(BorderType::Rounded)
             .border_style(Style::default().fg(palette.accent))
             .title(Line::styled(
-                " Scope   ↑↓ move · ↵ select · esc close ",
+                " Scope ",
                 Style::default()
                     .fg(palette.accent)
                     .add_modifier(Modifier::BOLD),

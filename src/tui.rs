@@ -1049,20 +1049,22 @@ impl App {
             return Action::Continue;
         }
         if let Modal::ScopePicker(picker) = &mut self.modal {
-            if let Event::Key(key) = event
-                && key.kind != KeyEventKind::Release
-            {
-                match picker.key(&self.configuration.home, key.code, key.modifiers) {
-                    scope_picker::ScopeAction::Continue => {}
-                    scope_picker::ScopeAction::Cancel => {
-                        self.modal = Modal::None;
-                    }
-                    scope_picker::ScopeAction::Select(scope) => {
-                        self.modal = Modal::None;
-                        self.configuration.scope = scope;
-                        return self.control(Control::Rescan);
+            match event {
+                Event::Key(key) if key.kind != KeyEventKind::Release => {
+                    match picker.key(&self.configuration.home, key.code, key.modifiers) {
+                        scope_picker::ScopeAction::Continue => {}
+                        scope_picker::ScopeAction::Cancel => {
+                            self.modal = Modal::None;
+                        }
+                        scope_picker::ScopeAction::Select(scope) => {
+                            self.modal = Modal::None;
+                            self.configuration.scope = scope;
+                            return self.control(Control::Rescan);
+                        }
                     }
                 }
+                Event::Paste(text) => picker.paste(&text),
+                _ => {}
             }
             return Action::Continue;
         }
@@ -1887,7 +1889,14 @@ impl App {
                 .focus
                 .push((Focus::Tabs, self.targets.tabs[self.view.tab_index()]));
         }
-        let help = if !self.targets.rail.is_empty() && self.screen.is_none() && !detail {
+        let preview_evidence = self.screen.is_none()
+            && self.view == View::Recommendations
+            && self.recommendations.showing_preview_evidence();
+        let help = if matches!(self.modal, Modal::ScopePicker(_)) {
+            "↑↓ move  ⏎ select  esc close"
+        } else if preview_evidence {
+            "↑↓ move  e preview  esc back  q quit"
+        } else if !self.targets.rail.is_empty() && self.screen.is_none() && !detail {
             "↑↓ Move  ←→ Pages  Enter Open  r Rescan  q Quit"
         } else if scan_tabs && self.view == View::Progress {
             if matches!(&self.scan,ScanState::Ready(report) if self.progress.selected(report).is_some())
@@ -1898,8 +1907,8 @@ impl App {
             }
         } else if scan_tabs {
             "←→ Tabs  g Review scan  r Rescan  s Settings  Esc Home"
-        } else if self.screen.is_some() {
-            "↑↓ move  ⏎ select  esc back  ^C quit"
+        } else if let Some(screen) = &self.screen {
+            screen.footer_hint()
         } else if self.view == View::Home {
             "Enter Select  Esc Exit  q Quit  ^K Menu"
         } else if detail {
@@ -1923,7 +1932,22 @@ impl App {
             }
         }
         if !self.targets.rail.is_empty() && !detail {
-            draw_key_footer(frame, keys, palette, NAV_FOOTER_ITEMS);
+            if preview_evidence {
+                draw_key_footer(
+                    frame,
+                    keys,
+                    palette,
+                    &[
+                        ("↑↓", "move"),
+                        ("e", "preview"),
+                        ("esc", "back"),
+                        ("^K", "commands"),
+                        ("q", "quit"),
+                    ],
+                );
+            } else {
+                draw_key_footer(frame, keys, palette, NAV_FOOTER_ITEMS);
+            }
         } else {
             frame.render_widget(
                 Paragraph::new(help).style(Style::default().fg(palette.muted)),
@@ -2031,7 +2055,7 @@ impl App {
                 frame,
                 body,
                 "Scan your sessions from the last 30 days",
-                "Press Enter to scan or Esc to return Home.",
+                "Start a local scan to inspect your recent sessions.",
                 palette.muted,
             ),
             ScanState::Loading(_, _, progress) => draw_notice(
@@ -3012,7 +3036,7 @@ fn draw_overview_dashboard(
                     muted,
                 ),
                 Span::styled(format!("{:>10} ", format_count(total_tokens)), accent),
-                Span::styled(format!("{:>8.2}$ ", cost_usd), warning),
+                Span::styled(format!("{:>9} ", format!("${cost_usd:.2}")), warning),
                 Span::styled(format!("{:>7.1}m ", mins), muted),
                 Span::styled(
                     format!("{:>10} ", format_count(u64::from(m.sub_agents))),

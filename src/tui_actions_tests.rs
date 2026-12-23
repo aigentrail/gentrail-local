@@ -276,3 +276,181 @@ fn agent_picker_requires_a_report_and_confirmation_and_freezes_the_request()
     }
     Ok(())
 }
+
+// Integration: Verify streaming TaskEvent progress draining, Connect SaaS parity controls, and Hooks async replay/doctor/custom CEL.
+#[test]
+fn connect_and_hooks_cli_parity_and_streaming_tasks() -> Result<(), Box<dyn std::error::Error>> {
+    let home = tempfile::tempdir()?;
+    let config = Configuration {
+        home: home.path().to_owned(),
+        use_agent_dirs: false,
+        scope: Scope::User,
+        mode: Mode::Observe,
+        theme: Theme::Dark,
+        end: None,
+    };
+
+    // 1. Streaming TaskEvent::Progress -> TaskEvent::Done drains cleanly in poll().
+    let mut screen = Screen::new(Page::Connect, &config);
+    let (tx, rx) = mpsc::sync_channel(8);
+    screen.task = TaskState::Loading(rx);
+    tx.send(TaskEvent::Progress(
+        "Open https://app.gentrail.ai/approve/abc".into(),
+    ))?;
+    screen.poll();
+    assert!(
+        screen
+            .output
+            .contains("https://app.gentrail.ai/approve/abc")
+    );
+    assert!(matches!(screen.task, TaskState::Loading(_)));
+    tx.send(TaskEvent::Progress("Waiting for approval…".into()))?;
+    tx.send(TaskEvent::Done(Ok("Connected claude.".into())))?;
+    screen.poll();
+    assert_eq!(screen.output, "Connected claude.");
+    assert!(matches!(screen.task, TaskState::Idle));
+
+    // 2. Default SaaS agent precedence: connected -> installed -> Claude.
+    assert_eq!(
+        select_default_saas_agent(home.path(), &[]),
+        fix::Agent::Claude
+    );
+    let installed_omp = vec![fix::InstalledAgent {
+        agent: fix::Agent::Omp,
+        executable: home.path().join("omp"),
+    }];
+    assert_eq!(
+        select_default_saas_agent(home.path(), &installed_omp),
+        fix::Agent::Omp
+    );
+    let conn = crate::saas::Connection::new(
+        fix::Agent::Pi,
+        "https://app.gentrail.ai",
+        "test-api-key-1234",
+        None,
+        crate::saas::WhenUnreachable::Allow,
+    )?;
+    conn.save(home.path())?;
+    assert_eq!(
+        select_default_saas_agent(home.path(), &installed_omp),
+        fix::Agent::Pi
+    );
+
+    // 3. Page::Connect indices 0..=10, cyclers, Update 3-option confirmation, Disconnect, dry-run import, and feedback export.
+    let mut connect = Screen::new(Page::Connect, &config);
+    assert_eq!(connect.saas_agent, fix::Agent::Pi);
+    let cmds = connect.commands();
+    assert_eq!(cmds.len(), 11);
+    assert!(matches!(cmds[0].1, Command::Preview));
+    assert!(matches!(cmds[1].1, Command::Update));
+    assert!(matches!(cmds[2].1, Command::ChooseAgent));
+    assert!(matches!(cmds[3].1, Command::SaasAgent));
+    assert!(matches!(cmds[4].1, Command::SaasLogin));
+    assert!(matches!(cmds[5].1, Command::SaasDisconnect));
+    assert!(matches!(cmds[6].1, Command::HistoryWindow));
+    assert!(matches!(cmds[7].1, Command::ToolArgs));
+    assert!(matches!(cmds[8].1, Command::HistoryImport));
+    assert!(matches!(cmds[9].1, Command::Feedback));
+    assert!(matches!(cmds[10].1, Command::Back));
+
+    // Disconnect removes the saved Pi connection.
+    connect.activate(Command::SaasDisconnect, &config, &ScanState::Idle);
+    assert!(matches!(
+        connect.confirmation,
+        Some(Confirmation::SaasDisconnect)
+    ));
+    connect.activate(Command::Confirm, &config, &ScanState::Idle);
+    assert!(connect.output.contains("Disconnected pi"));
+    assert!(crate::saas::Connection::load(home.path(), fix::Agent::Pi)?.is_none());
+
+    // Update confirmation offers Check, Install, and Cancel.
+    connect.activate(Command::Update, &config, &ScanState::Idle);
+    let update_cmds = connect.commands();
+    assert_eq!(update_cmds.len(), 3);
+    assert_eq!(update_cmds[0].0, "Check for updates");
+    assert_eq!(update_cmds[1].0, "Install update");
+    assert_eq!(update_cmds[2].0, "Cancel");
+    connect.activate(Command::Cancel, &config, &ScanState::Idle);
+
+    // Cycle SaaS agent, History window (to Dry run 30 days), and Tool arguments (to Metadata only), then run async import + feedback.
+    connect.activate(Command::SaasAgent, &config, &ScanState::Idle);
+    assert_eq!(connect.saas_agent, fix::Agent::Omp);
+    connect.activate(Command::HistoryWindow, &config, &ScanState::Idle);
+    assert_eq!(connect.history_window, HistoryWindow::AllHistory);
+    connect.activate(Command::HistoryWindow, &config, &ScanState::Idle);
+    assert_eq!(connect.history_window, HistoryWindow::DryRun30Days);
+    connect.activate(Command::ToolArgs, &config, &ScanState::Idle);
+    assert_eq!(connect.tool_args, ToolArgsMode::MetadataOnly);
+    connect.activate(Command::HistoryImport, &config, &ScanState::Idle);
+    connect.wait_idle();
+    assert!(connect.output.contains("Dry run"));
+    assert!(connect.output.contains("Metadata only"));
+
+    connect.activate(Command::Feedback, &config, &ScanState::Idle);
+    connect.wait_idle();
+    assert!(connect.output.contains("Saved redacted feedback bundle"));
+    assert!(home.path().join("gentrail-feedback.json").is_file());
+
+    // 4. Page::Hooks: Doctor confirmation + offline async check, ReplayRules with fault suite, and CustomReplay edit/enter/esc.
+    let rules_dir = home.path().join(".config/gentrail");
+    std::fs::create_dir_all(&rules_dir)?;
+    std::fs::write(
+        rules_dir.join("rules.json"),
+        r#"{"rules":[{"name":"block-rm","condition":{"cel":"e.tool_name == 'Bash' && e.tool_input.command.contains('rm -rf')"}}]}"#,
+    )?;
+    let mut hooks = Screen::new(Page::Hooks, &config);
+    hooks.activate(Command::Doctor, &config, &ScanState::Idle);
+    let doc_cmds = hooks.commands();
+    assert_eq!(doc_cmds.len(), 3);
+    assert_eq!(doc_cmds[0].0, "Run offline check");
+    assert_eq!(doc_cmds[1].0, "Run online check (verify SaaS)");
+    assert_eq!(doc_cmds[2].0, "Cancel");
+    hooks.activate(Command::Confirm, &config, &ScanState::Idle);
+    hooks.wait_idle();
+    assert!(hooks.output.contains("Gentrail Doctor"));
+
+    hooks.activate(Command::ReplayRules, &config, &ScanState::Idle);
+    hooks.wait_idle();
+    assert!(hooks.output.contains("block-rm"));
+    assert!(hooks.output.contains("risky caught"));
+    assert!(hooks.output.contains("benign false positives"));
+
+    hooks.activate(Command::CustomReplay, &config, &ScanState::Idle);
+    assert!(hooks.editing);
+    assert!(hooks.navigation_control().is_none());
+    assert!(hooks.footer_hint().contains("run replay"));
+    hooks.event(
+        Event::Paste("e.tool_name == 'Bash'".into()),
+        &config,
+        &ScanState::Idle,
+    );
+    hooks.event(
+        Event::Key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE)),
+        &config,
+        &ScanState::Idle,
+    );
+    assert!(!hooks.editing);
+    hooks.wait_idle();
+    assert!(hooks.output.contains("Custom CEL replay"));
+    assert!(hooks.output.contains("risky-rm-rf"));
+    assert!(hooks.output.contains("benign-cargo-test"));
+
+    // Esc cancels custom CEL editing without running replay.
+    hooks.output.clear();
+    hooks.activate(Command::CustomReplay, &config, &ScanState::Idle);
+    hooks.event(
+        Event::Key(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE)),
+        &config,
+        &ScanState::Idle,
+    );
+    assert!(!hooks.editing);
+    assert!(hooks.output.is_empty());
+
+    // Footer hint for Confirmation::Modes carries keybinds so body text stays clean.
+    hooks.confirmation = Some(Confirmation::Modes(vec![(
+        hooks::Agent::Claude,
+        ProtectionMode::Block,
+    )]));
+    assert!(hooks.footer_hint().contains("←→ mode"));
+    Ok(())
+}

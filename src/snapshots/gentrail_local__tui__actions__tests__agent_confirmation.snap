@@ -27,7 +27,7 @@ Buffer {
         "                                                                                                    ",
         " › 1. Start agent                                                                                   ",
         "   2. Cancel                                                                                        ",
-        " ↑↓ move  ⏎ select  esc back  ^C quit                                        ? Help                 ",
+        " ↑↓ move  ⏎ confirm  esc cancel                                              ? Help                 ",
         "                                                                                                    ",
     ],
     styles: [

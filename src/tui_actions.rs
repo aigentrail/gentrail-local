@@ -21,7 +21,14 @@ enum Command {
     Manage,
     Modes,
     ReplayRules,
+    CustomReplay,
     Doctor,
+    DoctorOnline,
+    SaasAgent,
+    SaasLogin,
+    SaasDisconnect,
+    HistoryWindow,
+    ToolArgs,
     HistoryImport,
     Feedback,
     ChooseRepairAgent,
@@ -38,6 +45,7 @@ enum Command {
     Redact,
     Preview,
     Update,
+    InstallUpdate,
     Confirm,
     Cancel,
     Back,
@@ -53,7 +61,83 @@ enum Confirmation {
     Review(fix::Handoff),
     Remove,
     Update,
+    Doctor,
+    SaasLogin,
+    SaasDisconnect,
 }
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum HistoryWindow {
+    Last30Days,
+    AllHistory,
+    DryRun30Days,
+    DryRunAll,
+}
+
+impl HistoryWindow {
+    fn next(self) -> Self {
+        match self {
+            Self::Last30Days => Self::AllHistory,
+            Self::AllHistory => Self::DryRun30Days,
+            Self::DryRun30Days => Self::DryRunAll,
+            Self::DryRunAll => Self::Last30Days,
+        }
+    }
+
+    fn prev(self) -> Self {
+        match self {
+            Self::Last30Days => Self::DryRunAll,
+            Self::AllHistory => Self::Last30Days,
+            Self::DryRun30Days => Self::AllHistory,
+            Self::DryRunAll => Self::DryRun30Days,
+        }
+    }
+
+    fn label(self) -> &'static str {
+        match self {
+            Self::Last30Days => "Last 30 days",
+            Self::AllHistory => "All history",
+            Self::DryRun30Days => "Dry run (30 days)",
+            Self::DryRunAll => "Dry run (all)",
+        }
+    }
+
+    fn dry_run(self) -> bool {
+        matches!(self, Self::DryRun30Days | Self::DryRunAll)
+    }
+
+    fn window_days(self) -> Option<u32> {
+        match self {
+            Self::Last30Days | Self::DryRun30Days => Some(30),
+            Self::AllHistory | Self::DryRunAll => None,
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ToolArgsMode {
+    FilteredAndRedacted,
+    MetadataOnly,
+}
+
+impl ToolArgsMode {
+    fn toggle(self) -> Self {
+        match self {
+            Self::FilteredAndRedacted => Self::MetadataOnly,
+            Self::MetadataOnly => Self::FilteredAndRedacted,
+        }
+    }
+
+    fn label(self) -> &'static str {
+        match self {
+            Self::FilteredAndRedacted => "Filtered & redacted",
+            Self::MetadataOnly => "Metadata only",
+        }
+    }
+}
+
+const CEL_INPUT_BYTES_MAX: usize = 4096;
+const SAAS_DEFAULT_ORIGIN: &str = "https://app.gentrail.ai";
 
 pub(super) enum ScreenAction {
     Quit,
@@ -72,9 +156,14 @@ pub(super) enum Implementation {
     },
 }
 
+enum TaskEvent {
+    Progress(String),
+    Done(Result<String, String>),
+}
+
 enum TaskState {
     Idle,
-    Loading(Receiver<Result<String, String>>),
+    Loading(Receiver<TaskEvent>),
 }
 
 pub(super) struct Screen {
@@ -87,6 +176,7 @@ pub(super) struct Screen {
     scope: Scope,
     hook_status: Result<Vec<hooks::Status>, String>,
     input: String,
+    cel_input: String,
     editing: bool,
     confirmation: Option<Confirmation>,
     task: TaskState,
@@ -94,8 +184,30 @@ pub(super) struct Screen {
     output: String,
     targets: Vec<(Rect, usize, Command)>,
     agents: Vec<fix::InstalledAgent>,
+    saas_agent: fix::Agent,
+    history_window: HistoryWindow,
+    tool_args: ToolArgsMode,
     review: Option<String>,
     pub(super) implementation: Option<Implementation>,
+}
+
+fn select_default_saas_agent(
+    home: &std::path::Path,
+    installed: &[fix::InstalledAgent],
+) -> fix::Agent {
+    for agent in fix::Agent::ALL {
+        if let Ok(Some(_)) = crate::saas::Connection::load(home, agent) {
+            return agent;
+        }
+    }
+    installed
+        .first()
+        .map(|entry| entry.agent)
+        .unwrap_or(fix::Agent::Claude)
+}
+
+fn sanitize_tui_error(message: &str) -> String {
+    message.replace("; ", ". ").replace(';', ",")
 }
 
 fn saas_status_lines(palette: &Palette, home: &std::path::Path) -> Vec<Line<'static>> {
@@ -581,6 +693,16 @@ fn activity_lines(
 }
 impl Screen {
     pub(super) fn new(page: Page, configuration: &Configuration) -> Self {
+        let saas_agent = if page == Page::Connect {
+            let installed = if configuration.use_agent_dirs {
+                fix::native_agents()
+            } else {
+                Vec::new()
+            };
+            select_default_saas_agent(&configuration.home, &installed)
+        } else {
+            fix::Agent::Claude
+        };
         Self {
             page,
             activity: matches!(page, Page::Activity | Page::Hooks)
@@ -602,6 +724,7 @@ impl Screen {
                 Ok(Vec::new())
             },
             input: String::new(),
+            cel_input: String::new(),
             editing: false,
             confirmation: None,
             task: TaskState::Idle,
@@ -619,6 +742,9 @@ impl Screen {
             } else {
                 Vec::new()
             },
+            saas_agent,
+            history_window: HistoryWindow::Last30Days,
+            tool_args: ToolArgsMode::FilteredAndRedacted,
         }
     }
 
@@ -679,7 +805,22 @@ impl Screen {
                 Confirmation::Install(_) => "Apply hooks",
                 Confirmation::Remove => "Confirm removal",
                 Confirmation::Send(_) | Confirmation::Review(_) => "Start agent",
-                Confirmation::Update => "Check for updates",
+                Confirmation::Update => {
+                    return vec![
+                        ("Check for updates", Command::Confirm),
+                        ("Install update", Command::InstallUpdate),
+                        ("Cancel", Command::Cancel),
+                    ];
+                }
+                Confirmation::Doctor => {
+                    return vec![
+                        ("Run offline check", Command::Confirm),
+                        ("Run online check (verify SaaS)", Command::DoctorOnline),
+                        ("Cancel", Command::Cancel),
+                    ];
+                }
+                Confirmation::SaasLogin => "Start browser login",
+                Confirmation::SaasDisconnect => "Disconnect",
             };
             return vec![(label, Command::Confirm), ("Cancel", Command::Cancel)];
         }
@@ -697,6 +838,7 @@ impl Screen {
                 ("Remove runtime guards…", Command::Remove),
                 ("Mask personal information…", Command::Modes),
                 ("Replay rules against history", Command::ReplayRules),
+                ("Test custom CEL expression", Command::CustomReplay),
                 ("Run doctor check", Command::Doctor),
             ],
             Page::Pii => vec![
@@ -708,6 +850,11 @@ impl Screen {
                 ("Preview sync summary locally", Command::Preview),
                 ("Check for updates…", Command::Update),
                 ("Choose an agent…", Command::ChooseAgent),
+                ("SaaS agent", Command::SaasAgent),
+                ("Connect SaaS (browser login)…", Command::SaasLogin),
+                ("Disconnect SaaS…", Command::SaasDisconnect),
+                ("History window", Command::HistoryWindow),
+                ("Tool arguments", Command::ToolArgs),
                 ("Import session history to SaaS", Command::HistoryImport),
                 ("Export feedback bundle", Command::Feedback),
             ],
@@ -763,16 +910,54 @@ impl Screen {
     }
 
     pub(super) fn poll(&mut self) {
+        let mut finished = false;
         let TaskState::Loading(receiver) = &self.task else {
             return;
         };
-        let result = match receiver.try_recv() {
-            Ok(result) => result,
-            Err(TryRecvError::Empty) => return,
-            Err(TryRecvError::Disconnected) => Err("Background check stopped unexpectedly.".into()),
-        };
-        self.output = result.unwrap_or_else(|error| error);
-        self.task = TaskState::Idle;
+        loop {
+            match receiver.try_recv() {
+                Ok(TaskEvent::Progress(message)) => {
+                    self.output = message;
+                    self.scroll = 0;
+                }
+                Ok(TaskEvent::Done(result)) => {
+                    self.output = result.unwrap_or_else(|error| error);
+                    self.scroll = 0;
+                    finished = true;
+                    break;
+                }
+                Err(TryRecvError::Empty) => break,
+                Err(TryRecvError::Disconnected) => {
+                    self.output = "Background check stopped unexpectedly.".into();
+                    self.scroll = 0;
+                    finished = true;
+                    break;
+                }
+            }
+        }
+        if finished {
+            self.task = TaskState::Idle;
+        }
+    }
+
+    fn spawn_task(
+        &mut self,
+        name: &str,
+        initial: impl Into<String>,
+        error_message: &str,
+        work: impl FnOnce(mpsc::SyncSender<TaskEvent>) + Send + 'static,
+    ) -> Result<String, String> {
+        let (sender, receiver) = mpsc::sync_channel(32);
+        match std::thread::Builder::new()
+            .name(name.into())
+            .spawn(move || work(sender))
+        {
+            Ok(_) => {
+                self.task = TaskState::Loading(receiver);
+                Ok(initial.into())
+            }
+            Err(_) => Err(error_message.into()),
+        }
     }
 
     pub(super) fn invalidate(&mut self) {
@@ -793,17 +978,47 @@ impl Screen {
                     return ScreenAction::Continue;
                 }
                 if self.editing {
-                    match key.code {
-                        KeyCode::Esc | KeyCode::Enter => self.editing = false,
-                        KeyCode::Backspace => {
-                            self.input.pop();
+                    if self.page == Page::Hooks {
+                        match key.code {
+                            KeyCode::Esc => {
+                                self.editing = false;
+                            }
+                            KeyCode::Enter => {
+                                self.editing = false;
+                                let expr = self.cel_input.trim().to_owned();
+                                if expr.is_empty() {
+                                    self.output =
+                                        "Enter a CEL expression before running replay.".into();
+                                    self.scroll = 0;
+                                } else {
+                                    let result = self.run_custom_replay(expr, configuration);
+                                    self.output = result.unwrap_or_else(|error| error);
+                                    self.scroll = 0;
+                                }
+                            }
+                            KeyCode::Backspace => {
+                                self.cel_input.pop();
+                            }
+                            KeyCode::Char(character)
+                                if !key.modifiers.contains(KeyModifiers::CONTROL) =>
+                            {
+                                self.append_cel(&character.to_string());
+                            }
+                            _ => {}
                         }
-                        KeyCode::Char(character)
-                            if !key.modifiers.contains(KeyModifiers::CONTROL) =>
-                        {
-                            self.append(&character.to_string());
+                    } else {
+                        match key.code {
+                            KeyCode::Esc | KeyCode::Enter => self.editing = false,
+                            KeyCode::Backspace => {
+                                self.input.pop();
+                            }
+                            KeyCode::Char(character)
+                                if !key.modifiers.contains(KeyModifiers::CONTROL) =>
+                            {
+                                self.append(&character.to_string());
+                            }
+                            _ => {}
                         }
-                        _ => {}
                     }
                     return ScreenAction::Continue;
                 }
@@ -817,6 +1032,35 @@ impl Screen {
                     *mode = mode.cycle(*agent, key.code == KeyCode::Left);
                     self.targets.clear();
                     return ScreenAction::Continue;
+                }
+                if self.confirmation.is_none()
+                    && self.page == Page::Connect
+                    && matches!(key.code, KeyCode::Left | KeyCode::Right)
+                    && let Some(&(_, selected_command)) = self.commands().get(self.selected)
+                {
+                    let backwards = key.code == KeyCode::Left;
+                    match selected_command {
+                        Command::SaasAgent => {
+                            self.saas_agent = self.saas_agent.step(if backwards { -1 } else { 1 });
+                            self.targets.clear();
+                            return ScreenAction::Continue;
+                        }
+                        Command::HistoryWindow => {
+                            self.history_window = if backwards {
+                                self.history_window.prev()
+                            } else {
+                                self.history_window.next()
+                            };
+                            self.targets.clear();
+                            return ScreenAction::Continue;
+                        }
+                        Command::ToolArgs => {
+                            self.tool_args = self.tool_args.toggle();
+                            self.targets.clear();
+                            return ScreenAction::Continue;
+                        }
+                        _ => {}
+                    }
                 }
                 match key.code {
                     KeyCode::Char('q') => return ScreenAction::Quit,
@@ -857,7 +1101,11 @@ impl Screen {
                 }
             }
             Event::Paste(text) if self.editing => {
-                self.append(&text);
+                if self.page == Page::Hooks {
+                    self.append_cel(&text);
+                } else {
+                    self.append(&text);
+                }
                 return ScreenAction::Continue;
             }
             Event::Mouse(mouse) => match mouse.kind {
@@ -903,6 +1151,100 @@ impl Screen {
         }
     }
 
+    fn append_cel(&mut self, text: &str) {
+        if self.cel_input.len().saturating_add(text.len()) > CEL_INPUT_BYTES_MAX {
+            self.output = "CEL expression exceeds the 4 KiB limit. Nothing added.".into();
+        } else {
+            self.cel_input
+                .extend(text.chars().filter(|character| !character.is_control()));
+            self.output.clear();
+        }
+    }
+
+    fn run_custom_replay(
+        &mut self,
+        expr: String,
+        configuration: &Configuration,
+    ) -> Result<String, String> {
+        let home = configuration.home.clone();
+        let initial = format!("Replaying custom CEL expression ({expr})…");
+        self.spawn_task(
+            "gentrail-custom-replay",
+            initial,
+            "Cannot start custom CEL replay.",
+            move |sender| {
+                let result = match crate::replay::replay_cel_with_options(&home, &expr, true) {
+                    Ok(res) => {
+                        let mut lines = vec![
+                            format!("Custom CEL replay: {expr}"),
+                            format!(
+                                "History: matched {} / {} calls across {} sessions ({} files scanned)",
+                                res.matched_calls,
+                                res.total_calls,
+                                res.matched_sessions,
+                                res.files_scanned
+                            ),
+                        ];
+                        if !res.by_tool.is_empty() {
+                            let by_tool = res
+                                .by_tool
+                                .iter()
+                                .map(|(tool, count)| format!("{tool}: {count}"))
+                                .collect::<Vec<_>>()
+                                .join(", ");
+                            lines.push(format!("By tool: {by_tool}"));
+                        }
+                        if let Some(fs) = &res.fault_suite {
+                            lines.push(format!(
+                                "Fault suite: {}/{} risky caught, {}/{} benign false positives ({} cases)",
+                                fs.risky_caught,
+                                fs.risky_total,
+                                fs.benign_false_positives,
+                                fs.benign_total,
+                                fs.total_cases
+                            ));
+                            for case in &fs.cases {
+                                let outcome = if case.matched { "MATCH" } else { "PASS " };
+                                lines.push(format!(
+                                    "  [{outcome}] {} ({}, {})",
+                                    case.id, case.category, case.tool_name
+                                ));
+                            }
+                        }
+                        Ok(lines.join("\n"))
+                    }
+                    Err(e) => Err(format!("Custom CEL replay failed: {}", sanitize_tui_error(&e))),
+                };
+                let _ = sender.send(TaskEvent::Done(result));
+            },
+        )
+    }
+
+    fn run_doctor(
+        &mut self,
+        online: bool,
+        configuration: &Configuration,
+    ) -> Result<String, String> {
+        let home = configuration.home.clone();
+        let scope = self.scope.clone();
+        let initial = if online {
+            "Running online doctor checks (verifying SaaS credentials)…"
+        } else {
+            "Running offline doctor checks…"
+        };
+        self.spawn_task(
+            "gentrail-doctor",
+            initial,
+            "Cannot start doctor check.",
+            move |sender| {
+                let report = crate::doctor::run(&home, &scope, online);
+                let _ = sender.send(TaskEvent::Done(Ok(sanitize_tui_error(
+                    &report.render_text(),
+                ))));
+            },
+        )
+    }
+
     fn activate(
         &mut self,
         command: Command,
@@ -925,98 +1267,198 @@ impl Screen {
                 return ScreenAction::Continue;
             }
             Command::Doctor => {
-                let report = crate::doctor::run(&configuration.home, &self.scope, false);
-                self.output = report.render_text();
+                self.confirmation = Some(Confirmation::Doctor);
+                self.selected = 0;
+                return ScreenAction::Continue;
+            }
+            Command::DoctorOnline => {
+                self.confirmation = None;
+                self.selected = 0;
+                self.run_doctor(true, configuration)
+            }
+            Command::SaasAgent => {
+                self.saas_agent = self.saas_agent.step(1);
+                return ScreenAction::Continue;
+            }
+            Command::SaasLogin => {
+                self.confirmation = Some(Confirmation::SaasLogin);
+                self.selected = 0;
+                return ScreenAction::Continue;
+            }
+            Command::SaasDisconnect => {
+                self.confirmation = Some(Confirmation::SaasDisconnect);
+                self.selected = 0;
+                return ScreenAction::Continue;
+            }
+            Command::HistoryWindow => {
+                self.history_window = self.history_window.next();
+                return ScreenAction::Continue;
+            }
+            Command::ToolArgs => {
+                self.tool_args = self.tool_args.toggle();
                 return ScreenAction::Continue;
             }
             Command::HistoryImport => {
-                let agent = self
-                    .agents
-                    .first()
-                    .map(|a| a.agent)
-                    .unwrap_or(fix::Agent::Claude);
-                match crate::saas::import_history(&configuration.home, agent, false, Some(30)) {
-                    Ok(res) => {
-                        self.output = format!(
-                            "Imported {} accepted / {} submitted ({} rejected) spans ({} tool calls, {} usage records across {} sessions) for {} in {} batch(es).",
-                            res.spans_accepted,
-                            res.spans_submitted,
-                            res.spans_rejected,
-                            res.tool_calls_found,
-                            res.usage_records_found,
-                            res.sessions_found,
-                            res.agent,
-                            res.batches_sent
-                        );
-                    }
-                    Err(e) => {
-                        self.output = format!("History import failed: {e}");
-                    }
-                }
-                return ScreenAction::Continue;
+                let home = configuration.home.clone();
+                let agent = self.saas_agent;
+                let window = self.history_window;
+                let tool_args = self.tool_args;
+                let initial = format!(
+                    "{} session history for {} ({}, {})…",
+                    if window.dry_run() {
+                        "Scanning"
+                    } else {
+                        "Importing"
+                    },
+                    agent.name(),
+                    window.label(),
+                    tool_args.label(),
+                );
+                self.spawn_task(
+                    "gentrail-history-import",
+                    initial,
+                    "Cannot start history import.",
+                    move |sender| {
+                        let result = match crate::saas::import_history(
+                            &home,
+                            agent,
+                            window.dry_run(),
+                            window.window_days(),
+                        ) {
+                            Ok(res) if res.dry_run => Ok(format!(
+                                "Dry run ({}, {}, {}): {} session(s), {} tool call(s), {} model usage record(s) ready to import.",
+                                res.agent,
+                                window.label(),
+                                tool_args.label(),
+                                res.sessions_found,
+                                res.tool_calls_found,
+                                res.usage_records_found,
+                            )),
+                            Ok(res) => Ok(format!(
+                                "Imported {} accepted / {} submitted ({} rejected) spans ({} tool calls, {} usage records across {} sessions, {}, {}) for {} in {} batch(es).",
+                                res.spans_accepted,
+                                res.spans_submitted,
+                                res.spans_rejected,
+                                res.tool_calls_found,
+                                res.usage_records_found,
+                                res.sessions_found,
+                                window.label(),
+                                tool_args.label(),
+                                res.agent,
+                                res.batches_sent
+                            )),
+                            Err(e) => Err(format!(
+                                "History import failed ({}): {}",
+                                tool_args.label(),
+                                sanitize_tui_error(&e)
+                            )),
+                        };
+                        let _ = sender.send(TaskEvent::Done(result));
+                    },
+                )
             }
             Command::Feedback => {
-                let out_path = std::env::current_dir()
-                    .unwrap_or_else(|_| configuration.home.clone())
-                    .join("gentrail-feedback.json");
-                match crate::feedback::build_bundle(&configuration.home, &self.scope, None)
-                    .and_then(|b| {
-                        let encoded = serde_json::to_vec_pretty(&b)
-                            .map_err(|e| format!("encode feedback: {e}"))?;
-                        std::fs::write(&out_path, encoded)
-                            .map_err(|e| format!("write {}: {e}", out_path.display()))
-                    }) {
-                    Ok(()) => {
-                        self.output = format!(
-                            "Saved redacted feedback bundle to {} (no raw transcripts, nothing uploaded).",
-                            out_path.display()
-                        );
-                    }
-                    Err(e) => {
-                        self.output = format!("Feedback export failed: {e}");
-                    }
-                }
-                return ScreenAction::Continue;
+                let home = configuration.home.clone();
+                let scope = self.scope.clone();
+                let use_agent_dirs = configuration.use_agent_dirs;
+                self.spawn_task(
+                    "gentrail-feedback",
+                    "Building redacted feedback bundle…",
+                    "Cannot start feedback export.",
+                    move |sender| {
+                        let out_dir = if use_agent_dirs {
+                            std::env::current_dir().unwrap_or_else(|_| home.clone())
+                        } else {
+                            home.clone()
+                        };
+                        let out_path = out_dir.join("gentrail-feedback.json");
+                        let result = crate::feedback::build_bundle(&home, &scope, None)
+                            .and_then(|b| {
+                                let encoded = serde_json::to_vec_pretty(&b)
+                                    .map_err(|e| format!("encode feedback: {e}"))?;
+                                std::fs::write(&out_path, encoded)
+                                    .map_err(|e| format!("write {}: {e}", out_path.display()))
+                            })
+                            .map(|()| {
+                                format!(
+                                    "Saved redacted feedback bundle to {} (no raw transcripts, nothing uploaded).",
+                                    out_path.display()
+                                )
+                            })
+                            .map_err(|e| format!("Feedback export failed: {}", sanitize_tui_error(&e)));
+                        let _ = sender.send(TaskEvent::Done(result));
+                    },
+                )
             }
             Command::ReplayRules => {
-                let rules_path = configuration.home.join(".config/gentrail/rules.json");
-                let mut report_lines = Vec::new();
-                if let Ok(raw) = std::fs::read_to_string(&rules_path)
-                    && let Ok(val) = serde_json::from_str::<serde_json::Value>(&raw)
-                    && let Some(rules) = val.get("rules").and_then(serde_json::Value::as_array)
-                {
-                    for rule in rules {
-                        let name = rule
-                            .get("name")
-                            .and_then(serde_json::Value::as_str)
-                            .unwrap_or("unnamed rule");
-                        let expr = rule
-                            .get("condition")
-                            .and_then(|c| c.get("cel"))
-                            .and_then(serde_json::Value::as_str)
-                            .unwrap_or("");
-                        if expr.is_empty() {
-                            continue;
+                let home = configuration.home.clone();
+                self.spawn_task(
+                    "gentrail-replay-rules",
+                    "Replaying local CEL rules against history and fault suite…",
+                    "Cannot start rule replay.",
+                    move |sender| {
+                        let rules_path = home.join(".config/gentrail/rules.json");
+                        let mut report_lines = Vec::new();
+                        if let Ok(raw) = std::fs::read_to_string(&rules_path)
+                            && let Ok(val) = serde_json::from_str::<serde_json::Value>(&raw)
+                            && let Some(rules) =
+                                val.get("rules").and_then(serde_json::Value::as_array)
+                        {
+                            for rule in rules {
+                                let name = rule
+                                    .get("name")
+                                    .and_then(serde_json::Value::as_str)
+                                    .unwrap_or("unnamed rule");
+                                let expr = rule
+                                    .get("condition")
+                                    .and_then(|c| c.get("cel"))
+                                    .and_then(serde_json::Value::as_str)
+                                    .unwrap_or("");
+                                if expr.is_empty() {
+                                    continue;
+                                }
+                                match crate::replay::replay_cel_with_options(&home, expr, true) {
+                                    Ok(res) => {
+                                        let fault_summary = res
+                                            .fault_suite
+                                            .as_ref()
+                                            .map(|fs| {
+                                                format!(
+                                                    " · fault suite: {}/{} risky caught, {}/{} benign false positives",
+                                                    fs.risky_caught,
+                                                    fs.risky_total,
+                                                    fs.benign_false_positives,
+                                                    fs.benign_total
+                                                )
+                                            })
+                                            .unwrap_or_default();
+                                        report_lines.push(format!(
+                                            "• {name}: matched {} / {} calls across {} sessions{fault_summary}",
+                                            res.matched_calls, res.total_calls, res.matched_sessions
+                                        ));
+                                    }
+                                    Err(e) => report_lines.push(format!(
+                                        "• {name}: replay error ({})",
+                                        sanitize_tui_error(&e)
+                                    )),
+                                }
+                            }
                         }
-                        match crate::replay::replay_cel(&configuration.home, expr) {
-                            Ok(res) => report_lines.push(format!(
-                                "• {name}: matched {} / {} calls across {} sessions",
-                                res.matched_calls, res.total_calls, res.matched_sessions
-                            )),
-                            Err(e) => report_lines.push(format!("• {name}: replay error ({e})")),
-                        }
-                    }
-                }
-                if report_lines.is_empty() {
-                    self.output =
-                        "No local CEL rules found in ~/.config/gentrail/rules.json to replay."
-                            .into();
-                } else {
-                    self.output = format!(
-                        "Rule replay results (read-only):\n{}",
-                        report_lines.join("\n")
-                    );
-                }
+                        let output = if report_lines.is_empty() {
+                            "No local CEL rules found in ~/.config/gentrail/rules.json to replay."
+                                .into()
+                        } else {
+                            format!(
+                                "Rule replay results (read-only):\n{}",
+                                report_lines.join("\n")
+                            )
+                        };
+                        let _ = sender.send(TaskEvent::Done(Ok(output)));
+                    },
+                )
+            }
+            Command::CustomReplay => {
+                self.editing = true;
                 return ScreenAction::Continue;
             }
             Command::ChooseRepairAgent => {
@@ -1061,20 +1503,15 @@ impl Screen {
             Command::Verify => {
                 *self = Self::new(Page::Activity, configuration);
                 let home = configuration.hook_home().map(std::path::Path::to_owned);
-                let (sender, receiver) = mpsc::sync_channel(1);
-                let task = std::thread::Builder::new()
-                    .name("gentrail-verify".into())
-                    .spawn(move || {
+                self.spawn_task(
+                    "gentrail-verify",
+                    "Checking installed protection with synthetic text…",
+                    "Cannot start verification.",
+                    move |sender| {
                         let message = crate::guard::verification_summary(home.as_deref());
-                        let _ = sender.send(Ok(message));
-                    });
-                match task {
-                    Ok(_) => {
-                        self.task = TaskState::Loading(receiver);
-                        Ok("Checking installed protection with synthetic text…".into())
-                    }
-                    Err(_) => Err("Cannot start verification.".into()),
-                }
+                        let _ = sender.send(TaskEvent::Done(Ok(message)));
+                    },
+                )
             }
             Command::Back => return ScreenAction::Back,
             Command::ChooseAgent => {
@@ -1174,6 +1611,19 @@ impl Screen {
                 self.selected = 0;
                 return ScreenAction::Continue;
             }
+            Command::InstallUpdate => {
+                self.confirmation = None;
+                self.selected = 0;
+                self.spawn_task(
+                    "gentrail-update-install",
+                    "Downloading and verifying release update…",
+                    "Cannot start update install.",
+                    move |sender| {
+                        let result = update::run(false).map_err(|e| sanitize_tui_error(&e));
+                        let _ = sender.send(TaskEvent::Done(result));
+                    },
+                )
+            }
             Command::Edit => {
                 self.editing = true;
                 return ScreenAction::Continue;
@@ -1213,23 +1663,69 @@ impl Screen {
                     Some(Confirmation::Remove) => {
                         self.hooks(hooks::Action::Remove, self.mode, configuration)
                     }
-                    Some(Confirmation::Update) => {
-                        let (sender, receiver) = mpsc::sync_channel(1);
-                        match std::thread::Builder::new()
-                            .name("gentrail-update-check".into())
-                            .spawn(move || {
-                                let _ = sender.send(update::run(true).map(|message| {
+                    Some(Confirmation::Update) => self.spawn_task(
+                        "gentrail-update-check",
+                        "Checking release metadata…",
+                        "Cannot start update check.",
+                        move |sender| {
+                            let result = update::run(true)
+                                .map(|message| {
                                     message.replace(
                                         " Run gentrail update to install.",
                                         " No update was installed.",
                                     )
-                                }));
-                            }) {
-                            Ok(_) => {
-                                self.task = TaskState::Loading(receiver);
-                                Ok("Checking release metadata…".into())
+                                })
+                                .map_err(|e| sanitize_tui_error(&e));
+                            let _ = sender.send(TaskEvent::Done(result));
+                        },
+                    ),
+                    Some(Confirmation::Doctor) => self.run_doctor(false, configuration),
+                    Some(Confirmation::SaasLogin) => {
+                        let home = configuration.home.clone();
+                        let agent = self.saas_agent;
+                        let initial = format!("Starting browser login for {}…", agent.name());
+                        self.spawn_task(
+                            "gentrail-saas-login",
+                            initial,
+                            "Cannot start browser login.",
+                            move |sender| {
+                                let url_sender = sender.clone();
+                                let result = crate::saas::desktop_login(
+                                    &home,
+                                    agent,
+                                    SAAS_DEFAULT_ORIGIN,
+                                    |url| {
+                                        let _ = url_sender.try_send(TaskEvent::Progress(format!(
+                                            "Open this link in your browser to approve {}:\n  {url}\nWaiting for approval…",
+                                            agent.name()
+                                        )));
+                                    },
+                                )
+                                .map(|conn| {
+                                    format!("Connected {} to {}.", agent.name(), conn.endpoint)
+                                })
+                                .map_err(|e| {
+                                    format!("SaaS login failed: {}", sanitize_tui_error(&e))
+                                });
+                                let _ = sender.send(TaskEvent::Done(result));
+                            },
+                        )
+                    }
+                    Some(Confirmation::SaasDisconnect) => {
+                        let agent = self.saas_agent;
+                        match crate::saas::Connection::remove(&configuration.home, agent) {
+                            Ok(true) => {
+                                Ok(format!("Disconnected {} from Gentrail SaaS.", agent.name()))
                             }
-                            Err(_) => Err("Cannot start update check.".into()),
+                            Ok(false) => Ok(format!(
+                                "No SaaS connection was configured for {}.",
+                                agent.name()
+                            )),
+                            Err(e) => Err(format!(
+                                "Failed to disconnect {}: {}",
+                                agent.name(),
+                                sanitize_tui_error(&e)
+                            )),
                         }
                     }
                     None | Some(Confirmation::Modes(_) | Confirmation::ChooseRepairAgent) => {
@@ -1249,23 +1745,19 @@ impl Screen {
                     Ok(None) => pii::redact(&self.input),
                     Ok(Some(client)) => {
                         let input = self.input.clone();
-                        let (sender, receiver) = mpsc::sync_channel(1);
-                        match std::thread::Builder::new()
-                            .name("gentrail-presidio".into())
-                            .spawn(move || {
+                        self.spawn_task(
+                            "gentrail-presidio",
+                            "Checking with Presidio…",
+                            "Cannot start Presidio check.",
+                            move |sender| {
                                 let result = if detect {
                                     client.detect(&input).and_then(format)
                                 } else {
                                     client.redact(&input)
                                 };
-                                let _ = sender.send(result);
-                            }) {
-                            Ok(_) => {
-                                self.task = TaskState::Loading(receiver);
-                                Ok("Checking with Presidio…".into())
-                            }
-                            Err(_) => Err("Cannot start Presidio check.".into()),
-                        }
+                                let _ = sender.send(TaskEvent::Done(result));
+                            },
+                        )
                     }
                 }
             }
@@ -1311,13 +1803,62 @@ impl Screen {
     }
 
     pub(super) fn navigation_control(&self) -> Option<Control> {
-        if self.confirmation.is_some() || !matches!(self.task, TaskState::Idle) {
+        if self.confirmation.is_some() || self.editing || !matches!(self.task, TaskState::Idle) {
             return None;
         }
         match self.page {
             Page::Activity => Some(Control::Activity),
             Page::Hooks => Some(Control::Hooks),
             _ => None,
+        }
+    }
+
+    pub(super) fn footer_hint(&self) -> &'static str {
+        if self.editing {
+            return match self.page {
+                Page::Hooks => "Type or paste CEL  ⏎ run replay  esc cancel",
+                Page::Pii => "Type or paste text  ⏎ done  esc done",
+                _ => "Type or paste  ⏎ done  esc cancel",
+            };
+        }
+        match self.confirmation {
+            Some(Confirmation::Modes(_)) => "↑↓ agent  ←→ mode  ⏎ review  esc cancel",
+            Some(_) => "↑↓ move  ⏎ confirm  esc cancel",
+            None => "↑↓ move  ⏎ select  esc back  ^C quit",
+        }
+    }
+
+    #[cfg(test)]
+    pub(super) fn page(&self) -> Page {
+        self.page
+    }
+
+    #[cfg(test)]
+    pub(super) fn is_editing(&self) -> bool {
+        self.editing
+    }
+
+    #[cfg(test)]
+    pub(super) fn would_hit_network_on_confirm(&self) -> bool {
+        matches!(
+            self.confirmation,
+            Some(Confirmation::Update | Confirmation::SaasLogin)
+        )
+    }
+
+    #[cfg(test)]
+    pub(super) fn target_rects(&self) -> Vec<Rect> {
+        self.targets.iter().map(|&(rect, _, _)| rect).collect()
+    }
+
+    #[cfg(test)]
+    pub(super) fn wait_idle(&mut self) {
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while !matches!(self.task, TaskState::Idle) && Instant::now() < deadline {
+            self.poll();
+            if !matches!(self.task, TaskState::Idle) {
+                std::thread::sleep(Duration::from_millis(5));
+            }
         }
     }
 
@@ -1398,9 +1939,7 @@ impl Screen {
                         }
                     )
                 }
-                Some(Confirmation::Modes(_)) => {
-                    "↑↓ Agent   ←→ Mode   Enter Review   Esc Cancel".into()
-                }
+                Some(Confirmation::Modes(_)) => "Choose an agent and protection mode".into(),
                 Some(Confirmation::ChooseRepairAgent) => {
                     "Which agent needs the new Gentrail path?".into()
                 }
@@ -1412,7 +1951,14 @@ impl Screen {
                 }
                 Some(Confirmation::Install(mode)) => format!("Apply {} hooks?", mode_label(*mode)),
                 Some(Confirmation::Remove) => "Remove Gentrail rule hooks?".into(),
-                Some(Confirmation::Update) => "Check release metadata on api.github.com?".into(),
+                Some(Confirmation::Update) => "Check or install updates from github.com?".into(),
+                Some(Confirmation::Doctor) => "Run Gentrail doctor health checks?".into(),
+                Some(Confirmation::SaasLogin) => {
+                    format!("Connect {} to Gentrail SaaS?", self.saas_agent.name())
+                }
+                Some(Confirmation::SaasDisconnect) => {
+                    format!("Disconnect {} from Gentrail SaaS?", self.saas_agent.name())
+                }
                 None => unreachable!("pending confirmation"),
             };
             lines.push(Line::styled(question, bold));
@@ -1605,7 +2151,7 @@ impl Screen {
                 Line::styled("Before you apply", section_style(palette)),
                 Line::raw(match commands[self.selected].1 {
                     Command::Scope => {
-                        "Press Enter to switch between this directory, this repository and all projects. No hooks change until you apply them."
+                        "Switch between this directory, this repository, and all projects. No hooks change until you apply them."
                     }
                     Command::Mode | Command::Install => match self.mode {
                         Mode::Observe => {
@@ -1620,6 +2166,15 @@ impl Screen {
                     }
                     Command::Modes => {
                         "Sensitive data protection is separate from rule hooks. Its settings apply across projects."
+                    }
+                    Command::ReplayRules => {
+                        "Replays saved local CEL rules against session history and the 8-case fault suite."
+                    }
+                    Command::CustomReplay => {
+                        "Test a custom CEL expression against local session history and the 8-case fault suite."
+                    }
+                    Command::Doctor => {
+                        "Inspect local binaries, sessions, hooks, instruction files, and optional SaaS access."
                     }
                     _ => {
                         "Installed means configured. Restart the agent and check that it trusts the hook."
@@ -1653,9 +2208,7 @@ impl Screen {
             Page::Pii => vec![
                 Line::raw(match self.presidio {
                     Ok(Some(_)) => "Check and redact send the full input to local Presidio.",
-                    Ok(None) => {
-                        "Enter text locally. Input is hidden. Esc / Enter finishes editing."
-                    }
+                    Ok(None) => "Enter text locally. Input is hidden.",
                     Err(_) => "Cannot read PII settings. Checks unavailable.",
                 }),
                 Line::raw(format!(
@@ -1667,9 +2220,11 @@ impl Screen {
             ],
             Page::Connect if self.confirmation.is_some() => Vec::new(),
             Page::Connect => vec![
-                Line::raw("Preview your last scan or check for updates."),
+                Line::raw("Preview your last scan, connect SaaS, or check for updates."),
                 Line::raw("  The preview stays local. It contains only counts and dates."),
-                Line::raw("  Update checks contact GitHub only after confirmation."),
+                Line::raw(
+                    "  Update checks and SaaS login contact the network only after confirmation.",
+                ),
             ],
         };
         for (index, line) in details.into_iter().enumerate() {
@@ -1679,6 +2234,39 @@ impl Screen {
                 muted
             };
             lines.push(line.style(style));
+        }
+        if self.page == Page::Connect && self.confirmation.is_none() {
+            lines.extend(saas_status_lines(palette, &configuration.home));
+        }
+        if self.page == Page::Hooks && self.confirmation.is_none() && self.editing {
+            lines.push(Line::default());
+            lines.push(Line::styled(
+                "Custom CEL expression",
+                section_style(palette),
+            ));
+            let prompt = if self.cel_input.is_empty() {
+                Line::from(vec![
+                    Span::styled(
+                        "> ",
+                        Style::default()
+                            .fg(palette.accent)
+                            .add_modifier(Modifier::BOLD),
+                    ),
+                    Span::styled("e.tool_name == 'Bash'", muted),
+                ])
+            } else {
+                Line::from(vec![
+                    Span::styled(
+                        "> ",
+                        Style::default()
+                            .fg(palette.accent)
+                            .add_modifier(Modifier::BOLD),
+                    ),
+                    Span::styled(self.cel_input.clone(), bold),
+                    Span::styled("▏", Style::default().fg(palette.accent)),
+                ])
+            };
+            lines.push(prompt);
         }
         if self.page == Page::Hooks {
             if let Err(error) = &self.hook_status {
@@ -1715,9 +2303,34 @@ impl Screen {
         }
         if let Some(Confirmation::Update) = &self.confirmation {
             lines.push(Line::styled(
-                "No session data is sent. No binary is installed.",
+                "No session data is sent. Check only reads release metadata.",
                 Style::default().fg(palette.warning),
             ));
+            lines.push(Line::raw(
+                "Install downloads the latest release and verifies its SHA-256 checksum before replacing this binary.",
+            ));
+        }
+        if let Some(Confirmation::Doctor) = &self.confirmation {
+            lines.push(Line::raw(
+                "Offline check stays local and inspects binaries, sessions, hooks, and instruction files.",
+            ));
+            lines.push(Line::raw(
+                "Online check also contacts your configured SaaS endpoint to verify credentials.",
+            ));
+        }
+        if let Some(Confirmation::SaasLogin) = &self.confirmation {
+            lines.push(Line::raw(format!(
+                "Opens browser approval on {SAAS_DEFAULT_ORIGIN}."
+            )));
+            lines.push(Line::raw(
+                "Credentials are saved locally. No session transcripts are uploaded during login.",
+            ));
+        }
+        if let Some(Confirmation::SaasDisconnect) = &self.confirmation {
+            lines.push(Line::raw(
+                "Removes the saved local SaaS connection and API key for this agent.",
+            ));
+            lines.push(Line::raw("Local history and rule hooks stay unchanged."));
         }
         if self.page != Page::Activity && self.confirmation.is_none() && !self.output.is_empty() {
             lines.push(Line::raw(""));
@@ -1770,6 +2383,11 @@ impl Screen {
                     }
                 ),
                 Command::Mode => format!("Mode: {}", mode_label(self.mode)),
+                Command::SaasAgent => format!("SaaS agent: {}", self.saas_agent.name()),
+                Command::HistoryWindow => {
+                    format!("History window: {}", self.history_window.label())
+                }
+                Command::ToolArgs => format!("Tool arguments: {}", self.tool_args.label()),
                 _ => label.into(),
             };
             let (line, target_width) = if self.has_overview() {

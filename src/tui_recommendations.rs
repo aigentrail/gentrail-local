@@ -265,6 +265,7 @@ pub(super) struct Panel {
     grouped: bool,
     action: usize,
     preview_evidence: bool,
+    preview_visible: bool,
     picker: Option<priorities::Picker>,
     filter: State,
     list: ListState,
@@ -286,6 +287,7 @@ impl Default for Panel {
             grouped: false,
             action: 0,
             preview_evidence: false,
+            preview_visible: false,
             picker: None,
             filter: State::Open,
             list: ListState::default().with_selected(Some(0)),
@@ -851,6 +853,12 @@ impl Panel {
         }
     }
 
+    pub(super) fn showing_preview_evidence(&self) -> bool {
+        matches!(self.presentation, Presentation::List)
+            && self.preview_evidence
+            && self.preview_visible
+    }
+
     pub(super) fn draw_help(&mut self, palette: &Palette, frame: &mut Frame, area: Rect) {
         let mut help = String::new();
         match self.presentation {
@@ -913,11 +921,18 @@ impl Panel {
                     .iter()
                     .any(|(_, cmd)| matches!(cmd, Command::Open(_)))
                 {
-                    help.push_str("^D Details");
-                    if self.filter == State::Open {
-                        help.push_str("  Space Toggle  a All/none");
-                        if !self.checked.is_empty() {
-                            help.push_str("  ⏎ Review");
+                    if self.preview_evidence && self.preview_visible {
+                        help.push_str("e Preview  esc Back");
+                    } else {
+                        help.push_str("^D Details");
+                        if self.filter == State::Open {
+                            help.push_str("  Space Toggle  a All/none");
+                            if self.preview_visible {
+                                help.push_str("  e Evidence");
+                            }
+                            if !self.checked.is_empty() {
+                                help.push_str("  ⏎ Review");
+                            }
                         }
                     }
                 } else if self
@@ -1617,11 +1632,13 @@ impl Panel {
                 _ => None,
             }),
         };
+        self.preview_visible = false;
         if open
             && content.width >= 88
             && content.height >= 14
             && let Some(index) = preview_index
         {
+            self.preview_visible = true;
             let [left, _, right] = Layout::horizontal([
                 Constraint::Percentage(46),
                 Constraint::Length(3),
@@ -1630,11 +1647,9 @@ impl Panel {
             .areas(content);
             let show_inline_evidence = right.height >= 26;
             let card_title = if self.preview_evidence {
-                " Evidence   esc back "
-            } else if show_inline_evidence {
-                " Preview "
+                " Evidence "
             } else {
-                " Preview   e evidence "
+                " Preview "
             };
             let panel = Block::new()
                 .title(Line::styled(card_title, Style::default().fg(palette.muted)))
@@ -1689,8 +1704,6 @@ impl Panel {
                         ]));
                     }
                 }
-                ev_lines.push(Line::raw(""));
-                ev_lines.push(Line::styled("Press esc or e to return to Preview", muted));
                 let paragraph = Paragraph::new(ev_lines).wrap(Wrap { trim: true });
                 let card_h = (paragraph.line_count(inner_width) as u16)
                     .saturating_add(4)
@@ -1762,25 +1775,13 @@ impl Panel {
                     0
                 };
 
-                let [
-                    head,
-                    metrics_area,
-                    _,
-                    diff_area,
-                    _,
-                    ev_area,
-                    _,
-                    action_bar,
-                    _,
-                ] = Layout::vertical([
+                let [head, metrics_area, _, diff_area, _, ev_area, _] = Layout::vertical([
                     Constraint::Length(5),
                     Constraint::Length(4),
                     Constraint::Length(1),
                     Constraint::Length(diff_h),
                     Constraint::Length(u16::from(show_inline_evidence)),
                     Constraint::Length(ev_h),
-                    Constraint::Length(1),
-                    Constraint::Length(1),
                     Constraint::Min(0),
                 ])
                 .areas(inner);
@@ -1885,16 +1886,6 @@ impl Panel {
                             .wrap(Wrap { trim: true })
                             .block(ev_block),
                         ev_area,
-                    );
-                }
-
-                if !show_inline_evidence {
-                    frame.render_widget(
-                        Line::from(vec![
-                            Span::styled("e", bold),
-                            Span::styled(" Evidence", muted),
-                        ]),
-                        action_bar,
                     );
                 }
                 list = left;
