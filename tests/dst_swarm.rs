@@ -180,7 +180,7 @@ fn run_bin(home: &Path, args: &[&str], stdin: Option<&[u8]>) -> Result<Output, S
 // Always/Sometimes invariants and pre-observability JSONL telemetry.
 #[test]
 fn dst_multiverse_scanner_diagnostics_replay_and_hooks() -> TestResult {
-    let (base_seed, seed_count) = swarm_config(24);
+    let (base_seed, seed_count) = swarm_config(36);
     let mut tracker = SimTracker::from_env();
     let saas_server = FaultSaasServer::start()?;
     let swarm_start = Instant::now();
@@ -205,6 +205,7 @@ fn dst_multiverse_scanner_diagnostics_replay_and_hooks() -> TestResult {
         let inject_custom_harness = rng.gen_bool(1, 2);
         let inject_readonly_dir = inject_claude && rng.gen_bool(1, 3);
         let inject_symlink_dir = rng.gen_bool(3, 4);
+        let inject_closed_wal_db = rng.gen_bool(1, 2);
 
         let claude_dir = home.join(".claude/projects/demo");
         if inject_claude {
@@ -239,6 +240,17 @@ fn dst_multiverse_scanner_diagnostics_replay_and_hooks() -> TestResult {
             fs::create_dir_all(&agy_dir)?;
             // Invalid header / truncated SQLite DB must never abort the scan.
             fs::write(agy_dir.join("broken.db"), b"SQLite format 3\0truncated")?;
+        }
+
+        if inject_closed_wal_db {
+            let agy_dir = home.join(".gemini/antigravity-cli/conversations");
+            fs::create_dir_all(&agy_dir)?;
+            let db_path = agy_dir.join("closed_wal.db");
+            let conn = rusqlite::Connection::open(&db_path)?;
+            conn.execute_batch("PRAGMA journal_mode=WAL; PRAGMA wal_autocheckpoint=0;")?;
+            conn.execute_batch(include_str!("fixtures/agy.sql"))?;
+            conn.execute_batch("PRAGMA wal_checkpoint(TRUNCATE);")?;
+            drop(conn);
         }
 
         if inject_stale_hook {
@@ -342,6 +354,51 @@ fn dst_multiverse_scanner_diagnostics_replay_and_hooks() -> TestResult {
             "symlink_session_dir_scanned",
             inject_symlink_dir && scan_out.status.success(),
         );
+        if inject_closed_wal_db {
+            let agy_dir = home.join(".gemini/antigravity-cli/conversations");
+            let make_agy_readonly = rng.gen_bool(1, 2);
+            #[cfg(unix)]
+            if make_agy_readonly {
+                use std::os::unix::fs::PermissionsExt;
+                fs::set_permissions(&agy_dir, fs::Permissions::from_mode(0o555))?;
+            }
+            let wal_scan = run_bin(
+                &home,
+                &[
+                    "scan",
+                    "--scope",
+                    "user",
+                    "--as-of",
+                    "2026-05-31T00:00:00Z",
+                    "--json",
+                    "--home",
+                    &home.to_string_lossy(),
+                ],
+                None,
+            )?;
+            #[cfg(unix)]
+            if make_agy_readonly {
+                use std::os::unix::fs::PermissionsExt;
+                let _ = fs::set_permissions(&agy_dir, fs::Permissions::from_mode(0o755));
+            }
+            let wal_parsed: Value = serde_json::from_slice(&wal_scan.stdout)?;
+            let agy_calls = wal_parsed["agy"]["tool_calls"].as_u64().unwrap_or(0);
+            tracker.always(
+                seed,
+                "closed_wal_sqlite_always_scanned",
+                wal_scan.status.success() && agy_calls == 3,
+                &format!(
+                    "closed WAL SQLite DB scan failed or missed calls: status={:?}, agy_calls={agy_calls}, stderr={}",
+                    wal_scan.status.code(),
+                    String::from_utf8_lossy(&wal_scan.stderr)
+                ),
+            );
+            tracker.sometimes("closed_wal_sqlite_scanned", agy_calls == 3);
+            tracker.sometimes(
+                "closed_wal_sqlite_readonly_dir_scanned",
+                make_agy_readonly && agy_calls == 3,
+            );
+        }
 
         let anomalies = parsed["diagnostics"]["hook_anomalies"]
             .as_array()
@@ -793,6 +850,7 @@ fn dst_multiverse_scanner_diagnostics_replay_and_hooks() -> TestResult {
                 "inject_claude": inject_claude,
                 "inject_corrupt_jsonl": inject_corrupt_jsonl,
                 "inject_bad_sqlite": inject_bad_sqlite,
+                "inject_closed_wal_db": inject_closed_wal_db,
                 "inject_readonly_dir": inject_readonly_dir,
                 "inject_symlink_dir": inject_symlink_dir,
                 "inject_stale_hook": inject_stale_hook,
