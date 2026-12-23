@@ -27,13 +27,42 @@ jobs:
         with:
           key: nightly-swarm-linux-x64
           cache-bin: false
-      - name: Deep property & swarm test pass
+      - name: Deep property, stateful frontier, and TUI swarm pass
         run: |
+          rm -f target/dst-telemetry/swarm.jsonl
           cargo fmt --all -- --check
           cargo clippy --locked --all-targets -- -D warnings
-          cargo test --locked --all-targets
-          GENTRAIL_SWARM_SEEDS=200 GENTRAIL_DST_TELEMETRY_PATH=target/dst-telemetry/swarm.jsonl cargo test --locked --test dst_swarm --test saas_parity
+          GENTRAIL_CREDSTORE=file cargo test --locked --all-targets
+          GENTRAIL_CREDSTORE=file \
+            GENTRAIL_SWARM_SEEDS=200 \
+            GENTRAIL_DST_COMMIT="${GITHUB_SHA}" \
+            GENTRAIL_DST_TELEMETRY_PATH=target/dst-telemetry/swarm.jsonl \
+            cargo test --locked --test dst_swarm --test saas_parity
+          GENTRAIL_CREDSTORE=file \
+            GENTRAIL_SWARM_SEEDS=150 \
+            GENTRAIL_DST_COMMIT="${GITHUB_SHA}" \
+            GENTRAIL_DST_TELEMETRY_PATH=target/dst-telemetry/swarm.jsonl \
+            cargo test --locked --lib tui::tests::dst_tui_frontier_explorer_and_frame_invariants
           bash tools/smoke-onboarding.sh target/debug/gentrail
+      - name: Pre-observability summary and causal correlation report
+        if: always() && hashFiles('target/dst-telemetry/swarm.jsonl') != ''
+        run: |
+          {
+            echo "## DST Pre-Observability Summary (\`${GITHUB_SHA:0:8}\`)"
+            echo '```json'
+            jq -s '{
+              seeds: ([.[] | select(.kind == "seed_run")] | length),
+              steps: ([.[] | select(.kind == "step")] | length),
+              step_failures: ([.[] | select(.kind == "step" and .ok == false)] | length),
+              nuggets: ([.[] | select(.kind == "frontier_nugget")] | length),
+              violations: ([.[] | select(.kind == "always_violation")] | length),
+              binary_size_bytes: ([.[] | select(.kind == "metrics") | .data.binary_size_bytes] | last // 0),
+              swarm_wall_ms: ([.[] | select(.kind == "metrics") | .data.swarm_wall_ms] | last // 0),
+              frontier_metrics: ([.[] | select(.kind == "frontier_metrics") | .data] | last // null),
+              tui_frontier_metrics: ([.[] | select(.kind == "tui_frontier_metrics") | .data] | last // null)
+            }' target/dst-telemetry/swarm.jsonl
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"
       - name: Upload DST pre-observability telemetry
         if: always()
         uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f # v6.0.0

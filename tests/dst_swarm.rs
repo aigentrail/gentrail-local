@@ -6,11 +6,15 @@
 //! telemetry (`GENTRAIL_DST_TELEMETRY_PATH`), and verifies `always` (safety) +
 //! `sometimes` (liveness) invariants across seeds.
 
-use gentrail_local::dst::{Rng, SimTracker, swarm_config};
+use gentrail_local::dst::{Frontier, RewindConfig, Rng, SimTracker, swarm_config};
 use gentrail_local::fix::Agent;
-use gentrail_local::saas::{Connection, DecideRequest, WhenUnreachable, decide, sync_sessions};
+use gentrail_local::saas::{
+    Connection, DecideRequest, WhenUnreachable, decide, import_history, sync_sessions,
+};
 use gentrail_local::scope::Scope;
+use gentrail_local::structures::BitSet64;
 use serde_json::{Value, json};
+use std::collections::BTreeMap;
 use std::fs;
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::TcpListener;
@@ -18,7 +22,7 @@ use std::path::Path;
 use std::process::{Command, Output, Stdio};
 use std::sync::{Arc, Mutex};
 use std::thread;
-use std::time::Instant;
+use std::time::{Duration, Instant, SystemTime};
 use tempfile::TempDir;
 
 type TestResult = Result<(), Box<dyn std::error::Error>>;
@@ -28,6 +32,7 @@ const HARNESSES: [&str; 5] = ["claude", "codex", "pi", "omp", "agy"];
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum SaasFaultMode {
     Ok,
+    PartialReject,
     Http400,
     Http401,
     Http429,
@@ -48,6 +53,7 @@ impl SaasFaultMode {
     fn as_str(self) -> &'static str {
         match self {
             Self::Ok => "ok",
+            Self::PartialReject => "partial_reject",
             Self::Http400 => "http_400",
             Self::Http401 => "http_401",
             Self::Http429 => "http_429",
@@ -115,6 +121,24 @@ impl FaultSaasServer {
                                     .push(parsed);
                             }
                             ("200 OK", r#"{"partialSuccess":{}}"#)
+                        } else if path == "/api/v1/decide" {
+                            ("200 OK", r#"{"decision":"ALLOW"}"#)
+                        } else {
+                            ("200 OK", r#"{"ok":true}"#)
+                        }
+                    }
+                    SaasFaultMode::PartialReject => {
+                        if path == "/v1/traces" {
+                            if let Ok(parsed) = serde_json::from_slice::<Value>(&body_bytes) {
+                                otlp_clone
+                                    .lock()
+                                    .unwrap_or_else(|e| e.into_inner())
+                                    .push(parsed);
+                            }
+                            (
+                                "200 OK",
+                                r#"{"partialSuccess":{"rejectedSpans":"1","errorMessage":"simulated partial reject"}}"#,
+                            )
                         } else if path == "/api/v1/decide" {
                             ("200 OK", r#"{"decision":"ALLOW"}"#)
                         } else {
@@ -673,7 +697,7 @@ fn dst_multiverse_scanner_diagnostics_replay_and_hooks() -> TestResult {
             },
         );
         match saas_fault {
-            SaasFaultMode::Ok | SaasFaultMode::Http401 => {
+            SaasFaultMode::Ok | SaasFaultMode::PartialReject | SaasFaultMode::Http401 => {
                 // 200 ALLOW or 401 account-inactive must never block the user's harness.
                 tracker.always(
                     seed,
@@ -711,7 +735,7 @@ fn dst_multiverse_scanner_diagnostics_replay_and_hooks() -> TestResult {
         let end = "2026-02-01T00:00:00Z".parse()?;
         let sync_res = sync_sessions(&home, end, &Scope::User, Agent::Omp);
         match saas_fault {
-            SaasFaultMode::Ok => {
+            SaasFaultMode::Ok | SaasFaultMode::PartialReject => {
                 tracker.always(
                     seed,
                     "saas_sync_ok_succeeds",
@@ -873,6 +897,1051 @@ fn dst_multiverse_scanner_diagnostics_replay_and_hooks() -> TestResult {
             "binary_size_bytes": binary_size_bytes,
             "swarm_wall_ms": swarm_start.elapsed().as_millis() as u64,
             "seeds": seed_count,
+        }),
+    );
+    tracker.finish();
+    Ok(())
+}
+
+// ============================================================================
+// Stateful Frontier Explorer ("panning for gold" + save-scum branching),
+// Leaky Generative Session/Fault Synthesizer, Metamorphic Conservation Laws,
+// Time-Travel Rewind (`GENTRAIL_SWARM_STOP_AT`), and Real Go Ingestion Oracle
+// (`GENTRAIL_ORACLE_BIN`).
+// ============================================================================
+
+const GEN_MODELS: [(&str, bool); 6] = [
+    ("claude-sonnet-4-6", true),
+    ("claude-opus-4-6", true),
+    ("claude-opus-5-5", true),
+    ("anthropic/claude-sonnet-4-6", true),
+    ("gpt-5.4", false), // priced on PR #1734, may be unpriced on older main oracle
+    ("experimental-unpriced-llm", false),
+];
+
+const GEN_TOOLS: [&str; 4] = ["bash", "read", "write", "grep"];
+
+#[derive(Clone, Debug)]
+struct GeneratedSession {
+    id: String,
+    model: &'static str,
+    always_priced_on_main: bool,
+    tool_calls: usize,
+    failed_calls: usize,
+    input_tokens: i64,
+    output_tokens: i64,
+    cache_read: i64,
+    cache_write: i64,
+    day_offset: u32,
+}
+
+impl GeneratedSession {
+    fn total_tokens(&self) -> i64 {
+        self.input_tokens + self.output_tokens + self.cache_read + self.cache_write
+    }
+}
+
+#[derive(Clone, Debug)]
+enum SimAction {
+    WriteOmpSession {
+        slot: u8,
+        model_idx: usize,
+        tool_calls: usize,
+        fail_first: bool,
+        input_tokens: i64,
+        output_tokens: i64,
+        cache_read: i64,
+        cache_write: i64,
+        day_offset: u32,
+    },
+    AppendCorruptNoise {
+        slot: u8,
+    },
+    WriteClosedWalAgyDb {
+        readonly_dir: bool,
+    },
+    ToggleHooks {
+        agent_idx: usize,
+        install: bool,
+    },
+    SetSaasFault {
+        mode: SaasFaultMode,
+    },
+    RunScan,
+    RunHistoryImport {
+        all_history: bool,
+    },
+    RunDoctorAndFeedback,
+}
+
+impl SimAction {
+    fn name(&self) -> &'static str {
+        match self {
+            Self::WriteOmpSession { .. } => "write_omp_session",
+            Self::AppendCorruptNoise { .. } => "append_corrupt_noise",
+            Self::WriteClosedWalAgyDb { .. } => "write_closed_wal_agy_db",
+            Self::ToggleHooks { .. } => "toggle_hooks",
+            Self::SetSaasFault { .. } => "set_saas_fault",
+            Self::RunScan => "run_scan",
+            Self::RunHistoryImport { all_history: true } => "history_import_all",
+            Self::RunHistoryImport { all_history: false } => "history_import_30d",
+            Self::RunDoctorAndFeedback => "doctor_and_feedback",
+        }
+    }
+
+    fn random(rng: &mut Rng) -> Self {
+        match rng.gen_range(12) {
+            0..=3 => Self::WriteOmpSession {
+                slot: rng.gen_range(5) as u8,
+                model_idx: rng.gen_usize(GEN_MODELS.len()),
+                tool_calls: 1 + rng.gen_usize(3),
+                fail_first: rng.gen_bool(1, 3),
+                input_tokens: 100 + rng.gen_range(20_000) as i64,
+                output_tokens: 50 + rng.gen_range(8_000) as i64,
+                cache_read: if rng.gen_bool(2, 3) {
+                    100 + rng.gen_range(15_000) as i64
+                } else {
+                    0
+                },
+                cache_write: if rng.gen_bool(1, 2) {
+                    50 + rng.gen_range(5_000) as i64
+                } else {
+                    0
+                },
+                // Mix recent (0..25d), boundary (29..31d), and old backfill (35..45d).
+                day_offset: match rng.gen_range(5) {
+                    0..=2 => rng.gen_range(25) as u32,
+                    3 => 29 + rng.gen_range(2) as u32,
+                    _ => 35 + rng.gen_range(10) as u32,
+                },
+            },
+            4 => Self::AppendCorruptNoise {
+                slot: rng.gen_range(5) as u8,
+            },
+            5 => Self::WriteClosedWalAgyDb {
+                readonly_dir: rng.gen_bool(1, 2),
+            },
+            6 => Self::ToggleHooks {
+                agent_idx: rng.gen_usize(HARNESSES.len()),
+                install: rng.gen_bool(2, 3),
+            },
+            7 => {
+                let modes = [
+                    SaasFaultMode::Ok,
+                    SaasFaultMode::Ok,
+                    SaasFaultMode::PartialReject,
+                    SaasFaultMode::Http429,
+                    SaasFaultMode::Http500,
+                ];
+                Self::SetSaasFault {
+                    mode: *rng.choose(&modes),
+                }
+            }
+            8 => Self::RunScan,
+            9 | 10 => Self::RunHistoryImport {
+                all_history: rng.gen_bool(1, 2),
+            },
+            _ => Self::RunDoctorAndFeedback,
+        }
+    }
+}
+
+struct WorldState {
+    sessions: BTreeMap<u8, GeneratedSession>,
+    has_corrupt_noise: bool,
+    has_closed_wal: bool,
+    hooks_installed: bool,
+    saas_mode: SaasFaultMode,
+    features: BitSet64,
+    last_captured_otlp: Vec<Value>,
+}
+
+impl WorldState {
+    fn new() -> Self {
+        Self {
+            sessions: BTreeMap::new(),
+            has_corrupt_noise: false,
+            has_closed_wal: false,
+            hooks_installed: false,
+            saas_mode: SaasFaultMode::Ok,
+            features: BitSet64::EMPTY,
+            last_captured_otlp: Vec::new(),
+        }
+    }
+
+    fn expected_in_window(&self, all_history: bool) -> (usize, usize, i64, bool) {
+        let mut sessions = 0usize;
+        let mut tool_calls = 0usize;
+        let mut tokens = 0i64;
+        let mut has_main_priced = false;
+        for s in self.sessions.values() {
+            if !all_history && s.day_offset >= 30 {
+                continue;
+            }
+            sessions += 1;
+            tool_calls += s.tool_calls;
+            tokens += s.total_tokens();
+            if s.always_priced_on_main {
+                has_main_priced = true;
+            }
+        }
+        (sessions, tool_calls, tokens, has_main_priced)
+    }
+}
+
+fn format_omp_session_jsonl(
+    sess: &GeneratedSession,
+    secret_email: &str,
+    dropped_canary: &str,
+    ts_rfc3339: &str,
+) -> String {
+    let mut lines = Vec::new();
+    lines.push(
+        json!({
+            "type": "session",
+            "id": sess.id,
+            "cwd": "/work/sim-project"
+        })
+        .to_string(),
+    );
+    let mut content = Vec::new();
+    for i in 0..sess.tool_calls {
+        let tool_name = GEN_TOOLS[i % GEN_TOOLS.len()];
+        content.push(json!({
+            "type": "toolCall",
+            "id": format!("{}-call-{i}", sess.id),
+            "name": tool_name,
+            "arguments": {
+                "command": format!("echo /home/victim/repo {secret_email} step={i}"),
+                "notes": dropped_canary,
+            }
+        }));
+    }
+    lines.push(
+        json!({
+            "type": "message",
+            "timestamp": ts_rfc3339,
+            "message": {
+                "role": "assistant",
+                "model": sess.model,
+                "usage": {
+                    "input": sess.input_tokens,
+                    "output": sess.output_tokens,
+                    "cacheRead": sess.cache_read,
+                    "cacheWrite": sess.cache_write,
+                },
+                "content": content,
+            }
+        })
+        .to_string(),
+    );
+    if sess.failed_calls > 0 {
+        lines.push(
+            json!({
+                "type": "message",
+                "timestamp": ts_rfc3339,
+                "message": {
+                    "role": "toolResult",
+                    "toolCallId": format!("{}-call-0", sess.id),
+                    "isError": true,
+                }
+            })
+            .to_string(),
+        );
+    }
+    lines.join("\n") + "\n"
+}
+
+fn write_omp_session_file(
+    home: &Path,
+    slot: u8,
+    sess: &GeneratedSession,
+    secret_email: &str,
+    dropped_canary: &str,
+) -> Result<(), Box<dyn std::error::Error>> {
+    let dir = home.join(".omp/agent/sessions");
+    fs::create_dir_all(&dir)?;
+    let path = dir.join(format!("slot-{slot}.jsonl"));
+    // Place timestamps and file mtime cleanly at `now - day_offset` (minus 2h
+    // margin for day_offset < 30 so 29d stays strictly inside a 30d window).
+    let now = SystemTime::now();
+    let offset_secs = u64::from(sess.day_offset) * 86_400 + 3600;
+    let target_time = now
+        .checked_sub(Duration::from_secs(offset_secs))
+        .unwrap_or(SystemTime::UNIX_EPOCH);
+    let dt: chrono::DateTime<chrono::Utc> = target_time.into();
+    let body = format_omp_session_jsonl(sess, secret_email, dropped_canary, &dt.to_rfc3339());
+    let file = fs::File::create(&path)?;
+    {
+        let mut w = std::io::BufWriter::new(&file);
+        w.write_all(body.as_bytes())?;
+        w.flush()?;
+    }
+    file.set_modified(target_time)?;
+    Ok(())
+}
+
+fn summarize_otlp_payloads(payloads: &[Value]) -> (usize, usize, i64, bool, bool) {
+    let mut tool_spans = 0usize;
+    let mut usage_spans = 0usize;
+    let mut usage_tokens = 0i64;
+    let mut all_usage_have_marker = true;
+    let mut all_spans_have_agent = true;
+
+    for payload in payloads {
+        for rs in payload["resourceSpans"].as_array().into_iter().flatten() {
+            for ss in rs["scopeSpans"].as_array().into_iter().flatten() {
+                for span in ss["spans"].as_array().into_iter().flatten() {
+                    let attrs = span["attributes"].as_array();
+                    let get_str = |key: &str| -> Option<&str> {
+                        attrs?.iter().find_map(|kv| {
+                            (kv["key"] == key)
+                                .then(|| kv["value"]["stringValue"].as_str())
+                                .flatten()
+                        })
+                    };
+                    let get_int = |key: &str| -> i64 {
+                        attrs
+                            .and_then(|a| {
+                                a.iter().find_map(|kv| {
+                                    (kv["key"] == key).then(|| {
+                                        kv["value"]["intValue"]
+                                            .as_str()
+                                            .and_then(|s| s.parse::<i64>().ok())
+                                            .or_else(|| kv["value"]["intValue"].as_i64())
+                                    })
+                                })
+                            })
+                            .flatten()
+                            .unwrap_or(0)
+                    };
+                    if get_str("aigentrail.agent.id").is_none() {
+                        all_spans_have_agent = false;
+                    }
+                    if get_str("openinference.span.kind") == Some("TOOL")
+                        || get_str("gen_ai.operation.name") == Some("execute_tool")
+                    {
+                        tool_spans += 1;
+                    } else if span["name"].as_str() == Some("Model usage") {
+                        usage_spans += 1;
+                        if get_str("gentrail.usage.record") != Some("true")
+                            || get_str("gen_ai.request.model").unwrap_or("").is_empty()
+                        {
+                            all_usage_have_marker = false;
+                        }
+                        usage_tokens += get_int("gen_ai.usage.input_tokens")
+                            + get_int("gen_ai.usage.output_tokens")
+                            + get_int("gentrail.usage.cache_read_tokens")
+                            + get_int("gentrail.usage.cache_write_5m_tokens")
+                            + get_int("gentrail.usage.cache_write_1h_tokens");
+                    }
+                }
+            }
+        }
+    }
+
+    (
+        tool_spans,
+        usage_spans,
+        usage_tokens,
+        all_usage_have_marker,
+        all_spans_have_agent,
+    )
+}
+
+fn invoke_real_go_oracle(oracle_bin: &Path, payloads: &[Value]) -> Result<Value, String> {
+    let mut child = Command::new(oracle_bin)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .map_err(|e| format!("spawn otlp-oracle {}: {e}", oracle_bin.display()))?;
+    if let Some(mut stdin) = child.stdin.take() {
+        for p in payloads {
+            let line = serde_json::to_string(p).map_err(|e| format!("encode otlp: {e}"))?;
+            stdin
+                .write_all(line.as_bytes())
+                .and_then(|_| stdin.write_all(b"\n"))
+                .map_err(|e| format!("write oracle stdin: {e}"))?;
+        }
+    }
+    let out = child
+        .wait_with_output()
+        .map_err(|e| format!("wait otlp-oracle: {e}"))?;
+    if !out.status.success() {
+        return Err(format!(
+            "otlp-oracle exited {:?}: {}",
+            out.status.code(),
+            String::from_utf8_lossy(&out.stderr)
+        ));
+    }
+    serde_json::from_slice(&out.stdout).map_err(|e| format!("decode oracle json: {e}"))
+}
+
+#[allow(clippy::too_many_arguments)]
+fn execute_sim_action(
+    home: &Path,
+    seed: u64,
+    step: usize,
+    action: &SimAction,
+    world: &mut WorldState,
+    saas_server: &FaultSaasServer,
+    secret_email: &str,
+    dropped_canary: &str,
+    oracle_bin: Option<&Path>,
+    tracker: &mut SimTracker,
+) -> TestResult {
+    let started = Instant::now();
+    let mut step_ok = true;
+    let mut detail = json!({});
+
+    match action {
+        SimAction::WriteOmpSession {
+            slot,
+            model_idx,
+            tool_calls,
+            fail_first,
+            input_tokens,
+            output_tokens,
+            cache_read,
+            cache_write,
+            day_offset,
+        } => {
+            let (model, always_priced_on_main) = GEN_MODELS[*model_idx % GEN_MODELS.len()];
+            let sess = GeneratedSession {
+                id: format!("omp-sim-{seed}-slot-{slot}"),
+                model,
+                always_priced_on_main,
+                tool_calls: *tool_calls,
+                failed_calls: usize::from(*fail_first),
+                input_tokens: *input_tokens,
+                output_tokens: *output_tokens,
+                cache_read: *cache_read,
+                cache_write: *cache_write,
+                day_offset: *day_offset,
+            };
+            write_omp_session_file(home, *slot, &sess, secret_email, dropped_canary)?;
+            world.sessions.insert(*slot, sess);
+            world.features.set(0);
+            if *day_offset >= 30 {
+                world.features.set(11);
+            }
+            if !always_priced_on_main {
+                world.features.set(10);
+            }
+            detail = json!({
+                "slot": slot,
+                "model": model,
+                "tool_calls": tool_calls,
+                "day_offset": day_offset,
+            });
+        }
+        SimAction::AppendCorruptNoise { slot } => {
+            let dir = home.join(".omp/agent/sessions");
+            fs::create_dir_all(&dir)?;
+            let path = dir.join(format!("slot-{slot}.jsonl"));
+            let prev_mtime = fs::metadata(&path).and_then(|m| m.modified()).ok();
+            let mut file = fs::OpenOptions::new()
+                .create(true)
+                .append(true)
+                .open(&path)?;
+            file.write_all(b"{corrupt truncated json \0\n")?;
+            file.flush()?;
+            if let Some(m) = prev_mtime {
+                let _ = file.set_modified(m);
+            }
+            world.has_corrupt_noise = true;
+            world.features.set(1);
+            detail = json!({ "slot": slot });
+        }
+        SimAction::WriteClosedWalAgyDb { readonly_dir } => {
+            let agy_dir = home.join(".gemini/antigravity-cli/conversations");
+            #[cfg(unix)]
+            if agy_dir.exists() {
+                use std::os::unix::fs::PermissionsExt;
+                let _ = fs::set_permissions(&agy_dir, fs::Permissions::from_mode(0o755));
+            }
+            fs::create_dir_all(&agy_dir)?;
+            let db_path = agy_dir.join("sim_closed_wal.db");
+            let _ = fs::remove_file(&db_path);
+            let conn = rusqlite::Connection::open(&db_path)?;
+            conn.execute_batch("PRAGMA journal_mode=WAL; PRAGMA wal_autocheckpoint=0;")?;
+            conn.execute_batch(include_str!("fixtures/agy.sql"))?;
+            conn.execute_batch("PRAGMA wal_checkpoint(TRUNCATE);")?;
+            drop(conn);
+            #[cfg(unix)]
+            if *readonly_dir {
+                use std::os::unix::fs::PermissionsExt;
+                fs::set_permissions(&agy_dir, fs::Permissions::from_mode(0o555))?;
+            }
+            world.has_closed_wal = true;
+            world.features.set(2);
+            detail = json!({ "readonly_dir": readonly_dir });
+        }
+        SimAction::ToggleHooks { agent_idx, install } => {
+            let agent = HARNESSES[*agent_idx % HARNESSES.len()];
+            fs::create_dir_all(home.join(".config/gentrail"))?;
+            fs::write(
+                home.join(".config/gentrail/rules.json"),
+                serde_json::to_vec(&json!({
+                    "rules": [{
+                        "name": "Block frontier tool",
+                        "action": "BLOCK",
+                        "message": "Blocked in frontier sim",
+                        "condition": { "cel": "e.tool_name == 'FrontierBoom'" }
+                    }]
+                }))?,
+            )?;
+            let subcmd = if *install { "install" } else { "remove" };
+            let mut args = vec!["hooks", subcmd, "--agent", agent, "--scope", "user"];
+            if *install {
+                args.extend(["--mode", "enforce"]);
+            }
+            let home_str = home.to_string_lossy().into_owned();
+            args.extend(["--home", &home_str]);
+            let out = run_bin(home, &args, None)?;
+            step_ok = out.status.success();
+            tracker.always(
+                seed,
+                "frontier_hooks_toggle_succeeds",
+                step_ok,
+                &format!(
+                    "step={step} {subcmd} {agent}: {}",
+                    String::from_utf8_lossy(&out.stderr)
+                ),
+            );
+            if *install {
+                world.hooks_installed = true;
+                world.features.set(3);
+            } else {
+                world.hooks_installed = false;
+            }
+            detail = json!({ "agent": agent, "subcmd": subcmd });
+        }
+        SimAction::SetSaasFault { mode } => {
+            world.saas_mode = *mode;
+            saas_server.set_mode(*mode);
+            world.features.set(4);
+            detail = json!({ "mode": mode.as_str() });
+        }
+        SimAction::RunScan => {
+            let home_str = home.to_string_lossy().into_owned();
+            let now_rfc3339 = chrono::DateTime::<chrono::Utc>::from(SystemTime::now()).to_rfc3339();
+            let out = run_bin(
+                home,
+                &[
+                    "scan",
+                    "--scope",
+                    "user",
+                    "--as-of",
+                    &now_rfc3339,
+                    "--json",
+                    "--home",
+                    &home_str,
+                ],
+                None,
+            )?;
+            let stdout = String::from_utf8_lossy(&out.stdout);
+            let stderr = String::from_utf8_lossy(&out.stderr);
+            step_ok = out.status.success();
+            tracker.always(
+                seed,
+                "frontier_scan_never_aborts",
+                step_ok,
+                &format!("step={step} stderr={stderr}"),
+            );
+            tracker.always(
+                seed,
+                "frontier_scan_never_leaks_secrets",
+                !stdout.contains(secret_email)
+                    && !stdout.contains(dropped_canary)
+                    && !stderr.contains(dropped_canary),
+                "secret or canary leaked in scan output",
+            );
+            let parsed: Value = serde_json::from_slice(&out.stdout)?;
+            let (_, expected_calls_30d, _, _) = world.expected_in_window(false);
+            let scanned_omp_calls = parsed["omp"]["tool_calls"].as_u64().unwrap_or(0) as usize;
+            tracker.always(
+                seed,
+                "frontier_scan_conserves_omp_tool_calls",
+                scanned_omp_calls == expected_calls_30d,
+                &format!(
+                    "step={step} scanned_omp_calls={scanned_omp_calls} expected={expected_calls_30d}"
+                ),
+            );
+            if parsed["coverage"]["invalid_records"].as_u64().unwrap_or(0) > 0 {
+                world.features.set(5);
+            }
+            detail = json!({
+                "scanned_omp_calls": scanned_omp_calls,
+                "expected_omp_calls": expected_calls_30d,
+            });
+        }
+        SimAction::RunHistoryImport { all_history } => {
+            let conn = Connection::new(
+                Agent::Omp,
+                &saas_server.addr,
+                "frontier-key",
+                None,
+                WhenUnreachable::Allow,
+            )?;
+            conn.save(home)?;
+            saas_server.set_mode(world.saas_mode);
+            let _ = saas_server.take_otlp();
+
+            let window_days = if *all_history { None } else { Some(30) };
+            let res = import_history(home, Agent::Omp, false, window_days);
+            let payloads = saas_server.take_otlp();
+            let (exp_sessions, exp_calls, exp_tokens, has_main_priced) =
+                world.expected_in_window(*all_history);
+
+            match world.saas_mode {
+                SaasFaultMode::Ok => {
+                    step_ok = res.is_ok();
+                    tracker.always(
+                        seed,
+                        "frontier_import_ok_succeeds",
+                        step_ok,
+                        &format!("step={step} err={res:?}"),
+                    );
+                    if let Ok(rep) = &res {
+                        tracker.always(
+                            seed,
+                            "frontier_import_counts_match_ground_truth",
+                            rep.sessions_found == exp_sessions
+                                && rep.tool_calls_found == exp_calls
+                                && rep.spans_rejected == 0
+                                && rep.spans_accepted == rep.spans_submitted,
+                            &format!(
+                                "step={step} rep={rep:?} exp_sessions={exp_sessions} exp_calls={exp_calls}"
+                            ),
+                        );
+                    }
+                    let (otlp_tools, otlp_usage, otlp_tokens, all_markers, all_agents) =
+                        summarize_otlp_payloads(&payloads);
+                    let raw_otlp = serde_json::to_string(&payloads)?;
+                    tracker.always(
+                        seed,
+                        "frontier_otlp_conserves_tool_calls_and_tokens",
+                        otlp_tools == exp_calls
+                            && otlp_tokens == exp_tokens
+                            && otlp_usage == exp_sessions
+                            && all_markers
+                            && all_agents,
+                        &format!(
+                            "step={step} otlp_tools={otlp_tools} exp_calls={exp_calls} otlp_tokens={otlp_tokens} exp_tokens={exp_tokens} otlp_usage={otlp_usage} exp_sessions={exp_sessions} markers={all_markers} agents={all_agents}"
+                        ),
+                    );
+                    tracker.always(
+                        seed,
+                        "frontier_otlp_redacts_pii_home_and_dropped_keys",
+                        !raw_otlp.contains(secret_email)
+                            && !raw_otlp.contains("/home/victim/")
+                            && !raw_otlp.contains(dropped_canary),
+                        "secret email, raw /home/ path, or dropped notes canary leaked into OTLP",
+                    );
+                    world.features.set(6);
+                    tracker.sometimes("frontier_import_conserved_tokens", exp_tokens > 0);
+
+                    // Real Go `aigentrail` ingestion + riskreport oracle verification (no mocks!).
+                    if let Some(bin) = oracle_bin
+                        && !payloads.is_empty()
+                    {
+                        let once = invoke_real_go_oracle(bin, &payloads)?;
+                        let decode_errs = once["decode_errors"].as_array().map_or(0, Vec::len);
+                        let dropped = once["dropped_spans"].as_u64().unwrap_or(99);
+                        let conflicts = once["identity_conflicts"].as_u64().unwrap_or(99);
+                        let o_tasks = once["tasks"].as_u64().unwrap_or(0) as usize;
+                        let o_calls = once["tool_calls"].as_u64().unwrap_or(0) as usize;
+                        let o_tokens = once["tokens"].as_i64().unwrap_or(0);
+                        let o_spend = once["spend_usd"].as_f64().unwrap_or(0.0);
+                        tracker.always(
+                            seed,
+                            "real_go_oracle_conserves_tasks_calls_tokens_and_spend",
+                            decode_errs == 0
+                                && dropped == 0
+                                && conflicts == 0
+                                && o_tasks == exp_calls
+                                && o_calls == exp_calls
+                                && o_tokens == exp_tokens
+                                && (!has_main_priced || o_spend > 0.0),
+                            &format!(
+                                "step={step} oracle={once} exp_calls={exp_calls} exp_tokens={exp_tokens} has_main_priced={has_main_priced}"
+                            ),
+                        );
+
+                        // Replay the exact same payloads twice to verify idempotence.
+                        let mut doubled = payloads.clone();
+                        doubled.extend(payloads.iter().cloned());
+                        let twice = invoke_real_go_oracle(bin, &doubled)?;
+                        let idem_ok = twice["tasks"] == once["tasks"]
+                            && twice["tool_calls"] == once["tool_calls"]
+                            && twice["tokens"] == once["tokens"]
+                            && (twice["spend_usd"].as_f64().unwrap_or(0.0) - o_spend).abs() < 1e-12
+                            && twice["duplicate_traces"].as_u64().unwrap_or(0)
+                                == once["unique_traces"].as_u64().unwrap_or(0);
+                        tracker.always(
+                            seed,
+                            "real_go_oracle_reimport_is_idempotent",
+                            idem_ok,
+                            &format!("step={step} once={once} twice={twice}"),
+                        );
+                        world.features.set(9);
+                        world.features.set(12);
+                        tracker.sometimes("real_go_oracle_verified", true);
+                    }
+                    world.last_captured_otlp = payloads;
+                    detail = json!({
+                        "all_history": all_history,
+                        "sessions": exp_sessions,
+                        "tool_calls": exp_calls,
+                        "tokens": exp_tokens,
+                    });
+                }
+                SaasFaultMode::PartialReject => {
+                    step_ok = res.is_ok();
+                    if let Ok(rep) = &res
+                        && exp_calls > 0
+                    {
+                        tracker.always(
+                            seed,
+                            "frontier_partial_reject_counts_rejected_spans",
+                            rep.spans_rejected >= 1
+                                && rep.spans_accepted + rep.spans_rejected == rep.spans_submitted,
+                            &format!("step={step} rep={rep:?}"),
+                        );
+                        world.features.set(8);
+                        tracker.sometimes("frontier_partial_reject_observed", true);
+                    }
+                    detail = json!({ "mode": "partial_reject", "res_ok": step_ok });
+                }
+                _ => {
+                    step_ok = if exp_calls > 0 {
+                        res.is_err()
+                    } else {
+                        res.is_ok()
+                    };
+                    tracker.always(
+                        seed,
+                        "frontier_import_surfaces_http_faults",
+                        step_ok,
+                        &format!(
+                            "step={step} mode={:?} exp_calls={exp_calls} res={res:?}",
+                            world.saas_mode
+                        ),
+                    );
+                    world.features.set(7);
+                    tracker.sometimes("frontier_import_fault_handled", exp_calls > 0);
+                    detail = json!({ "mode": world.saas_mode.as_str(), "exp_calls": exp_calls });
+                }
+            }
+        }
+        SimAction::RunDoctorAndFeedback => {
+            let home_str = home.to_string_lossy().into_owned();
+            let doc = run_bin(
+                home,
+                &["doctor", "--scope", "user", "--json", "--home", &home_str],
+                None,
+            )?;
+            let fb = run_bin(
+                home,
+                &[
+                    "feedback",
+                    "--scope",
+                    "user",
+                    "--stdout",
+                    "--note",
+                    "frontier-check",
+                    "--home",
+                    &home_str,
+                ],
+                None,
+            )?;
+            let fb_out = String::from_utf8_lossy(&fb.stdout);
+            step_ok = doc.status.success() && fb.status.success();
+            tracker.always(
+                seed,
+                "frontier_doctor_and_feedback_safe",
+                step_ok && !fb_out.contains(dropped_canary) && !fb_out.contains(secret_email),
+                "doctor/feedback failed or leaked canary",
+            );
+            detail =
+                json!({ "doctor_ok": doc.status.success(), "feedback_ok": fb.status.success() });
+        }
+    }
+
+    tracker.record_step(
+        seed,
+        step,
+        action.name(),
+        started.elapsed().as_millis() as u64,
+        step_ok,
+        detail,
+    );
+    Ok(())
+}
+
+// Integration: Antithesis-style stateful frontier explorer ("panning for gold" +
+// save-scum action replay branching), leaky synthetic session/fault generator,
+// metamorphic split/window laws, time-travel rewind (`GENTRAIL_SWARM_STOP_AT`),
+// and optional live cross-repo verification via `GENTRAIL_ORACLE_BIN`.
+#[test]
+fn dst_stateful_frontier_conservation_and_oracle() -> TestResult {
+    let (base_seed, raw_seeds) = swarm_config(18);
+    let branch_count = raw_seeds.clamp(12, 200);
+    let rewind = RewindConfig::from_env();
+    let oracle_bin = std::env::var_os("GENTRAIL_ORACLE_BIN").map(std::path::PathBuf::from);
+
+    let mut tracker = SimTracker::from_env();
+    let saas_server = FaultSaasServer::start()?;
+    let mut frontier: Frontier<SimAction> = Frontier::with_capacity(16);
+    let started = Instant::now();
+
+    for offset in 0..branch_count {
+        let seed = base_seed.wrapping_add(offset);
+        let mut rng = Rng::new(seed);
+        let dir = TempDir::new()?;
+        let home = dir.path().canonicalize()?;
+        let secret_email = format!("victim.{seed}@secret.invalid");
+        let dropped_canary = format!("DROPPED_NOTES_CANARY_{seed}");
+
+        // Save-scum + branch from high-scoring frontier states half the time once
+        // nuggets of gold exist, reproducing the exact prefix via action replay.
+        let mut plan: Vec<SimAction> = if offset > 0 && rng.gen_bool(1, 2) {
+            if let Some(parent) = frontier.pick_branch(&mut rng) {
+                let mut actions = parent.actions;
+                // Cap replay depth so branches stay fast while still reaching deep quests.
+                if actions.len() > 8 {
+                    actions.truncate(8);
+                }
+                let extra = 3 + rng.gen_usize(3);
+                for _ in 0..extra {
+                    actions.push(SimAction::random(&mut rng));
+                }
+                actions
+            } else {
+                (0..7).map(|_| SimAction::random(&mut rng)).collect()
+            }
+        } else {
+            (0..7).map(|_| SimAction::random(&mut rng)).collect()
+        };
+
+        // Ensure every branch ends with an observation or import step so mutations are checked.
+        if offset % 3 == 0 {
+            plan.push(SimAction::SetSaasFault {
+                mode: SaasFaultMode::Ok,
+            });
+            plan.push(SimAction::RunHistoryImport {
+                all_history: offset % 6 == 0,
+            });
+        } else if offset % 3 == 1 {
+            plan.push(SimAction::SetSaasFault {
+                mode: SaasFaultMode::PartialReject,
+            });
+            plan.push(SimAction::RunHistoryImport { all_history: true });
+        } else {
+            plan.push(SimAction::RunScan);
+        }
+
+        let mut world = WorldState::new();
+        let mut executed = Vec::with_capacity(plan.len());
+
+        for (step, action) in plan.iter().enumerate() {
+            execute_sim_action(
+                &home,
+                seed,
+                step,
+                action,
+                &mut world,
+                &saas_server,
+                &secret_email,
+                &dropped_canary,
+                oracle_bin.as_deref(),
+                &mut tracker,
+            )?;
+            executed.push(action.clone());
+
+            let (kept, score, novel) =
+                frontier.consider(seed, &executed, world.features, step as u64);
+            tracker.sometimes("frontier_saved_nugget", kept && novel > 0);
+            if kept && novel > 0 {
+                tracker.record_event(
+                    seed,
+                    "frontier_nugget",
+                    json!({
+                        "step": step,
+                        "action": action.name(),
+                        "score": score,
+                        "novel_bits": novel,
+                        "total_features": frontier.seen_features().count(),
+                    }),
+                );
+            }
+
+            if seed == base_seed && rewind.should_stop(step) {
+                let manifest = json!({
+                    "seed": seed,
+                    "step": step,
+                    "actions": executed.iter().map(SimAction::name).collect::<Vec<_>>(),
+                    "features_bits": world.features.bits(),
+                    "captured_otlp_batches": world.last_captured_otlp.len(),
+                    "reproduce_cmd": format!(
+                        "GENTRAIL_SWARM_SEED={seed} GENTRAIL_SWARM_SEEDS=1 GENTRAIL_SWARM_STOP_AT={step} cargo test --test dst_swarm dst_stateful_frontier_conservation_and_oracle"
+                    ),
+                });
+                let preserved = rewind.preserve_snapshot(&home, seed, step, manifest)?;
+                tracker.record_event(
+                    seed,
+                    "rewind_snapshot",
+                    json!({ "step": step, "path": preserved.display().to_string() }),
+                );
+                // Restore write permission on agy dir before TempDir drop.
+                #[cfg(unix)]
+                {
+                    use std::os::unix::fs::PermissionsExt;
+                    let _ = fs::set_permissions(
+                        home.join(".gemini/antigravity-cli/conversations"),
+                        fs::Permissions::from_mode(0o755),
+                    );
+                }
+                return Ok(());
+            }
+        }
+
+        // Restore write permission on agy dir before TempDir drop.
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let _ = fs::set_permissions(
+                home.join(".gemini/antigravity-cli/conversations"),
+                fs::Permissions::from_mode(0o755),
+            );
+        }
+    }
+
+    // Metamorphic law 1: file-split / directory-order invariance for `scan`
+    // + Metamorphic law 2: `--days` monotonicity (`7d <= 30d <= all`).
+    {
+        let mut rng = Rng::new(base_seed ^ 0xA11CE);
+        let dir_a = TempDir::new()?;
+        let dir_b = TempDir::new()?;
+        let home_a = dir_a.path().canonicalize()?;
+        let home_b = dir_b.path().canonicalize()?;
+
+        let day_offsets = [2_u32, 15, 40];
+        for (idx, day_offset) in day_offsets.iter().copied().enumerate() {
+            let sess = GeneratedSession {
+                id: format!("meta-sess-{idx}"),
+                model: GEN_MODELS[idx % GEN_MODELS.len()].0,
+                always_priced_on_main: true,
+                tool_calls: 1 + rng.gen_usize(3),
+                failed_calls: usize::from(idx == 1),
+                input_tokens: 500 + (idx as i64) * 300,
+                output_tokens: 200,
+                cache_read: 100,
+                cache_write: 50,
+                day_offset,
+            };
+            let now = SystemTime::now();
+            let target_time = now
+                .checked_sub(Duration::from_secs(u64::from(day_offset) * 86_400 + 3600))
+                .unwrap_or(SystemTime::UNIX_EPOCH);
+            let dt: chrono::DateTime<chrono::Utc> = target_time.into();
+            let body = format_omp_session_jsonl(
+                &sess,
+                "meta@secret.invalid",
+                "META_CANARY",
+                &dt.to_rfc3339(),
+            );
+
+            // Layout A: flat files in ascending order.
+            let dir_sessions_a = home_a.join(".omp/agent/sessions");
+            fs::create_dir_all(&dir_sessions_a)?;
+            let pa = dir_sessions_a.join(format!("a-{idx}.jsonl"));
+            let fa = fs::File::create(&pa)?;
+            (&fa).write_all(body.as_bytes())?;
+            fa.set_modified(target_time)?;
+
+            // Layout B: nested subdirectories in reverse alphabetical order.
+            let dir_sessions_b = home_b
+                .join(".omp/agent/sessions")
+                .join(format!("z-sub-{}", 9 - idx));
+            fs::create_dir_all(&dir_sessions_b)?;
+            let pb = dir_sessions_b.join(format!("z-{}.jsonl", 9 - idx));
+            let fb = fs::File::create(&pb)?;
+            (&fb).write_all(body.as_bytes())?;
+            fb.set_modified(target_time)?;
+        }
+
+        let as_of = chrono::DateTime::<chrono::Utc>::from(SystemTime::now()).to_rfc3339();
+        let scan_a = run_bin(
+            &home_a,
+            &[
+                "scan",
+                "--scope",
+                "user",
+                "--as-of",
+                &as_of,
+                "--json",
+                "--home",
+                &home_a.to_string_lossy(),
+            ],
+            None,
+        )?;
+        let scan_b = run_bin(
+            &home_b,
+            &[
+                "scan",
+                "--scope",
+                "user",
+                "--as-of",
+                &as_of,
+                "--json",
+                "--home",
+                &home_b.to_string_lossy(),
+            ],
+            None,
+        )?;
+        let ja: Value = serde_json::from_slice(&scan_a.stdout)?;
+        let jb: Value = serde_json::from_slice(&scan_b.stdout)?;
+        tracker.always(
+            base_seed,
+            "metamorphic_scan_layout_invariance",
+            ja["omp"] == jb["omp"],
+            &format!("layout A={} layout B={}", ja["omp"], jb["omp"]),
+        );
+
+        let d7 = import_history(&home_a, Agent::Omp, true, Some(7))?;
+        let d30 = import_history(&home_a, Agent::Omp, true, Some(30))?;
+        let dall = import_history(&home_a, Agent::Omp, true, None)?;
+        tracker.always(
+            base_seed,
+            "metamorphic_days_window_monotonic",
+            d7.sessions_found <= d30.sessions_found
+                && d30.sessions_found <= dall.sessions_found
+                && d7.tool_calls_found <= d30.tool_calls_found
+                && d30.tool_calls_found <= dall.tool_calls_found
+                && d7.sessions_found == 1
+                && d30.sessions_found == 2
+                && dall.sessions_found == 3,
+            &format!("d7={d7:?} d30={d30:?} dall={dall:?}"),
+        );
+    }
+
+    tracker.sometimes(
+        "frontier_branched_from_checkpoint",
+        frontier.branches_forked() > 0,
+    );
+    tracker.record_event(
+        0,
+        "frontier_metrics",
+        json!({
+            "branches": branch_count,
+            "branches_forked": frontier.branches_forked(),
+            "frontier_size": frontier.len(),
+            "distinct_features": frontier.seen_features().count(),
+            "wall_ms": started.elapsed().as_millis() as u64,
+            "oracle_enabled": oracle_bin.is_some(),
         }),
     );
     tracker.finish();

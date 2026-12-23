@@ -1560,3 +1560,236 @@ fn chrome_stability_and_see_tab_focus_invariants(tc: hegel::TestCase) {
     assert_eq!(opt_dividers[0], top_divider);
     assert_eq!(*opt_dividers.last().unwrap(), bottom_divider);
 }
+
+// Integration: Antithesis-style stateful TUI frontier explorer over random keystrokes, resizes, and frame invariants.
+#[test]
+fn dst_tui_frontier_explorer_and_frame_invariants() -> Result<(), Box<dyn std::error::Error>> {
+    use crate::dst::{Frontier, Rng, SimTracker, swarm_config};
+    use crate::structures::BitSet64;
+
+    #[derive(Clone, Copy, Debug)]
+    enum TuiAction {
+        Key(KeyCode),
+        Resize(u16, u16),
+    }
+
+    impl TuiAction {
+        fn name(self) -> &'static str {
+            match self {
+                Self::Key(KeyCode::Char('1')) => "key_1_see",
+                Self::Key(KeyCode::Char('2')) => "key_2_optimize",
+                Self::Key(KeyCode::Char('3')) => "key_3_control",
+                Self::Key(KeyCode::Char('4')) => "key_4_settings",
+                Self::Key(KeyCode::Char('?')) => "key_command_palette",
+                Self::Key(KeyCode::Char('p')) => "key_scope_picker",
+                Self::Key(KeyCode::Char('r')) => "key_rescan",
+                Self::Key(KeyCode::Char(' ')) => "key_space",
+                Self::Key(KeyCode::Tab) => "key_tab",
+                Self::Key(KeyCode::BackTab) => "key_backtab",
+                Self::Key(KeyCode::Up) => "key_up",
+                Self::Key(KeyCode::Down) => "key_down",
+                Self::Key(KeyCode::Left) => "key_left",
+                Self::Key(KeyCode::Right) => "key_right",
+                Self::Key(KeyCode::Enter) => "key_enter",
+                Self::Key(KeyCode::Esc) => "key_esc",
+                Self::Key(KeyCode::PageDown) => "key_pagedown",
+                Self::Key(KeyCode::PageUp) => "key_pageup",
+                Self::Key(_) => "key_other",
+                Self::Resize(_, _) => "resize",
+            }
+        }
+
+        fn random(rng: &mut Rng) -> Self {
+            const KEYS: [KeyCode; 18] = [
+                KeyCode::Char('1'),
+                KeyCode::Char('2'),
+                KeyCode::Char('3'),
+                KeyCode::Char('4'),
+                KeyCode::Char('?'),
+                KeyCode::Char('p'),
+                KeyCode::Char('r'),
+                KeyCode::Char(' '),
+                KeyCode::Tab,
+                KeyCode::BackTab,
+                KeyCode::Up,
+                KeyCode::Down,
+                KeyCode::Left,
+                KeyCode::Right,
+                KeyCode::Enter,
+                KeyCode::Esc,
+                KeyCode::PageDown,
+                KeyCode::PageUp,
+            ];
+            const SIZES: [(u16, u16); 8] = [
+                (32, 10),
+                (50, 14),
+                (70, 10),
+                (72, 18),
+                (80, 24),
+                (100, 30),
+                (140, 40),
+                (200, 50),
+            ];
+            if rng.gen_bool(1, 5) {
+                let (w, h) = *rng.choose(&SIZES);
+                Self::Resize(w, h)
+            } else {
+                Self::Key(*rng.choose(&KEYS))
+            }
+        }
+    }
+
+    let tui_features = |app: &App, width: u16| -> BitSet64 {
+        let mut bits = BitSet64::EMPTY;
+        if app.settings.is_some() {
+            bits.set(3); // Settings
+        } else if let Some(screen) = &app.screen {
+            match screen.navigation_control() {
+                Some(Control::Hooks) => bits.set(2),    // Control
+                Some(Control::Activity) => bits.set(0), // See
+                _ => bits.set(1),                       // Optimize
+            }
+        } else if matches!(app.view, View::Home | View::ScanDetails) {
+            bits.set(0); // See
+        } else {
+            bits.set(1); // Optimize
+        }
+        if app.modal.is_commands() {
+            bits.set(4);
+        }
+        if matches!(app.modal, Modal::ScopePicker(_)) {
+            bits.set(5);
+        }
+        if app.setup.is_some() {
+            bits.set(6);
+        }
+        if app.screen.is_some() {
+            bits.set(7);
+        }
+        if app.settings.is_some() {
+            bits.set(8);
+        }
+        if app.recommendations.in_detail() {
+            bits.set(9);
+        }
+        if width <= 50 {
+            bits.set(10);
+        }
+        if width >= 140 {
+            bits.set(11);
+        }
+        bits
+    };
+
+    let (base_seed, raw_seeds) = swarm_config(28);
+    let branch_count = raw_seeds.clamp(20, 200);
+    let mut tracker = SimTracker::from_env();
+    let mut frontier: Frontier<TuiAction> = Frontier::with_capacity(24);
+    let temp = tempfile::TempDir::new()?;
+    let canary = "TUI_SECRET_CANARY_NEVER_RENDER";
+
+    for offset in 0..branch_count {
+        let seed = base_seed.wrapping_add(offset);
+        let mut rng = Rng::new(seed);
+        let theme = if rng.gen_bool(1, 2) {
+            Theme::Dark
+        } else {
+            Theme::Light
+        };
+
+        let mut app = app(theme);
+        app.configuration.home = temp.path().to_path_buf();
+        app.configuration.use_agent_dirs = false;
+
+        let mut width: u16 = 100;
+        let mut height: u16 = 30;
+        let mut terminal = Terminal::new(TestBackend::new(width, height))?;
+
+        let plan: Vec<TuiAction> = if offset > 0 && rng.gen_bool(1, 2) {
+            if let Some(parent) = frontier.pick_branch(&mut rng) {
+                let mut actions = parent.actions;
+                if actions.len() > 14 {
+                    actions.truncate(14);
+                }
+                let extra = 6 + rng.gen_usize(8);
+                for _ in 0..extra {
+                    actions.push(TuiAction::random(&mut rng));
+                }
+                actions
+            } else {
+                (0..16).map(|_| TuiAction::random(&mut rng)).collect()
+            }
+        } else {
+            (0..16).map(|_| TuiAction::random(&mut rng)).collect()
+        };
+
+        let mut executed = Vec::with_capacity(plan.len());
+        for (step, action) in plan.iter().copied().enumerate() {
+            match action {
+                TuiAction::Resize(w, h) => {
+                    width = w;
+                    height = h;
+                    terminal = Terminal::new(TestBackend::new(width, height))?;
+                }
+                TuiAction::Key(code) => {
+                    let _ = app.event(Event::Key(KeyEvent::new(code, KeyModifiers::NONE)));
+                    // Drain any non-blocking scan updates without stalling.
+                    let _ = app.poll();
+                }
+            }
+            executed.push(action);
+
+            // Invariant 1: drawing must never panic at ANY reachable state or terminal size.
+            let draw_res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                terminal.draw(|frame| app.draw(frame)).map(|_| ())
+            }));
+            let drew_ok = matches!(draw_res, Ok(Ok(_)));
+            tracker.always(
+                seed,
+                "tui_draw_never_panics_at_any_size",
+                drew_ok,
+                &format!(
+                    "step={step} size={width}x{height} actions={:?}",
+                    executed.iter().map(|a| a.name()).collect::<Vec<_>>()
+                ),
+            );
+
+            let rendered = screen_text(&terminal);
+            // Invariant 2: non-empty frame on standard viewports & no canary leakage.
+            tracker.always(
+                seed,
+                "tui_frame_never_leaks_canary_and_renders_content",
+                !rendered.contains(canary)
+                    && (width < 60 || height < 18 || !rendered.trim().is_empty()),
+                &format!("step={step} size={width}x{height} empty_or_leaked"),
+            );
+
+            let feats = tui_features(&app, width);
+            let (kept, _score, novel) = frontier.consider(seed, &executed, feats, step as u64);
+            tracker.sometimes("tui_frontier_saved_nugget", kept && novel > 0);
+            tracker.sometimes("tui_reached_see", feats.contains(0));
+            tracker.sometimes("tui_reached_optimize", feats.contains(1));
+            tracker.sometimes("tui_reached_control", feats.contains(2));
+            tracker.sometimes("tui_reached_settings", feats.contains(3));
+            tracker.sometimes("tui_reached_command_palette", feats.contains(4));
+            tracker.sometimes("tui_reached_scope_picker", feats.contains(5));
+            tracker.sometimes("tui_reached_rescan_setup", feats.contains(6));
+            tracker.sometimes("tui_reached_narrow_viewport", feats.contains(10));
+            tracker.sometimes("tui_reached_wide_viewport", feats.contains(11));
+        }
+    }
+
+    tracker.sometimes("tui_frontier_branched", frontier.branches_forked() > 0);
+    tracker.record_event(
+        0,
+        "tui_frontier_metrics",
+        serde_json::json!({
+            "branches": branch_count,
+            "branches_forked": frontier.branches_forked(),
+            "frontier_size": frontier.len(),
+            "distinct_features": frontier.seen_features().count(),
+        }),
+    );
+    tracker.finish();
+    Ok(())
+}

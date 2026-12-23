@@ -89,6 +89,16 @@ impl BitSet64 {
     pub fn union(self, other: Self) -> Self {
         Self(self.0 | other.0)
     }
+
+    #[inline]
+    pub fn difference(self, other: Self) -> Self {
+        Self(self.0 & !other.0)
+    }
+
+    #[inline]
+    pub fn bits(self) -> u64 {
+        self.0
+    }
 }
 
 /// Generational handle into a `SlotMap<T>`.
