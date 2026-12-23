@@ -363,8 +363,11 @@ impl ScopePicker {
     }
 
     pub(super) fn draw(&self, frame: &mut Frame, area: Rect, palette: &Palette, home: &Path) {
-        let width = area.width.clamp(36, 72);
-        let height = area.height.clamp(9, 18);
+        if area.width < 4 || area.height < 4 {
+            return;
+        }
+        let width = area.width.min(72);
+        let height = area.height.min(18);
         let modal = Rect::new(
             area.x + area.width.saturating_sub(width) / 2,
             area.y + area.height.saturating_sub(height) / 2,

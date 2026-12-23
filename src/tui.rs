@@ -1588,7 +1588,10 @@ impl App {
             return;
         }
         self.draw_page(frame, now);
-        if let Modal::ScopePicker(picker) = &self.modal {
+        if let Modal::ScopePicker(picker) = &self.modal
+            && frame.area().width >= 70
+            && frame.area().height >= 10
+        {
             picker.draw(frame, frame.area(), &self.palette, &self.configuration.home);
             return;
         }
@@ -3778,13 +3781,13 @@ impl Commands {
         let choices = &self.choices;
         self.rows.clear();
         let mut area = frame.area();
-        let width = 42;
+        let width = area.width.min(42);
         let height = area.height.min(choices.len() as u16 + 5);
-        area.x += (area.width - width) / 2;
-        area.y += (area.height - height) / 2;
+        area.x += area.width.saturating_sub(width) / 2;
+        area.y += area.height.saturating_sub(height) / 2;
         area.width = width;
         area.height = height;
-        let visible = usize::from(height - 5);
+        let visible = usize::from(height.saturating_sub(5));
         self.selected = self.selected.min(choices.len().saturating_sub(1));
         let first = (self.selected + 1).saturating_sub(visible);
 
