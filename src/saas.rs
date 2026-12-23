@@ -8,16 +8,24 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use std::{
+    collections::{BTreeMap, BTreeSet},
     fs,
     io::Write,
     path::{Path, PathBuf},
-    time::Duration,
+    sync::{
+        Mutex, OnceLock,
+        atomic::{AtomicBool, AtomicUsize, Ordering},
+    },
+    time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 
 pub const CONNECTION_BYTES_MAX: usize = 64 * 1024;
 pub const DECIDE_RESPONSE_BYTES_MAX: usize = 2 * 1024 * 1024;
 pub const INSTALLED_APPROVAL_WAIT_SECONDS: u32 = 300;
 const HTTP_TIMEOUT: Duration = Duration::from_secs(10);
+const BULK_HTTP_TIMEOUT: Duration = Duration::from_secs(45);
+const IMPORT_STATE_BYTES_MAX: usize = 16 * 1024 * 1024;
+const CHECKPOINT_FLUSH_EVERY_SESSIONS: usize = 10;
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
@@ -273,6 +281,14 @@ fn validate_url(url: &str) -> Result<(), String> {
 fn http_agent() -> ureq::Agent {
     ureq::Agent::config_builder()
         .timeout_global(Some(HTTP_TIMEOUT))
+        .http_status_as_error(false)
+        .build()
+        .into()
+}
+
+fn bulk_http_agent() -> ureq::Agent {
+    ureq::Agent::config_builder()
+        .timeout_global(Some(BULK_HTTP_TIMEOUT))
         .http_status_as_error(false)
         .build()
         .into()
@@ -585,26 +601,91 @@ pub fn export_otlp_traces(conn: &Connection, report: &Report) -> Result<usize, S
     }
 }
 
+/// Options controlling bulk historical OTLP import and SaaS sync.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ImportOptions {
+    pub dry_run: bool,
+    pub window_days: Option<u32>,
+    pub strip_args: bool,
+    pub batch_spans: usize,
+    pub batch_bytes: usize,
+    pub concurrency: usize,
+    pub resume: bool,
+    pub reset_cursor: bool,
+    pub max_retries: u32,
+    pub retry_base_ms: u64,
+}
+
+impl Default for ImportOptions {
+    fn default() -> Self {
+        Self {
+            dry_run: false,
+            window_days: Some(30),
+            strip_args: false,
+            batch_spans: 250,
+            batch_bytes: 256 * 1024,
+            concurrency: 6,
+            resume: true,
+            reset_cursor: false,
+            max_retries: 4,
+            retry_base_ms: 200,
+        }
+    }
+}
+
+/// Live progress snapshot emitted during bulk history upload.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize)]
+pub struct ImportProgress {
+    pub batches_completed: usize,
+    pub batches_total: usize,
+    pub spans_submitted: usize,
+    pub spans_accepted: usize,
+    pub spans_total: usize,
+    pub sessions_completed: usize,
+    pub sessions_resumed: usize,
+    pub sessions_total: usize,
+    pub retries: usize,
+    pub throttled: bool,
+    pub elapsed_ms: u64,
+}
+
 /// Backfills individual historical tool-call observations and per-turn model
 /// usage records for `agent` to SaaS (default last 30 days) and refreshes the
 /// cached `PolicyBundle` (best-effort, ETag).
 pub fn sync_sessions(
     home: &Path,
+    end: DateTime<Utc>,
+    scope: &Scope,
+    agent: Agent,
+) -> Result<usize, String> {
+    let report =
+        sync_sessions_with_options(home, end, scope, agent, &ImportOptions::default(), None)?;
+    Ok(report.spans_accepted)
+}
+
+/// Configurable version of `sync_sessions` supporting bulk upload options and
+/// live progress reporting.
+pub fn sync_sessions_with_options(
+    home: &Path,
     _end: DateTime<Utc>,
     _scope: &Scope,
     agent: Agent,
-) -> Result<usize, String> {
+    options: &ImportOptions,
+    on_progress: Option<&(dyn Fn(ImportProgress) + Sync)>,
+) -> Result<HistoryImportReport, String> {
     let conn = Connection::load(home, agent)?
         .ok_or_else(|| format!("no SaaS connection configured for {}", agent.name()))?;
-    let report = import_history(home, agent, false, Some(30))?;
-    let existing_etag = PolicyBundle::load(home, agent)
-        .ok()
-        .flatten()
-        .map(|b| b.etag);
-    if let Ok(Some(bundle)) = fetch_policy_bundle(&conn, existing_etag.as_deref()) {
-        let _ = bundle.save(home, agent);
+    let report = import_history_with_options(home, agent, options, on_progress)?;
+    if !options.dry_run {
+        let existing_etag = PolicyBundle::load(home, agent)
+            .ok()
+            .flatten()
+            .map(|b| b.etag);
+        if let Ok(Some(bundle)) = fetch_policy_bundle(&conn, existing_etag.as_deref()) {
+            let _ = bundle.save(home, agent);
+        }
     }
-    Ok(report.spans_accepted)
+    Ok(report)
 }
 
 #[derive(Clone, Debug, Default, Serialize, PartialEq, Eq)]
@@ -620,6 +701,11 @@ pub struct HistoryImportReport {
     pub spans_accepted: usize,
     pub spans_rejected: usize,
     pub batches_sent: usize,
+    pub strip_args: bool,
+    pub sessions_skipped_resumed: usize,
+    pub retries: usize,
+    pub compressed_bytes_sent: usize,
+    pub elapsed_ms: u64,
 }
 
 const DROPPED_ARG_KEYS: &[&str] = &[
@@ -656,23 +742,48 @@ const DROPPED_ARG_KEYS: &[&str] = &[
     "value_text",
 ];
 
+static HEREDOC_RE: OnceLock<Option<regex::Regex>> = OnceLock::new();
+static LONG_DOUBLE_RE: OnceLock<Option<regex::Regex>> = OnceLock::new();
+static LONG_SINGLE_RE: OnceLock<Option<regex::Regex>> = OnceLock::new();
+static HOME_PATH_RE: OnceLock<Option<regex::Regex>> = OnceLock::new();
+static TILDE_PATH_RE: OnceLock<Option<regex::Regex>> = OnceLock::new();
+
+fn cached_regex(
+    cell: &'static OnceLock<Option<regex::Regex>>,
+    pattern: &str,
+) -> Option<&'static regex::Regex> {
+    cell.get_or_init(|| regex::Regex::new(pattern).ok())
+        .as_ref()
+}
+
 fn sanitize_arg_string(raw: &str, max_chars: usize) -> String {
-    let masked = crate::pii::redact(raw).unwrap_or_else(|_| raw.to_owned());
-    let redacted_home = masked
-        .split_whitespace()
-        .map(|tok| {
-            if tok.starts_with("/Users/") || tok.starts_with("/home/") {
-                "~/…".to_owned()
-            } else {
-                tok.to_owned()
-            }
-        })
-        .collect::<Vec<_>>()
-        .join(" ");
-    if redacted_home.chars().count() > max_chars {
-        redacted_home.chars().take(max_chars).collect()
+    let mut value = raw.to_owned();
+    if let Some(re) = cached_regex(
+        &HEREDOC_RE,
+        r#"(?s)<<-?\s*['"]?(?:EOF|EOT|END|HEREDOC|PY|SQL|JSON|MD|TXT)['"]?([^\n]*)\n.*?\n\s*(?:EOF|EOT|END|HEREDOC|PY|SQL|JSON|MD|TXT)\b"#,
+    ) {
+        value = re.replace_all(&value, "<<…${1}").into_owned();
+    }
+    if let Some(re) = cached_regex(&LONG_DOUBLE_RE, r#""[^"]{40,}""#) {
+        value = re.replace_all(&value, "\"…\"").into_owned();
+    }
+    if let Some(re) = cached_regex(&LONG_SINGLE_RE, r"'[^']{40,}'") {
+        value = re.replace_all(&value, "'…'").into_owned();
+    }
+    if let Some(re) = cached_regex(
+        &HOME_PATH_RE,
+        r#"(?:/Users|/home)/[^/\s"']+((?:/[^\s"']*)*)"#,
+    ) {
+        value = re.replace_all(&value, "~/…").into_owned();
+    }
+    if let Some(re) = cached_regex(&TILDE_PATH_RE, r#"~(/[^\s"']*)+"#) {
+        value = re.replace_all(&value, "~/…").into_owned();
+    }
+    let masked = crate::pii::redact(&value).unwrap_or(value);
+    if masked.chars().count() > max_chars {
+        masked.chars().take(max_chars).collect()
     } else {
-        redacted_home
+        masked
     }
 }
 
@@ -950,6 +1061,111 @@ pub fn emit_tool_call_span(conn: &Connection, req: &DecideRequest, decision: &st
     }
 }
 
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+struct FileFingerprint {
+    mtime_secs: u64,
+    mtime_nanos: u32,
+    byte_len: u64,
+    spans_accepted: usize,
+}
+
+type HistoryImportState = BTreeMap<String, BTreeMap<String, FileFingerprint>>;
+
+fn import_state_path(home: &Path) -> PathBuf {
+    home.join(".gentrail").join("history-import-state.json")
+}
+
+fn file_fingerprint(meta: &fs::Metadata, spans_accepted: usize) -> Option<FileFingerprint> {
+    let mtime = meta.modified().ok()?;
+    let dur = mtime.duration_since(UNIX_EPOCH).ok()?;
+    Some(FileFingerprint {
+        mtime_secs: dur.as_secs(),
+        mtime_nanos: dur.subsec_nanos(),
+        byte_len: meta.len(),
+        spans_accepted,
+    })
+}
+
+fn fingerprint_matches(stored: &FileFingerprint, meta: &fs::Metadata) -> bool {
+    let Ok(mtime) = meta.modified() else {
+        return false;
+    };
+    let Ok(dur) = mtime.duration_since(UNIX_EPOCH) else {
+        return false;
+    };
+    stored.mtime_secs == dur.as_secs()
+        && stored.mtime_nanos == dur.subsec_nanos()
+        && stored.byte_len == meta.len()
+}
+
+fn load_import_state(home: &Path) -> Result<HistoryImportState, String> {
+    let path = import_state_path(home);
+    let meta = match fs::symlink_metadata(&path) {
+        Ok(m) => m,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(BTreeMap::new()),
+        Err(e) => return Err(format!("stat history import state: {e}")),
+    };
+    if meta.file_type().is_symlink() || !meta.is_file() {
+        return Err("refusing to read non-regular history import state".into());
+    }
+    if meta.len() > IMPORT_STATE_BYTES_MAX as u64 {
+        return Ok(BTreeMap::new());
+    }
+    let bytes = fs::read(&path).map_err(|e| format!("read history import state: {e}"))?;
+    Ok(serde_json::from_slice(&bytes).unwrap_or_default())
+}
+
+fn save_import_state(home: &Path, state: &HistoryImportState) -> Result<(), String> {
+    let dir = home.join(".gentrail");
+    fs::create_dir_all(&dir).map_err(|e| format!("create .gentrail dir: {e}"))?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = fs::set_permissions(&dir, fs::Permissions::from_mode(0o700));
+    }
+    let path = import_state_path(home);
+    if let Ok(meta) = fs::symlink_metadata(&path)
+        && meta.file_type().is_symlink()
+    {
+        return Err("refusing to write history import state through symlink".into());
+    }
+    let bytes = serde_json::to_vec_pretty(state)
+        .map_err(|e| format!("serialize history import state: {e}"))?;
+    static TMP_SEQ: AtomicUsize = AtomicUsize::new(0);
+    let seq = TMP_SEQ.fetch_add(1, Ordering::Relaxed);
+    let tmp = dir.join(format!(
+        ".history-import-state.{}.{seq}.tmp",
+        std::process::id()
+    ));
+    let write_result = (|| -> Result<(), String> {
+        let mut file = fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&tmp)
+            .map_err(|e| format!("create temp history import state: {e}"))?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            file.set_permissions(fs::Permissions::from_mode(0o600))
+                .map_err(|e| format!("chmod history import state: {e}"))?;
+        }
+        file.write_all(&bytes)
+            .map_err(|e| format!("write history import state: {e}"))?;
+        file.sync_all()
+            .map_err(|e| format!("sync history import state: {e}"))?;
+        Ok(())
+    })();
+    if let Err(err) = write_result {
+        let _ = fs::remove_file(&tmp);
+        return Err(err);
+    }
+    if let Err(err) = fs::rename(&tmp, &path) {
+        let _ = fs::remove_file(&tmp);
+        return Err(format!("commit history import state: {err}"));
+    }
+    Ok(())
+}
+
 /// Imports individual historical tool-call observations and per-turn model
 /// usage records for `agent` as OTLP/HTTP JSON traces (zero raw transcript
 /// text). `window_days = Some(30)` limits to the last 30 days; `None` performs
@@ -960,13 +1176,29 @@ pub fn import_history(
     dry_run: bool,
     window_days: Option<u32>,
 ) -> Result<HistoryImportReport, String> {
-    let cutoff = window_days.map(|days| {
-        std::time::SystemTime::now()
-            .checked_sub(std::time::Duration::from_secs(u64::from(days) * 86_400))
-            .unwrap_or(std::time::UNIX_EPOCH)
+    let options = ImportOptions {
+        dry_run,
+        window_days,
+        ..ImportOptions::default()
+    };
+    import_history_with_options(home, agent, &options, None)
+}
+
+/// Fast, gzipped, concurrent, throttled, resumable bulk history import.
+pub fn import_history_with_options(
+    home: &Path,
+    agent: Agent,
+    options: &ImportOptions,
+    on_progress: Option<&(dyn Fn(ImportProgress) + Sync)>,
+) -> Result<HistoryImportReport, String> {
+    let started = Instant::now();
+    let cutoff = options.window_days.map(|days| {
+        SystemTime::now()
+            .checked_sub(Duration::from_secs(u64::from(days) * 86_400))
+            .unwrap_or(UNIX_EPOCH)
     });
 
-    let conn = if dry_run {
+    let conn = if options.dry_run {
         Connection::load(home, agent).ok().flatten()
     } else {
         Some(
@@ -982,30 +1214,56 @@ pub fn import_history(
         .as_ref()
         .map(|c| c.client.clone())
         .unwrap_or_else(|| agent.name().to_owned());
+    let scope_key = format!(
+        "{}|{}|{}",
+        agent.name(),
+        conn.as_ref().map(|c| c.trace_url()).unwrap_or_default(),
+        options.strip_args
+    );
+
+    let mut checkpoint_state = if options.resume || options.reset_cursor {
+        load_import_state(home)?
+    } else {
+        BTreeMap::new()
+    };
+    let mut checkpoint_dirty = false;
+    if options.reset_cursor && checkpoint_state.remove(&scope_key).is_some() {
+        checkpoint_dirty = true;
+    }
+
+    let resume_scope = if options.resume && !options.reset_cursor {
+        checkpoint_state.get(&scope_key)
+    } else {
+        None
+    };
 
     let registry = crate::harness::HarnessRegistry::load(home)?;
     let mut collected = CollectedImport::default();
+    let collect_ctx = CollectContext {
+        agent_id: &agent_id,
+        client_name: &client_name,
+        cutoff,
+        strip_args: options.strip_args,
+        collect_spans: !options.dry_run,
+        resume_scope,
+    };
     for spec in registry.all() {
         if spec.id != agent.name() || spec.sessions.format != crate::harness::SessionFormat::Jsonl {
             continue;
         }
         for rel in &spec.sessions.roots {
-            collect_session_records(
-                &home.join(rel),
-                &agent_id,
-                &client_name,
-                cutoff,
-                &mut collected,
-                0,
-            );
+            collect_session_records(&home.join(rel), &collect_ctx, &mut collected, 0);
         }
     }
 
-    if dry_run || collected.batches.is_empty() {
+    if options.dry_run || collected.units.is_empty() {
+        if !options.dry_run && checkpoint_dirty {
+            save_import_state(home, &checkpoint_state)?;
+        }
         return Ok(HistoryImportReport {
             agent: agent.name().to_owned(),
-            dry_run,
-            window_days,
+            dry_run: options.dry_run,
+            window_days: options.window_days,
             sessions_found: collected.sessions_found,
             tool_calls_found: collected.tool_calls_found,
             usage_records_found: collected.usage_records_found,
@@ -1013,6 +1271,11 @@ pub fn import_history(
             spans_accepted: 0,
             spans_rejected: 0,
             batches_sent: 0,
+            strip_args: options.strip_args,
+            sessions_skipped_resumed: collected.sessions_skipped_resumed,
+            retries: 0,
+            compressed_bytes_sent: 0,
+            elapsed_ms: started.elapsed().as_millis() as u64,
         });
     }
 
@@ -1022,94 +1285,577 @@ pub fn import_history(
             agent.name()
         ));
     };
-    let mut spans_submitted = 0usize;
-    let mut spans_rejected = 0usize;
-    let mut batches_sent = 0usize;
 
-    // Group atomic trace units (each 1 usage span or 2 linked tool-observation spans)
-    // into ~50-span HTTP batches so parent+child spans always travel together.
-    let mut current_batch: Vec<Value> = Vec::with_capacity(64);
-    for mut unit in collected.batches {
-        if !current_batch.is_empty() && current_batch.len() + unit.len() > 50 {
-            let (sub, rej) = post_otlp_span_batch(&conn, &current_batch)?;
-            spans_submitted += sub;
-            spans_rejected += rej;
-            batches_sent += 1;
-            current_batch.clear();
+    let (envelope_prefix, envelope_suffix) = build_otlp_envelope_parts(&conn)?;
+    let batch_spans_cap = options.batch_spans.clamp(1, 1000);
+    let batch_bytes_cap = if options.batch_bytes == 0 {
+        256 * 1024
+    } else {
+        options.batch_bytes.min(8 * 1024 * 1024)
+    };
+    let batches = pack_batches(
+        collected.units,
+        batch_spans_cap,
+        batch_bytes_cap,
+        envelope_prefix.len() + envelope_suffix.len(),
+    );
+
+    let sessions = collected.sessions;
+    let remaining_batches: Vec<AtomicUsize> =
+        (0..sessions.len()).map(|_| AtomicUsize::new(0)).collect();
+    let had_rejection: Vec<AtomicBool> = (0..sessions.len())
+        .map(|_| AtomicBool::new(false))
+        .collect();
+    for batch in &batches {
+        for &sidx in &batch.session_indices {
+            if let Some(counter) = remaining_batches.get(sidx) {
+                counter.fetch_add(1, Ordering::Relaxed);
+            }
         }
-        current_batch.append(&mut unit);
     }
-    if !current_batch.is_empty() {
-        let (sub, rej) = post_otlp_span_batch(&conn, &current_batch)?;
-        spans_submitted += sub;
-        spans_rejected += rej;
-        batches_sent += 1;
+
+    let batches_total = batches.len();
+    let spans_total: usize = batches.iter().map(|b| b.spans.len()).sum();
+    let sessions_total = sessions.len();
+    let sessions_resumed = collected.sessions_skipped_resumed;
+    let concurrency = options.concurrency.clamp(1, 16).min(batches_total.max(1));
+    let persist_checkpoints = options.resume || options.reset_cursor;
+
+    let throttle = ThrottleState::new();
+    let next_batch = AtomicUsize::new(0);
+    let batches_completed = AtomicUsize::new(0);
+    let spans_submitted = AtomicUsize::new(0);
+    let spans_accepted = AtomicUsize::new(0);
+    let spans_rejected = AtomicUsize::new(0);
+    let compressed_bytes_sent = AtomicUsize::new(0);
+    let sessions_completed = AtomicUsize::new(0);
+    let first_error: Mutex<Option<String>> = Mutex::new(None);
+    let progress_lock: Mutex<()> = Mutex::new(());
+    let checkpoint_guard = Mutex::new(CheckpointTracker {
+        state: checkpoint_state,
+        unsaved_sessions: 0,
+        dirty: checkpoint_dirty,
+    });
+
+    let emit_progress = |throttled: bool| {
+        if let Some(cb) = on_progress {
+            let _lock = progress_lock.lock().unwrap_or_else(|e| e.into_inner());
+            cb(ImportProgress {
+                batches_completed: batches_completed.load(Ordering::Acquire),
+                batches_total,
+                spans_submitted: spans_submitted.load(Ordering::Acquire),
+                spans_accepted: spans_accepted.load(Ordering::Acquire),
+                spans_total,
+                sessions_completed: sessions_completed.load(Ordering::Acquire),
+                sessions_resumed,
+                sessions_total,
+                retries: throttle.retries.load(Ordering::Acquire),
+                throttled,
+                elapsed_ms: started.elapsed().as_millis() as u64,
+            });
+        }
+    };
+
+    let trace_url = conn.trace_url();
+    let auth_header = format!("Bearer {}", conn.api_key);
+
+    std::thread::scope(|scope| {
+        for _ in 0..concurrency {
+            scope.spawn(|| {
+                let http = bulk_http_agent();
+                loop {
+                    if throttle.abort.load(Ordering::Acquire) {
+                        break;
+                    }
+                    let idx = next_batch.fetch_add(1, Ordering::Relaxed);
+                    let Some(batch) = batches.get(idx) else {
+                        break;
+                    };
+                    if !throttle.wait_if_paused() {
+                        break;
+                    }
+                    let gz_body =
+                        match compress_batch_gzip(&envelope_prefix, &envelope_suffix, &batch.spans)
+                        {
+                            Ok(body) => body,
+                            Err(err) => {
+                                throttle.abort.store(true, Ordering::Release);
+                                let mut slot =
+                                    first_error.lock().unwrap_or_else(|e| e.into_inner());
+                                if slot.is_none() {
+                                    *slot = Some(err);
+                                }
+                                break;
+                            }
+                        };
+
+                    match send_batch_with_retry(
+                        &http,
+                        &trace_url,
+                        &auth_header,
+                        &gz_body,
+                        batch.spans.len(),
+                        idx,
+                        options,
+                        &throttle,
+                        || emit_progress(true),
+                    ) {
+                        Ok(Some((sub, rej))) => {
+                            let acc = sub.saturating_sub(rej);
+                            spans_submitted.fetch_add(sub, Ordering::AcqRel);
+                            spans_accepted.fetch_add(acc, Ordering::AcqRel);
+                            spans_rejected.fetch_add(rej, Ordering::AcqRel);
+                            batches_completed.fetch_add(1, Ordering::AcqRel);
+                            compressed_bytes_sent.fetch_add(gz_body.len(), Ordering::AcqRel);
+
+                            if rej > 0 {
+                                for &sidx in &batch.session_indices {
+                                    if let Some(flag) = had_rejection.get(sidx) {
+                                        flag.store(true, Ordering::Release);
+                                    }
+                                }
+                            }
+
+                            let mut newly_completed_indices = Vec::new();
+                            for &sidx in &batch.session_indices {
+                                if let Some(rem) = remaining_batches.get(sidx)
+                                    && rem.fetch_sub(1, Ordering::AcqRel) == 1
+                                {
+                                    let rejected_any = had_rejection
+                                        .get(sidx)
+                                        .is_some_and(|flag| flag.load(Ordering::Acquire));
+                                    if !rejected_any {
+                                        sessions_completed.fetch_add(1, Ordering::AcqRel);
+                                        newly_completed_indices.push(sidx);
+                                    }
+                                }
+                            }
+
+                            if persist_checkpoints && !newly_completed_indices.is_empty() {
+                                let mut tracker =
+                                    checkpoint_guard.lock().unwrap_or_else(|e| e.into_inner());
+                                for sidx in newly_completed_indices {
+                                    if let Some(meta) = sessions.get(sidx)
+                                        && let Some(fp) = &meta.fingerprint
+                                    {
+                                        tracker
+                                            .state
+                                            .entry(scope_key.clone())
+                                            .or_default()
+                                            .insert(meta.path_key.clone(), fp.clone());
+                                        tracker.unsaved_sessions += 1;
+                                        tracker.dirty = true;
+                                    }
+                                }
+                                if tracker.unsaved_sessions >= CHECKPOINT_FLUSH_EVERY_SESSIONS
+                                    && save_import_state(home, &tracker.state).is_ok()
+                                {
+                                    tracker.unsaved_sessions = 0;
+                                    tracker.dirty = false;
+                                }
+                            }
+
+                            emit_progress(throttle.is_throttled());
+                        }
+                        Ok(None) => break,
+                        Err(err) => {
+                            throttle.abort.store(true, Ordering::Release);
+                            let mut slot = first_error.lock().unwrap_or_else(|e| e.into_inner());
+                            if slot.is_none() {
+                                *slot = Some(err);
+                            }
+                            break;
+                        }
+                    }
+                }
+            });
+        }
+    });
+
+    let err_opt = first_error.lock().unwrap_or_else(|e| e.into_inner()).take();
+    if persist_checkpoints {
+        let tracker = checkpoint_guard.lock().unwrap_or_else(|e| e.into_inner());
+        if tracker.dirty {
+            let save_res = save_import_state(home, &tracker.state);
+            if err_opt.is_none() {
+                save_res?;
+            }
+        }
+    }
+
+    if let Some(err) = err_opt {
+        return Err(err);
     }
 
     Ok(HistoryImportReport {
         agent: agent.name().to_owned(),
         dry_run: false,
-        window_days,
+        window_days: options.window_days,
         sessions_found: collected.sessions_found,
         tool_calls_found: collected.tool_calls_found,
         usage_records_found: collected.usage_records_found,
-        spans_submitted,
-        spans_accepted: spans_submitted.saturating_sub(spans_rejected),
-        spans_rejected,
-        batches_sent,
+        spans_submitted: spans_submitted.load(Ordering::Acquire),
+        spans_accepted: spans_accepted.load(Ordering::Acquire),
+        spans_rejected: spans_rejected.load(Ordering::Acquire),
+        batches_sent: batches_completed.load(Ordering::Acquire),
+        strip_args: options.strip_args,
+        sessions_skipped_resumed: sessions_resumed,
+        retries: throttle.retries.load(Ordering::Acquire),
+        compressed_bytes_sent: compressed_bytes_sent.load(Ordering::Acquire),
+        elapsed_ms: started.elapsed().as_millis() as u64,
     })
 }
 
-fn post_otlp_span_batch(conn: &Connection, spans: &[Value]) -> Result<(usize, usize), String> {
-    let payload = json!({
-        "resourceSpans": [{
-            "resource": {
-                "attributes": [
-                    attr_str("service.name", "gentrail-local"),
-                    attr_str("service.version", env!("CARGO_PKG_VERSION")),
-                    attr_str("gentrail.agent_id", &conn.agent_id),
-                    attr_str("gentrail.client", &conn.client),
-                ]
-            },
-            "scopeSpans": [{
-                "scope": { "name": "gentrail.guard", "version": env!("CARGO_PKG_VERSION") },
-                "spans": spans,
-            }]
-        }]
-    });
-    let body = serde_json::to_vec(&payload).map_err(|e| format!("encode OTLP batch: {e}"))?;
-    let mut resp = http_agent()
-        .post(&conn.trace_url())
-        .header("Content-Type", "application/json")
-        .header("Authorization", &format!("Bearer {}", conn.api_key))
-        .send(body)
-        .map_err(|e| format!("OTLP history import failed: {e}"))?;
-    let status = resp.status().as_u16();
-    if !(200..300).contains(&status) {
-        return Err(format!("OTLP history import rejected with HTTP {status}"));
+struct CheckpointTracker {
+    state: HistoryImportState,
+    unsaved_sessions: usize,
+    dirty: bool,
+}
+
+struct ThrottleState {
+    pause_until: Mutex<Instant>,
+    abort: AtomicBool,
+    retries: AtomicUsize,
+}
+
+impl ThrottleState {
+    fn new() -> Self {
+        Self {
+            pause_until: Mutex::new(Instant::now()),
+            abort: AtomicBool::new(false),
+            retries: AtomicUsize::new(0),
+        }
     }
-    let rejected = resp
-        .body_mut()
-        .with_config()
-        .limit(64 * 1024)
-        .read_to_vec()
-        .ok()
-        .and_then(|b| serde_json::from_slice::<Value>(&b).ok())
-        .and_then(|v| {
-            let r = v.get("partialSuccess")?.get("rejectedSpans")?;
-            r.as_u64()
-                .or_else(|| r.as_str().and_then(|s| s.parse::<u64>().ok()))
-        })
-        .unwrap_or(0) as usize;
-    Ok((spans.len(), rejected.min(spans.len())))
+
+    fn is_throttled(&self) -> bool {
+        *self.pause_until.lock().unwrap_or_else(|e| e.into_inner()) > Instant::now()
+    }
+
+    fn advance_pause(&self, delay: Duration) {
+        if delay.is_zero() {
+            return;
+        }
+        let target = Instant::now() + delay;
+        let mut guard = self.pause_until.lock().unwrap_or_else(|e| e.into_inner());
+        if target > *guard {
+            *guard = target;
+        }
+    }
+
+    fn wait_if_paused(&self) -> bool {
+        loop {
+            if self.abort.load(Ordering::Acquire) {
+                return false;
+            }
+            let target = *self.pause_until.lock().unwrap_or_else(|e| e.into_inner());
+            let now = Instant::now();
+            if target <= now {
+                return true;
+            }
+            let step = target
+                .saturating_duration_since(now)
+                .min(Duration::from_millis(50));
+            std::thread::sleep(step);
+        }
+    }
+
+    fn sleep_interruptible(&self, delay: Duration) -> bool {
+        if delay.is_zero() {
+            return !self.abort.load(Ordering::Acquire);
+        }
+        let deadline = Instant::now() + delay;
+        loop {
+            if self.abort.load(Ordering::Acquire) {
+                return false;
+            }
+            let now = Instant::now();
+            if deadline <= now {
+                return true;
+            }
+            let step = deadline
+                .saturating_duration_since(now)
+                .min(Duration::from_millis(50));
+            std::thread::sleep(step);
+        }
+    }
+}
+
+fn parse_retry_after_delay(
+    header_val: Option<&str>,
+    body: &[u8],
+    retry_base_ms: u64,
+    attempt: u32,
+) -> Duration {
+    if let Some(secs) = header_val.and_then(|v| v.trim().parse::<u64>().ok()) {
+        return Duration::from_secs(secs.min(30));
+    }
+    if let Ok(val) = serde_json::from_slice::<Value>(body)
+        && let Some(raw) = val.get("retry_after_seconds")
+    {
+        if let Some(secs) = raw.as_u64() {
+            return Duration::from_secs(secs.min(30));
+        }
+        if let Some(secs_f) = raw.as_f64()
+            && secs_f.is_finite()
+            && secs_f >= 0.0
+        {
+            return Duration::from_secs_f64(secs_f.min(30.0));
+        }
+        if let Some(secs) = raw.as_str().and_then(|s| s.trim().parse::<u64>().ok()) {
+            return Duration::from_secs(secs.min(30));
+        }
+    }
+    let ms = retry_base_ms
+        .saturating_mul(1u64 << attempt.min(10))
+        .min(30_000);
+    Duration::from_millis(ms)
+}
+
+fn backoff_delay(base_ms: u64, attempt: u32, salt: usize) -> Duration {
+    if base_ms == 0 {
+        return Duration::ZERO;
+    }
+    let exp = base_ms.saturating_mul(1u64 << attempt.min(10)).min(30_000);
+    let jitter_range = (exp / 4).max(1);
+    let mix = (salt as u64)
+        .wrapping_mul(6_364_136_223_846_793_005)
+        .wrapping_add(u64::from(attempt).wrapping_mul(1_442_695_040_888_963_407));
+    let jitter = mix % jitter_range;
+    Duration::from_millis(exp.saturating_add(jitter).min(30_000))
+}
+
+fn build_otlp_envelope_parts(conn: &Connection) -> Result<(Vec<u8>, Vec<u8>), String> {
+    let resource = json!({
+        "attributes": [
+            attr_str("service.name", "gentrail-local"),
+            attr_str("service.version", env!("CARGO_PKG_VERSION")),
+            attr_str("gentrail.agent_id", &conn.agent_id),
+            attr_str("gentrail.client", &conn.client),
+        ]
+    });
+    let scope = json!({
+        "name": "gentrail.guard",
+        "version": env!("CARGO_PKG_VERSION"),
+    });
+    let resource_bytes =
+        serde_json::to_vec(&resource).map_err(|e| format!("encode OTLP resource: {e}"))?;
+    let scope_bytes = serde_json::to_vec(&scope).map_err(|e| format!("encode OTLP scope: {e}"))?;
+    let mut prefix = Vec::with_capacity(resource_bytes.len() + scope_bytes.len() + 64);
+    prefix.extend_from_slice(br#"{"resourceSpans":[{"resource":"#);
+    prefix.extend_from_slice(&resource_bytes);
+    prefix.extend_from_slice(br#","scopeSpans":[{"scope":"#);
+    prefix.extend_from_slice(&scope_bytes);
+    prefix.extend_from_slice(br#","spans":["#);
+    let suffix = br#"]}]}]}"#.to_vec();
+    Ok((prefix, suffix))
+}
+
+fn compress_batch_gzip(prefix: &[u8], suffix: &[u8], spans: &[Vec<u8>]) -> Result<Vec<u8>, String> {
+    let mut encoder = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::fast());
+    encoder
+        .write_all(prefix)
+        .map_err(|e| format!("gzip OTLP prefix: {e}"))?;
+    for (idx, span_json) in spans.iter().enumerate() {
+        if idx > 0 {
+            encoder
+                .write_all(b",")
+                .map_err(|e| format!("gzip OTLP separator: {e}"))?;
+        }
+        encoder
+            .write_all(span_json)
+            .map_err(|e| format!("gzip OTLP span: {e}"))?;
+    }
+    encoder
+        .write_all(suffix)
+        .map_err(|e| format!("gzip OTLP suffix: {e}"))?;
+    encoder
+        .finish()
+        .map_err(|e| format!("finish gzip OTLP batch: {e}"))
+}
+
+#[allow(clippy::too_many_arguments)]
+fn send_batch_with_retry(
+    http: &ureq::Agent,
+    trace_url: &str,
+    auth_header: &str,
+    gz_body: &[u8],
+    span_count: usize,
+    batch_idx: usize,
+    options: &ImportOptions,
+    throttle: &ThrottleState,
+    on_throttle: impl Fn(),
+) -> Result<Option<(usize, usize)>, String> {
+    for attempt in 0..=options.max_retries {
+        if !throttle.wait_if_paused() {
+            return Ok(None);
+        }
+        let result = http
+            .post(trace_url)
+            .header("Content-Type", "application/json")
+            .header("Content-Encoding", "gzip")
+            .header("Authorization", auth_header)
+            .send(gz_body);
+        match result {
+            Ok(mut resp) => {
+                let status = resp.status().as_u16();
+                if (200..300).contains(&status) {
+                    let rejected = resp
+                        .body_mut()
+                        .with_config()
+                        .limit(64 * 1024)
+                        .read_to_vec()
+                        .ok()
+                        .and_then(|b| serde_json::from_slice::<Value>(&b).ok())
+                        .and_then(|v| {
+                            let r = v.get("partialSuccess")?.get("rejectedSpans")?;
+                            r.as_u64()
+                                .or_else(|| r.as_str().and_then(|s| s.parse::<u64>().ok()))
+                        })
+                        .unwrap_or(0) as usize;
+                    return Ok(Some((span_count, rejected.min(span_count))));
+                }
+                if status == 429 {
+                    let retry_after = resp
+                        .headers()
+                        .get("retry-after")
+                        .and_then(|v| v.to_str().ok())
+                        .map(str::to_owned);
+                    let body = resp
+                        .body_mut()
+                        .with_config()
+                        .limit(16 * 1024)
+                        .read_to_vec()
+                        .unwrap_or_default();
+                    if attempt >= options.max_retries {
+                        return Err(format!(
+                            "OTLP history import rate limited with HTTP 429 after {} retries",
+                            options.max_retries
+                        ));
+                    }
+                    let delay = parse_retry_after_delay(
+                        retry_after.as_deref(),
+                        &body,
+                        options.retry_base_ms,
+                        attempt,
+                    );
+                    throttle.retries.fetch_add(1, Ordering::AcqRel);
+                    throttle.advance_pause(delay);
+                    on_throttle();
+                    continue;
+                }
+                let _ = resp.body_mut().with_config().limit(16 * 1024).read_to_vec();
+                if matches!(status, 408 | 502 | 503 | 504) {
+                    if attempt >= options.max_retries {
+                        return Err(format!(
+                            "OTLP history import rejected with HTTP {status} after {} retries",
+                            options.max_retries
+                        ));
+                    }
+                    throttle.retries.fetch_add(1, Ordering::AcqRel);
+                    let delay = backoff_delay(options.retry_base_ms, attempt, batch_idx);
+                    if !throttle.sleep_interruptible(delay) {
+                        return Ok(None);
+                    }
+                    continue;
+                }
+                return Err(format!("OTLP history import rejected with HTTP {status}"));
+            }
+            Err(err) => {
+                if attempt >= options.max_retries {
+                    return Err(format!(
+                        "OTLP history import failed after {} retries: {err}",
+                        options.max_retries
+                    ));
+                }
+                throttle.retries.fetch_add(1, Ordering::AcqRel);
+                let delay = backoff_delay(options.retry_base_ms, attempt, batch_idx);
+                if !throttle.sleep_interruptible(delay) {
+                    return Ok(None);
+                }
+            }
+        }
+    }
+    Err("OTLP history import exhausted retries".into())
+}
+
+struct SessionMeta {
+    path_key: String,
+    fingerprint: Option<FileFingerprint>,
+}
+
+struct TraceUnit {
+    session_idx: usize,
+    spans: Vec<Vec<u8>>,
+}
+
+struct PackedBatch {
+    spans: Vec<Vec<u8>>,
+    session_indices: Vec<usize>,
+}
+
+fn pack_batches(
+    units: Vec<TraceUnit>,
+    max_spans: usize,
+    max_bytes: usize,
+    envelope_overhead: usize,
+) -> Vec<PackedBatch> {
+    let mut batches = Vec::new();
+    let mut current_spans: Vec<Vec<u8>> = Vec::with_capacity(max_spans.min(256));
+    let mut current_sessions: Vec<usize> = Vec::new();
+    let mut current_bytes = envelope_overhead;
+
+    for mut unit in units {
+        let unit_spans = unit.spans.len();
+        if unit_spans == 0 {
+            continue;
+        }
+        let unit_bytes: usize = unit.spans.iter().map(|s| s.len() + 1).sum();
+        if !current_spans.is_empty()
+            && (current_spans.len() + unit_spans > max_spans
+                || current_bytes + unit_bytes > max_bytes)
+        {
+            current_sessions.sort_unstable();
+            current_sessions.dedup();
+            batches.push(PackedBatch {
+                spans: std::mem::take(&mut current_spans),
+                session_indices: std::mem::take(&mut current_sessions),
+            });
+            current_bytes = envelope_overhead;
+        }
+        current_spans.append(&mut unit.spans);
+        current_bytes += unit_bytes;
+        if current_sessions.last() != Some(&unit.session_idx) {
+            current_sessions.push(unit.session_idx);
+        }
+    }
+    if !current_spans.is_empty() {
+        current_sessions.sort_unstable();
+        current_sessions.dedup();
+        batches.push(PackedBatch {
+            spans: current_spans,
+            session_indices: current_sessions,
+        });
+    }
+    batches
 }
 
 #[derive(Default)]
 struct CollectedImport {
     sessions_found: usize,
+    sessions_skipped_resumed: usize,
     tool_calls_found: usize,
     usage_records_found: usize,
-    batches: Vec<Vec<Value>>,
+    sessions: Vec<SessionMeta>,
+    units: Vec<TraceUnit>,
+}
+
+struct CollectContext<'a> {
+    agent_id: &'a str,
+    client_name: &'a str,
+    cutoff: Option<SystemTime>,
+    strip_args: bool,
+    collect_spans: bool,
+    resume_scope: Option<&'a BTreeMap<String, FileFingerprint>>,
 }
 
 struct ParsedToolCall {
@@ -1121,38 +1867,48 @@ struct ParsedToolCall {
 
 fn collect_session_records(
     dir: &Path,
-    agent_id: &str,
-    client_name: &str,
-    cutoff: Option<std::time::SystemTime>,
+    ctx: &CollectContext<'_>,
     out: &mut CollectedImport,
     depth: u8,
 ) {
     if depth > 4 {
         return;
     }
-    let Ok(entries) = std::fs::read_dir(dir) else {
+    let Ok(entries) = fs::read_dir(dir) else {
         return;
     };
-    for entry in entries.flatten() {
-        let path = entry.path();
+    let mut paths: Vec<PathBuf> = entries.flatten().map(|entry| entry.path()).collect();
+    paths.sort();
+
+    for path in paths {
         if path.is_dir() {
-            collect_session_records(&path, agent_id, client_name, cutoff, out, depth + 1);
+            collect_session_records(&path, ctx, out, depth + 1);
             continue;
         }
         if path.extension().and_then(|e| e.to_str()) != Some("jsonl") {
             continue;
         }
-        let mtime = std::fs::metadata(&path).and_then(|m| m.modified()).ok();
-        if let (Some(c), Some(m)) = (cutoff, mtime)
+        let Ok(meta) = fs::metadata(&path) else {
+            continue;
+        };
+        let mtime = meta.modified().ok();
+        if let (Some(c), Some(m)) = (ctx.cutoff, mtime)
             && m < c
         {
             continue;
         }
-        let Ok(file) = std::fs::File::open(&path) else {
+        let path_key = path.display().to_string();
+        if let Some(existing) = ctx.resume_scope.and_then(|scope| scope.get(&path_key))
+            && fingerprint_matches(existing, &meta)
+        {
+            out.sessions_skipped_resumed += 1;
+            continue;
+        }
+        let Ok(file) = fs::File::open(&path) else {
             continue;
         };
         let fallback_ns = mtime
-            .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+            .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
             .map(|d| d.as_nanos() as u64)
             .unwrap_or(0);
         let fallback_session = path
@@ -1163,13 +1919,13 @@ fn collect_session_records(
         let is_subagent = path
             .components()
             .any(|c| c.as_os_str().to_str() == Some("subagents"));
-        let path_key = path.display().to_string();
 
         let mut session_id = fallback_session;
         let mut tool_calls: Vec<ParsedToolCall> = Vec::new();
-        let mut failed_ids: std::collections::BTreeSet<String> = std::collections::BTreeSet::new();
+        let mut failed_ids: BTreeSet<String> = BTreeSet::new();
+        let mut session_units: Vec<Vec<Vec<u8>>> = Vec::new();
         let mut turn_idx = 0usize;
-        let mut session_has_records = false;
+        let mut session_usage_count = 0usize;
 
         for line in std::io::BufRead::lines(std::io::BufReader::new(file)) {
             let Ok(line) = line else {
@@ -1217,18 +1973,22 @@ fn collect_session_records(
                                 .filter(|s| !s.is_empty())
                                 .map(str::to_owned)
                                 .unwrap_or_else(|| format!("call-{turn_idx}-{bidx}"));
-                            let raw_args = b
-                                .get("arguments")
-                                .or_else(|| b.get("input"))
-                                .cloned()
-                                .unwrap_or_else(|| json!({}));
+                            let args = if ctx.strip_args || !ctx.collect_spans {
+                                json!({})
+                            } else {
+                                let raw_args = b
+                                    .get("arguments")
+                                    .or_else(|| b.get("input"))
+                                    .cloned()
+                                    .unwrap_or_else(|| json!({}));
+                                sanitize_tool_args(&raw_args)
+                            };
                             tool_calls.push(ParsedToolCall {
                                 call_id: cid,
                                 tool_name: name.to_owned(),
-                                args: sanitize_tool_args(&raw_args),
+                                args,
                                 at_ns,
                             });
-                            session_has_records = true;
                         } else if k == "tool_result"
                             && b.get("is_error").and_then(Value::as_bool) == Some(true)
                             && let Some(cid) = b.get("tool_use_id").and_then(Value::as_str)
@@ -1288,47 +2048,71 @@ fn collect_session_records(
                         };
                     let total = input + output + cache_read + cache_write_5m + cache_write_1h;
                     if !model.is_empty() && total > 0 {
-                        let span = build_usage_record_span(
-                            agent_id,
-                            client_name,
-                            &session_id,
-                            &format!("import:{path_key}#{turn_idx}"),
-                            model,
-                            input,
-                            output,
-                            cache_read,
-                            cache_write_5m,
-                            cache_write_1h,
-                            at_ns,
-                            is_subagent,
-                        );
-                        out.batches.push(vec![span]);
-                        out.usage_records_found += 1;
-                        session_has_records = true;
+                        if ctx.collect_spans {
+                            let span = build_usage_record_span(
+                                ctx.agent_id,
+                                ctx.client_name,
+                                &session_id,
+                                &format!("import:{path_key}#{turn_idx}"),
+                                model,
+                                input,
+                                output,
+                                cache_read,
+                                cache_write_5m,
+                                cache_write_1h,
+                                at_ns,
+                                is_subagent,
+                            );
+                            if let Ok(encoded) = serde_json::to_vec(&span) {
+                                session_units.push(vec![encoded]);
+                            }
+                        }
+                        session_usage_count += 1;
                     }
                 }
             }
             turn_idx += 1;
         }
 
-        for tc in tool_calls {
-            let failed = failed_ids.contains(&tc.call_id);
-            let pair = build_tool_observation_spans(
-                agent_id,
-                client_name,
-                &session_id,
-                &tc.call_id,
-                &tc.tool_name,
-                &tc.args,
-                failed,
-                tc.at_ns,
-                &[],
-            );
-            out.batches.push(pair.to_vec());
-            out.tool_calls_found += 1;
+        let session_tool_count = tool_calls.len();
+        if ctx.collect_spans {
+            for tc in tool_calls {
+                let failed = failed_ids.contains(&tc.call_id);
+                let pair = build_tool_observation_spans(
+                    ctx.agent_id,
+                    ctx.client_name,
+                    &session_id,
+                    &tc.call_id,
+                    &tc.tool_name,
+                    &tc.args,
+                    failed,
+                    tc.at_ns,
+                    &[],
+                );
+                if let (Ok(root_bytes), Ok(tool_bytes)) =
+                    (serde_json::to_vec(&pair[0]), serde_json::to_vec(&pair[1]))
+                {
+                    session_units.push(vec![root_bytes, tool_bytes]);
+                }
+            }
         }
-        if session_has_records {
+
+        out.usage_records_found += session_usage_count;
+        out.tool_calls_found += session_tool_count;
+
+        if session_usage_count > 0 || session_tool_count > 0 {
             out.sessions_found += 1;
+            if ctx.collect_spans && !session_units.is_empty() {
+                let session_idx = out.sessions.len();
+                let total_spans: usize = session_units.iter().map(Vec::len).sum();
+                out.sessions.push(SessionMeta {
+                    path_key,
+                    fingerprint: file_fingerprint(&meta, total_spans),
+                });
+                for spans in session_units {
+                    out.units.push(TraceUnit { session_idx, spans });
+                }
+            }
         }
     }
 }

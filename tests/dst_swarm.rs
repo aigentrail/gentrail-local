@@ -6,6 +6,7 @@
 //! telemetry (`GENTRAIL_DST_TELEMETRY_PATH`), and verifies `always` (safety) +
 //! `sometimes` (liveness) invariants across seeds.
 
+use flate2::read::GzDecoder;
 use gentrail_local::dst::{Frontier, RewindConfig, Rng, SimTracker, swarm_config};
 use gentrail_local::fix::Agent;
 use gentrail_local::saas::{
@@ -14,13 +15,16 @@ use gentrail_local::saas::{
 use gentrail_local::scope::Scope;
 use gentrail_local::structures::BitSet64;
 use serde_json::{Value, json};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::TcpListener;
 use std::path::Path;
 use std::process::{Command, Output, Stdio};
-use std::sync::{Arc, Mutex};
+use std::sync::{
+    Arc, Mutex,
+    atomic::{AtomicUsize, Ordering},
+};
 use std::thread;
 use std::time::{Duration, Instant, SystemTime};
 use tempfile::TempDir;
@@ -67,6 +71,7 @@ struct FaultSaasServer {
     addr: String,
     mode: Arc<Mutex<SaasFaultMode>>,
     received_otlp: Arc<Mutex<Vec<Value>>>,
+    gzipped_batches: Arc<AtomicUsize>,
 }
 
 impl FaultSaasServer {
@@ -75,8 +80,10 @@ impl FaultSaasServer {
         let addr = format!("http://{}", listener.local_addr()?);
         let mode = Arc::new(Mutex::new(SaasFaultMode::Ok));
         let received_otlp = Arc::new(Mutex::new(Vec::new()));
+        let gzipped_batches = Arc::new(AtomicUsize::new(0));
         let mode_clone = Arc::clone(&mode);
         let otlp_clone = Arc::clone(&received_otlp);
+        let gz_clone = Arc::clone(&gzipped_batches);
 
         thread::spawn(move || {
             for stream in listener.incoming().flatten() {
@@ -86,6 +93,7 @@ impl FaultSaasServer {
                 };
                 let mut reader = BufReader::new(cloned);
                 let mut content_length = 0usize;
+                let mut is_gzip = false;
                 let mut first = String::new();
                 loop {
                     let mut line = String::new();
@@ -95,10 +103,14 @@ impl FaultSaasServer {
                     if first.is_empty() {
                         first = line.clone();
                     }
-                    if let Some((k, v)) = line.split_once(':')
-                        && k.eq_ignore_ascii_case("content-length")
-                    {
-                        content_length = v.trim().parse().unwrap_or(0);
+                    if let Some((k, v)) = line.split_once(':') {
+                        if k.eq_ignore_ascii_case("content-length") {
+                            content_length = v.trim().parse().unwrap_or(0);
+                        } else if k.eq_ignore_ascii_case("content-encoding")
+                            && v.trim().eq_ignore_ascii_case("gzip")
+                        {
+                            is_gzip = true;
+                        }
                     }
                     if line == "\r\n" || line == "\n" {
                         break;
@@ -108,28 +120,42 @@ impl FaultSaasServer {
                 if content_length > 0 {
                     let _ = reader.read_exact(&mut body_bytes);
                 }
+                let decoded_bytes = if is_gzip {
+                    let mut decoder = GzDecoder::new(&body_bytes[..]);
+                    let mut out = Vec::new();
+                    if decoder.read_to_end(&mut out).is_ok() {
+                        out
+                    } else {
+                        body_bytes
+                    }
+                } else {
+                    body_bytes
+                };
                 let path = first.split_whitespace().nth(1).unwrap_or_default();
+                if path == "/v1/traces" && is_gzip {
+                    gz_clone.fetch_add(1, Ordering::Relaxed);
+                }
                 let current_mode = *mode_clone.lock().unwrap_or_else(|e| e.into_inner());
 
-                let (status, resp_body) = match current_mode {
+                let (status, extra_headers, resp_body) = match current_mode {
                     SaasFaultMode::Ok => {
                         if path == "/v1/traces" {
-                            if let Ok(parsed) = serde_json::from_slice::<Value>(&body_bytes) {
+                            if let Ok(parsed) = serde_json::from_slice::<Value>(&decoded_bytes) {
                                 otlp_clone
                                     .lock()
                                     .unwrap_or_else(|e| e.into_inner())
                                     .push(parsed);
                             }
-                            ("200 OK", r#"{"partialSuccess":{}}"#)
+                            ("200 OK", "", r#"{"partialSuccess":{}}"#)
                         } else if path == "/api/v1/decide" {
-                            ("200 OK", r#"{"decision":"ALLOW"}"#)
+                            ("200 OK", "", r#"{"decision":"ALLOW"}"#)
                         } else {
-                            ("200 OK", r#"{"ok":true}"#)
+                            ("200 OK", "", r#"{"ok":true}"#)
                         }
                     }
                     SaasFaultMode::PartialReject => {
                         if path == "/v1/traces" {
-                            if let Ok(parsed) = serde_json::from_slice::<Value>(&body_bytes) {
+                            if let Ok(parsed) = serde_json::from_slice::<Value>(&decoded_bytes) {
                                 otlp_clone
                                     .lock()
                                     .unwrap_or_else(|e| e.into_inner())
@@ -137,25 +163,32 @@ impl FaultSaasServer {
                             }
                             (
                                 "200 OK",
+                                "",
                                 r#"{"partialSuccess":{"rejectedSpans":"1","errorMessage":"simulated partial reject"}}"#,
                             )
                         } else if path == "/api/v1/decide" {
-                            ("200 OK", r#"{"decision":"ALLOW"}"#)
+                            ("200 OK", "", r#"{"decision":"ALLOW"}"#)
                         } else {
-                            ("200 OK", r#"{"ok":true}"#)
+                            ("200 OK", "", r#"{"ok":true}"#)
                         }
                     }
-                    SaasFaultMode::Http400 => ("400 Bad Request", r#"{"error":"bad request"}"#),
-                    SaasFaultMode::Http401 => ("401 Unauthorized", r#"{"error":"unauthorized"}"#),
-                    SaasFaultMode::Http429 => {
-                        ("429 Too Many Requests", r#"{"error":"rate limited"}"#)
+                    SaasFaultMode::Http400 => ("400 Bad Request", "", r#"{"error":"bad request"}"#),
+                    SaasFaultMode::Http401 => {
+                        ("401 Unauthorized", "", r#"{"error":"unauthorized"}"#)
                     }
-                    SaasFaultMode::Http500 => ("500 Internal Server Error", r#"{"error":"boom"}"#),
-                    SaasFaultMode::TruncatedJson => ("200 OK", r#"{"decision":"ALLOW"#),
+                    SaasFaultMode::Http429 => (
+                        "429 Too Many Requests",
+                        "Retry-After: 0\r\n",
+                        r#"{"error":"rate limited","retry_after_seconds":0}"#,
+                    ),
+                    SaasFaultMode::Http500 => {
+                        ("500 Internal Server Error", "", r#"{"error":"boom"}"#)
+                    }
+                    SaasFaultMode::TruncatedJson => ("200 OK", "", r#"{"decision":"ALLOW"#),
                 };
 
                 let response = format!(
-                    "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{resp_body}",
+                    "HTTP/1.1 {status}\r\nContent-Type: application/json\r\n{extra_headers}Content-Length: {}\r\nConnection: close\r\n\r\n{resp_body}",
                     resp_body.len()
                 );
                 let _ = stream.write_all(response.as_bytes());
@@ -166,6 +199,7 @@ impl FaultSaasServer {
             addr,
             mode,
             received_otlp,
+            gzipped_batches,
         })
     }
 
@@ -175,6 +209,10 @@ impl FaultSaasServer {
 
     fn take_otlp(&self) -> Vec<Value> {
         std::mem::take(&mut *self.received_otlp.lock().unwrap_or_else(|e| e.into_inner()))
+    }
+
+    fn gzipped_count(&self) -> usize {
+        self.gzipped_batches.load(Ordering::Relaxed)
     }
 }
 
@@ -779,6 +817,7 @@ fn dst_multiverse_scanner_diagnostics_replay_and_hooks() -> TestResult {
                     "OTLP span missing gen_ai.operation.name or aigentrail.agent.id",
                 );
                 tracker.sometimes("saas_sync_ok_with_valid_otlp", !payloads.is_empty());
+                tracker.sometimes("saas_sync_gzipped_otlp", saas_server.gzipped_count() > 0);
             }
             SaasFaultMode::Http400
             | SaasFaultMode::Http401
@@ -1048,6 +1087,8 @@ impl SimAction {
 
 struct WorldState {
     sessions: BTreeMap<u8, GeneratedSession>,
+    checkpointed_slots: BTreeSet<u8>,
+    modified_after_checkpoint: BTreeSet<u8>,
     has_corrupt_noise: bool,
     has_closed_wal: bool,
     hooks_installed: bool,
@@ -1060,6 +1101,8 @@ impl WorldState {
     fn new() -> Self {
         Self {
             sessions: BTreeMap::new(),
+            checkpointed_slots: BTreeSet::new(),
+            modified_after_checkpoint: BTreeSet::new(),
             has_corrupt_noise: false,
             has_closed_wal: false,
             hooks_installed: false,
@@ -1086,6 +1129,42 @@ impl WorldState {
             }
         }
         (sessions, tool_calls, tokens, has_main_priced)
+    }
+
+    fn expected_import_in_window(
+        &self,
+        all_history: bool,
+    ) -> (usize, usize, usize, i64, bool, Vec<u8>) {
+        let mut pending_sessions = 0usize;
+        let mut skipped_resumed = 0usize;
+        let mut pending_tool_calls = 0usize;
+        let mut pending_tokens = 0i64;
+        let mut has_main_priced = false;
+        let mut pending_slots = Vec::new();
+        for (&slot, s) in &self.sessions {
+            if !all_history && s.day_offset >= 30 {
+                continue;
+            }
+            if self.checkpointed_slots.contains(&slot) {
+                skipped_resumed += 1;
+                continue;
+            }
+            pending_sessions += 1;
+            pending_tool_calls += s.tool_calls;
+            pending_tokens += s.total_tokens();
+            if s.always_priced_on_main {
+                has_main_priced = true;
+            }
+            pending_slots.push(slot);
+        }
+        (
+            pending_sessions,
+            skipped_resumed,
+            pending_tool_calls,
+            pending_tokens,
+            has_main_priced,
+            pending_slots,
+        )
     }
 }
 
@@ -1162,13 +1241,17 @@ fn write_omp_session_file(
     let dir = home.join(".omp/agent/sessions");
     fs::create_dir_all(&dir)?;
     let path = dir.join(format!("slot-{slot}.jsonl"));
-    // Place timestamps and file mtime cleanly at `now - day_offset` (minus 2h
+    let prev_mtime = fs::metadata(&path).and_then(|m| m.modified()).ok();
+    // Place timestamps and file mtime cleanly at `now - day_offset` (minus 1h
     // margin for day_offset < 30 so 29d stays strictly inside a 30d window).
     let now = SystemTime::now();
     let offset_secs = u64::from(sess.day_offset) * 86_400 + 3600;
-    let target_time = now
+    let mut target_time = now
         .checked_sub(Duration::from_secs(offset_secs))
         .unwrap_or(SystemTime::UNIX_EPOCH);
+    if prev_mtime == Some(target_time) {
+        target_time += Duration::from_secs(1);
+    }
     let dt: chrono::DateTime<chrono::Utc> = target_time.into();
     let body = format_omp_session_jsonl(sess, secret_email, dropped_canary, &dt.to_rfc3339());
     let file = fs::File::create(&path)?;
@@ -1322,6 +1405,9 @@ fn execute_sim_action(
             };
             write_omp_session_file(home, *slot, &sess, secret_email, dropped_canary)?;
             world.sessions.insert(*slot, sess);
+            if world.checkpointed_slots.remove(slot) {
+                world.modified_after_checkpoint.insert(*slot);
+            }
             world.features.set(0);
             if *day_offset >= 30 {
                 world.features.set(11);
@@ -1349,6 +1435,9 @@ fn execute_sim_action(
             file.flush()?;
             if let Some(m) = prev_mtime {
                 let _ = file.set_modified(m);
+            }
+            if world.checkpointed_slots.remove(slot) {
+                world.modified_after_checkpoint.insert(*slot);
             }
             world.has_corrupt_noise = true;
             world.features.set(1);
@@ -1490,10 +1579,18 @@ fn execute_sim_action(
             let _ = saas_server.take_otlp();
 
             let window_days = if *all_history { None } else { Some(30) };
+            let gz_before = saas_server.gzipped_count();
             let res = import_history(home, Agent::Omp, false, window_days);
+            let gz_delta = saas_server.gzipped_count().saturating_sub(gz_before);
             let payloads = saas_server.take_otlp();
-            let (exp_sessions, exp_calls, exp_tokens, has_main_priced) =
-                world.expected_in_window(*all_history);
+            let (
+                exp_sessions,
+                exp_skipped_resumed,
+                exp_calls,
+                exp_tokens,
+                has_main_priced,
+                pending_slots,
+            ) = world.expected_import_in_window(*all_history);
 
             match world.saas_mode {
                 SaasFaultMode::Ok => {
@@ -1509,12 +1606,27 @@ fn execute_sim_action(
                             seed,
                             "frontier_import_counts_match_ground_truth",
                             rep.sessions_found == exp_sessions
+                                && rep.sessions_skipped_resumed == exp_skipped_resumed
                                 && rep.tool_calls_found == exp_calls
                                 && rep.spans_rejected == 0
-                                && rep.spans_accepted == rep.spans_submitted,
+                                && rep.spans_accepted == rep.spans_submitted
+                                && (exp_sessions == 0
+                                    || (gz_delta >= 1 && rep.compressed_bytes_sent > 0))
+                                && (exp_sessions > 0
+                                    || (rep.batches_sent == 0 && rep.compressed_bytes_sent == 0)),
                             &format!(
-                                "step={step} rep={rep:?} exp_sessions={exp_sessions} exp_calls={exp_calls}"
+                                "step={step} rep={rep:?} exp_sessions={exp_sessions} exp_skipped={exp_skipped_resumed} exp_calls={exp_calls} gz_delta={gz_delta}"
                             ),
+                        );
+                        tracker.sometimes("frontier_import_gzip_used", gz_delta > 0);
+                        tracker.sometimes(
+                            "frontier_import_resume_skipped",
+                            exp_skipped_resumed > 0
+                                && rep.sessions_skipped_resumed == exp_skipped_resumed,
+                        );
+                        tracker.sometimes(
+                            "frontier_import_resume_idempotent_noop",
+                            exp_skipped_resumed > 0 && exp_sessions == 0 && rep.batches_sent == 0,
                         );
                     }
                     let (otlp_tools, otlp_usage, otlp_tokens, all_markers, all_agents) =
@@ -1541,6 +1653,23 @@ fn execute_sim_action(
                         "secret email, raw /home/ path, or dropped notes canary leaked into OTLP",
                     );
                     world.features.set(6);
+                    if exp_skipped_resumed > 0 {
+                        world.features.set(13);
+                    }
+                    let mut reuploaded_modified = false;
+                    for slot in &pending_slots {
+                        world.checkpointed_slots.insert(*slot);
+                        if world.modified_after_checkpoint.remove(slot) {
+                            reuploaded_modified = true;
+                        }
+                    }
+                    if reuploaded_modified {
+                        world.features.set(14);
+                    }
+                    tracker.sometimes(
+                        "frontier_import_reuploaded_modified_slot",
+                        reuploaded_modified,
+                    );
                     tracker.sometimes("frontier_import_conserved_tokens", exp_tokens > 0);
 
                     // Real Go `aigentrail` ingestion + riskreport oracle verification (no mocks!).
@@ -1594,26 +1723,38 @@ fn execute_sim_action(
                     detail = json!({
                         "all_history": all_history,
                         "sessions": exp_sessions,
+                        "skipped_resumed": exp_skipped_resumed,
                         "tool_calls": exp_calls,
                         "tokens": exp_tokens,
                     });
                 }
                 SaasFaultMode::PartialReject => {
                     step_ok = res.is_ok();
-                    if let Ok(rep) = &res
-                        && exp_calls > 0
-                    {
+                    if let Ok(rep) = &res {
                         tracker.always(
                             seed,
-                            "frontier_partial_reject_counts_rejected_spans",
-                            rep.spans_rejected >= 1
-                                && rep.spans_accepted + rep.spans_rejected == rep.spans_submitted,
-                            &format!("step={step} rep={rep:?}"),
+                            "frontier_partial_reject_counts_and_skips_match",
+                            rep.sessions_found == exp_sessions
+                                && rep.sessions_skipped_resumed == exp_skipped_resumed,
+                            &format!(
+                                "step={step} rep={rep:?} exp_sessions={exp_sessions} exp_skipped={exp_skipped_resumed}"
+                            ),
                         );
-                        world.features.set(8);
-                        tracker.sometimes("frontier_partial_reject_observed", true);
+                        if exp_calls > 0 {
+                            tracker.always(
+                                seed,
+                                "frontier_partial_reject_counts_rejected_spans",
+                                rep.spans_rejected >= 1
+                                    && rep.spans_accepted + rep.spans_rejected
+                                        == rep.spans_submitted,
+                                &format!("step={step} rep={rep:?}"),
+                            );
+                            world.features.set(8);
+                            tracker.sometimes("frontier_partial_reject_observed", true);
+                        }
                     }
-                    detail = json!({ "mode": "partial_reject", "res_ok": step_ok });
+                    // PartialReject must NOT checkpoint any pending session; `world.checkpointed_slots` stays unchanged.
+                    detail = json!({ "mode": "partial_reject", "res_ok": step_ok, "pending": exp_sessions });
                 }
                 _ => {
                     step_ok = if exp_calls > 0 {
@@ -1630,6 +1771,7 @@ fn execute_sim_action(
                             world.saas_mode
                         ),
                     );
+                    // HTTP 429/500 faults must NOT checkpoint any pending session; `world.checkpointed_slots` stays unchanged.
                     world.features.set(7);
                     tracker.sometimes("frontier_import_fault_handled", exp_calls > 0);
                     detail = json!({ "mode": world.saas_mode.as_str(), "exp_calls": exp_calls });
@@ -1728,15 +1870,21 @@ fn dst_stateful_frontier_conservation_and_oracle() -> TestResult {
 
         // Ensure every branch ends with an observation or import step so mutations are checked.
         if offset % 3 == 0 {
+            let all_history = offset % 6 == 0;
             plan.push(SimAction::SetSaasFault {
                 mode: SaasFaultMode::Ok,
             });
-            plan.push(SimAction::RunHistoryImport {
-                all_history: offset % 6 == 0,
-            });
+            plan.push(SimAction::RunHistoryImport { all_history });
+            // Immediate second import verifies checkpoint resume idempotence (zero re-uploads).
+            plan.push(SimAction::RunHistoryImport { all_history });
         } else if offset % 3 == 1 {
             plan.push(SimAction::SetSaasFault {
                 mode: SaasFaultMode::PartialReject,
+            });
+            plan.push(SimAction::RunHistoryImport { all_history: true });
+            // Clean follow-up proves PartialReject never checkpointed rejected batches.
+            plan.push(SimAction::SetSaasFault {
+                mode: SaasFaultMode::Ok,
             });
             plan.push(SimAction::RunHistoryImport { all_history: true });
         } else {

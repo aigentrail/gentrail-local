@@ -1,24 +1,35 @@
 #![allow(clippy::unwrap_used)]
 
+use flate2::read::GzDecoder;
 use gentrail_local::{
     fix::Agent,
     saas::{
-        Connection, DecideRequest, Decision, WhenUnreachable, decide, sync_sessions, verify_access,
+        Connection, DecideRequest, Decision, ImportOptions, WhenUnreachable, decide,
+        import_history_with_options, sync_sessions, verify_access,
     },
     scope::Scope,
 };
 use serde_json::{Value, json};
 use std::{
+    collections::VecDeque,
     fs,
     io::{Read, Write},
     net::TcpListener,
-    sync::{Arc, Mutex},
+    process::Command,
+    sync::{
+        Arc, Mutex,
+        atomic::{AtomicBool, AtomicUsize, Ordering},
+    },
     thread,
 };
+
+type ScriptedTraceResponse = (String, Vec<(String, String)>, String);
 
 struct MockServer {
     addr: String,
     received_otlp: Arc<Mutex<Vec<Value>>>,
+    gzipped_batches: Arc<AtomicUsize>,
+    trace_responses: Arc<Mutex<VecDeque<ScriptedTraceResponse>>>,
 }
 
 impl MockServer {
@@ -26,13 +37,19 @@ impl MockServer {
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let addr = format!("http://{}", listener.local_addr().unwrap());
         let received_otlp = Arc::new(Mutex::new(Vec::new()));
+        let gzipped_batches = Arc::new(AtomicUsize::new(0));
+        let trace_responses: Arc<Mutex<VecDeque<ScriptedTraceResponse>>> =
+            Arc::new(Mutex::new(VecDeque::new()));
         let otlp_clone = Arc::clone(&received_otlp);
+        let gz_clone = Arc::clone(&gzipped_batches);
+        let scripted_clone = Arc::clone(&trace_responses);
         thread::spawn(move || {
             for stream in listener.incoming().flatten() {
                 let mut stream = stream;
                 let mut reader = std::io::BufReader::new(stream.try_clone().unwrap());
                 let mut headers = Vec::new();
                 let mut content_length = 0usize;
+                let mut is_gzip = false;
                 let mut first = String::new();
                 loop {
                     let mut line = String::new();
@@ -42,10 +59,14 @@ impl MockServer {
                     if first.is_empty() {
                         first = line.clone();
                     }
-                    if let Some((k, v)) = line.split_once(':')
-                        && k.eq_ignore_ascii_case("content-length")
-                    {
-                        content_length = v.trim().parse().unwrap_or(0);
+                    if let Some((k, v)) = line.split_once(':') {
+                        if k.eq_ignore_ascii_case("content-length") {
+                            content_length = v.trim().parse().unwrap_or(0);
+                        } else if k.eq_ignore_ascii_case("content-encoding")
+                            && v.trim().eq_ignore_ascii_case("gzip")
+                        {
+                            is_gzip = true;
+                        }
                     }
                     let is_end = line == "\r\n" || line == "\n";
                     headers.push(line);
@@ -57,8 +78,19 @@ impl MockServer {
                 if content_length > 0 {
                     let _ = reader.read_exact(&mut body_bytes);
                 }
+                let decoded_bytes = if is_gzip {
+                    let mut decoder = GzDecoder::new(&body_bytes[..]);
+                    let mut out = Vec::new();
+                    if decoder.read_to_end(&mut out).is_ok() {
+                        out
+                    } else {
+                        body_bytes
+                    }
+                } else {
+                    body_bytes
+                };
                 let raw = headers.concat();
-                let body = String::from_utf8_lossy(&body_bytes);
+                let body = String::from_utf8_lossy(&decoded_bytes);
                 let mut parts = first.split_whitespace();
                 let method = parts.next().unwrap_or_default();
                 let path = parts.next().unwrap_or_default();
@@ -66,12 +98,16 @@ impl MockServer {
                     l.eq_ignore_ascii_case(&format!("authorization: bearer {expected_key}"))
                 });
 
-                let (status, resp_body) = if !auth_ok {
-                    ("401 Unauthorized", r#"{"error":"unauthorized"}"#.to_owned())
+                let (status, extra_headers, resp_body) = if !auth_ok {
+                    (
+                        "401 Unauthorized".to_owned(),
+                        Vec::new(),
+                        r#"{"error":"unauthorized"}"#.to_owned(),
+                    )
                 } else if method == "GET" && path == "/api/v1/access" {
-                    ("200 OK", r#"{"ok":true}"#.to_owned())
+                    ("200 OK".to_owned(), Vec::new(), r#"{"ok":true}"#.to_owned())
                 } else if method == "POST" && path == "/api/v1/decide" {
-                    match decide_mode {
+                    let (st, b) = match decide_mode {
                         "block" => (
                             "200 OK",
                             r#"{"decision":"BLOCK","rule":"no-rm-rf","message":"Blocked by org policy"}"#
@@ -85,18 +121,44 @@ impl MockServer {
                         "503" => ("503 Service Unavailable", r#"{"error":"down"}"#.to_owned()),
                         "401" => ("401 Unauthorized", r#"{"error":"deleted"}"#.to_owned()),
                         _ => ("200 OK", r#"{"decision":"ALLOW"}"#.to_owned()),
-                    }
+                    };
+                    (st.to_owned(), Vec::new(), b)
                 } else if method == "POST" && path == "/v1/traces" {
-                    if let Ok(parsed) = serde_json::from_str::<Value>(&body) {
-                        otlp_clone.lock().unwrap().push(parsed);
+                    if is_gzip {
+                        gz_clone.fetch_add(1, Ordering::Relaxed);
                     }
-                    ("200 OK", r#"{"partialSuccess":{}}"#.to_owned())
+                    let scripted = scripted_clone.lock().unwrap().pop_front();
+                    if let Some((st, hdrs, resp)) = scripted {
+                        if st.starts_with('2')
+                            && let Ok(parsed) = serde_json::from_str::<Value>(&body)
+                        {
+                            otlp_clone.lock().unwrap().push(parsed);
+                        }
+                        (st, hdrs, resp)
+                    } else {
+                        if let Ok(parsed) = serde_json::from_str::<Value>(&body) {
+                            otlp_clone.lock().unwrap().push(parsed);
+                        }
+                        (
+                            "200 OK".to_owned(),
+                            Vec::new(),
+                            r#"{"partialSuccess":{}}"#.to_owned(),
+                        )
+                    }
                 } else {
-                    ("404 Not Found", r#"{"error":"not found"}"#.to_owned())
+                    (
+                        "404 Not Found".to_owned(),
+                        Vec::new(),
+                        r#"{"error":"not found"}"#.to_owned(),
+                    )
                 };
 
+                let mut header_block = String::new();
+                for (k, v) in extra_headers {
+                    header_block.push_str(&format!("{k}: {v}\r\n"));
+                }
                 let response = format!(
-                    "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{resp_body}",
+                    "HTTP/1.1 {status}\r\nContent-Type: application/json\r\n{header_block}Content-Length: {}\r\nConnection: close\r\n\r\n{resp_body}",
                     resp_body.len()
                 );
                 let _ = stream.write_all(response.as_bytes());
@@ -105,7 +167,28 @@ impl MockServer {
         Self {
             addr,
             received_otlp,
+            gzipped_batches,
+            trace_responses,
         }
+    }
+
+    fn queue_trace_response(&self, status: &str, headers: &[(&str, &str)], body: &str) {
+        self.trace_responses.lock().unwrap().push_back((
+            status.to_owned(),
+            headers
+                .iter()
+                .map(|(k, v)| ((*k).to_owned(), (*v).to_owned()))
+                .collect(),
+            body.to_owned(),
+        ));
+    }
+
+    fn gzipped_count(&self) -> usize {
+        self.gzipped_batches.load(Ordering::Relaxed)
+    }
+
+    fn take_otlp(&self) -> Vec<Value> {
+        std::mem::take(&mut *self.received_otlp.lock().unwrap())
     }
 }
 
@@ -191,6 +274,7 @@ fn saas_connection_access_and_omp_otlp_export_work_end_to_end() {
 
     let received = server.received_otlp.lock().unwrap();
     assert_eq!(received.len(), 1);
+    assert_eq!(server.gzipped_count(), 1);
     let serialized = serde_json::to_string(&received[0]).unwrap();
     assert!(serialized.contains("gentrail.usage.record"));
     assert!(serialized.contains("gen_ai.usage.cache_read.input_tokens"));
@@ -544,4 +628,587 @@ fn swarm_policy_bundle_and_outage_invariants() {
         }
     }
     assert!(sometimes_otlp_exported);
+}
+
+fn write_omp_session(dir: &std::path::Path, file_name: &str, session_id: &str, command: &str) {
+    fs::create_dir_all(dir).unwrap();
+    let lines = [
+        json!({
+            "type": "session",
+            "id": session_id,
+            "cwd": "/tmp/demo"
+        })
+        .to_string(),
+        json!({
+            "type": "message",
+            "timestamp": "2026-01-10T00:01:00Z",
+            "message": {
+                "role": "assistant",
+                "model": "claude-sonnet-4-6",
+                "usage": { "input": 1200, "output": 300, "cacheRead": 400 },
+                "content": [{
+                    "type": "toolCall",
+                    "id": format!("{session_id}-c1"),
+                    "name": "bash",
+                    "arguments": { "command": command, "content": "DROPPED_CONTENT_SECRET" }
+                }]
+            }
+        })
+        .to_string(),
+    ]
+    .join("\n");
+    fs::write(dir.join(file_name), lines + "\n").unwrap();
+}
+
+#[test]
+fn history_import_uses_gzip_and_recovers_from_429_retry_after() {
+    let server = MockServer::start("bulk-key", "allow");
+    let home = tempfile::tempdir().unwrap();
+    let omp_dir = home.path().join(".omp/agent/sessions");
+    write_omp_session(&omp_dir, "s1.jsonl", "sess-429-1", "cargo test");
+
+    let conn = Connection::new(
+        Agent::Omp,
+        &server.addr,
+        "bulk-key",
+        None,
+        WhenUnreachable::Allow,
+    )
+    .unwrap();
+    conn.save(home.path()).unwrap();
+
+    // First response: 429 with Retry-After: 1 header.
+    server.queue_trace_response(
+        "429 Too Many Requests",
+        &[("Retry-After", "1")],
+        r#"{"error":"rate limited"}"#,
+    );
+    // Second response: 429 with JSON retry_after_seconds only.
+    server.queue_trace_response(
+        "429 Too Many Requests",
+        &[],
+        r#"{"error":"rate limited","retry_after_seconds":0}"#,
+    );
+    // Third response: transient 503.
+    server.queue_trace_response(
+        "503 Service Unavailable",
+        &[],
+        r#"{"error":"temporarily unavailable"}"#,
+    );
+
+    let saw_throttled = AtomicBool::new(false);
+    let saw_final_progress = AtomicBool::new(false);
+    let options = ImportOptions {
+        window_days: None,
+        concurrency: 2,
+        max_retries: 4,
+        retry_base_ms: 10,
+        ..ImportOptions::default()
+    };
+    let report = import_history_with_options(
+        home.path(),
+        Agent::Omp,
+        &options,
+        Some(&|p| {
+            if p.throttled {
+                saw_throttled.store(true, Ordering::Relaxed);
+            }
+            if p.batches_total > 0 && p.batches_completed == p.batches_total {
+                saw_final_progress.store(true, Ordering::Relaxed);
+            }
+        }),
+    )
+    .unwrap();
+
+    assert_eq!(report.sessions_found, 1);
+    assert_eq!(report.spans_submitted, 3);
+    assert_eq!(report.spans_accepted, 3);
+    assert_eq!(report.spans_rejected, 0);
+    assert_eq!(report.batches_sent, 1);
+    assert_eq!(report.retries, 3);
+    assert!(report.compressed_bytes_sent > 0);
+    assert!(
+        report.elapsed_ms >= 900,
+        "expected Retry-After: 1 pause, got {}ms",
+        report.elapsed_ms
+    );
+    assert!(saw_throttled.load(Ordering::Relaxed));
+    assert!(saw_final_progress.load(Ordering::Relaxed));
+    assert_eq!(server.gzipped_count(), 4);
+    assert_eq!(server.take_otlp().len(), 1);
+}
+
+#[test]
+fn history_import_resumes_after_mid_upload_failure_reuploads_modified_and_resets_cursor() {
+    let server = MockServer::start("resume-key", "allow");
+    let home = tempfile::tempdir().unwrap();
+    let omp_dir = home.path().join(".omp/agent/sessions");
+    for idx in 1..=4 {
+        write_omp_session(
+            &omp_dir,
+            &format!("s{idx}.jsonl"),
+            &format!("sess-resume-{idx}"),
+            &format!("echo step-{idx}"),
+        );
+    }
+
+    let conn = Connection::new(
+        Agent::Omp,
+        &server.addr,
+        "resume-key",
+        None,
+        WhenUnreachable::Allow,
+    )
+    .unwrap();
+    conn.save(home.path()).unwrap();
+
+    // 1 session = 3 spans -> batch_spans=3, concurrency=1 yields 1 session per batch in sorted order.
+    server.queue_trace_response("200 OK", &[], r#"{"partialSuccess":{}}"#);
+    server.queue_trace_response("200 OK", &[], r#"{"partialSuccess":{}}"#);
+    server.queue_trace_response("500 Internal Server Error", &[], r#"{"error":"boom"}"#);
+
+    let opts = ImportOptions {
+        window_days: None,
+        batch_spans: 3,
+        concurrency: 1,
+        resume: true,
+        reset_cursor: false,
+        max_retries: 0,
+        retry_base_ms: 0,
+        ..ImportOptions::default()
+    };
+
+    let err = import_history_with_options(home.path(), Agent::Omp, &opts, None);
+    assert!(err.is_err(), "expected HTTP 500 to abort upload");
+    assert_eq!(server.take_otlp().len(), 2);
+
+    let state_path = home.path().join(".gentrail/history-import-state.json");
+    assert!(state_path.exists());
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let mode = fs::metadata(&state_path).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode, 0o600);
+    }
+
+    // Resume skips the 2 completed sessions and uploads only the remaining 2.
+    let rep2 = import_history_with_options(home.path(), Agent::Omp, &opts, None).unwrap();
+    assert_eq!(rep2.sessions_skipped_resumed, 2);
+    assert_eq!(rep2.sessions_found, 2);
+    assert_eq!(rep2.spans_accepted, 6);
+    assert_eq!(rep2.batches_sent, 2);
+    assert_eq!(server.take_otlp().len(), 2);
+
+    // Repeating with nothing changed is a zero-upload no-op.
+    let rep3 = import_history_with_options(home.path(), Agent::Omp, &opts, None).unwrap();
+    assert_eq!(rep3.sessions_skipped_resumed, 4);
+    assert_eq!(rep3.sessions_found, 0);
+    assert_eq!(rep3.spans_submitted, 0);
+    assert_eq!(rep3.batches_sent, 0);
+    assert!(server.take_otlp().is_empty());
+
+    // Modify s2.jsonl: only s2 must be re-uploaded.
+    let extra_call = json!({
+        "type": "message",
+        "timestamp": "2026-01-10T00:02:00Z",
+        "message": {
+            "role": "assistant",
+            "model": "claude-sonnet-4-6",
+            "content": [{
+                "type": "toolCall",
+                "id": "sess-resume-2-c2",
+                "name": "read",
+                "arguments": { "path": "Cargo.toml" }
+            }]
+        }
+    })
+    .to_string();
+    let mut s2_file = fs::OpenOptions::new()
+        .append(true)
+        .open(omp_dir.join("s2.jsonl"))
+        .unwrap();
+    writeln!(s2_file, "{extra_call}").unwrap();
+    drop(s2_file);
+
+    let rep4 = import_history_with_options(home.path(), Agent::Omp, &opts, None).unwrap();
+    assert_eq!(rep4.sessions_skipped_resumed, 3);
+    assert_eq!(rep4.sessions_found, 1);
+    assert_eq!(rep4.tool_calls_found, 2);
+    assert_eq!(rep4.spans_accepted, 5);
+    assert!(!server.take_otlp().is_empty());
+
+    // Partial rejection must NOT checkpoint the newly added session.
+    write_omp_session(&omp_dir, "s5.jsonl", "sess-resume-5", "echo partial");
+    server.queue_trace_response(
+        "200 OK",
+        &[],
+        r#"{"partialSuccess":{"rejectedSpans":"1","errorMessage":"rejected"}}"#,
+    );
+    let rep_partial = import_history_with_options(home.path(), Agent::Omp, &opts, None).unwrap();
+    assert_eq!(rep_partial.sessions_skipped_resumed, 4);
+    assert_eq!(rep_partial.sessions_found, 1);
+    assert_eq!(rep_partial.spans_rejected, 1);
+    let _ = server.take_otlp();
+
+    // Next clean run re-uploads s5 because partial rejection prevented checkpointing.
+    let rep_after_partial =
+        import_history_with_options(home.path(), Agent::Omp, &opts, None).unwrap();
+    assert_eq!(rep_after_partial.sessions_skipped_resumed, 4);
+    assert_eq!(rep_after_partial.sessions_found, 1);
+    assert_eq!(rep_after_partial.spans_rejected, 0);
+    let _ = server.take_otlp();
+
+    // --reset-cursor clears scope and re-uploads all 5 sessions.
+    let reset_opts = ImportOptions {
+        reset_cursor: true,
+        ..opts.clone()
+    };
+    let rep_reset =
+        import_history_with_options(home.path(), Agent::Omp, &reset_opts, None).unwrap();
+    assert_eq!(rep_reset.sessions_skipped_resumed, 0);
+    assert_eq!(rep_reset.sessions_found, 5);
+    assert_eq!(rep_reset.spans_accepted, 17);
+    let _ = server.take_otlp();
+
+    // --no-resume re-uploads all 5 sessions without skipping.
+    let no_resume_opts = ImportOptions {
+        resume: false,
+        ..opts
+    };
+    let rep_no_resume =
+        import_history_with_options(home.path(), Agent::Omp, &no_resume_opts, None).unwrap();
+    assert_eq!(rep_no_resume.sessions_skipped_resumed, 0);
+    assert_eq!(rep_no_resume.sessions_found, 5);
+    assert_eq!(rep_no_resume.spans_accepted, 17);
+}
+
+#[test]
+fn history_import_strip_args_and_stronger_redaction_work_end_to_end() {
+    let server = MockServer::start("redact-key", "allow");
+    let home = tempfile::tempdir().unwrap();
+    let omp_dir = home.path().join(".omp/agent/sessions");
+
+    let complex_cmd = concat!(
+        "cat <<'EOF' > out.txt\n",
+        "HEREDOC_SECRET_LINE_1\n",
+        "HEREDOC_SECRET_LINE_2\n",
+        "EOF\n",
+        "echo \"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa_DOUBLE_SECRET\" ",
+        "'bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb_SINGLE_SECRET' ",
+        "\"keep-short\" ",
+        "/Users/alice/private/key.pem /home/bob/secrets/db.env ~/Documents/tax.pdf ",
+        "alice.redacted@example.com"
+    );
+    write_omp_session(&omp_dir, "s1.jsonl", "sess-redact-1", complex_cmd);
+
+    let conn = Connection::new(
+        Agent::Omp,
+        &server.addr,
+        "redact-key",
+        None,
+        WhenUnreachable::Allow,
+    )
+    .unwrap();
+    conn.save(home.path()).unwrap();
+
+    // 1. Default redacted mode strips heredocs, long quoted strings, home/tilde paths, and PII.
+    let normal_opts = ImportOptions {
+        window_days: None,
+        strip_args: false,
+        ..ImportOptions::default()
+    };
+    let rep_normal =
+        import_history_with_options(home.path(), Agent::Omp, &normal_opts, None).unwrap();
+    assert!(!rep_normal.strip_args);
+    let payloads = server.take_otlp();
+    assert_eq!(payloads.len(), 1);
+    let raw = serde_json::to_string(&payloads).unwrap();
+    for forbidden in [
+        "HEREDOC_SECRET_LINE_1",
+        "HEREDOC_SECRET_LINE_2",
+        "DOUBLE_SECRET",
+        "SINGLE_SECRET",
+        "/Users/alice",
+        "/home/bob",
+        "tax.pdf",
+        "alice.redacted@example.com",
+        "DROPPED_CONTENT_SECRET",
+    ] {
+        assert!(
+            !raw.contains(forbidden),
+            "forbidden secret `{forbidden}` leaked into OTLP: {raw}"
+        );
+    }
+
+    let tool_input = payloads[0]["resourceSpans"][0]["scopeSpans"][0]["spans"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|s| {
+            s["attributes"].as_array().is_some_and(|a| {
+                a.iter().any(|kv| {
+                    kv["key"] == "gen_ai.operation.name"
+                        && kv["value"]["stringValue"] == "execute_tool"
+                })
+            })
+        })
+        .and_then(|s| {
+            s["attributes"].as_array().unwrap().iter().find_map(|kv| {
+                (kv["key"] == "input.value")
+                    .then(|| kv["value"]["stringValue"].as_str())
+                    .flatten()
+            })
+        })
+        .unwrap();
+    let parsed_args: Value = serde_json::from_str(tool_input).unwrap();
+    let sanitized_cmd = parsed_args["command"].as_str().unwrap();
+    assert!(
+        sanitized_cmd.contains("<<… > out.txt"),
+        "expected stripped heredoc marker, got: {sanitized_cmd}"
+    );
+    assert!(
+        sanitized_cmd.contains("\"…\"") && sanitized_cmd.contains("'…'"),
+        "expected redacted long quoted strings, got: {sanitized_cmd}"
+    );
+    assert!(
+        sanitized_cmd.contains("keep-short"),
+        "expected short quoted string to be kept, got: {sanitized_cmd}"
+    );
+    assert!(
+        sanitized_cmd.contains("~/…"),
+        "expected home/tilde paths replaced with ~/…, got: {sanitized_cmd}"
+    );
+
+    // 2. --strip-args uses a distinct checkpoint scope key, emits `{}` args, and conserves calls + tokens.
+    let stripped_opts = ImportOptions {
+        window_days: None,
+        strip_args: true,
+        ..ImportOptions::default()
+    };
+    let rep_stripped =
+        import_history_with_options(home.path(), Agent::Omp, &stripped_opts, None).unwrap();
+    assert!(rep_stripped.strip_args);
+    assert_eq!(rep_stripped.sessions_skipped_resumed, 0);
+    assert_eq!(rep_stripped.tool_calls_found, 1);
+    assert_eq!(rep_stripped.usage_records_found, 1);
+    assert_eq!(rep_stripped.spans_accepted, 3);
+
+    let stripped_payloads = server.take_otlp();
+    assert_eq!(stripped_payloads.len(), 1);
+    let spans = stripped_payloads[0]["resourceSpans"][0]["scopeSpans"][0]["spans"]
+        .as_array()
+        .unwrap();
+    let mut saw_tool = false;
+    let mut saw_usage = false;
+    for span in spans {
+        let attrs = span["attributes"].as_array().unwrap();
+        let get_str = |k: &str| {
+            attrs.iter().find_map(|kv| {
+                (kv["key"] == k)
+                    .then(|| kv["value"]["stringValue"].as_str())
+                    .flatten()
+            })
+        };
+        if get_str("gen_ai.operation.name") == Some("execute_tool") {
+            saw_tool = true;
+            assert_eq!(get_str("tool.name"), Some("bash"));
+            assert_eq!(get_str("input.value"), Some("{}"));
+        }
+        if get_str("gentrail.usage.record") == Some("true") {
+            saw_usage = true;
+            assert!(attrs.iter().any(|kv| {
+                kv["key"] == "gen_ai.usage.input_tokens" && kv["value"]["intValue"] == "1200"
+            }));
+            assert!(attrs.iter().any(|kv| {
+                kv["key"] == "gen_ai.usage.output_tokens" && kv["value"]["intValue"] == "300"
+            }));
+            assert!(attrs.iter().any(|kv| {
+                kv["key"] == "gentrail.usage.cache_read_tokens" && kv["value"]["intValue"] == "400"
+            }));
+        }
+    }
+    assert!(saw_tool && saw_usage);
+    let raw_stripped = serde_json::to_string(&stripped_payloads).unwrap();
+    assert!(!raw_stripped.contains("keep-short"));
+    assert!(!raw_stripped.contains("out.txt"));
+}
+
+#[test]
+fn cli_history_import_and_saas_sync_support_bulk_flags_over_16_args() {
+    let server = MockServer::start("cli-key", "allow");
+    let home = tempfile::tempdir().unwrap();
+    let omp_dir = home.path().join(".omp/agent/sessions");
+    write_omp_session(&omp_dir, "cli.jsonl", "sess-cli-1", "echo sensitive-arg");
+
+    let conn = Connection::new(
+        Agent::Omp,
+        &server.addr,
+        "cli-key",
+        None,
+        WhenUnreachable::Allow,
+    )
+    .unwrap();
+    conn.save(home.path()).unwrap();
+
+    // 17 arguments after argv[0], verifying the bumped 24-argument cap and all new flags.
+    let home_str = home.path().to_string_lossy().into_owned();
+    let out = Command::new(env!("CARGO_BIN_EXE_gentrail"))
+        .env("HOME", home.path())
+        .env("GENTRAIL_CREDSTORE", "file")
+        .args([
+            "history-import",
+            "--agent",
+            "omp",
+            "--days",
+            "0",
+            "--strip-args",
+            "--concurrency",
+            "2",
+            "--batch-size",
+            "10",
+            "--no-resume",
+            "--reset-cursor",
+            "--json",
+            "--home",
+            &home_str,
+            "--all",
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "history-import failed: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let report: Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(report["strip_args"], Value::Bool(true));
+    assert_eq!(report["spans_accepted"], json!(3));
+    assert!(report["compressed_bytes_sent"].as_u64().unwrap_or(0) > 0);
+    let payloads = server.take_otlp();
+    assert_eq!(payloads.len(), 1);
+    assert!(
+        !serde_json::to_string(&payloads)
+            .unwrap()
+            .contains("sensitive-arg")
+    );
+
+    // Verify `saas sync` accepts all the new flags too.
+    let sync_out = Command::new(env!("CARGO_BIN_EXE_gentrail"))
+        .env("HOME", home.path())
+        .env("GENTRAIL_CREDSTORE", "file")
+        .args([
+            "saas",
+            "sync",
+            "--agent",
+            "omp",
+            "--days",
+            "30",
+            "--all",
+            "--strip-args",
+            "--concurrency",
+            "2",
+            "--batch-size",
+            "10",
+            "--no-resume",
+            "--reset-cursor",
+            "--home",
+            &home_str,
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        sync_out.status.success(),
+        "saas sync failed: {}",
+        String::from_utf8_lossy(&sync_out.stderr)
+    );
+    assert!(String::from_utf8_lossy(&sync_out.stdout).contains("Exported 3 OTLP span(s) for omp"));
+    assert_eq!(server.gzipped_count(), 2);
+}
+
+#[test]
+fn history_import_multi_batch_session_only_checkpoints_when_all_batches_clean() {
+    let server = MockServer::start("multi-key", "allow");
+    let home = tempfile::tempdir().unwrap();
+    let omp_dir = home.path().join(".omp/agent/sessions");
+    fs::create_dir_all(&omp_dir).unwrap();
+
+    // One session with 1 usage record + 5 tool calls = 11 spans (splits across 3 batches at batch_spans=4).
+    let content: Vec<Value> = (0..5)
+        .map(|i| {
+            json!({
+                "type": "toolCall",
+                "id": format!("mb-call-{i}"),
+                "name": "bash",
+                "arguments": { "command": format!("echo step-{i}") }
+            })
+        })
+        .collect();
+    let body = [
+        json!({ "type": "session", "id": "sess-multibatch", "cwd": "/tmp/demo" }).to_string(),
+        json!({
+            "type": "message",
+            "timestamp": "2026-01-10T00:01:00Z",
+            "message": {
+                "role": "assistant",
+                "model": "claude-sonnet-4-6",
+                "usage": { "input": 500, "output": 100 },
+                "content": content
+            }
+        })
+        .to_string(),
+    ]
+    .join("\n");
+    fs::write(omp_dir.join("multi.jsonl"), body + "\n").unwrap();
+
+    let conn = Connection::new(
+        Agent::Omp,
+        &server.addr,
+        "multi-key",
+        None,
+        WhenUnreachable::Allow,
+    )
+    .unwrap();
+    conn.save(home.path()).unwrap();
+
+    let opts = ImportOptions {
+        window_days: None,
+        batch_spans: 4,
+        concurrency: 4,
+        resume: true,
+        reset_cursor: false,
+        max_retries: 0,
+        retry_base_ms: 0,
+        ..ImportOptions::default()
+    };
+
+    // 1 of the 3 batches reports partial rejection -> session must NOT be checkpointed.
+    server.queue_trace_response("200 OK", &[], r#"{"partialSuccess":{}}"#);
+    server.queue_trace_response(
+        "200 OK",
+        &[],
+        r#"{"partialSuccess":{"rejectedSpans":"1","errorMessage":"one rejected"}}"#,
+    );
+    server.queue_trace_response("200 OK", &[], r#"{"partialSuccess":{}}"#);
+
+    let rep1 = import_history_with_options(home.path(), Agent::Omp, &opts, None).unwrap();
+    assert_eq!(rep1.sessions_found, 1);
+    assert_eq!(rep1.batches_sent, 3);
+    assert_eq!(rep1.spans_submitted, 11);
+    assert_eq!(rep1.spans_rejected, 1);
+    let _ = server.take_otlp();
+
+    // Next clean run must re-upload the entire session and then checkpoint it.
+    let rep2 = import_history_with_options(home.path(), Agent::Omp, &opts, None).unwrap();
+    assert_eq!(rep2.sessions_skipped_resumed, 0);
+    assert_eq!(rep2.sessions_found, 1);
+    assert_eq!(rep2.batches_sent, 3);
+    assert_eq!(rep2.spans_accepted, 11);
+    assert_eq!(rep2.spans_rejected, 0);
+    let _ = server.take_otlp();
+
+    // Third run skips the fully checkpointed multi-batch session cleanly.
+    let rep3 = import_history_with_options(home.path(), Agent::Omp, &opts, None).unwrap();
+    assert_eq!(rep3.sessions_skipped_resumed, 1);
+    assert_eq!(rep3.sessions_found, 0);
+    assert_eq!(rep3.batches_sent, 0);
 }

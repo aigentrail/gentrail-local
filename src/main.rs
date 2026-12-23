@@ -16,6 +16,11 @@ use std::fs::OpenOptions;
 use std::io::{IsTerminal, Read, Write};
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
+use std::sync::{
+    Mutex,
+    atomic::{AtomicBool, Ordering},
+};
+use std::time::{Duration, Instant};
 
 fn main() -> ExitCode {
     let is_hook = std::env::args_os()
@@ -35,7 +40,8 @@ const HELP: &str = "Gentrail local edition. Offline by default. No account or se
 
 Usage:
   gentrail setup --agent claude|claude-code|codex|pi|omp|agy [--url HTTPS_URL] [--api-key KEY] [--mode observe|enforce] [--home DIRECTORY]
-  gentrail saas login|connect|sync|status|disconnect --agent claude|codex|pi|omp|agy [--url HTTPS_URL] [--api-key KEY] [--home DIRECTORY]
+  gentrail saas login|connect|sync|status|disconnect --agent claude|codex|pi|omp|agy [--url HTTPS_URL] [--api-key KEY] [--days N|--all] [--strip-args] [--concurrency N] [--batch-size N] [--no-resume] [--reset-cursor] [--home DIRECTORY]
+  gentrail history-import --agent claude|codex|pi|omp|agy [--days N|--all] [--dry-run] [--json] [--strip-args] [--concurrency N] [--batch-size N] [--no-resume] [--reset-cursor] [--home DIRECTORY]
   gentrail replay --expression CEL [--home DIRECTORY]
   gentrail feedback [--output FILE] [--scope repo|dir|user] [--home DIRECTORY]
   gentrail backup NEW_FILE [--home DIRECTORY]
@@ -95,6 +101,7 @@ connect saves and prints an aggregate-only JSON summary. Without --endpoint, it 
 Upload requires an explicit HTTPS endpoint and confirmation (or --yes). --dry-run never connects.
 update explicitly checks aigentrail/gentrail-local releases and installs only a newer binary verified against SHA256SUMS.
 update --check and the TUI update action check version metadata only. No automatic update checks.
+history-import and saas sync upload redacted gzipped OTLP batches with resumable checkpoints. --strip-args sends metadata only without tool arguments.
 ";
 
 const INPUT_BYTES_MAX: u64 = 1 << 20;
@@ -124,9 +131,8 @@ enum Command {
     },
     HistoryImport {
         agent: fix::Agent,
-        dry_run: bool,
+        options: gentrail_local::saas::ImportOptions,
         json: bool,
-        window_days: Option<u32>,
         home: Option<PathBuf>,
     },
     Replay {
@@ -261,6 +267,7 @@ enum SaasAction {
         scope: Scope,
         home: Option<PathBuf>,
         end: Option<String>,
+        options: gentrail_local::saas::ImportOptions,
     },
     Status {
         home: Option<PathBuf>,
@@ -325,23 +332,37 @@ fn run(arguments: impl Iterator<Item = OsString>) -> Result<ExitCode, String> {
         }
         Command::HistoryImport {
             agent,
-            dry_run,
+            options,
             json,
-            window_days,
             home,
         } => {
             let (home, _) = scan_inputs(home, None)?;
-            let report = gentrail_local::saas::import_history(&home, agent, dry_run, window_days)?;
+            let show_progress = !json && !options.dry_run && std::io::stderr().is_terminal();
+            let progress = TerminalImportProgress::new(show_progress);
+            let progress_cb = progress.callback();
+            let result = gentrail_local::saas::import_history_with_options(
+                &home,
+                agent,
+                &options,
+                progress_cb.as_deref(),
+            );
+            progress.finish();
+            let report = result?;
             let window_label = report
                 .window_days
                 .map(|d| format!("last {d}d"))
                 .unwrap_or_else(|| "all history".to_owned());
+            let resumed_suffix = if report.sessions_skipped_resumed > 0 {
+                format!(", {} resumed", report.sessions_skipped_resumed)
+            } else {
+                String::new()
+            };
             if json {
                 write_json(&report)?;
             } else if report.dry_run {
                 write_output(
                     format!(
-                        "Dry run ({}, {window_label}): {} session(s), {} tool call(s), {} model usage record(s) ready to import.\n",
+                        "Dry run ({}, {window_label}): {} session(s){resumed_suffix}, {} tool call(s), {} model usage record(s) ready to import.\n",
                         report.agent,
                         report.sessions_found,
                         report.tool_calls_found,
@@ -352,7 +373,7 @@ fn run(arguments: impl Iterator<Item = OsString>) -> Result<ExitCode, String> {
             } else {
                 write_output(
                     format!(
-                        "Imported {} accepted / {} submitted ({} rejected) spans ({} tool call(s), {} usage record(s) across {} session(s), {window_label}) for {} in {} batch(es).\n",
+                        "Imported {} accepted / {} submitted ({} rejected) spans ({} tool call(s), {} usage record(s) across {} session(s){resumed_suffix}, {window_label}) for {} in {} batch(es).\n",
                         report.spans_accepted,
                         report.spans_submitted,
                         report.spans_rejected,
@@ -627,13 +648,43 @@ fn run(arguments: impl Iterator<Item = OsString>) -> Result<ExitCode, String> {
                 scope,
                 home,
                 end,
+                options,
             } => {
                 let (home, end) = scan_inputs(home, end)?;
                 let end = scan::window_end(end)?;
-                let spans = gentrail_local::saas::sync_sessions(&home, end, &scope, agent)?;
-                write_output(
-                    format!("Exported {spans} OTLP span(s) for {}.\n", agent.name()).as_bytes(),
-                )?;
+                let show_progress = !options.dry_run && std::io::stderr().is_terminal();
+                let progress = TerminalImportProgress::new(show_progress);
+                let progress_cb = progress.callback();
+                let result = gentrail_local::saas::sync_sessions_with_options(
+                    &home,
+                    end,
+                    &scope,
+                    agent,
+                    &options,
+                    progress_cb.as_deref(),
+                );
+                progress.finish();
+                let report = result?;
+                if report.sessions_skipped_resumed > 0 {
+                    write_output(
+                        format!(
+                            "Exported {} OTLP span(s) for {} ({} resumed).\n",
+                            report.spans_accepted,
+                            agent.name(),
+                            report.sessions_skipped_resumed,
+                        )
+                        .as_bytes(),
+                    )?;
+                } else {
+                    write_output(
+                        format!(
+                            "Exported {} OTLP span(s) for {}.\n",
+                            report.spans_accepted,
+                            agent.name()
+                        )
+                        .as_bytes(),
+                    )?;
+                }
             }
             SaasAction::Status { home } => {
                 let (home, _) = scan_inputs(home, None)?;
@@ -887,8 +938,8 @@ fn run(arguments: impl Iterator<Item = OsString>) -> Result<ExitCode, String> {
 }
 
 fn parse(arguments: impl Iterator<Item = OsString>) -> Result<Command, String> {
-    let arguments: Vec<OsString> = arguments.take(18).collect();
-    if arguments.len() > 16
+    let arguments: Vec<OsString> = arguments.take(26).collect();
+    if arguments.len() > 24
         || arguments
             .iter()
             .any(|value| value.as_encoded_bytes().len() > 16384)
@@ -1554,11 +1605,87 @@ fn parse_doctor(raw_args: &[OsString]) -> Result<Command, String> {
     })
 }
 
+struct TerminalImportProgress {
+    enabled: bool,
+    drew: AtomicBool,
+    last_draw: Mutex<Option<(Instant, bool)>>,
+}
+
+impl TerminalImportProgress {
+    fn new(enabled: bool) -> Self {
+        Self {
+            enabled,
+            drew: AtomicBool::new(false),
+            last_draw: Mutex::new(None),
+        }
+    }
+
+    fn callback(&self) -> Option<Box<dyn Fn(gentrail_local::saas::ImportProgress) + Sync + '_>> {
+        if !self.enabled {
+            return None;
+        }
+        Some(Box::new(|p: gentrail_local::saas::ImportProgress| {
+            let now = Instant::now();
+            let done = p.batches_total > 0 && p.batches_completed >= p.batches_total;
+            {
+                let mut guard = self.last_draw.lock().unwrap_or_else(|e| e.into_inner());
+                if let Some((prev, prev_throttled)) = *guard
+                    && !done
+                    && !(p.throttled && !prev_throttled)
+                    && now.duration_since(prev) < Duration::from_millis(120)
+                {
+                    return;
+                }
+                *guard = Some((now, p.throttled));
+            }
+            let secs = (p.elapsed_ms as f64 / 1000.0).max(0.001);
+            let rate = p.spans_accepted as f64 / secs;
+            let resumed = if p.sessions_resumed > 0 {
+                format!(", {} resumed", p.sessions_resumed)
+            } else {
+                String::new()
+            };
+            let throttle_note = if p.throttled {
+                " [throttled]"
+            } else if p.retries > 0 {
+                " [retrying]"
+            } else {
+                ""
+            };
+            let mut stderr = std::io::stderr().lock();
+            let _ = write!(
+                stderr,
+                "\r\x1b[2KImporting: {}/{} batch(es), {}/{} span(s) ({rate:.0} spans/s{resumed}){throttle_note}",
+                p.batches_completed, p.batches_total, p.spans_accepted, p.spans_total,
+            );
+            let _ = stderr.flush();
+            self.drew.store(true, Ordering::Release);
+        }))
+    }
+
+    fn finish(&self) {
+        if self.drew.load(Ordering::Acquire) {
+            let mut stderr = std::io::stderr().lock();
+            let _ = write!(stderr, "\r\x1b[2K");
+            let _ = stderr.flush();
+        }
+    }
+}
+
+fn parse_positive_usize(flag: &str, value: &str) -> Result<usize, String> {
+    let parsed = value
+        .parse::<usize>()
+        .map_err(|_| format!("invalid {flag} value: {value}"))?;
+    if parsed == 0 {
+        return Err(format!("{flag} must be at least 1"));
+    }
+    Ok(parsed)
+}
+
 fn parse_history_import(raw_args: &[OsString]) -> Result<Command, String> {
     let mut agent = fix::Agent::Claude;
-    let mut dry_run = false;
+    let mut options = gentrail_local::saas::ImportOptions::default();
     let mut json = false;
-    let mut window_days: Option<u32> = Some(30);
     let mut home = None;
     let mut i = 0;
     while i < raw_args.len() {
@@ -1581,10 +1708,29 @@ fn parse_history_import(raw_args: &[OsString]) -> Result<Command, String> {
                 let parsed = value
                     .parse::<u32>()
                     .map_err(|_| format!("invalid --days value: {value}"))?;
-                window_days = if parsed == 0 { None } else { Some(parsed) };
+                options.window_days = if parsed == 0 { None } else { Some(parsed) };
             }
-            "--all" => window_days = None,
-            "--dry-run" => dry_run = true,
+            "--all" => options.window_days = None,
+            "--dry-run" => options.dry_run = true,
+            "--strip-args" => options.strip_args = true,
+            "--concurrency" => {
+                i += 1;
+                let value = raw_args
+                    .get(i)
+                    .and_then(|s| s.to_str())
+                    .ok_or("--concurrency requires a positive integer")?;
+                options.concurrency = parse_positive_usize("--concurrency", value)?;
+            }
+            "--batch-size" => {
+                i += 1;
+                let value = raw_args
+                    .get(i)
+                    .and_then(|s| s.to_str())
+                    .ok_or("--batch-size requires a positive integer")?;
+                options.batch_spans = parse_positive_usize("--batch-size", value)?;
+            }
+            "--no-resume" => options.resume = false,
+            "--reset-cursor" => options.reset_cursor = true,
             "--json" => json = true,
             "--home" => {
                 i += 1;
@@ -1598,9 +1744,8 @@ fn parse_history_import(raw_args: &[OsString]) -> Result<Command, String> {
     }
     Ok(Command::HistoryImport {
         agent,
-        dry_run,
+        options,
         json,
-        window_days,
         home,
     })
 }
@@ -1770,6 +1915,7 @@ fn parse_saas(raw_args: &[OsString]) -> Result<Command, String> {
     let mut scope = Scope::User;
     let mut home: Option<PathBuf> = None;
     let mut end: Option<String> = None;
+    let mut sync_options = gentrail_local::saas::ImportOptions::default();
 
     let mut i = 0;
     while i < rest.len() {
@@ -1839,6 +1985,58 @@ fn parse_saas(raw_args: &[OsString]) -> Result<Command, String> {
                     end = Some(value);
                 }
             }
+            "--days" => {
+                i += 1;
+                let value = rest
+                    .get(i)
+                    .ok_or("--days requires a non-negative integer")?;
+                let parsed = value
+                    .parse::<u32>()
+                    .map_err(|_| format!("invalid --days value: {value}"))?;
+                if !ignored {
+                    sync_options.window_days = if parsed == 0 { None } else { Some(parsed) };
+                }
+            }
+            "--all" => {
+                if !ignored {
+                    sync_options.window_days = None;
+                }
+            }
+            "--strip-args" => {
+                if !ignored {
+                    sync_options.strip_args = true;
+                }
+            }
+            "--concurrency" => {
+                i += 1;
+                let value = rest
+                    .get(i)
+                    .ok_or("--concurrency requires a positive integer")?;
+                let parsed = parse_positive_usize("--concurrency", value)?;
+                if !ignored {
+                    sync_options.concurrency = parsed;
+                }
+            }
+            "--batch-size" => {
+                i += 1;
+                let value = rest
+                    .get(i)
+                    .ok_or("--batch-size requires a positive integer")?;
+                let parsed = parse_positive_usize("--batch-size", value)?;
+                if !ignored {
+                    sync_options.batch_spans = parsed;
+                }
+            }
+            "--no-resume" => {
+                if !ignored {
+                    sync_options.resume = false;
+                }
+            }
+            "--reset-cursor" => {
+                if !ignored {
+                    sync_options.reset_cursor = true;
+                }
+            }
             other => return Err(format!("unknown saas option: {other}")),
         }
         i += 1;
@@ -1865,6 +2063,7 @@ fn parse_saas(raw_args: &[OsString]) -> Result<Command, String> {
             scope,
             home,
             end,
+            options: sync_options,
         })),
         "status" => Ok(Command::Saas(SaasAction::Status { home })),
         "disconnect" => Ok(Command::Saas(SaasAction::Disconnect {
