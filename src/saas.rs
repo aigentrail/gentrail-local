@@ -924,10 +924,11 @@ impl HistoryImportReport {
     }
 }
 
+// Lowercase letters and digits only, matching the normalized input keys.
 const DROPPED_ARG_KEYS: &[&str] = &[
     "content",
-    "new_string",
-    "old_string",
+    "newstring",
+    "oldstring",
     "newtext",
     "oldtext",
     "edits",
@@ -945,17 +946,26 @@ const DROPPED_ARG_KEYS: &[&str] = &[
     "notes",
     "data",
     "contents",
-    "new_source",
+    "newsource",
+    "oldsource",
+    "filecontent",
+    "filecontents",
+    "oldcontent",
+    "newcontent",
     "plan",
     "todos",
     "question",
     "questions",
     "answer",
-    "system_prompt",
+    "systemprompt",
+    "userprompt",
+    "systeminstructions",
     "instructions",
     "summary",
     "comment",
-    "value_text",
+    "valuetext",
+    "inputtext",
+    "patchtext",
 ];
 
 static HEREDOC_RE: OnceLock<Option<regex::Regex>> = OnceLock::new();
@@ -1003,7 +1013,7 @@ fn sanitize_arg_string(raw: &str, max_chars: usize) -> String {
     }
 }
 
-fn sanitize_tool_args(args: &Value) -> Value {
+fn sanitize_tool_args(client: &str, args: &Value) -> Value {
     let Some(map) = args.as_object() else {
         return json!({});
     };
@@ -1012,10 +1022,13 @@ fn sanitize_tool_args(args: &Value) -> Value {
         if out.len() >= 24 {
             break;
         }
+        if k.len() > 128 || (client == "codex" && !rollout::ARG_KEYS.contains(&k.as_str())) {
+            continue;
+        }
         let lower = k.to_ascii_lowercase();
-        let compact = lower.replace(['-', '_'], "");
-        if DROPPED_ARG_KEYS.contains(&lower.as_str())
-            || k.len() > 128
+        let compact: String = lower.chars().filter(char::is_ascii_alphanumeric).collect();
+        if compact.is_empty()
+            || DROPPED_ARG_KEYS.contains(&compact.as_str())
             || [
                 "password",
                 "passwd",
@@ -2075,7 +2088,7 @@ fn collect_session_records(
                                     .or_else(|| b.get("input"))
                                     .cloned()
                                     .unwrap_or_else(|| json!({}));
-                                sanitize_tool_args(&raw_args)
+                                sanitize_tool_args(ctx.client_name, &raw_args)
                             };
                             tool_calls.push(ParsedToolCall {
                                 call_id: cid,

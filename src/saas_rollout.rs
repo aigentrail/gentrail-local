@@ -38,6 +38,9 @@ impl Tokens {
     }
 }
 
+// The same allowlist protects live policy requests, live results and history.
+pub(super) const ARG_KEYS: &[&str] = &["cmd", "command", "sql", "query", "statement"];
+
 fn args(payload: &Value) -> Value {
     let args = payload.get("arguments").or_else(|| payload.get("action"));
     let parsed;
@@ -52,7 +55,7 @@ fn args(payload: &Value) -> Value {
     // Codex MCP tools accept arbitrary fields. Only pass recognized command
     // fields to the normal redactor. In particular never forward raw inputs.
     let mut out = serde_json::Map::new();
-    for key in ["cmd", "command", "sql", "query", "statement"] {
+    for &key in ARG_KEYS {
         if let Some(v) = raw.get(key) {
             out.insert(key.into(), v.clone());
         }

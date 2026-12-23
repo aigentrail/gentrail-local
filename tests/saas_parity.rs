@@ -2585,3 +2585,118 @@ fn codex_output_objects_and_encoded_results_distinguish_failure_success_and_unkn
             .contains("PRIVATE_OUTPUT")
     );
 }
+
+#[cfg(unix)]
+#[test]
+fn live_and_historical_arguments_share_the_same_privacy_boundary() {
+    use gentrail_local::{hook::run_for_agent, scope::Mode};
+    for agent in [Agent::Omp, Agent::Codex] {
+        let server = MockServer::start("synthetic-redaction", "allow");
+        let tmp = tempfile::tempdir().unwrap();
+        let home = tmp.path();
+        Connection::new(
+            agent,
+            &server.addr,
+            "synthetic-redaction",
+            None,
+            WhenUnreachable::Allow,
+        )
+        .unwrap()
+        .save(home)
+        .unwrap();
+        let mut args = json!({"command":"echo ok","cmd":["git","status"],"query":"SELECT 1"});
+        for key in [
+            "newString",
+            "oldString",
+            "new_string",
+            "OLD_STRING",
+            "new.Text",
+            "old-text",
+            "newSource",
+            "new_source",
+            "systemPrompt",
+            "system_prompt",
+            "SYSTEM-PROMPT",
+            "system.prompt",
+            "System Prompt",
+            "valueText",
+            "newContent",
+            "fileContents",
+            "systemInstructions",
+            "inputText",
+            "apiKey",
+            "password",
+            "api.token",
+        ] {
+            args[key] = json!("PRIVATE_ARGUMENT");
+        }
+        if agent == Agent::Codex {
+            for key in [
+                "rawInput",
+                "file_path",
+                "script",
+                "arbitraryMcpField",
+                "PromptFile",
+                "CMD",
+            ] {
+                args[key] = json!("PRIVATE_ARGUMENT");
+            }
+        }
+        for stage in ["PreToolUse", "PostToolUse"] {
+            let event = json!({"hook_event_name":stage,"session_id":"s","tool_name":"bash",
+                "tool_use_id":"id","tool_input":args,"tool_response":{"success":true,"text":"PRIVATE_OUTPUT"}}).to_string();
+            let _ = run_for_agent(
+                &Scope::User,
+                Some(home),
+                Mode::Enforce,
+                Some(agent),
+                &mut event.as_bytes(),
+            );
+        }
+        let expected = json!({"command":"echo ok","cmd":"git status","query":"SELECT 1"});
+        let decisions = server.decisions.lock().unwrap().clone();
+        assert_eq!(decisions.len(), 1);
+        assert_eq!(decisions[0]["tool_args"], expected);
+        assert!(
+            !serde_json::to_string(&decisions)
+                .unwrap()
+                .contains("PRIVATE_")
+        );
+        let posts = server.take_otlp();
+        assert_eq!(posts.len(), 2);
+        assert_eq!(check_input(&posts[0])["arguments"], expected);
+        let live_tool = &posts[1]["resourceSpans"][0]["scopeSpans"][0]["spans"][1];
+        let input = |span: &Value| {
+            serde_json::from_str::<Value>(attribute(span, "input.value").as_str().unwrap()).unwrap()
+        };
+        assert_eq!(input(live_tool), expected);
+        assert!(!serde_json::to_string(&posts).unwrap().contains("PRIVATE_"));
+
+        let timestamp = "2026-01-10T00:01:00Z";
+        let (path, record) = if agent == Agent::Codex {
+            (
+                ".codex/sessions",
+                json!({"type":"response_item","timestamp":timestamp,
+              "payload":{"type":"function_call","name":"bash","call_id":"id","arguments":args.to_string()}}),
+            )
+        } else {
+            (
+                ".omp/agent/sessions",
+                json!({"type":"message","timestamp":timestamp,"message":{
+                "role":"assistant","content":[{"type":"toolCall","name":"bash","id":"id","arguments":args}]}}),
+            )
+        };
+        fs::create_dir_all(home.join(path)).unwrap();
+        fs::write(home.join(path).join("s.jsonl"), record.to_string()).unwrap();
+        let opts = ImportOptions {
+            window_days: None,
+            ..Default::default()
+        };
+        import_history_with_options(home, agent, &opts, None).unwrap();
+        let spans = observed_tools(&server);
+        assert_eq!(spans.len(), 2);
+        assert_eq!(input(&spans[1]), expected);
+        assert_eq!(spans[1]["traceId"], live_tool["traceId"]);
+        assert!(!serde_json::to_string(&spans).unwrap().contains("PRIVATE_"));
+    }
+}

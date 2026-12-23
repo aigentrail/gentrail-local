@@ -47,10 +47,10 @@ pub(crate) struct Check<'a> {
 }
 
 impl Event<'_> {
-    fn args(&self) -> Value {
+    fn args(&self, conn: &Connection) -> Value {
         self.tool_input
             .and_then(|raw| serde_json::from_str(raw.get()).ok())
-            .map(|value| sanitize_tool_args(&value))
+            .map(|value| sanitize_tool_args(&conn.client, &value))
             .unwrap_or_else(|| json!({}))
     }
 
@@ -82,7 +82,7 @@ impl Event<'_> {
             // Let the server resolve its own registry ID. A native tool-use ID
             // identifies an attempt, not a registry entry.
             tool_id: String::new(),
-            tool_args: self.args(),
+            tool_args: self.args(conn),
             agent_id: conn.agent_id.clone(),
             invocation_id,
             request_id,
@@ -114,7 +114,7 @@ impl Event<'_> {
             session,
             call,
             &self.tool_name,
-            &self.args(),
+            &self.args(conn),
             super::ToolOutcome::result(is_error),
             now_ns(),
             &[],
@@ -154,7 +154,7 @@ pub(super) fn report_check(
     let name = format!("Policy check: {}", req.tool_name);
     let now = now_ns().to_string();
     let mut input = json!({
-        "kind": "policy_check", "tool": req.tool_name, "arguments": sanitize_tool_args(&req.tool_args),
+        "kind": "policy_check", "tool": req.tool_name, "arguments": sanitize_tool_args(&conn.client, &req.tool_args),
         "request_id": req.request_id, "outcome": outcome, "decision": decision,
         "failure_policy": conn.when_unreachable.as_str()
     });
