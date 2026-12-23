@@ -260,6 +260,12 @@ reporting failed or identifiers were missing. Separate local data protection
 hooks have their own status. To stop live reporting, run
 `gentrail hooks remove --agent omp --scope repo` and restart the agent.
 
+In enforce mode, the hook uses current rules for the selected agent and
+workspace. Empty, expired or unreadable rules trigger a remote check, as do
+rules that need approval. A matching cached block still applies offline. An
+unresolved approval stops that call. Run `gentrail setup` again with the same
+scope, mode and `--import no` to refresh policies without importing history.
+
 ## Back up and restore Local
 
 Close the TUI first. Back up to a **new file** in a private directory:

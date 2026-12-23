@@ -574,7 +574,7 @@ fn run(arguments: impl Iterator<Item = OsString>) -> Result<ExitCode, String> {
             let home = home
                 .or_else(|| std::env::var_os("HOME").map(PathBuf::from))
                 .ok_or("HOME is not set")?;
-            let conn = match gentrail_local::saas::Connection::load(&home, agent)? {
+            let mut conn = match gentrail_local::saas::Connection::load(&home, agent)? {
                 Some(existing) => {
                     if server
                         .as_ref()
@@ -596,7 +596,7 @@ fn run(arguments: impl Iterator<Item = OsString>) -> Result<ExitCode, String> {
                     },
                 )?,
             };
-            gentrail_local::saas::verify_access(&conn)?;
+            gentrail_local::saas::verify_setup_access(&home, &mut conn)?;
             hooks::install_saas(
                 hooks::Agent::parse(agent.name())?,
                 &scope,

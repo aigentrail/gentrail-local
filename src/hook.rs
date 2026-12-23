@@ -210,7 +210,9 @@ fn run_checked(
     }
     let mut combined = local_outcome;
     let mut remote = true;
-    if let Ok(Some(bundle)) = crate::saas::PolicyBundle::load(home, agent) {
+    let connection = crate::saas::Connection::load(home, agent).ok().flatten();
+    if let Ok(Some(bundle)) = crate::saas::PolicyBundle::load_for(home, agent, connection.as_ref())
+    {
         let parsed = serde_json::from_slice::<Value>(&raw_input).unwrap_or_else(|_| json!({}));
         let (action, reason, escalate) = evaluate_policy_bundle(&bundle, &parsed);
         remote = escalate;
@@ -228,7 +230,7 @@ fn run_checked(
             _ => {}
         }
     }
-    let Ok(Some(conn)) = crate::saas::Connection::load(home, agent) else {
+    let Some(conn) = connection else {
         return Ok(combined);
     };
     let Some(check) = event.check(&conn) else {
@@ -249,8 +251,8 @@ fn run_checked(
     }
     let decision = resp.parsed_decision();
     let label = match decision {
-        crate::saas::Decision::Block => "BLOCK",
-        crate::saas::Decision::Ask | crate::saas::Decision::Warn => "WARN",
+        crate::saas::Decision::Block | crate::saas::Decision::Ask => "BLOCK",
+        crate::saas::Decision::Warn => "WARN",
         crate::saas::Decision::Allow => "ALLOW",
     };
     let outcome = if resp.outcome.is_empty() {
@@ -269,7 +271,12 @@ fn run_checked(
             crate::activity::rule_block(home);
             Outcome::Block(reason)
         }
-        crate::saas::Decision::Warn | crate::saas::Decision::Ask => Outcome::Warn(reason),
+        // A hook cannot complete an interactive approval by displaying a warning.
+        crate::saas::Decision::Ask => {
+            crate::activity::rule_block(home);
+            Outcome::Block("Gentrail requires approval before running this tool.".into())
+        }
+        crate::saas::Decision::Warn => Outcome::Warn(reason),
         crate::saas::Decision::Allow => {
             if resp.rule == "unreachable-allow"
                 && crate::saas::should_warn_unreachable_once(home, &check.session)
@@ -288,26 +295,33 @@ fn evaluate_policy_bundle(
 ) -> (crate::saas::PolicyAction, String, bool) {
     let mut best_action = crate::saas::PolicyAction::Allow;
     let mut best_reason = String::new();
-    let mut escalate = false;
+    let mut escalate = !bundle.is_current();
+    let mut enabled = false;
     for rule in &bundle.rules {
         if !rule.enabled {
             continue;
         }
+        enabled = true;
         let matcher = match &rule.condition {
             Value::String(expr) => Matcher::from_expression(expr).ok(),
             other => serde_json::from_value::<Condition>(other.clone())
                 .ok()
                 .and_then(|c| Matcher::new(&c).ok()),
         };
-        let Some(matcher) = matcher else { continue };
-        if !matches!(matcher.matches(event), Ok(true)) {
-            continue;
+        match matcher.and_then(|matcher| matcher.evaluate(event).ok()) {
+            Some(MatchResult::NotMatched) => continue,
+            Some(MatchResult::Matched) => {}
+            Some(MatchResult::EvaluationError) | None => {
+                escalate = true;
+                continue;
+            }
         }
-        match rule.execution {
-            crate::saas::PolicyExecution::EscalateRemote => {
+        match (rule.execution, rule.action) {
+            (crate::saas::PolicyExecution::EscalateRemote, _)
+            | (_, crate::saas::PolicyAction::Ask) => {
                 escalate = true;
             }
-            crate::saas::PolicyExecution::Local => {
+            (crate::saas::PolicyExecution::Local, _) => {
                 if rule.action > best_action {
                     best_action = rule.action;
                     best_reason = if rule.message.is_empty() {
@@ -319,7 +333,7 @@ fn evaluate_policy_bundle(
             }
         }
     }
-    (best_action, best_reason, escalate)
+    (best_action, best_reason, escalate || !enabled)
 }
 
 #[cfg(not(unix))]

@@ -218,13 +218,18 @@ fn sanitize_tui_error(message: &str) -> String {
     message.replace("; ", ". ").replace(';', ",")
 }
 
-fn saas_status_lines(palette: &Palette, home: &std::path::Path) -> Vec<Line<'static>> {
+fn saas_status_lines(
+    palette: &Palette,
+    home: &std::path::Path,
+    selected: fix::Agent,
+) -> Vec<Line<'static>> {
     let muted = Style::default().fg(palette.muted);
     let mut connected = Vec::new();
     let mut user_hooks = Vec::new();
     let mut org_rules = Vec::new();
+    let mut current = false;
     for agent in fix::Agent::ALL {
-        if let Ok(Some(_)) = crate::saas::Connection::load(home, agent) {
+        if let Ok(Some(connection)) = crate::saas::Connection::load(home, agent) {
             connected.push(agent.name());
             if let Ok(hook) = hooks::Agent::parse(agent.name()) {
                 user_hooks.push(format!(
@@ -233,12 +238,12 @@ fn saas_status_lines(palette: &Palette, home: &std::path::Path) -> Vec<Line<'sta
                     hooks::saas_status(hook, home)
                 ));
             }
-        }
-        if let Ok(Some(bundle)) = crate::saas::PolicyBundle::load(home, agent) {
-            for rule in bundle.rules.into_iter().filter(|r| r.enabled) {
-                if !org_rules.iter().any(|(id, _, _, _)| id == &rule.id) {
-                    org_rules.push((rule.id, rule.tier, rule.action, rule.name));
-                }
+            if selected == agent
+                && let Ok(Some(bundle)) =
+                    crate::saas::PolicyBundle::load_for(home, agent, Some(&connection))
+            {
+                current = bundle.is_current();
+                org_rules = bundle.rules.into_iter().filter(|r| r.enabled).collect();
             }
         }
     }
@@ -266,10 +271,15 @@ fn saas_status_lines(palette: &Palette, home: &std::path::Path) -> Vec<Line<'sta
     if !org_rules.is_empty() {
         out.push(Line::default());
         out.push(Line::styled(
-            "Org policy bundle (read-only)",
+            format!(
+                "{} organization rules ({})",
+                selected.name(),
+                if current { "cached" } else { "expired" }
+            ),
             section_style(palette),
         ));
-        for (_, tier, action, name) in org_rules.into_iter().take(4) {
+        for rule in org_rules.into_iter().take(4) {
+            let (tier, action, name) = (rule.tier, rule.action, rule.name);
             let tier_label = match tier {
                 crate::saas::PolicyTier::OrgMandatory => "ORG ",
                 crate::saas::PolicyTier::TeamDefault => "TEAM",
@@ -2096,7 +2106,11 @@ impl Screen {
                         Span::styled(" rule triggers", muted),
                     ]));
                 }
-                lines.extend(saas_status_lines(palette, &configuration.home));
+                lines.extend(saas_status_lines(
+                    palette,
+                    &configuration.home,
+                    self.saas_agent,
+                ));
             }
         }
         if self.page == Page::Activity
@@ -2289,7 +2303,11 @@ impl Screen {
             lines.push(line.style(style));
         }
         if self.page == Page::Connect && self.confirmation.is_none() {
-            lines.extend(saas_status_lines(palette, &configuration.home));
+            lines.extend(saas_status_lines(
+                palette,
+                &configuration.home,
+                self.saas_agent,
+            ));
         }
         if self.page == Page::Hooks && self.confirmation.is_none() && self.editing {
             lines.push(Line::default());

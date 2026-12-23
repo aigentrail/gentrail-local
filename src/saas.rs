@@ -61,6 +61,8 @@ impl WhenUnreachable {
 pub struct Connection {
     pub client: String,
     pub agent_id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub org_id: Option<String>,
     pub endpoint: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub ingest_endpoint: Option<String>,
@@ -82,6 +84,7 @@ impl Connection {
         let mut conn = Self {
             client: agent.name().to_owned(),
             agent_id: format!("gentrail-{}", agent.name()),
+            org_id: None,
             endpoint: server.trim().to_owned(),
             ingest_endpoint: ingest.map(|s| s.trim().to_owned()),
             api_key: api_key.trim().to_owned(),
@@ -109,6 +112,13 @@ impl Connection {
         Agent::parse(&self.client)?;
         if self.agent_id.is_empty() || self.agent_id.len() > 200 {
             return Err("agent_id must contain 1 to 200 characters".into());
+        }
+        if self
+            .org_id
+            .as_ref()
+            .is_some_and(|id| id.trim().is_empty() || id.len() > 256)
+        {
+            return Err("invalid credential organization identity".into());
         }
         validate_url(&self.endpoint)?;
         if let Some(ingest) = &self.ingest_endpoint {
@@ -169,6 +179,24 @@ impl Connection {
         format!("{base}/v1/traces")
     }
 
+    // A late policy response for an old account must never become active
+    // when the same harness signs in to another workspace.
+    fn policy_cache_id(&self) -> String {
+        let mut hash = Sha256::new();
+        for part in [
+            self.client.as_str(),
+            &self.endpoint,
+            &self.trace_url(),
+            &self.agent_id,
+            self.org_id.as_deref().unwrap_or_default(),
+            &self.api_key,
+        ] {
+            hash.update((part.len() as u64).to_be_bytes());
+            hash.update(part.as_bytes());
+        }
+        format!("{:x}", hash.finalize())
+    }
+
     pub fn save(&self, home: &Path) -> Result<PathBuf, String> {
         self.validate()?;
         let gentrail_dir = home.join(".gentrail");
@@ -191,11 +219,7 @@ impl Connection {
             && Self::load(home, agent)
                 .ok()
                 .flatten()
-                .is_none_or(|existing| {
-                    existing.endpoint != self.endpoint
-                        || existing.agent_id != self.agent_id
-                        || existing.api_key != self.api_key
-                })
+                .is_none_or(|existing| existing.policy_cache_id() != self.policy_cache_id())
         {
             clear_policy(home, agent)?;
         }
@@ -206,19 +230,7 @@ impl Connection {
         }
         let payload = serde_json::to_vec_pretty(&to_write)
             .map_err(|e| format!("serialize connection: {e}"))?;
-        let tmp = dir.join(format!(".{}.json.tmp", self.client));
-        let mut file = fs::File::create(&tmp).map_err(|e| format!("create temp file: {e}"))?;
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            file.set_permissions(fs::Permissions::from_mode(0o600))
-                .map_err(|e| format!("chmod connection file: {e}"))?;
-        }
-        file.write_all(&payload)
-            .map_err(|e| format!("write connection: {e}"))?;
-        file.sync_all()
-            .map_err(|e| format!("sync connection: {e}"))?;
-        fs::rename(&tmp, &path).map_err(|e| format!("commit connection: {e}"))?;
+        write_private_file(&path, &payload)?;
         Ok(path)
     }
 
@@ -276,6 +288,34 @@ impl Connection {
     }
 }
 
+fn write_private_file(path: &Path, bytes: &[u8]) -> Result<(), String> {
+    static SEQUENCE: AtomicUsize = AtomicUsize::new(0);
+    let tmp = path.with_extension(format!(
+        "{}.{}.tmp",
+        std::process::id(),
+        SEQUENCE.fetch_add(1, Ordering::Relaxed)
+    ));
+    let mut options = fs::OpenOptions::new();
+    options.create_new(true).write(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.mode(0o600);
+    }
+    let mut file = options
+        .open(&tmp)
+        .map_err(|e| format!("create temporary configuration: {e}"))?;
+    if let Err(e) = file
+        .write_all(bytes)
+        .and_then(|()| file.sync_all())
+        .and_then(|()| fs::rename(&tmp, path))
+    {
+        let _ = fs::remove_file(&tmp);
+        return Err(format!("save configuration: {e}"));
+    }
+    Ok(())
+}
+
 fn clear_policy(home: &Path, agent: Agent) -> Result<(), String> {
     match fs::remove_file(PolicyBundle::path(home, agent)) {
         Ok(()) => Ok(()),
@@ -329,7 +369,12 @@ fn bulk_http_agent() -> ureq::Agent {
 }
 
 /// Discover the identity bound to the bearer credential when available.
-fn access_agent(conn: &Connection) -> Result<Option<String>, String> {
+struct CredentialAccess {
+    agent_id: Option<String>,
+    org_id: Option<String>,
+}
+
+fn credential_access(conn: &Connection) -> Result<CredentialAccess, String> {
     conn.validate()?;
     let url = conn.access_url();
     let mut resp = http_agent()
@@ -361,30 +406,55 @@ fn access_agent(conn: &Connection) -> Result<Option<String>, String> {
     {
         return Err("credential lacks decision access for this hook".into());
     }
-    match doc.get("agent_id") {
-        Some(Value::String(id)) if !id.trim().is_empty() => Ok(Some(id.clone())),
-        None if doc["ok"] == true => Ok(None),
-        _ => Err("missing or invalid credential agent identity".into()),
+    let agent_id = match doc.get("agent_id") {
+        Some(Value::String(id)) if !id.trim().is_empty() => Some(id.clone()),
+        None if doc["ok"] == true => None,
+        _ => return Err("missing or invalid credential agent identity".into()),
+    };
+    let org_id = match doc.get("organization_id") {
+        Some(Value::String(id)) if !id.trim().is_empty() && id.len() <= 256 => Some(id.clone()),
+        None => None,
+        _ => return Err("invalid credential organization identity".into()),
+    };
+    if conn.org_id.is_some() && org_id != conn.org_id {
+        return Err("credential belongs to another workspace. Reconnect before setup".into());
     }
+    Ok(CredentialAccess { agent_id, org_id })
 }
 
-/// Verifies saved credentials without silently changing agent attribution.
-pub fn verify_access(conn: &Connection) -> Result<(), String> {
-    if let Some(bound) = access_agent(conn)?
-        && bound != conn.agent_id
+fn verified_access(conn: &Connection) -> Result<CredentialAccess, String> {
+    let access = credential_access(conn)?;
+    if let Some(bound) = access.agent_id.as_ref()
+        && bound != &conn.agent_id
     {
         return Err("credential belongs to another agent. Reconnect before setup".into());
+    }
+    Ok(access)
+}
+
+/// Verify saved credentials without changing settings or agent attribution.
+pub fn verify_access(conn: &Connection) -> Result<(), String> {
+    verified_access(conn).map(drop)
+}
+
+/// Explicit setup upgrades legacy credentials that predate organization IDs.
+pub fn verify_setup_access(home: &Path, conn: &mut Connection) -> Result<(), String> {
+    let access = verified_access(conn)?;
+    if conn.org_id.is_none() && access.org_id.is_some() {
+        conn.org_id = access.org_id;
+        conn.save(home)?;
     }
     Ok(())
 }
 
 /// Manual API keys can be bound to a custom agent ID by the server.
 pub fn bind_access(conn: &mut Connection) -> Result<(), String> {
-    if let Some(bound) = access_agent(conn)? {
+    let access = credential_access(conn)?;
+    if let Some(bound) = access.agent_id {
         conn.agent_id = bound;
-        conn.validate()?;
     }
-    Ok(())
+    conn.org_id = access.org_id;
+    conn.validate()
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -794,12 +864,16 @@ pub fn sync_sessions_with_options(
 
 /// Refresh cached rules independently of any history import.
 pub fn refresh_policy(home: &Path, agent: Agent, conn: &Connection) {
-    let existing_etag = PolicyBundle::load(home, agent)
+    let existing_etag = PolicyBundle::load_for(home, agent, Some(conn))
         .ok()
         .flatten()
+        .filter(PolicyBundle::is_current)
         .map(|b| b.etag);
-    if let Ok(Some(bundle)) = fetch_policy_bundle(conn, existing_etag.as_deref()) {
-        let _ = bundle.save(home, agent);
+    // A 304 cannot renew the issue/expiry times of a cached bundle.
+    if let Ok(Some(bundle)) = fetch_policy_bundle(conn, existing_etag.as_deref())
+        && Connection::load(home, agent).ok().flatten().as_ref() == Some(conn)
+    {
+        let _ = bundle.save_for(home, agent, Some(conn));
     }
 }
 
@@ -1354,6 +1428,10 @@ pub fn import_history_in_scope(
     ] {
         hash.update((part.len() as u64).to_be_bytes());
         hash.update(part.as_bytes());
+    }
+    if let Some(org_id) = conn.as_ref().and_then(|c| c.org_id.as_deref()) {
+        hash.update((org_id.len() as u64).to_be_bytes());
+        hash.update(org_id.as_bytes());
     }
     if let Scope::Dir(path) | Scope::Repo(path) = scope {
         hash.update(path.as_os_str().as_encoded_bytes());
@@ -2152,7 +2230,27 @@ pub struct PolicyBundle {
     pub rules: Vec<PolicyBundleRule>,
 }
 
+#[derive(Serialize, Deserialize)]
+struct CachedPolicy<T> {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    cache_id: Option<String>,
+    #[serde(flatten)]
+    bundle: T,
+}
+
 impl PolicyBundle {
+    pub(crate) fn is_current(&self) -> bool {
+        let now = DateTime::<Utc>::from(SystemTime::now());
+        DateTime::parse_from_rfc3339(&self.issued_at).is_ok_and(|issued| issued <= now)
+            && DateTime::parse_from_rfc3339(&self.expires_at).is_ok_and(|expiry| expiry > now)
+    }
+
+    fn belongs_to(&self, conn: Option<&Connection>, agent: Agent) -> bool {
+        conn.is_none_or(|c| {
+            c.client == agent.name() && c.org_id.as_ref().is_none_or(|org| org == &self.org_id)
+        })
+    }
+
     pub fn validate(&self) -> Result<(), String> {
         if self.schema_version != 1 {
             return Err(format!(
@@ -2178,29 +2276,46 @@ impl PolicyBundle {
     }
 
     pub fn save(&self, home: &Path, agent: Agent) -> Result<PathBuf, String> {
+        self.save_for(home, agent, Connection::load(home, agent)?.as_ref())
+    }
+
+    fn save_for(
+        &self,
+        home: &Path,
+        agent: Agent,
+        conn: Option<&Connection>,
+    ) -> Result<PathBuf, String> {
         self.validate()?;
+        if !self.belongs_to(conn, agent) {
+            return Err("policy bundle belongs to another workspace".into());
+        }
         let path = Self::path(home, agent);
         let dir = path
             .parent()
             .ok_or_else(|| "invalid policy bundle path".to_owned())?;
         std::fs::create_dir_all(dir).map_err(|e| format!("create connections dir: {e}"))?;
+        let cached = CachedPolicy {
+            cache_id: conn.map(Connection::policy_cache_id),
+            bundle: self,
+        };
         let bytes =
-            serde_json::to_vec_pretty(self).map_err(|e| format!("encode policy bundle: {e}"))?;
+            serde_json::to_vec_pretty(&cached).map_err(|e| format!("encode policy bundle: {e}"))?;
         if bytes.len() > POLICY_BUNDLE_BYTES_MAX {
             return Err("policy bundle exceeds size limit".into());
         }
-        let tmp = dir.join(format!(".{}-policy-bundle.tmp", agent.name()));
-        std::fs::write(&tmp, &bytes).map_err(|e| format!("write policy bundle: {e}"))?;
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            let _ = std::fs::set_permissions(&tmp, std::fs::Permissions::from_mode(0o600));
-        }
-        std::fs::rename(&tmp, &path).map_err(|e| format!("install policy bundle: {e}"))?;
+        write_private_file(&path, &bytes)?;
         Ok(path)
     }
 
     pub fn load(home: &Path, agent: Agent) -> Result<Option<Self>, String> {
+        Self::load_for(home, agent, Connection::load(home, agent)?.as_ref())
+    }
+
+    pub(crate) fn load_for(
+        home: &Path,
+        agent: Agent,
+        conn: Option<&Connection>,
+    ) -> Result<Option<Self>, String> {
         let path = Self::path(home, agent);
         let meta = match std::fs::symlink_metadata(&path) {
             Ok(m) => m,
@@ -2214,10 +2329,17 @@ impl PolicyBundle {
             return Err("policy bundle exceeds size limit".into());
         }
         let bytes = std::fs::read(&path).map_err(|e| format!("read policy bundle: {e}"))?;
-        let bundle: Self =
+        let cached: CachedPolicy<Self> =
             serde_json::from_slice(&bytes).map_err(|e| format!("decode policy bundle: {e}"))?;
-        bundle.validate()?;
-        Ok(Some(bundle))
+        // Never apply a late response from a previous credential, even if
+        // another sign-in happened between fetching it and writing the file.
+        if cached.cache_id != conn.map(Connection::policy_cache_id)
+            || !cached.bundle.belongs_to(conn, agent)
+        {
+            return Ok(None);
+        }
+        cached.bundle.validate()?;
+        Ok(Some(cached.bundle))
     }
 }
 
@@ -2254,6 +2376,13 @@ pub fn fetch_policy_bundle(
     let bundle: PolicyBundle =
         serde_json::from_slice(&bytes).map_err(|e| format!("decode policy bundle: {e}"))?;
     bundle.validate()?;
+    if conn
+        .org_id
+        .as_ref()
+        .is_some_and(|org| org != &bundle.org_id)
+    {
+        return Err("policy bundle belongs to another workspace".into());
+    }
     Ok(Some(bundle))
 }
 
@@ -2270,6 +2399,8 @@ struct DesktopCredential {
     api_key: String,
     #[serde(default)]
     agent_id: Option<String>,
+    #[serde(default)]
+    org_id: Option<String>,
     #[serde(default)]
     ingest_endpoint: String,
 }
@@ -2398,13 +2529,14 @@ pub fn desktop_login(
                 } else {
                     Some(cred.ingest_endpoint.as_str())
                 };
-                let conn = Connection::new(
+                let mut conn = Connection::new(
                     agent,
                     &format!("{origin}/api/v1/decide"),
                     &cred.api_key,
                     ingest,
                     WhenUnreachable::Allow,
                 )?;
+                conn.org_id = cred.org_id;
                 conn.save(home)?;
                 return Ok(conn);
             }

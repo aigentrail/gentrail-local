@@ -30,6 +30,7 @@ struct MockServer {
     received_otlp: Arc<Mutex<Vec<Value>>>,
     decisions: Arc<Mutex<Vec<Value>>>,
     admissions: Arc<AtomicUsize>,
+    policy_fetches: Arc<Mutex<Vec<bool>>>,
     gzipped_batches: Arc<AtomicUsize>,
     trace_responses: Arc<Mutex<VecDeque<ScriptedTraceResponse>>>,
 }
@@ -44,6 +45,8 @@ impl MockServer {
             Arc::new(Mutex::new(VecDeque::new()));
         let decisions = Arc::new(Mutex::new(Vec::new()));
         let sent = Arc::clone(&decisions);
+        let policy_fetches = Arc::new(Mutex::new(Vec::new()));
+        let fetches = Arc::clone(&policy_fetches);
         let admissions = Arc::new(AtomicUsize::new(0));
         let exchanged = Arc::clone(&admissions);
         let otlp_clone = Arc::clone(&received_otlp);
@@ -104,7 +107,22 @@ impl MockServer {
                     l.eq_ignore_ascii_case(&format!("authorization: bearer {expected_key}"))
                 });
 
-                let (status, extra_headers, resp_body) = if !auth_ok {
+                let (status, extra_headers, resp_body) = if decide_mode == "login"
+                    && method == "POST"
+                    && path == "/api/v1/desktop/connections"
+                {
+                    let start: Value = serde_json::from_str(&body).unwrap();
+                    assert_eq!(start["client"], "omp");
+                    assert_eq!(start["agent_id"], "gentrail-omp");
+                    ("201 Created".to_owned(),Vec::new(),json!({"device_code":"device","verification_path":"/approve","expires_in":60,"interval":1}).to_string())
+                } else if decide_mode == "login"
+                    && method == "POST"
+                    && path == "/api/v1/desktop/connections/poll"
+                {
+                    let poll: Value = serde_json::from_str(&body).unwrap();
+                    assert_eq!(poll["device_code"], "device");
+                    ("200 OK".to_owned(),Vec::new(),json!({"status":"authorized","credential":{"api_key":expected_key,"agent_id":"gentrail-omp","org_id":"org-policy"}}).to_string())
+                } else if !auth_ok {
                     (
                         "401 Unauthorized".to_owned(),
                         Vec::new(),
@@ -115,12 +133,30 @@ impl MockServer {
                         "native" => {
                             json!({"agent_id":"bound-agent","organization_id":"org","permissions":["decide"]})
                         }
+                        "login" => {
+                            json!({"agent_id":"gentrail-omp","organization_id":"org-policy","permissions":["decide"]})
+                        }
                         "empty-access" => json!({}),
                         "missing-grants" => json!({"agent_id":"gentrail-omp","permissions":[]}),
                         "unbound" => json!({"organization_id":"org","permissions":["decide"]}),
                         _ => json!({"ok":true}),
                     };
                     ("200 OK".to_owned(), Vec::new(), access.to_string())
+                } else if decide_mode == "login"
+                    && method == "GET"
+                    && path == "/api/v1/policy-bundle"
+                {
+                    let conditional = raw.to_ascii_lowercase().contains("if-none-match:");
+                    fetches.lock().unwrap().push(conditional);
+                    if conditional {
+                        ("304 Not Modified".to_owned(), Vec::new(), String::new())
+                    } else {
+                        (
+                            "200 OK".to_owned(),
+                            Vec::new(),
+                            serde_json::to_string(&fresh_policy()).unwrap(),
+                        )
+                    }
                 } else if method == "POST" && path == "/api/v1/decide" {
                     let decision: Value = serde_json::from_str(&body).unwrap();
                     sent.lock().unwrap().push(decision.clone());
@@ -149,6 +185,7 @@ impl MockServer {
                             r#"{"decision":"BLOCK","rule":"no-rm-rf","message":"Blocked by org policy"}"#
                                 .to_owned(),
                         ),
+                        "ask" => ("200 OK", json!({"decision":"ASK"}).to_string()),
                         "warn" => (
                             "200 OK",
                             r#"{"decision":"WARN","rule":"check-env","message":"Verify environment"}"#
@@ -237,6 +274,7 @@ impl MockServer {
             received_otlp,
             decisions,
             admissions,
+            policy_fetches,
             gzipped_batches,
             trace_responses,
         }
@@ -494,6 +532,215 @@ fn saas_policy_bundle_enforces_org_mandatory_rule_offline() {
         &mut ok_event.as_bytes(),
     );
     assert!(matches!(outcome, Outcome::Allow));
+}
+
+fn fresh_policy() -> gentrail_local::saas::PolicyBundle {
+    let now = chrono::DateTime::<chrono::Utc>::from(std::time::SystemTime::now());
+    serde_json::from_value(json!({
+        "schema_version":1, "bundle_id":"bundle", "org_id":"org-policy", "revision":1,
+        "issued_at": (now - chrono::Duration::minutes(5)).to_rfc3339(),
+        "expires_at": (now + chrono::Duration::hours(1)).to_rfc3339(),
+        "etag":"same-rule-hash", "when_unreachable":"allow",
+        "rules":[{"id":"rule","name":"Local block","tier":"org_mandatory",
+            "execution":"local","action":"BLOCK","enabled":true,
+            "condition":"e.tool_name == \"forbidden\""}],
+    }))
+    .unwrap()
+}
+
+#[cfg(unix)]
+#[test]
+fn only_current_usable_local_rules_can_skip_a_remote_check() {
+    use gentrail_local::{
+        hook::{Outcome, run_for_agent},
+        saas::{PolicyAction, PolicyExecution},
+        scope::Mode,
+    };
+    let temp = tempfile::tempdir().unwrap();
+    let home = temp.path();
+    let server = MockServer::start("synthetic-policy", "block");
+    let mut conn = Connection::new(
+        Agent::Omp,
+        &server.addr,
+        "synthetic-policy",
+        None,
+        WhenUnreachable::Allow,
+    )
+    .unwrap();
+    conn.org_id = Some("org-policy".into());
+    conn.save(home).unwrap();
+    for case in [
+        "fresh",
+        "expired",
+        "invalid-expiry",
+        "empty",
+        "inactive",
+        "parse",
+        "evaluation",
+        "ask",
+        "remote",
+        "expired-block",
+        "broken-and-block",
+    ] {
+        let mut bundle = fresh_policy();
+        match case {
+            "fresh" => {}
+            "expired" | "expired-block" => {
+                bundle.expires_at = bundle.issued_at.clone();
+                if case == "expired-block" {
+                    bundle.rules[0].condition = json!("true");
+                }
+            }
+            "invalid-expiry" => bundle.expires_at = "not-a-timestamp".into(),
+            "empty" => bundle.rules.clear(),
+            "inactive" => bundle.rules[0].enabled = false,
+            "parse" => bundle.rules[0].condition = json!("e.tool_name =="),
+            "evaluation" => bundle.rules[0].condition = json!("e.missing == 1"),
+            "ask" => {
+                bundle.rules[0].condition = json!("true");
+                bundle.rules[0].action = PolicyAction::Ask;
+            }
+            "remote" => {
+                bundle.rules[0].condition = json!("true");
+                bundle.rules[0].execution = PolicyExecution::EscalateRemote;
+            }
+            "broken-and-block" => {
+                let mut broken = bundle.rules[0].clone();
+                broken.id = "bad-rule".into();
+                broken.condition = json!("not valid CEL");
+                bundle.rules[0].condition = json!("true");
+                bundle.rules.insert(0, broken);
+            }
+            _ => unreachable!(),
+        }
+        bundle.save(home, Agent::Omp).unwrap();
+        let input = json!({"hook_event_name":"PreToolUse","tool_name":"bash",
+            "tool_input":{"command":"echo ok"},"session_id":"session","tool_use_id":case})
+        .to_string();
+        let run = |mode| {
+            run_for_agent(
+                &Scope::User,
+                Some(home),
+                mode,
+                Some(Agent::Omp),
+                &mut input.as_bytes(),
+            )
+        };
+        let count = || server.decisions.lock().unwrap().len();
+        let before = count();
+        assert!(matches!(run(Mode::Observe), Outcome::Allow), "{case}");
+        assert_eq!(count(), before, "observe {case}");
+        let result = run(Mode::Enforce);
+        match case {
+            "fresh" => {
+                assert!(matches!(result, Outcome::Allow));
+                assert_eq!(count(), before);
+            }
+            "expired-block" | "broken-and-block" => {
+                assert!(
+                    matches!(result, Outcome::Block(msg) if msg == "Local block"),
+                    "{case}"
+                );
+                assert_eq!(count(), before, "{case}");
+            }
+            _ => {
+                assert!(
+                    matches!(result, Outcome::Block(msg) if msg == "Blocked by org policy"),
+                    "{case}"
+                );
+                assert_eq!(count(), before + 1, "{case}");
+            }
+        }
+    }
+    let asking = MockServer::start("synthetic-policy", "ask");
+    let next = Connection::new(
+        Agent::Omp,
+        &asking.addr,
+        "synthetic-policy",
+        None,
+        WhenUnreachable::Allow,
+    )
+    .unwrap();
+    next.save(home).unwrap();
+    let mut input =
+        br#"{"hook_event_name":"PreToolUse","tool_name":"bash","tool_input":{}}"#.as_slice();
+    let result = run_for_agent(
+        &Scope::User,
+        Some(home),
+        Mode::Enforce,
+        Some(Agent::Omp),
+        &mut input,
+    );
+    assert!(matches!(result,Outcome::Block(msg) if msg.contains("approval")));
+    assert_eq!(asking.decisions.lock().unwrap().len(), 1);
+}
+
+#[test]
+fn login_leaves_hooks_alone_and_cache_is_bound_to_the_current_workspace() {
+    use gentrail_local::saas::{PolicyBundle, refresh_policy};
+    let temp = tempfile::tempdir().unwrap();
+    let home = temp.path().canonicalize().unwrap();
+    let server = MockServer::start("synthetic-login", "login");
+    let out = Command::new(env!("CARGO_BIN_EXE_gentrail"))
+        .env("HOME", &home)
+        .env("GENTRAIL_CREDSTORE", "file")
+        .current_dir(&home)
+        .args([
+            "saas",
+            "login",
+            "--agent",
+            "omp",
+            "--url",
+            &server.addr,
+            "--home",
+        ])
+        .arg(&home)
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert!(String::from_utf8_lossy(&out.stdout).contains("Hook settings unchanged"));
+    assert!(!home.join(".omp").exists());
+    assert!(server.received_otlp.lock().unwrap().is_empty());
+    assert!(server.policy_fetches.lock().unwrap().is_empty());
+    let conn = Connection::load(&home, Agent::Omp).unwrap().unwrap();
+    assert_eq!(conn.org_id.as_deref(), Some("org-policy"));
+    verify_access(&conn).unwrap();
+    let mut expired = fresh_policy();
+    expired.expires_at = expired.issued_at.clone();
+    expired.save(&home, Agent::Omp).unwrap();
+    refresh_policy(&home, Agent::Omp, &conn);
+    let received = PolicyBundle::load(&home, Agent::Omp).unwrap().unwrap();
+    assert_ne!(received.expires_at, expired.expires_at);
+    refresh_policy(&home, Agent::Omp, &conn);
+    assert_eq!(*server.policy_fetches.lock().unwrap(), vec![false, true]);
+
+    let path = PolicyBundle::path(&home, Agent::Omp);
+    let before = fs::read(&path).unwrap();
+    assert!(!String::from_utf8_lossy(&before).contains("synthetic-login"));
+    let mut next = conn.clone();
+    next.org_id = Some("new-org".into());
+    assert!(verify_access(&next).is_err());
+    next.save(&home).unwrap();
+    assert!(!path.exists());
+    // Simulate an old in-flight response racing a sign-in to another org.
+    fs::write(&path, &before).unwrap();
+    assert!(PolicyBundle::load(&home, Agent::Omp).unwrap().is_none());
+    refresh_policy(&home, Agent::Omp, &conn);
+    refresh_policy(&home, Agent::Omp, &next);
+    assert!(PolicyBundle::load(&home, Agent::Omp).unwrap().is_none());
+    assert!(received.save(&home, Agent::Omp).is_err());
+
+    next.org_id = conn.org_id.clone();
+    next.api_key = "another-user".into();
+    next.save(&home).unwrap();
+    fs::write(&path, &before).unwrap();
+    assert!(PolicyBundle::load(&home, Agent::Omp).unwrap().is_none());
+    Connection::remove(&home, Agent::Omp).unwrap();
+    assert!(!path.exists());
 }
 
 #[test]
