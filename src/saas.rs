@@ -2,6 +2,9 @@
 //! verification, `/api/v1/decide` policy enforcement, and OTLP/HTTP JSON trace
 //! export (`POST /v1/traces`) across all five harnesses (including OMP).
 
+mod receipts;
+mod upload;
+
 use crate::{fix::Agent, report::Report, scope::Scope};
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
@@ -587,7 +590,7 @@ pub fn export_otlp_traces(conn: &Connection, report: &Report) -> Result<usize, S
         return Ok(0);
     }
     let body = serde_json::to_vec(&payload).map_err(|e| format!("encode OTLP payload: {e}"))?;
-    let resp = http_agent()
+    let mut resp = http_agent()
         .post(&conn.trace_url())
         .header("Content-Type", "application/json")
         .header("Authorization", &format!("Bearer {}", conn.api_key))
@@ -595,7 +598,7 @@ pub fn export_otlp_traces(conn: &Connection, report: &Report) -> Result<usize, S
         .map_err(|e| format!("OTLP export failed: {e}"))?;
     let status = resp.status().as_u16();
     if (200..300).contains(&status) {
-        Ok(span_count)
+        Ok(receipts::read(&mut resp, span_count)?.accepted)
     } else {
         Err(format!("OTLP ingest rejected with HTTP {status}"))
     }
@@ -649,6 +652,23 @@ pub struct ImportProgress {
     pub elapsed_ms: u64,
 }
 
+impl ImportProgress {
+    /// The uploader starts sending while the scanner is still finding sessions.
+    pub fn counts(&self) -> String {
+        if self.batches_total == 0 {
+            format!(
+                "{} batches, {} spans submitted (scanning)",
+                self.batches_completed, self.spans_submitted
+            )
+        } else {
+            format!(
+                "{}/{} batches, {}/{} spans submitted",
+                self.batches_completed, self.batches_total, self.spans_submitted, self.spans_total
+            )
+        }
+    }
+}
+
 /// Backfills individual historical tool-call observations and per-turn model
 /// usage records for `agent` to SaaS (default last 30 days) and refreshes the
 /// cached `PolicyBundle` (best-effort, ETag).
@@ -667,15 +687,15 @@ pub fn sync_sessions(
 /// live progress reporting.
 pub fn sync_sessions_with_options(
     home: &Path,
-    _end: DateTime<Utc>,
-    _scope: &Scope,
+    end: DateTime<Utc>,
+    scope: &Scope,
     agent: Agent,
     options: &ImportOptions,
     on_progress: Option<&(dyn Fn(ImportProgress) + Sync)>,
 ) -> Result<HistoryImportReport, String> {
     let conn = Connection::load(home, agent)?
         .ok_or_else(|| format!("no SaaS connection configured for {}", agent.name()))?;
-    let report = import_history_with_options(home, agent, options, on_progress)?;
+    let report = import_history_in_scope(home, agent, options, on_progress, end.into(), scope)?;
     if !options.dry_run {
         let existing_etag = PolicyBundle::load(home, agent)
             .ok()
@@ -700,12 +720,39 @@ pub struct HistoryImportReport {
     pub spans_submitted: usize,
     pub spans_accepted: usize,
     pub spans_rejected: usize,
+    /// Submitted spans for which the collector supplied no persistence receipt.
+    pub spans_unverified: usize,
+    /// Present as a pair only when every batch has an exact write breakdown.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub spans_created: Option<usize>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub spans_replayed: Option<usize>,
     pub batches_sent: usize,
     pub strip_args: bool,
     pub sessions_skipped_resumed: usize,
     pub retries: usize,
     pub compressed_bytes_sent: usize,
     pub elapsed_ms: u64,
+}
+
+impl HistoryImportReport {
+    /// Ingest acknowledgements describe storage, not dashboard freshness.
+    pub fn span_summary(&self) -> String {
+        let mut summary = format!(
+            "{} submitted, {} accepted, {} rejected",
+            self.spans_submitted, self.spans_accepted, self.spans_rejected
+        );
+        if let (Some(created), Some(replayed)) = (self.spans_created, self.spans_replayed) {
+            summary.push_str(&format!(", {created} new, {replayed} already stored"));
+        }
+        if self.spans_unverified > 0 {
+            summary.push_str(&format!(
+                ", {} unverified (no server receipt)",
+                self.spans_unverified
+            ));
+        }
+        summary
+    }
 }
 
 const DROPPED_ARG_KEYS: &[&str] = &[
@@ -1067,6 +1114,8 @@ struct FileFingerprint {
     mtime_nanos: u32,
     byte_len: u64,
     spans_accepted: usize,
+    #[serde(default)]
+    window_start: Option<Duration>,
 }
 
 type HistoryImportState = BTreeMap<String, BTreeMap<String, FileFingerprint>>;
@@ -1083,6 +1132,7 @@ fn file_fingerprint(meta: &fs::Metadata, spans_accepted: usize) -> Option<FileFi
         mtime_nanos: dur.subsec_nanos(),
         byte_len: meta.len(),
         spans_accepted,
+        window_start: None,
     })
 }
 
@@ -1191,10 +1241,27 @@ pub fn import_history_with_options(
     options: &ImportOptions,
     on_progress: Option<&(dyn Fn(ImportProgress) + Sync)>,
 ) -> Result<HistoryImportReport, String> {
+    import_history_in_scope(
+        home,
+        agent,
+        options,
+        on_progress,
+        SystemTime::now(),
+        &Scope::User,
+    )
+}
+
+pub(crate) fn import_history_in_scope(
+    home: &Path,
+    agent: Agent,
+    options: &ImportOptions,
+    on_progress: Option<&(dyn Fn(ImportProgress) + Sync)>,
+    end: SystemTime,
+    scope: &Scope,
+) -> Result<HistoryImportReport, String> {
     let started = Instant::now();
     let cutoff = options.window_days.map(|days| {
-        SystemTime::now()
-            .checked_sub(Duration::from_secs(u64::from(days) * 86_400))
+        end.checked_sub(Duration::from_secs(u64::from(days) * 86_400))
             .unwrap_or(UNIX_EPOCH)
     });
 
@@ -1214,302 +1281,100 @@ pub fn import_history_with_options(
         .as_ref()
         .map(|c| c.client.clone())
         .unwrap_or_else(|| agent.name().to_owned());
-    let scope_key = format!(
-        "{}|{}|{}",
+    // New collector/receipt semantics must not reuse older optimistic cursors.
+    // Bind to the credential too: two users can share agent and endpoint names.
+    // Neither a key nor the local project path is serialized in the scope ID.
+    let mut hash = Sha256::new();
+    for part in [
         agent.name(),
-        conn.as_ref().map(|c| c.trace_url()).unwrap_or_default(),
-        options.strip_args
-    );
-
-    let mut checkpoint_state = if options.resume || options.reset_cursor {
+        &agent_id,
+        &client_name,
+        scope.name(),
+        &conn.as_ref().map(Connection::trace_url).unwrap_or_default(),
+        conn.as_ref().map_or("", |c| c.api_key.as_str()),
+        &format!("{:?}/{}", options.window_days, options.strip_args),
+    ] {
+        hash.update((part.len() as u64).to_be_bytes());
+        hash.update(part.as_bytes());
+    }
+    if let Scope::Dir(path) | Scope::Repo(path) = scope {
+        hash.update(path.as_os_str().as_encoded_bytes());
+    }
+    let scope_key = format!("v2:{:x}", hash.finalize());
+    let window_start = cutoff.map(|t| t.duration_since(UNIX_EPOCH).unwrap_or_default());
+    let mut state = if options.resume || options.reset_cursor {
         load_import_state(home)?
     } else {
         BTreeMap::new()
     };
-    let mut checkpoint_dirty = false;
-    if options.reset_cursor && checkpoint_state.remove(&scope_key).is_some() {
-        checkpoint_dirty = true;
-    }
-
-    let resume_scope = if options.resume && !options.reset_cursor {
-        checkpoint_state.get(&scope_key)
-    } else {
-        None
-    };
-
-    let registry = crate::harness::HarnessRegistry::load(home)?;
-    let mut collected = CollectedImport::default();
-    let collect_ctx = CollectContext {
+    let dirty = options.reset_cursor && state.remove(&scope_key).is_some();
+    let resume_scope = state.get(&scope_key).cloned().map(|mut files| {
+        // A backdated --end may expose earlier events in an unchanged file.
+        files.retain(|_, fp| fp.window_start <= window_start);
+        files
+    });
+    let ctx = CollectContext {
+        agent,
+        end,
+        scope,
         agent_id: &agent_id,
         client_name: &client_name,
         cutoff,
         strip_args: options.strip_args,
         collect_spans: !options.dry_run,
-        resume_scope,
+        resume_scope: resume_scope.as_ref(),
+    };
+    let (mut report, collected) = if options.dry_run {
+        (HistoryImportReport::default(), collect(home, &ctx, None)?)
+    } else {
+        let conn = conn.as_ref().ok_or("missing SaaS connection")?;
+        upload::Upload {
+            home,
+            conn,
+            options,
+            on_progress,
+            scope_key: &scope_key,
+            window_start,
+            started,
+        }
+        .run(&ctx, state, dirty)?
+    };
+    report.agent = agent.name().to_owned();
+    report.dry_run = options.dry_run;
+    report.window_days = options.window_days;
+    report.sessions_found = collected.sessions_found;
+    report.tool_calls_found = collected.tool_calls_found;
+    report.usage_records_found = collected.usage_records_found;
+    report.sessions_skipped_resumed = collected.sessions_skipped_resumed;
+    report.strip_args = options.strip_args;
+    report.elapsed_ms = started.elapsed().as_millis() as u64;
+    Ok(report)
+}
+
+fn collect(
+    home: &Path,
+    ctx: &CollectContext<'_>,
+    writer: Option<upload::Writer>,
+) -> Result<CollectedImport, String> {
+    let registry = crate::harness::HarnessRegistry::load(home)?;
+    let mut collected = CollectedImport {
+        writer,
+        ..CollectedImport::default()
     };
     for spec in registry.all() {
-        if spec.id != agent.name() || spec.sessions.format != crate::harness::SessionFormat::Jsonl {
+        if spec.id != ctx.agent.name()
+            || spec.sessions.format != crate::harness::SessionFormat::Jsonl
+        {
             continue;
         }
         for rel in &spec.sessions.roots {
-            collect_session_records(&home.join(rel), &collect_ctx, &mut collected, 0);
+            collect_session_records(&home.join(rel), ctx, &mut collected, 0)?;
         }
     }
-
-    if options.dry_run || collected.units.is_empty() {
-        if !options.dry_run && checkpoint_dirty {
-            save_import_state(home, &checkpoint_state)?;
-        }
-        return Ok(HistoryImportReport {
-            agent: agent.name().to_owned(),
-            dry_run: options.dry_run,
-            window_days: options.window_days,
-            sessions_found: collected.sessions_found,
-            tool_calls_found: collected.tool_calls_found,
-            usage_records_found: collected.usage_records_found,
-            spans_submitted: 0,
-            spans_accepted: 0,
-            spans_rejected: 0,
-            batches_sent: 0,
-            strip_args: options.strip_args,
-            sessions_skipped_resumed: collected.sessions_skipped_resumed,
-            retries: 0,
-            compressed_bytes_sent: 0,
-            elapsed_ms: started.elapsed().as_millis() as u64,
-        });
+    if let Some(writer) = collected.writer.take() {
+        writer.finish()?;
     }
-
-    let Some(conn) = conn else {
-        return Err(format!(
-            "no SaaS connection configured for {}",
-            agent.name()
-        ));
-    };
-
-    let (envelope_prefix, envelope_suffix) = build_otlp_envelope_parts(&conn)?;
-    let batch_spans_cap = options.batch_spans.clamp(1, 1000);
-    let batch_bytes_cap = if options.batch_bytes == 0 {
-        256 * 1024
-    } else {
-        options.batch_bytes.min(8 * 1024 * 1024)
-    };
-    let batches = pack_batches(
-        collected.units,
-        batch_spans_cap,
-        batch_bytes_cap,
-        envelope_prefix.len() + envelope_suffix.len(),
-    );
-
-    let sessions = collected.sessions;
-    let remaining_batches: Vec<AtomicUsize> =
-        (0..sessions.len()).map(|_| AtomicUsize::new(0)).collect();
-    let had_rejection: Vec<AtomicBool> = (0..sessions.len())
-        .map(|_| AtomicBool::new(false))
-        .collect();
-    for batch in &batches {
-        for &sidx in &batch.session_indices {
-            if let Some(counter) = remaining_batches.get(sidx) {
-                counter.fetch_add(1, Ordering::Relaxed);
-            }
-        }
-    }
-
-    let batches_total = batches.len();
-    let spans_total: usize = batches.iter().map(|b| b.spans.len()).sum();
-    let sessions_total = sessions.len();
-    let sessions_resumed = collected.sessions_skipped_resumed;
-    let concurrency = options.concurrency.clamp(1, 16).min(batches_total.max(1));
-    let persist_checkpoints = options.resume || options.reset_cursor;
-
-    let throttle = ThrottleState::new();
-    let next_batch = AtomicUsize::new(0);
-    let batches_completed = AtomicUsize::new(0);
-    let spans_submitted = AtomicUsize::new(0);
-    let spans_accepted = AtomicUsize::new(0);
-    let spans_rejected = AtomicUsize::new(0);
-    let compressed_bytes_sent = AtomicUsize::new(0);
-    let sessions_completed = AtomicUsize::new(0);
-    let first_error: Mutex<Option<String>> = Mutex::new(None);
-    let progress_lock: Mutex<()> = Mutex::new(());
-    let checkpoint_guard = Mutex::new(CheckpointTracker {
-        state: checkpoint_state,
-        unsaved_sessions: 0,
-        dirty: checkpoint_dirty,
-    });
-
-    let emit_progress = |throttled: bool| {
-        if let Some(cb) = on_progress {
-            let _lock = progress_lock.lock().unwrap_or_else(|e| e.into_inner());
-            cb(ImportProgress {
-                batches_completed: batches_completed.load(Ordering::Acquire),
-                batches_total,
-                spans_submitted: spans_submitted.load(Ordering::Acquire),
-                spans_accepted: spans_accepted.load(Ordering::Acquire),
-                spans_total,
-                sessions_completed: sessions_completed.load(Ordering::Acquire),
-                sessions_resumed,
-                sessions_total,
-                retries: throttle.retries.load(Ordering::Acquire),
-                throttled,
-                elapsed_ms: started.elapsed().as_millis() as u64,
-            });
-        }
-    };
-
-    let trace_url = conn.trace_url();
-    let auth_header = format!("Bearer {}", conn.api_key);
-
-    std::thread::scope(|scope| {
-        for _ in 0..concurrency {
-            scope.spawn(|| {
-                let http = bulk_http_agent();
-                loop {
-                    if throttle.abort.load(Ordering::Acquire) {
-                        break;
-                    }
-                    let idx = next_batch.fetch_add(1, Ordering::Relaxed);
-                    let Some(batch) = batches.get(idx) else {
-                        break;
-                    };
-                    if !throttle.wait_if_paused() {
-                        break;
-                    }
-                    let gz_body =
-                        match compress_batch_gzip(&envelope_prefix, &envelope_suffix, &batch.spans)
-                        {
-                            Ok(body) => body,
-                            Err(err) => {
-                                throttle.abort.store(true, Ordering::Release);
-                                let mut slot =
-                                    first_error.lock().unwrap_or_else(|e| e.into_inner());
-                                if slot.is_none() {
-                                    *slot = Some(err);
-                                }
-                                break;
-                            }
-                        };
-
-                    match send_batch_with_retry(
-                        &http,
-                        &trace_url,
-                        &auth_header,
-                        &gz_body,
-                        batch.spans.len(),
-                        idx,
-                        options,
-                        &throttle,
-                        || emit_progress(true),
-                    ) {
-                        Ok(Some((sub, rej))) => {
-                            let acc = sub.saturating_sub(rej);
-                            spans_submitted.fetch_add(sub, Ordering::AcqRel);
-                            spans_accepted.fetch_add(acc, Ordering::AcqRel);
-                            spans_rejected.fetch_add(rej, Ordering::AcqRel);
-                            batches_completed.fetch_add(1, Ordering::AcqRel);
-                            compressed_bytes_sent.fetch_add(gz_body.len(), Ordering::AcqRel);
-
-                            if rej > 0 {
-                                for &sidx in &batch.session_indices {
-                                    if let Some(flag) = had_rejection.get(sidx) {
-                                        flag.store(true, Ordering::Release);
-                                    }
-                                }
-                            }
-
-                            let mut newly_completed_indices = Vec::new();
-                            for &sidx in &batch.session_indices {
-                                if let Some(rem) = remaining_batches.get(sidx)
-                                    && rem.fetch_sub(1, Ordering::AcqRel) == 1
-                                {
-                                    let rejected_any = had_rejection
-                                        .get(sidx)
-                                        .is_some_and(|flag| flag.load(Ordering::Acquire));
-                                    if !rejected_any {
-                                        sessions_completed.fetch_add(1, Ordering::AcqRel);
-                                        newly_completed_indices.push(sidx);
-                                    }
-                                }
-                            }
-
-                            if persist_checkpoints && !newly_completed_indices.is_empty() {
-                                let mut tracker =
-                                    checkpoint_guard.lock().unwrap_or_else(|e| e.into_inner());
-                                for sidx in newly_completed_indices {
-                                    if let Some(meta) = sessions.get(sidx)
-                                        && let Some(fp) = &meta.fingerprint
-                                    {
-                                        tracker
-                                            .state
-                                            .entry(scope_key.clone())
-                                            .or_default()
-                                            .insert(meta.path_key.clone(), fp.clone());
-                                        tracker.unsaved_sessions += 1;
-                                        tracker.dirty = true;
-                                    }
-                                }
-                                if tracker.unsaved_sessions >= CHECKPOINT_FLUSH_EVERY_SESSIONS
-                                    && save_import_state(home, &tracker.state).is_ok()
-                                {
-                                    tracker.unsaved_sessions = 0;
-                                    tracker.dirty = false;
-                                }
-                            }
-
-                            emit_progress(throttle.is_throttled());
-                        }
-                        Ok(None) => break,
-                        Err(err) => {
-                            throttle.abort.store(true, Ordering::Release);
-                            let mut slot = first_error.lock().unwrap_or_else(|e| e.into_inner());
-                            if slot.is_none() {
-                                *slot = Some(err);
-                            }
-                            break;
-                        }
-                    }
-                }
-            });
-        }
-    });
-
-    let err_opt = first_error.lock().unwrap_or_else(|e| e.into_inner()).take();
-    if persist_checkpoints {
-        let tracker = checkpoint_guard.lock().unwrap_or_else(|e| e.into_inner());
-        if tracker.dirty {
-            let save_res = save_import_state(home, &tracker.state);
-            if err_opt.is_none() {
-                save_res?;
-            }
-        }
-    }
-
-    if let Some(err) = err_opt {
-        return Err(err);
-    }
-
-    Ok(HistoryImportReport {
-        agent: agent.name().to_owned(),
-        dry_run: false,
-        window_days: options.window_days,
-        sessions_found: collected.sessions_found,
-        tool_calls_found: collected.tool_calls_found,
-        usage_records_found: collected.usage_records_found,
-        spans_submitted: spans_submitted.load(Ordering::Acquire),
-        spans_accepted: spans_accepted.load(Ordering::Acquire),
-        spans_rejected: spans_rejected.load(Ordering::Acquire),
-        batches_sent: batches_completed.load(Ordering::Acquire),
-        strip_args: options.strip_args,
-        sessions_skipped_resumed: sessions_resumed,
-        retries: throttle.retries.load(Ordering::Acquire),
-        compressed_bytes_sent: compressed_bytes_sent.load(Ordering::Acquire),
-        elapsed_ms: started.elapsed().as_millis() as u64,
-    })
-}
-
-struct CheckpointTracker {
-    state: HistoryImportState,
-    unsaved_sessions: usize,
-    dirty: bool,
+    Ok(collected)
 }
 
 struct ThrottleState {
@@ -1684,7 +1549,7 @@ fn send_batch_with_retry(
     options: &ImportOptions,
     throttle: &ThrottleState,
     on_throttle: impl Fn(),
-) -> Result<Option<(usize, usize)>, String> {
+) -> Result<Option<receipts::Receipt>, String> {
     for attempt in 0..=options.max_retries {
         if !throttle.wait_if_paused() {
             return Ok(None);
@@ -1699,20 +1564,7 @@ fn send_batch_with_retry(
             Ok(mut resp) => {
                 let status = resp.status().as_u16();
                 if (200..300).contains(&status) {
-                    let rejected = resp
-                        .body_mut()
-                        .with_config()
-                        .limit(64 * 1024)
-                        .read_to_vec()
-                        .ok()
-                        .and_then(|b| serde_json::from_slice::<Value>(&b).ok())
-                        .and_then(|v| {
-                            let r = v.get("partialSuccess")?.get("rejectedSpans")?;
-                            r.as_u64()
-                                .or_else(|| r.as_str().and_then(|s| s.parse::<u64>().ok()))
-                        })
-                        .unwrap_or(0) as usize;
-                    return Ok(Some((span_count, rejected.min(span_count))));
+                    return receipts::read(&mut resp, span_count).map(Some);
                 }
                 if status == 429 {
                     let retry_after = resp
@@ -1744,7 +1596,7 @@ fn send_batch_with_retry(
                     continue;
                 }
                 let _ = resp.body_mut().with_config().limit(16 * 1024).read_to_vec();
-                if matches!(status, 408 | 502 | 503 | 504) {
+                if matches!(status, 408 | 500 | 502 | 503 | 504) {
                     if attempt >= options.max_retries {
                         return Err(format!(
                             "OTLP history import rejected with HTTP {status} after {} retries",
@@ -1783,73 +1635,28 @@ struct SessionMeta {
     fingerprint: Option<FileFingerprint>,
 }
 
-struct TraceUnit {
-    session_idx: usize,
-    spans: Vec<Vec<u8>>,
-}
-
-struct PackedBatch {
-    spans: Vec<Vec<u8>>,
-    session_indices: Vec<usize>,
-}
-
-fn pack_batches(
-    units: Vec<TraceUnit>,
-    max_spans: usize,
-    max_bytes: usize,
-    envelope_overhead: usize,
-) -> Vec<PackedBatch> {
-    let mut batches = Vec::new();
-    let mut current_spans: Vec<Vec<u8>> = Vec::with_capacity(max_spans.min(256));
-    let mut current_sessions: Vec<usize> = Vec::new();
-    let mut current_bytes = envelope_overhead;
-
-    for mut unit in units {
-        let unit_spans = unit.spans.len();
-        if unit_spans == 0 {
-            continue;
-        }
-        let unit_bytes: usize = unit.spans.iter().map(|s| s.len() + 1).sum();
-        if !current_spans.is_empty()
-            && (current_spans.len() + unit_spans > max_spans
-                || current_bytes + unit_bytes > max_bytes)
-        {
-            current_sessions.sort_unstable();
-            current_sessions.dedup();
-            batches.push(PackedBatch {
-                spans: std::mem::take(&mut current_spans),
-                session_indices: std::mem::take(&mut current_sessions),
-            });
-            current_bytes = envelope_overhead;
-        }
-        current_spans.append(&mut unit.spans);
-        current_bytes += unit_bytes;
-        if current_sessions.last() != Some(&unit.session_idx) {
-            current_sessions.push(unit.session_idx);
-        }
-    }
-    if !current_spans.is_empty() {
-        current_sessions.sort_unstable();
-        current_sessions.dedup();
-        batches.push(PackedBatch {
-            spans: current_spans,
-            session_indices: current_sessions,
-        });
-    }
-    batches
-}
-
 #[derive(Default)]
 struct CollectedImport {
     sessions_found: usize,
     sessions_skipped_resumed: usize,
     tool_calls_found: usize,
     usage_records_found: usize,
-    sessions: Vec<SessionMeta>,
-    units: Vec<TraceUnit>,
+    writer: Option<upload::Writer>,
+}
+
+impl CollectedImport {
+    fn add_session(&mut self, meta: SessionMeta, units: Vec<Vec<Vec<u8>>>) -> Result<(), String> {
+        self.writer
+            .as_mut()
+            .ok_or("missing history writer")?
+            .add_session(meta, units)
+    }
 }
 
 struct CollectContext<'a> {
+    agent: Agent,
+    end: SystemTime,
+    scope: &'a Scope,
     agent_id: &'a str,
     client_name: &'a str,
     cutoff: Option<SystemTime>,
@@ -1870,19 +1677,19 @@ fn collect_session_records(
     ctx: &CollectContext<'_>,
     out: &mut CollectedImport,
     depth: u8,
-) {
+) -> Result<(), String> {
     if depth > 4 {
-        return;
+        return Ok(());
     }
     let Ok(entries) = fs::read_dir(dir) else {
-        return;
+        return Ok(());
     };
     let mut paths: Vec<PathBuf> = entries.flatten().map(|entry| entry.path()).collect();
     paths.sort();
 
     for path in paths {
         if path.is_dir() {
-            collect_session_records(&path, ctx, out, depth + 1);
+            collect_session_records(&path, ctx, out, depth + 1)?;
             continue;
         }
         if path.extension().and_then(|e| e.to_str()) != Some("jsonl") {
@@ -2103,18 +1910,18 @@ fn collect_session_records(
         if session_usage_count > 0 || session_tool_count > 0 {
             out.sessions_found += 1;
             if ctx.collect_spans && !session_units.is_empty() {
-                let session_idx = out.sessions.len();
                 let total_spans: usize = session_units.iter().map(Vec::len).sum();
-                out.sessions.push(SessionMeta {
-                    path_key,
-                    fingerprint: file_fingerprint(&meta, total_spans),
-                });
-                for spans in session_units {
-                    out.units.push(TraceUnit { session_idx, spans });
-                }
+                out.add_session(
+                    SessionMeta {
+                        path_key,
+                        fingerprint: file_fingerprint(&meta, total_spans),
+                    },
+                    session_units,
+                )?;
             }
         }
     }
+    Ok(())
 }
 
 const POLICY_BUNDLE_BYTES_MAX: usize = 256 * 1024;

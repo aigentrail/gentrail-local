@@ -1308,6 +1308,7 @@ impl Screen {
             }
             Command::HistoryImport => {
                 let home = configuration.home.clone();
+                let scope = self.scope.clone();
                 let agent = self.saas_agent;
                 let window = self.history_window;
                 let tool_args = self.tool_args;
@@ -1342,25 +1343,24 @@ impl Screen {
                                 0
                             };
                             let _ = progress_sender.try_send(TaskEvent::Progress(format!(
-                                "Importing {} ({}, {}): {}/{} batches · {}/{} spans ({} spans/s) · {} sessions done, {} resumed{}",
+                                "Importing {} ({}, {}): {} ({} spans/s) · {} sessions done, {} resumed{}",
                                 agent.name(),
                                 window.label(),
                                 tool_args.label(),
-                                p.batches_completed,
-                                p.batches_total,
-                                p.spans_submitted,
-                                p.spans_total,
+                                p.counts(),
                                 rate,
                                 p.sessions_completed,
                                 p.sessions_resumed,
                                 throttle,
                             )));
                         };
-                        let result = match crate::saas::import_history_with_options(
+                        let result = match crate::saas::import_history_in_scope(
                             &home,
                             agent,
                             &options,
                             Some(&on_progress),
+                            std::time::SystemTime::now(),
+                            &scope,
                         ) {
                             Ok(res) if res.dry_run => Ok(format!(
                                 "Dry run ({}, {}, {}): {} session(s) ({} already synced), {} tool call(s), {} model usage record(s) ready to import.",
@@ -1373,10 +1373,8 @@ impl Screen {
                                 res.usage_records_found,
                             )),
                             Ok(res) => Ok(format!(
-                                "Imported {} accepted / {} submitted ({} rejected) spans across {} sessions ({} resumed, {} tool calls, {} usage records, {}, {}) for {} in {} batch(es) ({} KiB gzip, {} retries, {:.1}s).",
-                                res.spans_accepted,
-                                res.spans_submitted,
-                                res.spans_rejected,
+                                "History spans: {} across {} sessions ({} resumed, {} tool calls, {} usage records, {}, {}) for {} in {} batch(es) ({} KiB gzip, {} retries, {:.1}s).",
+                                res.span_summary(),
                                 res.sessions_found,
                                 res.sessions_skipped_resumed,
                                 res.tool_calls_found,
@@ -2428,7 +2426,11 @@ impl Screen {
                 Command::Mode => format!("Mode: {}", mode_label(self.mode)),
                 Command::SaasAgent => format!("SaaS agent: {}", self.saas_agent.name()),
                 Command::HistoryWindow => {
-                    format!("History window: {}", self.history_window.label())
+                    format!(
+                        "History window: {} · {} scope",
+                        self.history_window.label(),
+                        self.scope.name()
+                    )
                 }
                 Command::ToolArgs => format!("Tool arguments: {}", self.tool_args.label()),
                 _ => label.into(),

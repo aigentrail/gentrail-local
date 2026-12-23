@@ -373,10 +373,8 @@ fn run(arguments: impl Iterator<Item = OsString>) -> Result<ExitCode, String> {
             } else {
                 write_output(
                     format!(
-                        "Imported {} accepted / {} submitted ({} rejected) spans ({} tool call(s), {} usage record(s) across {} session(s){resumed_suffix}, {window_label}) for {} in {} batch(es).\n",
-                        report.spans_accepted,
-                        report.spans_submitted,
-                        report.spans_rejected,
+                        "History spans: {} ({} tool call(s), {} usage record(s) across {} session(s){resumed_suffix}, {window_label}) for {} in {} batch(es).\n",
+                        report.span_summary(),
                         report.tool_calls_found,
                         report.usage_records_found,
                         report.sessions_found,
@@ -665,26 +663,22 @@ fn run(arguments: impl Iterator<Item = OsString>) -> Result<ExitCode, String> {
                 );
                 progress.finish();
                 let report = result?;
-                if report.sessions_skipped_resumed > 0 {
-                    write_output(
-                        format!(
-                            "Exported {} OTLP span(s) for {} ({} resumed).\n",
-                            report.spans_accepted,
-                            agent.name(),
-                            report.sessions_skipped_resumed,
-                        )
-                        .as_bytes(),
-                    )?;
+                let totals = if report.dry_run {
+                    format!(
+                        "Dry run: {} tool calls, {} usage records",
+                        report.tool_calls_found, report.usage_records_found
+                    )
                 } else {
-                    write_output(
-                        format!(
-                            "Exported {} OTLP span(s) for {}.\n",
-                            report.spans_accepted,
-                            agent.name()
-                        )
-                        .as_bytes(),
-                    )?;
-                }
+                    format!("OTLP spans: {}", report.span_summary())
+                };
+                write_output(
+                    format!(
+                        "{} · {totals} ({} sessions resumed).\n",
+                        agent.name(),
+                        report.sessions_skipped_resumed
+                    )
+                    .as_bytes(),
+                )?;
             }
             SaasAction::Status { home } => {
                 let (home, _) = scan_inputs(home, None)?;
@@ -1639,7 +1633,7 @@ impl TerminalImportProgress {
                 *guard = Some((now, p.throttled));
             }
             let secs = (p.elapsed_ms as f64 / 1000.0).max(0.001);
-            let rate = p.spans_accepted as f64 / secs;
+            let rate = p.spans_submitted as f64 / secs;
             let resumed = if p.sessions_resumed > 0 {
                 format!(", {} resumed", p.sessions_resumed)
             } else {
@@ -1655,8 +1649,8 @@ impl TerminalImportProgress {
             let mut stderr = std::io::stderr().lock();
             let _ = write!(
                 stderr,
-                "\r\x1b[2KImporting: {}/{} batch(es), {}/{} span(s) ({rate:.0} spans/s{resumed}){throttle_note}",
-                p.batches_completed, p.batches_total, p.spans_accepted, p.spans_total,
+                "\r\x1b[2KImporting: {} ({rate:.0} spans/s{resumed}){throttle_note}",
+                p.counts(),
             );
             let _ = stderr.flush();
             self.drew.store(true, Ordering::Release);

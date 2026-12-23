@@ -136,12 +136,19 @@ impl MockServer {
                         }
                         (st, hdrs, resp)
                     } else {
-                        if let Ok(parsed) = serde_json::from_str::<Value>(&body) {
-                            otlp_clone.lock().unwrap().push(parsed);
-                        }
+                        let parsed: Value = serde_json::from_str(&body).unwrap();
+                        let total = parsed["resourceSpans"][0]["scopeSpans"][0]["spans"]
+                            .as_array()
+                            .unwrap()
+                            .len();
+                        otlp_clone.lock().unwrap().push(parsed);
                         (
                             "200 OK".to_owned(),
-                            Vec::new(),
+                            vec![
+                                ("Gentrail-Accepted-Spans".into(), total.to_string()),
+                                ("Gentrail-Created-Spans".into(), total.to_string()),
+                                ("Gentrail-Replayed-Spans".into(), "0".into()),
+                            ],
                             r#"{"partialSuccess":{}}"#.to_owned(),
                         )
                     }
@@ -763,8 +770,16 @@ fn history_import_resumes_after_mid_upload_failure_reuploads_modified_and_resets
     conn.save(home.path()).unwrap();
 
     // 1 session = 3 spans -> batch_spans=3, concurrency=1 yields 1 session per batch in sorted order.
-    server.queue_trace_response("200 OK", &[], r#"{"partialSuccess":{}}"#);
-    server.queue_trace_response("200 OK", &[], r#"{"partialSuccess":{}}"#);
+    server.queue_trace_response(
+        "200 OK",
+        &[("Gentrail-Accepted-Spans", "3")],
+        r#"{"partialSuccess":{}}"#,
+    );
+    server.queue_trace_response(
+        "200 OK",
+        &[("Gentrail-Accepted-Spans", "3")],
+        r#"{"partialSuccess":{}}"#,
+    );
     server.queue_trace_response("500 Internal Server Error", &[], r#"{"error":"boom"}"#);
 
     let opts = ImportOptions {
@@ -1121,7 +1136,9 @@ fn cli_history_import_and_saas_sync_support_bulk_flags_over_16_args() {
         "saas sync failed: {}",
         String::from_utf8_lossy(&sync_out.stderr)
     );
-    assert!(String::from_utf8_lossy(&sync_out.stdout).contains("Exported 3 OTLP span(s) for omp"));
+    assert!(String::from_utf8_lossy(&sync_out.stdout).contains(
+        "omp · OTLP spans: 3 submitted, 3 accepted, 0 rejected, 3 new, 0 already stored"
+    ));
     assert_eq!(server.gzipped_count(), 2);
 }
 
@@ -1211,4 +1228,184 @@ fn history_import_multi_batch_session_only_checkpoints_when_all_batches_clean() 
     assert_eq!(rep3.sessions_skipped_resumed, 1);
     assert_eq!(rep3.sessions_found, 0);
     assert_eq!(rep3.batches_sent, 0);
+}
+
+#[test]
+fn receipts_distinguish_transport_writes_replays_and_refusals_before_checkpointing() {
+    let server = MockServer::start("synthetic-receipts", "allow");
+    let home = tempfile::tempdir().unwrap();
+    write_omp_session(
+        &home.path().join(".omp/agent/sessions"),
+        "receipt.jsonl",
+        "r1",
+        "echo ok",
+    );
+    let conn = Connection::new(
+        Agent::Omp,
+        &server.addr,
+        "synthetic-receipts",
+        None,
+        WhenUnreachable::Allow,
+    )
+    .unwrap();
+    conn.save(home.path()).unwrap();
+    let opts = ImportOptions {
+        window_days: None,
+        concurrency: 1,
+        max_retries: 1,
+        retry_base_ms: 0,
+        ..ImportOptions::default()
+    };
+    let run = || import_history_with_options(home.path(), Agent::Omp, &opts, None);
+    server.queue_trace_response("200 OK", &[], "{}");
+    let legacy = run().unwrap();
+    assert_eq!(legacy.spans_submitted, 3);
+    assert_eq!(legacy.spans_unverified, 3);
+    assert_eq!(legacy.spans_accepted, 0);
+    assert_eq!(legacy.spans_created, None);
+    assert!(legacy.span_summary().contains("3 unverified"));
+
+    for (headers, body) in [
+        (vec![], "bad JSON"),
+        (vec![], r#"{"partialSuccess":{"rejectedSpans":"oops"}}"#),
+        (
+            vec![("Gentrail-Accepted-Spans", "3")],
+            r#"{"partialSuccess":{"rejectedSpans":1}}"#,
+        ),
+        (vec![("Gentrail-Accepted-Spans", "three")], "{}"),
+        (
+            vec![
+                ("Gentrail-Accepted-Spans", "3"),
+                ("Gentrail-Created-Spans", "1"),
+            ],
+            "{}",
+        ),
+        (
+            vec![
+                ("Gentrail-Accepted-Spans", "3"),
+                ("Gentrail-Created-Spans", "1"),
+                ("Gentrail-Replayed-Spans", "1"),
+            ],
+            "{}",
+        ),
+        (
+            vec![
+                ("Gentrail-Accepted-Spans", "3"),
+                ("Gentrail-Accepted-Spans", "3"),
+            ],
+            "{}",
+        ),
+    ] {
+        server.queue_trace_response("200 OK", &headers, body);
+        assert!(
+            run().is_err(),
+            "receipt should be rejected: {headers:?} {body}"
+        );
+    }
+    server.queue_trace_response(
+        "200 OK",
+        &[
+            ("Gentrail-Accepted-Spans", "2"),
+            ("Gentrail-Created-Spans", "2"),
+            ("Gentrail-Replayed-Spans", "0"),
+        ],
+        r#"{"partialSuccess":{"rejectedSpans":"1"}}"#,
+    );
+    let rejected = run().unwrap();
+    assert_eq!(rejected.spans_rejected, 1);
+    assert_eq!(rejected.spans_accepted, 2);
+    assert_eq!(rejected.spans_created, Some(2));
+    assert_eq!(rejected.spans_replayed, Some(0));
+    assert_eq!(rejected.spans_unverified, 0);
+    assert!(
+        !home
+            .path()
+            .join(".gentrail/history-import-state.json")
+            .exists()
+    );
+
+    server.queue_trace_response("500 Internal Server Error", &[], "{}");
+    server.queue_trace_response(
+        "200 OK",
+        &[
+            ("gentrail-accepted-spans", "3"),
+            ("gentrail-created-spans", "1"),
+            ("gentrail-replayed-spans", "2"),
+        ],
+        "{}",
+    );
+    let rep = run().unwrap();
+    assert_eq!(rep.retries, 1);
+    assert_eq!(rep.spans_submitted, 3);
+    assert_eq!(rep.spans_accepted, 3);
+    assert_eq!(rep.spans_created, Some(1));
+    assert_eq!(rep.spans_replayed, Some(2));
+    assert_eq!(rep.spans_rejected, 0);
+    assert_eq!(run().unwrap().sessions_skipped_resumed, 1);
+
+    let state = home.path().join(".gentrail/history-import-state.json");
+    let before = fs::read_to_string(&state).unwrap();
+    assert!(!before.contains("synthetic-receipts"));
+    let preview = ImportOptions {
+        reset_cursor: true,
+        dry_run: true,
+        ..opts.clone()
+    };
+    let dry = import_history_with_options(home.path(), Agent::Omp, &preview, None).unwrap();
+    assert_eq!(dry.sessions_found, 1);
+    assert_eq!(dry.spans_submitted, 0);
+    assert_eq!(fs::read_to_string(&state).unwrap(), before);
+
+    // User A's checkpoint cannot silence uploads when another user connects.
+    let mut other = conn;
+    other.api_key = "another-credential".to_string();
+    other.save(home.path()).unwrap();
+    assert!(run().unwrap_err().contains("401"));
+}
+
+#[test]
+fn interrupted_stream_unblocks_scanner_and_preserves_acknowledged_sessions() {
+    let home = tempfile::tempdir().unwrap();
+    let dir = home.path().join(".omp/agent/sessions");
+    for i in 0..40 {
+        write_omp_session(&dir, &format!("{i:03}.jsonl"), &format!("s{i}"), "echo ok");
+    }
+    let server = MockServer::start("synthetic-stream", "allow");
+    Connection::new(
+        Agent::Omp,
+        &server.addr,
+        "synthetic-stream",
+        None,
+        WhenUnreachable::Allow,
+    )
+    .unwrap()
+    .save(home.path())
+    .unwrap();
+    let opts = ImportOptions {
+        window_days: None,
+        batch_spans: 3,
+        concurrency: 1,
+        max_retries: 0,
+        ..ImportOptions::default()
+    };
+    server.queue_trace_response("200 OK", &[("Gentrail-Accepted-Spans", "3")], "{}");
+    server.queue_trace_response("403 Forbidden", &[], "{}");
+    let error = import_history_with_options(home.path(), Agent::Omp, &opts, None).unwrap_err();
+    assert!(error.contains("403"));
+    let scanning = AtomicBool::new(false);
+    let rep = import_history_with_options(
+        home.path(),
+        Agent::Omp,
+        &opts,
+        Some(&|p| {
+            if p.batches_completed > 0 && p.batches_total == 0 {
+                scanning.store(true, Ordering::Relaxed);
+            }
+        }),
+    )
+    .unwrap();
+    assert!(scanning.load(Ordering::Relaxed));
+    assert_eq!(rep.sessions_skipped_resumed, 1);
+    assert_eq!(rep.spans_created, Some(39 * 3));
+    assert_eq!(rep.spans_accepted, 39 * 3);
 }
