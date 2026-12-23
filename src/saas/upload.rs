@@ -287,10 +287,26 @@ impl Upload<'_> {
         });
         let mut state = lock();
         self.save(&mut state)?;
-        if let Some(error) = state.error.take() {
-            return Err(error);
-        }
-        let collected = collected?;
+        let collected = match state.error.take().map_or(collected, Err) {
+            Ok(collected) => collected,
+            Err(error) => {
+                // All workers have now finished. A lost response is ambiguous,
+                // so the final snapshot only includes confirmed server counts.
+                self.progress(&state, &totals, &throttle, false);
+                let retry = if self.options.resume && !self.options.reset_cursor {
+                    "Retry with the same options to resume."
+                } else {
+                    "Retry without --reset-cursor or --no-resume to use saved progress."
+                };
+                let confirmed = state.report.spans_accepted;
+                let sessions = state.sessions_completed;
+                let span_label = if confirmed == 1 { "span" } else { "spans" };
+                let session_label = if sessions == 1 { "session" } else { "sessions" };
+                return Err(format!(
+                    "{error}. Import interrupted. {confirmed} {span_label} confirmed, {sessions} {session_label} completed this run. {retry}"
+                ));
+            }
+        };
         state.report.sessions_skipped_resumed = collected.sessions_skipped_resumed;
         state.report.retries = throttle.retries.load(Ordering::Acquire);
         if state.report.batches_sent > 0 {

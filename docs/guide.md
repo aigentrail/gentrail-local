@@ -240,6 +240,11 @@ gentrail history-import --agent omp --scope repo --strip-args
 The default is 30 days and user scope. Both `history-import` and `saas sync`
 support `--scope user|repo|dir`, `--days N` and `--all`. Sync also refreshes
 cached policy rules. The importer skips unchanged, acknowledged files on retry.
+If an upload stops partway through, `history-import --json` reports
+`status: interrupted` and the counts confirmed so far. An unacknowledged
+batch may already be stored. Repeat the import with the same window and scope
+without `--reset-cursor` or `--no-resume` to use the saved progress.
+
 When a server rejects spans, both commands print the report and exit with code
 `2`. A legacy server may return no storage receipt. Both commands label these
 spans unverified and exit normally if there are no rejections. Unverified or

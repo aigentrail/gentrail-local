@@ -2786,3 +2786,74 @@ fn cli_reports_partial_receipts_before_exiting_nonzero_and_keeps_legacy_compatib
         "{resumed:?}"
     );
 }
+
+#[cfg(unix)]
+#[test]
+fn interrupted_json_reports_only_confirmed_work_and_resumes_the_rest() {
+    let server = MockServer::start("temporary-credential", "allow");
+    let temp = tempfile::tempdir().unwrap();
+    let home = temp.path().canonicalize().unwrap();
+    for name in ["one", "two"] {
+        write_omp_session(
+            &home.join(".omp/agent/sessions"),
+            &format!("{name}.jsonl"),
+            name,
+            "echo safe",
+        );
+    }
+    Connection::new(
+        Agent::Omp,
+        &server.addr,
+        "temporary-credential",
+        None,
+        WhenUnreachable::Allow,
+    )
+    .unwrap()
+    .save(&home)
+    .unwrap();
+    let run = || {
+        isolated_command(env!("CARGO_BIN_EXE_gentrail"), &home)
+            .args([
+                "history-import",
+                "--json",
+                "--all",
+                "--agent",
+                "omp",
+                "--concurrency",
+                "1",
+                "--batch-size",
+                "3",
+                "--home",
+            ])
+            .arg(&home)
+            .output()
+            .unwrap()
+    };
+    let accepted = &[("Gentrail-Accepted-Spans", "3")];
+    server.queue_trace_response("200 OK", accepted, "{}");
+    server.queue_trace_response(
+        "400 Bad Request",
+        &[],
+        r#"{"error":"PRIVATE_SERVER_MESSAGE"}"#,
+    );
+    let first = run();
+    assert_eq!(first.status.code(), Some(2), "{first:?}");
+    let receipt: Value = serde_json::from_slice(&first.stdout).unwrap();
+    assert_eq!(receipt["status"], "interrupted");
+    assert_eq!(receipt["spans_accepted"], 3);
+    assert_eq!(receipt["sessions_completed"], 1);
+    assert_eq!(receipt["batches_completed"], 1);
+    assert!(receipt.get("spans_created").is_none());
+    let error = String::from_utf8_lossy(&first.stderr);
+    assert!(error.contains("400") && error.contains("resume"), "{error}");
+    for value in ["temporary-credential", "PRIVATE_SERVER_MESSAGE"] {
+        assert!(!error.contains(value) && !receipt.to_string().contains(value));
+    }
+    server.queue_trace_response("200 OK", accepted, "{}");
+    let second = run();
+    assert!(second.status.success(), "{second:?}");
+    let receipt: Value = serde_json::from_slice(&second.stdout).unwrap();
+    assert_eq!(receipt["sessions_skipped_resumed"], 1);
+    assert_eq!(receipt["spans_accepted"], 3);
+    assert!(receipt.get("status").is_none());
+}

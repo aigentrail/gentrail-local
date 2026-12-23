@@ -352,15 +352,39 @@ fn run(arguments: impl Iterator<Item = OsString>) -> Result<ExitCode, String> {
             let show_progress = !json && !options.dry_run && std::io::stderr().is_terminal();
             let progress = TerminalImportProgress::new(show_progress);
             let progress_cb = progress.callback();
+            // A terminal upload error still has a useful partial receipt. Keep
+            // numeric acknowledgements separate from the diagnostic on stderr.
+            let last = Mutex::new(None);
+            let remember = |p: gentrail_local::saas::ImportProgress| {
+                *last.lock().unwrap_or_else(|e| e.into_inner()) = Some(p);
+            };
             let result = gentrail_local::saas::import_history_in_scope(
                 &home,
                 agent,
                 &options,
-                progress_cb.as_deref(),
+                if json {
+                    Some(&remember)
+                } else {
+                    progress_cb.as_deref()
+                },
                 std::time::SystemTime::now(),
                 &scope,
             );
             progress.finish();
+            if result.is_err()
+                && json
+                && let Some(p) = last.into_inner().unwrap_or_else(|e| e.into_inner())
+            {
+                write_json(&serde_json::json!({
+                    "status": "interrupted",
+                    "agent": agent.name(),
+                    "spans_accepted": p.spans_accepted,
+                    "sessions_completed": p.sessions_completed,
+                    "batches_completed": p.batches_completed,
+                    "retries": p.retries,
+                    "elapsed_ms": p.elapsed_ms,
+                }))?;
+            }
             let report = result?;
             let window_label = report
                 .window_days
