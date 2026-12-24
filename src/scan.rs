@@ -43,11 +43,30 @@ pub fn scan_scoped(home: &Path, end: DateTime<Utc>, scope: &Scope) -> Result<Rep
 
 /// Uses the private local store without retaining transcript text or arguments.
 pub fn scan_cached(home: &Path, end: DateTime<Utc>, scope: &Scope) -> Result<Report, String> {
-    Ok(scan_impl(home, end, scope, ScanMode::Cached)?.report)
+    scan_cached_sources(home, end, scope, None)
+}
+
+/// Uses the private local store, restricted to the selected sources when set.
+pub fn scan_cached_sources(
+    home: &Path,
+    end: DateTime<Utc>,
+    scope: &Scope,
+    sources: Option<&[Source]>,
+) -> Result<Report, String> {
+    Ok(scan_impl(home, end, scope, ScanMode::Cached(sources))?.report)
 }
 
 pub fn analyze(home: &Path, end: DateTime<Utc>, scope: &Scope) -> Result<Analysis, String> {
-    scan_impl(home, end, scope, ScanMode::Analyze(None, &|_| {}))
+    analyze_sources(home, end, scope, None)
+}
+
+pub fn analyze_sources(
+    home: &Path,
+    end: DateTime<Utc>,
+    scope: &Scope,
+    sources: Option<&[Source]>,
+) -> Result<Analysis, String> {
+    scan_impl(home, end, scope, ScanMode::Analyze(None, sources, &|_| {}))
 }
 
 /// One approved scan. The scope and source set cannot change independently.
@@ -87,7 +106,7 @@ impl Selection {
             home,
             self.end,
             &self.scope,
-            ScanMode::Analyze(Some(&self), reading),
+            ScanMode::Analyze(Some(&self), None, reading),
         )
     }
 }
@@ -150,8 +169,12 @@ fn open_root(home: &Dir, components: &[&str]) -> io::Result<Dir> {
 
 enum ScanMode<'a> {
     ReadOnly,
-    Cached,
-    Analyze(Option<&'a Selection>, &'a dyn Fn(Source)),
+    Cached(Option<&'a [Source]>),
+    Analyze(
+        Option<&'a Selection>,
+        Option<&'a [Source]>,
+        &'a dyn Fn(Source),
+    ),
 }
 
 fn scan_impl(
@@ -191,7 +214,7 @@ fn scan_impl(
         presidio: None,
         history: match mode {
             ScanMode::ReadOnly => None,
-            ScanMode::Cached | ScanMode::Analyze(..) => {
+            ScanMode::Cached(..) | ScanMode::Analyze(..) => {
                 Some(crate::history::History::open(&canonical_home)?)
             }
         },
@@ -199,9 +222,12 @@ fn scan_impl(
         relative: std::path::PathBuf::new(),
         outside_window: 0,
     };
-    let selection = match mode {
-        ScanMode::Analyze(plan, _) => plan,
-        _ => None,
+    let (selection, allowed_sources) = match mode {
+        ScanMode::ReadOnly => (None, None),
+        ScanMode::Cached(sources) => (None, sources),
+        ScanMode::Analyze(plan, sources, _) => {
+            (plan, plan.map(|p| p.sources.as_slice()).or(sources))
+        }
     };
     if selection.is_none_or(|plan| plan.presidio_origin.is_some()) {
         let settings = match &cache.history {
@@ -233,7 +259,7 @@ fn scan_impl(
     let mut total = Coverage::default();
     let mut all_sources = true;
     for source in Source::ALL {
-        if selection.is_some_and(|p| !p.sources.contains(&source)) {
+        if allowed_sources.is_some_and(|s| !s.contains(&source)) {
             // Missing optional agents don't invalidate every comparison.
             // An omitted available or inaccessible source still prevents resolution.
             if (source != Source::Agy || matches!(scope, Scope::User))
@@ -259,7 +285,7 @@ fn scan_impl(
             match open_root(&home, components) {
                 Ok(root) => {
                     roots += 1;
-                    if let ScanMode::Analyze(_, reading) = mode {
+                    if let ScanMode::Analyze(_, _, reading) = mode {
                         reading(source);
                     }
                     cache.relative = components.iter().collect();

@@ -8,6 +8,21 @@ and this project adheres to
 
 ## [Unreleased]
 
+## [0.8.10] - 2026-12-23
+
+### Added
+
+- Support for `--agent claude|claude-code|codex|pi|omp|agy|all` on
+  `gentrail scan`, matching the dashboard first-run flow.
+- `gentrail hooks uninstall` alias for `gentrail hooks remove` and `claude-code`
+  agent alias across `hooks`, `verify`, and `scan`.
+
+### Fixed
+
+- Emitted `gentrail setup status: approval-pending` when browser approval times
+  out during `gentrail setup`, and included the explicit Codex `/hooks` Trust
+  reminder after configuring Codex hooks.
+
 ## [0.8.9] - 2026-12-23
 
 ### Added

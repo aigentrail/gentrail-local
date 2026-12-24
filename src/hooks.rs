@@ -33,10 +33,22 @@ impl Agent {
         }
     }
     pub fn parse(value: &str) -> Result<Self, String> {
+        if value == "claude-code" {
+            return Ok(Self::Claude);
+        }
         Self::ALL
             .into_iter()
             .find(|agent| agent.name() == value)
             .ok_or_else(|| "invalid hook agent".into())
+    }
+    pub fn source(self) -> crate::report::Source {
+        match self {
+            Self::Claude => crate::report::Source::Claude,
+            Self::Codex => crate::report::Source::Codex,
+            Self::Pi => crate::report::Source::Pi,
+            Self::Omp => crate::report::Source::Omp,
+            Self::Agy => crate::report::Source::Agy,
+        }
     }
     pub fn label(self) -> &'static str {
         match self {

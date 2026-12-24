@@ -2745,7 +2745,7 @@ pub fn desktop_login(
                     .min(std::time::Duration::from_secs(15));
             }
             "denied" => return Err("desktop connection was declined".into()),
-            "expired" => return Err("desktop connection expired; start again".into()),
+            "expired" => return Err("desktop connection expired. Start again.".into()),
             "authorized" => {
                 let cred = parsed
                     .credential
@@ -2772,7 +2772,7 @@ pub fn desktop_login(
             other => return Err(format!("unexpected desktop login status: {other}")),
         }
     }
-    Err("desktop connection expired; start again".into())
+    Err("desktop connection expired. Start again.".into())
 }
 
 #[cfg(test)]

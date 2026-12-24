@@ -178,3 +178,81 @@ fn help_version_and_argument_errors_do_not_scan_home() -> Result<(), Box<dyn std
     }
     Ok(())
 }
+
+// Regression: dashboard first-run prompts invoke `scan --agent claude-code|codex|all`
+// and `hooks uninstall --agent claude-code`, which must filter/alias cleanly.
+#[test]
+fn scan_agent_filter_and_hooks_uninstall_aliases_work() -> Result<(), Box<dyn std::error::Error>> {
+    let home = TempDir::new()?;
+    let claude = home.path().join(".claude/projects/project");
+    let codex = home.path().join(".codex/sessions/2026");
+    fs::create_dir_all(&claude)?;
+    fs::create_dir_all(&codex)?;
+    fs::write(
+        claude.join("session.jsonl"),
+        include_bytes!("fixtures/claude.jsonl"),
+    )?;
+    fs::write(
+        codex.join("session.jsonl"),
+        include_bytes!("fixtures/codex.jsonl"),
+    )?;
+
+    let claude_only: Value = serde_json::from_slice(&succeeded(
+        gentrail()
+            .args([
+                "scan",
+                "--agent",
+                "claude-code",
+                "--json",
+                "--as-of",
+                "2026-02-01T00:00:00Z",
+                "--home",
+            ])
+            .arg(home.path())
+            .output()?,
+    ))?;
+    assert_eq!(claude_only["claude"]["tool_calls"].as_u64(), Some(4));
+    assert_eq!(claude_only["codex"]["tool_calls"].as_u64(), Some(0));
+
+    let codex_only: Value = serde_json::from_slice(&succeeded(
+        gentrail()
+            .args([
+                "scan",
+                "--agent",
+                "codex",
+                "--json",
+                "--as-of",
+                "2026-02-01T00:00:00Z",
+                "--home",
+            ])
+            .arg(home.path())
+            .output()?,
+    ))?;
+    assert_eq!(codex_only["claude"]["tool_calls"].as_u64(), Some(0));
+    assert_eq!(codex_only["codex"]["tool_calls"].as_u64(), Some(1));
+
+    let all_agents: Value = serde_json::from_slice(&succeeded(
+        gentrail()
+            .args([
+                "scan",
+                "--agent",
+                "all",
+                "--json",
+                "--as-of",
+                "2026-02-01T00:00:00Z",
+                "--home",
+            ])
+            .arg(home.path())
+            .output()?,
+    ))?;
+    assert_eq!(all_agents["claude"]["tool_calls"].as_u64(), Some(4));
+    assert_eq!(all_agents["codex"]["tool_calls"].as_u64(), Some(1));
+
+    let _ = succeeded(
+        gentrail()
+            .args(["hooks", "uninstall", "--agent", "claude-code", "--home"])
+            .arg(home.path())
+            .output()?,
+    );
+    Ok(())
+}

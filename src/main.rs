@@ -55,15 +55,15 @@ Usage:
   gentrail hooks install --protection --agent pi|omp --tokenize [--home DIRECTORY]
   gentrail verify [--agent claude|codex|pi|omp|agy|all] [--home DIRECTORY]
   gentrail verify --repair --agent claude|codex|pi|omp|agy [--home DIRECTORY]
-  gentrail hooks install|remove|status --protection --agent claude|codex|pi|omp|agy [--home DIRECTORY]
-  gentrail hooks install|remove|status [--agent claude|codex|pi|omp|agy|all] [--scope repo|dir|user] [--mode observe|enforce] [--home DIRECTORY]
+  gentrail hooks install|remove|uninstall|status --protection --agent claude|claude-code|codex|pi|omp|agy [--home DIRECTORY]
+  gentrail hooks install|remove|uninstall|status [--agent claude|claude-code|codex|pi|omp|agy|all] [--scope repo|dir|user] [--mode observe|enforce] [--home DIRECTORY]
   gentrail hook [--scope repo|dir|user] [--mode observe|enforce] [--home DIRECTORY]
   gentrail pii [FILE|-] [--presidio-url LOOPBACK_ORIGIN]
   gentrail redact [FILE|-] [--presidio-url LOOPBACK_ORIGIN]
   gentrail tokenize --map NEW_FILE [FILE|-]
   gentrail detokenize --map FILE [FILE|-]
   gentrail fix [--recommendation ID] [--agent claude|codex|pi|omp|agy] [--dry-run] [--scope repo|dir|user] [--home DIRECTORY] [--as-of RFC3339]
-  gentrail scan [--scope repo|dir|user] [--mode observe] [--home DIRECTORY] [--as-of RFC3339] [--text|--json] [--recommendations]
+  gentrail scan [--agent claude|claude-code|codex|pi|omp|agy|all] [--scope repo|dir|user] [--mode observe] [--home DIRECTORY] [--as-of RFC3339] [--text|--json] [--recommendations]
   gentrail eval --condition FILE --event FILE [--mode observe|enforce]
   gentrail eval --expression CEL --event FILE [--mode observe|enforce]
   gentrail status [--scope repo|dir|user] [--mode observe|enforce]
@@ -153,6 +153,7 @@ enum Command {
         home: Option<PathBuf>,
         end: Option<String>,
         scope: Scope,
+        selection: Option<hooks::Selection>,
         format: Option<ScanFormat>,
         recommendations: bool,
     },
@@ -478,11 +479,17 @@ fn run(arguments: impl Iterator<Item = OsString>) -> Result<ExitCode, String> {
             home,
             end,
             scope,
+            selection,
             format,
             recommendations,
         } => {
             let (home, end) = scan_inputs(home, end)?;
             let end = scan::window_end(end)?;
+            let selected_source = match selection {
+                Some(hooks::Selection::One(agent)) => Some([agent.source()]),
+                Some(hooks::Selection::All) | None => None,
+            };
+            let sources = selected_source.as_ref().map(|s| s.as_slice());
             let format = format.unwrap_or_else(|| {
                 if std::io::stdout().is_terminal() {
                     ScanFormat::Text
@@ -492,7 +499,8 @@ fn run(arguments: impl Iterator<Item = OsString>) -> Result<ExitCode, String> {
             });
             match format {
                 ScanFormat::Text => {
-                    let mut text = analysis::scan(&home, end, &scope)?.plain_text(&scope);
+                    let mut text =
+                        scan::analyze_sources(&home, end, &scope, sources)?.plain_text(&scope);
                     let any_saas = gentrail_local::saas::Connection::list(&home)
                         .map(|list| !list.is_empty())
                         .unwrap_or(false);
@@ -512,7 +520,7 @@ fn run(arguments: impl Iterator<Item = OsString>) -> Result<ExitCode, String> {
                             scope.name()
                         );
                     }
-                    let result = analysis::scan(&home, end, &scope)?;
+                    let result = scan::analyze_sources(&home, end, &scope, sources)?;
                     let summary = result.summary_json();
                     if std::io::stderr().is_terminal() {
                         let _ = writeln!(
@@ -537,7 +545,9 @@ fn run(arguments: impl Iterator<Item = OsString>) -> Result<ExitCode, String> {
                     }
                     write_json(&val)?
                 }
-                ScanFormat::Json => write_json(&scan::scan_cached(&home, end, &scope)?)?,
+                ScanFormat::Json => {
+                    write_json(&scan::scan_cached_sources(&home, end, &scope, sources)?)?
+                }
             }
         }
         Command::Fix {
@@ -626,7 +636,7 @@ fn run(arguments: impl Iterator<Item = OsString>) -> Result<ExitCode, String> {
                     }
                     existing
                 }
-                None => gentrail_local::saas::desktop_login(
+                None => match gentrail_local::saas::desktop_login(
                     &home,
                     agent,
                     server.as_deref().unwrap_or("https://app.gentrail.ai"),
@@ -636,7 +646,15 @@ fn run(arguments: impl Iterator<Item = OsString>) -> Result<ExitCode, String> {
                             "Open this link in your browser to approve:\n  {url}"
                         );
                     },
-                )?,
+                ) {
+                    Ok(conn) => conn,
+                    Err(err) if err.starts_with("desktop connection expired") => {
+                        let _ = writeln!(std::io::stderr().lock(), "gentrail: {err}");
+                        write_output(b"gentrail setup status: approval-pending\n")?;
+                        return Ok(ExitCode::from(2));
+                    }
+                    Err(err) => return Err(err),
+                },
             };
             gentrail_local::saas::verify_setup_access(&home, &mut conn)?;
             hooks::install_saas(
@@ -645,11 +663,19 @@ fn run(arguments: impl Iterator<Item = OsString>) -> Result<ExitCode, String> {
                 mode,
                 explicit_home.then_some(home.as_path()),
             )?;
+            let next_step = if agent == fix::Agent::Codex {
+                "In Codex, type /hooks, select the Gentrail hooks, choose Trust, and restart Codex."
+            } else {
+                "Restart the agent and review any trust prompt."
+            };
             write_output(
                 format!(
-                    "SaaS hook configured for {} ({} mode, {} scope). Restart the agent and review any trust prompt.\n",
-                    agent.name(), mode.name(), scope.name()
-                ).as_bytes(),
+                    "SaaS hook configured for {} ({} mode, {} scope). {next_step}\n",
+                    agent.name(),
+                    mode.name(),
+                    scope.name()
+                )
+                .as_bytes(),
             )?;
             gentrail_local::saas::refresh_policy(&home, agent, &conn);
             return setup_history(&home, agent, &scope, import);
@@ -1157,9 +1183,9 @@ fn parse(arguments: impl Iterator<Item = OsString>) -> Result<Command, String> {
     let hook_action = if command == "hooks" {
         Some(match arguments.get(1).and_then(|value| value.to_str()) {
             Some("install") => hooks::Action::Install,
-            Some("remove") => hooks::Action::Remove,
+            Some("remove" | "uninstall") => hooks::Action::Remove,
             Some("status") => hooks::Action::Status,
-            _ => return Err("hooks requires install, remove, or status".into()),
+            _ => return Err("hooks requires install, remove, uninstall, or status".into()),
         })
     } else {
         None
@@ -1387,7 +1413,7 @@ fn parse(arguments: impl Iterator<Item = OsString>) -> Result<Command, String> {
                     value.to_str().ok_or("--agent must be UTF-8")?,
                 )?);
             }
-            ("hooks" | "verify", "--agent") if selection.is_none() => {
+            ("hooks" | "verify" | "scan", "--agent") if selection.is_none() => {
                 selection = Some(match value.to_str() {
                     Some("all") => hooks::Selection::All,
                     Some(name) => hooks::Selection::One(hooks::Agent::parse(name)?),
@@ -1568,6 +1594,7 @@ fn parse(arguments: impl Iterator<Item = OsString>) -> Result<Command, String> {
             home,
             end,
             scope: Scope::resolve(scope.as_deref().unwrap_or("user"))?,
+            selection,
             format,
             recommendations,
         })
