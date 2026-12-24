@@ -183,7 +183,7 @@ fn help_version_and_argument_errors_do_not_scan_home() -> Result<(), Box<dyn std
 // and `hooks uninstall --agent claude-code`, which must filter/alias cleanly.
 #[test]
 fn scan_agent_filter_and_hooks_uninstall_aliases_work() -> Result<(), Box<dyn std::error::Error>> {
-    let home = TempDir::new()?;
+    let home = tempfile::tempdir_in(std::env::temp_dir().canonicalize()?)?;
     let claude = home.path().join(".claude/projects/project");
     let codex = home.path().join(".codex/sessions/2026");
     fs::create_dir_all(&claude)?;
