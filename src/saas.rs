@@ -288,7 +288,7 @@ impl Connection {
             let account = format!("{}:{}", hex_id(&home.to_string_lossy(), 8), conn.client);
             conn.api_key = crate::credstore::load(&account).ok_or_else(|| {
                 format!(
-                    "SaaS API key for {} not found in OS keychain; run `gentrail saas login`",
+                    "SaaS API key for {0} not found in OS keychain; run `gentrail saas login --agent {0}`",
                     conn.client
                 )
             })?;

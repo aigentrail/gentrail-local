@@ -194,6 +194,7 @@ CLI scans default to user-wide logs, unlike the terminal interface.
 | Save aggregate counts as JSON                         | `gentrail scan --json > scan.json`  |
 | Preview an agent handoff without launching it         | `gentrail fix --dry-run`            |
 | Mask supported personal data without editing the file | `gentrail redact notes.txt`         |
+| Check the installation, hooks and account             | `gentrail doctor`                   |
 | Check installed rule hooks                            | `gentrail hooks status`             |
 | Test configured protection hooks                      | `gentrail verify`                   |
 
@@ -223,7 +224,8 @@ gentrail saas status --agent omp
 Open the approval link and confirm the agent in your browser. An API key can
 also be saved with `gentrail saas connect`. Neither command changes hook files
 or uploads history. Already connected hooks can use the saved credentials.
-`saas status` reads local settings only.
+Without a connected hook, nothing is reported live and workspace policies are
+not enforced. `saas status` reads local settings only.
 
 To review recent activity for your current repository, run
 
@@ -293,19 +295,26 @@ run
 
 ```sh
 gentrail setup --agent omp --url <SERVER_URL> --scope repo --mode observe --import no
-gentrail hooks status --agent omp --scope repo
+gentrail doctor --online --scope repo
 ```
+
+`gentrail doctor` says for each connected agent whether live reporting and
+enforcement are on. `--online` also asks the server to accept the saved
+credentials for policy checks and live reports, without sending activity. The
+check reads the hook configuration. It cannot see whether a running agent has
+loaded the hook.
 
 User-level hook setup and status honor `CLAUDE_CONFIG_DIR`, `CODEX_HOME` and
 `PI_CODING_AGENT_DIR`. An explicit `--home` takes priority. These hook locations
 do not change which session directories are eligible for history imports.
 
-Restart the agent and review its trust prompt. Without `--mode`, setup keeps the
-mode of a hook already installed in that scope. A new hook defaults to
-enforcement and can block calls. Observe mode skips online decisions and reports
-results when the harness supplies session and call IDs. History import can fill
-gaps if live reporting failed or identifiers were missing. Separate local data
-protection hooks have their own status. To stop live reporting, run
+Restart the agent and review its trust prompt. In Codex, type `/hooks` and trust
+the Gentrail hooks before restarting. Without `--mode`, setup keeps the mode of
+a hook already installed in that scope. A new hook defaults to enforcement and
+can block calls. Observe mode skips online decisions and reports results when
+the harness supplies session and call IDs. History import can fill gaps if live
+reporting failed or identifiers were missing. Separate local data protection
+hooks have their own status. To stop live reporting, run
 `gentrail hooks remove --agent omp --scope repo` and restart the agent.
 
 `gentrail hooks install` and the terminal UI can reinstall a connected hook or

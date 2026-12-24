@@ -4,9 +4,10 @@
 use crate::diagnostics::ConfigDiagnostics;
 use crate::fix::Agent;
 use crate::harness::HarnessRegistry;
+use crate::hooks;
 use crate::saas::{self, Connection};
 use crate::scan;
-use crate::scope::Scope;
+use crate::scope::{Mode, Scope};
 use serde::Serialize;
 use std::path::Path;
 
@@ -50,6 +51,147 @@ impl DoctorReport {
             }
         }
         out
+    }
+}
+
+/// The command that shows whether live reporting and enforcement are on.
+pub fn command(scope: &Scope, home: Option<&Path>) -> String {
+    let mut command = String::from("gentrail doctor --online");
+    if *scope != Scope::User {
+        command.push_str(&format!(" --scope {}", scope.name()));
+    }
+    if let Some(home) = home.and_then(|home| hooks::quote(home).ok()) {
+        command.push_str(&format!(" --home {home}"));
+    }
+    command
+}
+
+/// Saved credentials alone report and enforce nothing, so say for each connected
+/// agent what its installed hook does. `hooks::upgrades` covers hooks that work
+/// but cannot report.
+fn live_reporting(home: &Path, scope: &Scope, explicit_home: bool) -> Vec<DoctorCheck> {
+    let hook_home = explicit_home.then_some(home);
+    let mut scopes = vec![scope];
+    if *scope != Scope::User {
+        scopes.push(&Scope::User);
+    }
+    let places = scopes.iter().map(|scope| scope.name());
+    let places = places.collect::<Vec<_>>().join(" or ");
+    let mut checks = Vec::new();
+    for agent in hooks::Agent::ALL {
+        if !Connection::saved(home, agent.name()) {
+            continue;
+        }
+        let label = agent.label();
+        let rows: Vec<_> = scopes
+            .iter()
+            .filter_map(|scope| hooks::status(agent, scope, hook_home))
+            .collect();
+        for row in rows.iter().filter(|row| row.saas && !row.outdated) {
+            let enforcement = match row.mode {
+                Some(Mode::Enforce) => "on",
+                _ => "off (observe mode)",
+            };
+            checks.push(DoctorCheck {
+                id: "live_reporting",
+                status: CheckStatus::Ok,
+                summary: format!(
+                    "{label}: live reporting is on and enforcement is {enforcement} in the {} hook. Just installed? {}",
+                    row.scope,
+                    hooks::reload_step(agent)
+                ),
+                fix_command: None,
+            });
+        }
+        if rows.iter().any(|row| row.state == hooks::State::Configured) {
+            continue;
+        }
+        let mut options = format!("--agent {}", agent.name());
+        if *scope != Scope::User {
+            options.push_str(&format!(" --scope {}", scope.name()));
+        }
+        let explicit = hook_home.and_then(|home| hooks::quote(home).ok());
+        let explicit = explicit.map_or_else(String::new, |home| format!(" --home {home}"));
+        let absent =
+            rows.len() == scopes.len() && rows.iter().all(|row| row.state == hooks::State::Absent);
+        let (summary, fix) = if absent {
+            (
+                format!(
+                    "{label} is connected, but it has no {places} hook. Live reporting and enforcement are off. The fix command turns on reporting. Use --mode enforce to enforce policies too."
+                ),
+                format!("gentrail setup {options} --mode observe --import no{explicit}"),
+            )
+        } else {
+            (
+                format!(
+                    "{label} is connected, but its {places} hook settings were edited or cannot be read. Live reporting and enforcement cannot be confirmed."
+                ),
+                format!("gentrail hooks status {options}{explicit}"),
+            )
+        };
+        checks.push(DoctorCheck {
+            id: "live_reporting",
+            status: CheckStatus::Warn,
+            summary,
+            fix_command: Some(fix),
+        });
+    }
+    checks
+}
+
+fn saas_check(home: &Path, online: bool) -> DoctorCheck {
+    let mut connected = Vec::new();
+    let mut problems = Vec::new();
+    let mut fix_command = None;
+    for agent in Agent::ALL {
+        let (origin, problem) = match Connection::load(home, agent) {
+            Ok(None) => continue,
+            Ok(Some(conn)) => {
+                connected.push(agent.name());
+                let checked = if online {
+                    saas::verify_access(&conn).and_then(|()| saas::live::verify_reporting(&conn))
+                } else {
+                    Ok(())
+                };
+                let origin = conn.endpoint.trim_end_matches("/api/v1/decide").to_owned();
+                (Some(origin), checked.err())
+            }
+            Err(error) => (None, Some(error)),
+        };
+        let Some(problem) = problem else { continue };
+        // Signing in again cannot help when the server did not answer.
+        if !problem.contains("check failed: ") {
+            let url = origin.map_or_else(String::new, |origin| format!(" --url {origin}"));
+            fix_command.get_or_insert(format!("gentrail saas login --agent {}{url}", agent.name()));
+        }
+        problems.push(format!("{}: {problem}", agent.name()));
+    }
+    let (status, summary) = if !problems.is_empty() {
+        (
+            CheckStatus::Error,
+            format!("SaaS access check failed ({})", problems.join(". ")),
+        )
+    } else if connected.is_empty() {
+        (
+            CheckStatus::Ok,
+            "local-only mode (no SaaS connection configured)".to_owned(),
+        )
+    } else {
+        let suffix = if online {
+            "verified online: the server accepts policy checks and live reports"
+        } else {
+            "offline check, add --online to ask the server"
+        };
+        (
+            CheckStatus::Ok,
+            format!("connected for {} ({suffix})", connected.join(", ")),
+        )
+    };
+    DoctorCheck {
+        id: "saas",
+        status,
+        summary,
+        fix_command,
     }
 }
 
@@ -157,8 +299,8 @@ pub fn run(home: &Path, scope: &Scope, online: bool) -> DoctorReport {
     }
 
     // Agent-specific directories apply only to the person's own home.
-    let native = crate::hooks::user_home().as_deref() == Some(home);
-    for upgrade in crate::hooks::upgrades(home, scope, !native) {
+    let native = hooks::user_home().as_deref() == Some(home);
+    for upgrade in hooks::upgrades(home, scope, !native) {
         checks.push(DoctorCheck {
             id: "live_reporting",
             status: CheckStatus::Warn,
@@ -166,6 +308,7 @@ pub fn run(home: &Path, scope: &Scope, online: bool) -> DoctorReport {
             fix_command: Some(upgrade.fix_command),
         });
     }
+    checks.extend(live_reporting(home, scope, !native));
 
     // 4. Instruction files check.
     let instr_count = diag.instruction_files.len();
@@ -178,51 +321,8 @@ pub fn run(home: &Path, scope: &Scope, online: bool) -> DoctorReport {
         fix_command: None,
     });
 
-    // 5. SaaS connection check (offline by default) tracked via BitSet64.
-    let mut connected_mask = crate::structures::BitSet64::EMPTY;
-    let mut saas_err: Option<String> = None;
-    for (idx, agent) in Agent::ALL.iter().copied().enumerate() {
-        if let Ok(Some(conn)) = Connection::load(home, agent) {
-            connected_mask.set(idx);
-            if online && let Err(e) = saas::verify_access(&conn) {
-                saas_err = Some(format!("{}: {e}", agent.name()));
-            }
-        }
-    }
-    let connected: Vec<&str> = Agent::ALL
-        .iter()
-        .enumerate()
-        .filter(|(idx, _)| connected_mask.contains(*idx))
-        .map(|(_, a)| a.name())
-        .collect();
-    let saas_check = if let Some(err) = saas_err {
-        DoctorCheck {
-            id: "saas",
-            status: CheckStatus::Error,
-            summary: format!("SaaS access check failed ({err})"),
-            fix_command: Some("gentrail saas login".to_owned()),
-        }
-    } else if connected_mask.is_empty() {
-        DoctorCheck {
-            id: "saas",
-            status: CheckStatus::Ok,
-            summary: "local-only mode (no SaaS connection configured)".to_owned(),
-            fix_command: None,
-        }
-    } else {
-        let suffix = if online {
-            " (verified online)"
-        } else {
-            " (offline check)"
-        };
-        DoctorCheck {
-            id: "saas",
-            status: CheckStatus::Ok,
-            summary: format!("connected for {}{suffix}", connected.join(", ")),
-            fix_command: None,
-        }
-    };
-    checks.push(saas_check);
+    // 5. SaaS connection check (offline by default).
+    checks.push(saas_check(home, online));
 
     let status = if checks.iter().any(|c| c.status == CheckStatus::Error) {
         CheckStatus::Error
