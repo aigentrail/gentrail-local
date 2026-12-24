@@ -102,11 +102,35 @@ pub fn agy_for_agent(
         return json!({});
     }
     let call = &payload["toolCall"];
-    let event = json!({
+    let mut event = json!({
         "hook_event_name":name,"tool_name":call["name"],"tool_input":call["args"],
         "session_id":payload["conversationId"],"tool_response":payload["result"],
         "tool_use_id":call.get("id").or_else(|| payload.get("toolCallId"))
     });
+    if let Some(obj) = event.as_object_mut() {
+        if let Some(parent_session) = payload
+            .get("parentConversationId")
+            .or_else(|| payload.get("parentSessionId"))
+            .filter(|v| !v.is_null())
+        {
+            obj.insert("parent_session_id".to_owned(), parent_session.clone());
+        }
+        if let Some(parent_call) = call
+            .get("parentToolCallId")
+            .or_else(|| payload.get("parentToolCallId"))
+            .filter(|v| !v.is_null())
+        {
+            obj.insert("parent_tool_call_id".to_owned(), parent_call.clone());
+        }
+        if payload
+            .get("isSubagent")
+            .or_else(|| payload.get("subagent"))
+            .and_then(Value::as_bool)
+            == Some(true)
+        {
+            obj.insert("is_subagent".to_owned(), json!(true));
+        }
+    }
     match run_for_agent(scope, home, mode, agent, &mut event.to_string().as_bytes()) {
         Outcome::Block(reason) => json!({"decision":"deny","reason":reason}),
         Outcome::Warn(reason) => json!({"decision":"ask","reason":reason}),

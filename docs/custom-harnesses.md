@@ -1,0 +1,125 @@
+# Custom Harnesses and Subagent Attribution
+
+Gentrail ships with built-in adapters for five primary coding agents and loads
+additional or overridden harness definitions from
+`~/.config/gentrail/harnesses.json`.
+
+## Built-in harnesses
+
+| Harness ID | Session roots                                                                | Subagent detection                                                                                                  | Live hook target                                                                |
+| ---------- | ---------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------- | ------------------------------------------------------------------------------- |
+| `claude`   | `.claude/projects`                                                           | `<parent>/subagents/*.jsonl`, `isSidechain`, `Task`/`Agent` tools                                                   | `.claude/settings.json` (`PreToolUse`, `PostToolUse`, `PostToolUseFailure`)     |
+| `codex`    | `.codex/sessions`                                                            | `session_meta.payload.source.subagent.thread_spawn.parent_thread_id`, `spawn_agent`                                 | `.codex/hooks.json` (`PreToolUse`, `PostToolUse`, `PostToolUseFailure`)         |
+| `pi`       | `.config/pi/sessions`, `.pi/agent/sessions`                                  | Session header `parentSession`, `isSubagent`, inline `parentToolCallId`                                             | `.pi/agent/extensions/gentrail-local-user.js` (`tool_call`, `tool_result`)      |
+| `omp`      | `.omp/agent/sessions`                                                        | Session header `parentSession`, `isSubagent`, inline `parentToolCallId`                                             | `.omp/agent/extensions/gentrail-local-user.js` (`tool_call`, `tool_result`)     |
+| `agy`      | `.gemini/antigravity-cli/conversations`, `.gemini/antigravity/conversations` | Sibling `brain/<parent>/.system_generated/{subagents,swarm}`, SQLite `parent_references`, `invoke_subagent`/`swarm` | `.gemini/config/hooks.json` (`PreToolUse`, `PostToolUse`, `PostToolUseFailure`) |
+
+When exporting to a Gentrail workspace, child subagent sessions fold into their
+parent `session.id` while preserving `gentrail.usage.subagent = "true"`,
+`gentrail.subagent = "true"`, `gentrail.parent_session_id`,
+`gentrail.child_session_id`, and `gentrail.parent_tool_call_id` (when present)
+on both usage and tool spans.
+
+## Inspecting harnesses and generating a template
+
+List all built-in and custom harnesses currently active for your home directory:
+
+```sh
+gentrail harnesses list
+gentrail harnesses list --json
+```
+
+Print a copy-paste template for `~/.config/gentrail/harnesses.json` along with
+the live hook JSON contract:
+
+```sh
+gentrail harnesses schema
+```
+
+## Adding a custom harness
+
+Create `~/.config/gentrail/harnesses.json` keyed by your harness ID. Every field
+in `field_map` is optional and uses dot-separated JSON paths:
+
+```json
+{
+  "my-agent": {
+    "label": "My Coding Agent",
+    "executable": "my-agent",
+    "sessions": {
+      "roots": [".local/share/my-agent/sessions"],
+      "format": "jsonl",
+      "field_map": {
+        "tool_name": "tool.name",
+        "is_error": "result.error",
+        "tokens_in": "usage.input",
+        "tokens_out": "usage.output",
+        "cwd": "meta.cwd",
+        "model": "meta.model",
+        "session_id": "meta.session_id",
+        "is_subagent": "meta.is_subagent",
+        "parent_session_id": "meta.parent_session_id",
+        "parent_tool_call_id": "meta.parent_tool_call_id",
+        "subagent_tools": ["spawn_worker"],
+        "subagent_path_segment": "subagents"
+      }
+    },
+    "hooks": {
+      "adapter": "json_command",
+      "config_path": ".config/my-agent/settings.json",
+      "event_key": "PreToolUse",
+      "post_event_key": "PostToolUse"
+    },
+    "invoke": {
+      "args": ["--print", "{prompt}"],
+      "prompt_via": "arg",
+      "env": {}
+    }
+  }
+}
+```
+
+Gentrail automatically includes custom JSONL harnesses in `gentrail scan`,
+`gentrail doctor`, `gentrail replay`, and the TUI. Nested session directories
+(such as date trees or `<parent>/subagents/`) are traversed up to four levels
+deep without following symlinks.
+
+### Installing a custom harness hook
+
+Once your entry is in `~/.config/gentrail/harnesses.json`, install its hook:
+
+```sh
+gentrail harnesses install-hook --id my-agent --mode observe
+```
+
+Three hook adapters are supported:
+
+1. `json_command` writes `PreToolUse` and `PostToolUse` command entries into a
+   JSON settings file. Set `"post_event_key": ""` to opt out of post-tool hooks.
+2. `js_extension` writes an ES module exporting `default function(api)` wired to
+   `tool_call` and `tool_result`, forwarding `session_id`, `parent_session_id`,
+   `tool_use_id`, `parent_tool_call_id`, and `is_subagent`.
+3. `mcp_only` registers `gentrail mcp --scope user` under `mcpServers`.
+
+## Live hook JSON contract
+
+Any harness can invoke `gentrail hook --scope user --mode observe|enforce`
+directly by piping one JSON object on stdin:
+
+```json
+{
+  "hook_event_name": "PostToolUse",
+  "session_id": "child-session-1",
+  "parent_session_id": "parent-session-1",
+  "tool_use_id": "call-42",
+  "parent_tool_call_id": "parent-call-7",
+  "is_subagent": true,
+  "tool_name": "bash",
+  "tool_input": { "command": "cargo test" },
+  "tool_response": { "isError": false }
+}
+```
+
+Exit codes are `0` for allow or warn (warnings write `hookSpecificOutput` JSON
+to stdout) and `2` for block in enforce mode (reason written to stderr). Hook
+errors always fail open so an agent session is never wedged.

@@ -1,8 +1,8 @@
 //! Import native Antigravity conversations through the same bounded uploader,
 //! redaction, event window and checkpoints as line-based transcripts.
 use super::{
-    CollectContext, CollectedImport, FileFingerprint, SessionMeta, ToolOutcome,
-    build_tool_observation_spans, build_usage_record_span, fingerprint_matches,
+    CollectContext, CollectedImport, FileFingerprint, SessionMeta, SubagentMeta, ToolOutcome,
+    build_tool_observation_spans, build_usage_record_span, clean_session_ref, fingerprint_matches,
     hash_file_head_tail, hex_id, timestamp_ns,
 };
 use crate::{
@@ -10,13 +10,116 @@ use crate::{
     agy_database,
     scope::Scope,
 };
+use serde_json::Value;
 use std::{
+    collections::BTreeMap,
     ffi::OsString,
     fs,
     io::{BufRead, BufReader},
     path::{Path, PathBuf},
     time::{SystemTime, UNIX_EPOCH},
 };
+
+const META_FILE_BYTES_MAX: u64 = 1 << 20;
+const BRAIN_DIRS_MAX: usize = 4096;
+
+fn read_small_regular_json(path: &Path) -> Option<Value> {
+    let meta = fs::symlink_metadata(path).ok()?;
+    if meta.file_type().is_symlink() || !meta.is_file() || meta.len() > META_FILE_BYTES_MAX {
+        return None;
+    }
+    let raw = fs::read(path).ok()?;
+    serde_json::from_slice(&raw).ok()
+}
+
+/// Build `child_conversation_id -> parent_conversation_id` from Antigravity's
+/// sibling `brain/<parent>/.system_generated/{subagents/*.json,swarm/members.json}`
+/// records so child subagent/swarm DBs fold into their parent session cleanly.
+fn load_agy_subagent_parents(conversations_dir: &Path) -> BTreeMap<String, String> {
+    let mut map = BTreeMap::new();
+    let Some(brain_dir) = conversations_dir.parent().map(|p| p.join("brain")) else {
+        return map;
+    };
+    if !fs::symlink_metadata(&brain_dir).is_ok_and(|m| m.is_dir() && !m.file_type().is_symlink()) {
+        return map;
+    }
+    let Ok(entries) = fs::read_dir(&brain_dir) else {
+        return map;
+    };
+    for entry in entries.flatten().take(BRAIN_DIRS_MAX) {
+        let parent_dir = entry.path();
+        if !fs::symlink_metadata(&parent_dir)
+            .is_ok_and(|m| m.is_dir() && !m.file_type().is_symlink())
+        {
+            continue;
+        }
+        let Some(parent_id) = entry.file_name().to_str().and_then(clean_session_ref) else {
+            continue;
+        };
+        let sys_dir = parent_dir.join(".system_generated");
+        let sub_dir = sys_dir.join("subagents");
+        if fs::symlink_metadata(&sub_dir).is_ok_and(|m| m.is_dir() && !m.file_type().is_symlink())
+            && let Ok(sub_entries) = fs::read_dir(&sub_dir)
+        {
+            for sub in sub_entries.flatten().take(256) {
+                let p = sub.path();
+                if p.extension().and_then(|e| e.to_str()) != Some("json") {
+                    continue;
+                }
+                if let Some(val) = read_small_regular_json(&p)
+                    && let Some(child_id) = val
+                        .get("conversationId")
+                        .or_else(|| val.get("conversation_id"))
+                        .and_then(Value::as_str)
+                        .and_then(clean_session_ref)
+                    && child_id != parent_id
+                {
+                    map.insert(child_id, parent_id.clone());
+                }
+            }
+        }
+        let members_path = sys_dir.join("swarm").join("members.json");
+        if let Some(val) = read_small_regular_json(&members_path)
+            && let Some(members) = val.get("members").and_then(Value::as_object)
+        {
+            for (name, member) in members {
+                if name == "coordinator"
+                    || member.get("role").and_then(Value::as_str) == Some("coordinator")
+                {
+                    continue;
+                }
+                if let Some(child_id) = member
+                    .get("conversation_id")
+                    .or_else(|| member.get("conversationId"))
+                    .and_then(Value::as_str)
+                    .and_then(clean_session_ref)
+                    && child_id != parent_id
+                {
+                    map.insert(child_id, parent_id.clone());
+                }
+            }
+        }
+    }
+    map
+}
+
+fn resolve_parent_session_id(
+    conversations_dir: &Path,
+    parent_conv_id: &str,
+    cache: &mut BTreeMap<String, String>,
+) -> String {
+    if let Some(existing) = cache.get(parent_conv_id) {
+        return existing.clone();
+    }
+    let resolved = ["db", "sqlite", "sqlite3"]
+        .into_iter()
+        .map(|ext| conversations_dir.join(format!("{parent_conv_id}.{ext}")))
+        .find(|p| fs::symlink_metadata(p).is_ok_and(|m| m.is_file() && !m.file_type().is_symlink()))
+        .and_then(|p| agy_database::read_trajectory_id_for_db(&p))
+        .unwrap_or_else(|| parent_conv_id.to_owned());
+    cache.insert(parent_conv_id.to_owned(), resolved.clone());
+    resolved
+}
 
 fn wal_path(path: &Path) -> Option<PathBuf> {
     if !matches!(
@@ -97,6 +200,8 @@ fn read(path: &Path, fallback_ns: u64, parse_args: bool) -> Result<AgyExtractedS
             .and_then(|s| s.to_str())
             .unwrap_or("session")
             .to_owned(),
+        cascade_id: None,
+        has_parent_refs: false,
         tool_calls,
         usage_records,
         incomplete,
@@ -121,6 +226,8 @@ pub(super) fn collect(
     let mut paths: Vec<PathBuf> = entries.flatten().map(|entry| entry.path()).collect();
     paths.sort();
 
+    let subagent_parents = load_agy_subagent_parents(dir);
+    let mut parent_session_cache = BTreeMap::new();
     let end_ns = timestamp_ns(ctx.end);
     let start_ns = ctx.cutoff.map_or(0, timestamp_ns);
     let selected = |at_ns: u64| at_ns >= start_ns && at_ns <= end_ns;
@@ -176,7 +283,31 @@ pub(super) fn collect(
         out.sessions_found += 1;
         if ctx.collect_spans {
             let total_spans = usage_count + tool_count * 2;
-            let session_id = &session.session_id;
+            let file_stem = path.file_stem().and_then(|s| s.to_str());
+            let parent_conv_id = session
+                .cascade_id
+                .as_deref()
+                .and_then(|cid| subagent_parents.get(cid))
+                .or_else(|| file_stem.and_then(|stem| subagent_parents.get(stem)))
+                .or_else(|| subagent_parents.get(&session.session_id))
+                .cloned();
+            let resolved_parent = parent_conv_id
+                .as_deref()
+                .map(|pid| resolve_parent_session_id(dir, pid, &mut parent_session_cache));
+            let is_subagent = resolved_parent.is_some() || session.has_parent_refs;
+            let effective_session_id = resolved_parent.as_deref().unwrap_or(&session.session_id);
+            let child_session_id = if is_subagent && effective_session_id != session.session_id {
+                Some(session.session_id.clone())
+            } else {
+                None
+            };
+            let subagent_meta = SubagentMeta {
+                is_subagent,
+                parent_session_id: resolved_parent.clone(),
+                child_session_id,
+                parent_tool_call_id: None,
+            };
+            let tool_extra = subagent_meta.extra_attrs();
             let usage_iter = session
                 .usage_records
                 .iter()
@@ -189,9 +320,9 @@ pub(super) fn collect(
                     let span = build_usage_record_span(
                         ctx.agent_id,
                         ctx.client_name,
-                        session_id,
+                        effective_session_id,
                         &key,
-                        &hex_id(&format!("{session_id}\0{group}"), 16),
+                        &hex_id(&format!("{effective_session_id}\0{group}"), 16),
                         &usage.model,
                         usage.input_tokens,
                         usage.output_tokens,
@@ -199,7 +330,7 @@ pub(super) fn collect(
                         0,
                         0,
                         usage.at_ns,
-                        false,
+                        &subagent_meta,
                     );
                     Ok(vec![encode(&span)?])
                 });
@@ -211,14 +342,14 @@ pub(super) fn collect(
                     let [root, tool] = build_tool_observation_spans(
                         ctx.agent_id,
                         ctx.client_name,
-                        session_id,
+                        effective_session_id,
                         &call.call_id,
                         &call.tool_name,
                         &call.args,
                         call.failed
                             .map_or(ToolOutcome::Unknown, ToolOutcome::result),
                         call.at_ns,
-                        &[],
+                        &tool_extra,
                     );
                     Ok(vec![encode(&root)?, encode(&tool)?])
                 });

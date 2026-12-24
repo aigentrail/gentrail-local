@@ -169,6 +169,8 @@ struct Payload {
     output: Option<Value>,
     content: Option<Value>,
     message: Option<String>,
+    source: Option<Value>,
+    parent_thread_id: Option<String>,
 }
 
 #[derive(Default, Deserialize)]
@@ -180,8 +182,19 @@ struct Entry {
     cwd: Option<String>,
     #[serde(rename = "isMeta")]
     is_meta: Option<bool>,
-    #[serde(rename = "isSidechain")]
+    #[serde(rename = "isSidechain", alias = "is_sidechain")]
     is_sidechain: Option<bool>,
+    #[serde(rename = "isSubagent", alias = "is_subagent", alias = "subagent")]
+    is_subagent: Option<bool>,
+    #[serde(
+        rename = "parentSession",
+        alias = "parent_session",
+        alias = "parentSessionId",
+        alias = "parent_session_id"
+    )]
+    parent_session: Option<String>,
+    #[serde(rename = "parentToolCallId", alias = "parent_tool_call_id")]
+    parent_tool_call_id: Option<String>,
     message: Option<Message>,
     payload: Option<Payload>,
 }
@@ -240,6 +253,10 @@ impl RecordState {
         }
         counts.potential_pii_outputs += u64::from(detected);
         Ok(())
+    }
+
+    pub(crate) fn mark_subagent(&mut self) {
+        self.saw_sidechain = true;
     }
 
     pub(crate) fn finish(mut self, report: &mut Report) {
@@ -360,7 +377,26 @@ impl RecordState {
         {
             self.project_name = Some(base.chars().take(40).collect());
         }
-        if entry.is_sidechain == Some(true) {
+        if entry.is_sidechain == Some(true)
+            || entry.is_subagent == Some(true)
+            || entry
+                .parent_session
+                .as_deref()
+                .is_some_and(|s| !s.trim().is_empty())
+            || entry
+                .parent_tool_call_id
+                .as_deref()
+                .is_some_and(|s| !s.trim().is_empty())
+            || (entry.kind.as_deref() == Some("session_meta")
+                && entry.payload.as_ref().is_some_and(|p| {
+                    p.parent_thread_id
+                        .as_deref()
+                        .is_some_and(|s| !s.trim().is_empty())
+                        || p.source.as_ref().is_some_and(|src| {
+                            src.as_str() == Some("subagent") || src.get("subagent").is_some()
+                        })
+                }))
+        {
             self.saw_sidechain = true;
         }
         if let Some(msg) = &entry.message {
@@ -801,7 +837,7 @@ impl RecordState {
         self.session_metrics.tool_calls = self.session_metrics.tool_calls.saturating_add(1);
         if matches!(
             name.trim().to_ascii_lowercase().as_str(),
-            "task" | "invoke_subagent" | "subagent" | "agent"
+            "task" | "invoke_subagent" | "subagent" | "agent" | "spawn_agent" | "swarm"
         ) {
             self.session_metrics.sub_agents = self.session_metrics.sub_agents.saturating_add(1);
         }

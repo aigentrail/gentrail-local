@@ -1,9 +1,9 @@
 //! A pre-tool decision and a reported result are different evidence. Only a
 //! result with native session and call IDs can be joined to a historical call.
 use super::{
-    Connection, DecideRequest, DecideResponse, attr_int, attr_str, build_tool_observation_spans,
-    decide_prepared, hex_id, http_with_timeout, sanitize_tool_args, tool_observation_trace_id,
-    unreachable_response,
+    Connection, DecideRequest, DecideResponse, SubagentMeta, attr_int, attr_str,
+    build_tool_observation_spans, decide_prepared, hex_id, http_with_timeout, sanitize_tool_args,
+    tool_observation_trace_id, unreachable_response,
 };
 use serde::Deserialize;
 use serde_json::{Value, json, value::RawValue};
@@ -16,6 +16,28 @@ pub(crate) struct Event<'a> {
     session_id: Option<String>,
     #[serde(alias = "tool_call_id", alias = "call_id", alias = "toolCallId")]
     tool_use_id: Option<String>,
+    #[serde(
+        alias = "parentSessionId",
+        alias = "parent_session",
+        alias = "parentSession",
+        alias = "parent_thread_id",
+        alias = "parentConversationId"
+    )]
+    parent_session_id: Option<String>,
+    #[serde(
+        alias = "parentToolCallId",
+        alias = "parent_tool_use_id",
+        alias = "parentToolUseId"
+    )]
+    parent_tool_call_id: Option<String>,
+    #[serde(
+        default,
+        alias = "isSubagent",
+        alias = "subagent",
+        alias = "is_sidechain",
+        alias = "isSidechain"
+    )]
+    is_subagent: bool,
     #[serde(borrow)]
     tool_input: Option<&'a RawValue>,
     #[serde(default)]
@@ -108,16 +130,30 @@ impl Event<'_> {
         }
         let is_error =
             self.hook_event_name == "PostToolUseFailure" || super::tool_failed(&self.tool_response);
+        let parent_session = self
+            .parent_session_id
+            .as_deref()
+            .and_then(super::clean_session_ref)
+            .filter(|p| p != session);
+        let parent_call = native_id(self.parent_tool_call_id.as_deref()).map(str::to_owned);
+        let subagent = SubagentMeta {
+            is_subagent: self.is_subagent || parent_session.is_some() || parent_call.is_some(),
+            child_session_id: parent_session.as_ref().map(|_| session.to_owned()),
+            parent_session_id: parent_session,
+            parent_tool_call_id: parent_call,
+        };
+        let effective_session = subagent.parent_session_id.as_deref().unwrap_or(session);
+        let extra = subagent.extra_attrs();
         let spans = build_tool_observation_spans(
             &conn.agent_id,
             &conn.client,
-            session,
+            effective_session,
             call,
             &self.tool_name,
             &self.args(conn),
             super::ToolOutcome::result(is_error),
             now_ns(),
-            &[],
+            &extra,
         );
         send(conn, &spans);
     }

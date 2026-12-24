@@ -562,20 +562,33 @@ fn pi_mode(
     if expected == text {
         return Some(kind);
     }
-    // Exact legacy local adapters may be upgraded. Never discard user edits.
-    if kind.is_saas() {
-        return None;
-    }
+    // Exact legacy adapters (both local and prior SaaS) may be upgraded. Never discard user edits.
     let with_results = PI_ADAPTER
         .strip_suffix("}\n")
         .map(|body| format!("{body}{PI_RESULTS}"))?;
+    let prior_results = with_results.replace(
+        "        parent_tool_call_id: event.parentToolCallId ?? event.parent_tool_call_id,\n",
+        "",
+    );
+    if adapter == prior_results && expected.replace(&with_results, adapter) == text {
+        return Some(kind);
+    }
+    if kind.is_saas() {
+        return None;
+    }
     let previous = PI_ADAPTER
         .replace(
             "tool_use_id: event.toolCallId ?? event.tool_call_id ?? event.toolUseId, ",
             "",
         )
         .replace("configuration.timeout ?? 1500", "1500");
-    let previous_with_results = with_results
+    let previous_with_results = prior_results
+        .replace(
+            "tool_use_id: event.toolCallId ?? event.tool_call_id ?? event.toolUseId, ",
+            "",
+        )
+        .replace("configuration.timeout ?? 1500", "1500");
+    let previous_current_results = with_results
         .replace(
             "tool_use_id: event.toolCallId ?? event.tool_call_id ?? event.toolUseId, ",
             "",
@@ -588,6 +601,7 @@ fn pi_mode(
     ((adapter == PI_ADAPTER
         || adapter == previous
         || adapter == previous_with_results
+        || adapter == previous_current_results
         || adapter == original)
         && expected.replace(&with_results, adapter) == text)
         .then_some(kind)
@@ -681,6 +695,7 @@ const PI_RESULTS: &str = r#"  pi.on("tool_result", (event, context) => {
       const input = JSON.stringify({
         session_id: context?.sessionManager?.getSessionId?.(),
         tool_use_id: event.toolCallId ?? event.tool_call_id ?? event.toolUseId,
+        parent_tool_call_id: event.parentToolCallId ?? event.parent_tool_call_id,
         hook_event_name: event.isError ? "PostToolUseFailure" : "PostToolUse",
         tool_name: event.toolName, tool_input: event.input,
       });

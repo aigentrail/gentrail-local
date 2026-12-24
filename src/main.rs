@@ -5,7 +5,7 @@ use gentrail_local::{
     activity, analysis,
     cel::Condition,
     cel::Matcher,
-    connect, fix, guard, hook, hooks, pii, presidio,
+    connect, fix, guard, harness, hook, hooks, pii, presidio,
     saas::ImportAgent,
     scan,
     scope::{Mode, Scope},
@@ -59,6 +59,9 @@ Usage:
   gentrail hooks install|remove|uninstall|status [--agent claude|claude-code|codex|pi|omp|agy|all] [--scope repo|dir|user] [--mode observe|enforce] [--home DIRECTORY]
   gentrail rules install-pack|remove-pack [--pack trust|verification|thrash] [--action block|warn] [--scope repo|dir|user] [--json] [--home DIRECTORY]
   gentrail rules list [--scope repo|dir|user] [--json] [--home DIRECTORY]
+  gentrail harnesses list [--json] [--home DIRECTORY]
+  gentrail harnesses schema
+  gentrail harnesses install-hook --id ID [--mode observe|enforce] [--home DIRECTORY]
   gentrail hook [--scope repo|dir|user] [--mode observe|enforce] [--home DIRECTORY]
   gentrail pii [FILE|-] [--presidio-url LOOPBACK_ORIGIN]
   gentrail redact [FILE|-] [--presidio-url LOOPBACK_ORIGIN]
@@ -254,6 +257,7 @@ enum Command {
     },
     Saas(SaasAction),
     Rules(RulesAction),
+    Harnesses(HarnessesAction),
     Setup {
         agent: ImportAgent,
         mode: Mode,
@@ -830,6 +834,74 @@ fn run(arguments: impl Iterator<Item = OsString>) -> Result<ExitCode, String> {
                 }
             }
         },
+        Command::Harnesses(action) => match action {
+            HarnessesAction::List { json, home } => {
+                let (home, _) = scan_inputs(home, None)?;
+                let registry = harness::HarnessRegistry::load(&home)?;
+                let specs: Vec<_> = registry.all().collect();
+                if json {
+                    let summaries: Vec<_> = specs.iter().map(|s| s.summary()).collect();
+                    write_json(&serde_json::json!({
+                        "config_path": home.join(".config/gentrail/harnesses.json").display().to_string(),
+                        "harnesses": summaries,
+                    }))?;
+                } else {
+                    let mut out = String::from("Configured harnesses:\n");
+                    for spec in specs {
+                        let origin = if spec.builtin { "builtin" } else { "custom" };
+                        let hook_info = spec
+                            .hooks
+                            .as_ref()
+                            .map(|h| format!("{} ({})", h.config_path, h.event_key))
+                            .unwrap_or_else(|| "none".to_owned());
+                        out.push_str(&format!(
+                            "- {} [{}] ({})  roots: {}  hook: {}\n",
+                            spec.id,
+                            origin,
+                            spec.label,
+                            spec.sessions.roots.join(", "),
+                            hook_info
+                        ));
+                    }
+                    out.push_str(
+                        "Add custom harnesses in ~/.config/gentrail/harnesses.json (run `gentrail harnesses schema` for a template).\n",
+                    );
+                    write_output(out.as_bytes())?;
+                }
+            }
+            HarnessesAction::Schema => {
+                write_json(&harness::HarnessRegistry::schema_document())?;
+            }
+            HarnessesAction::InstallHook { id, mode, home } => {
+                let (home, _) = scan_inputs(home, None)?;
+                let registry = harness::HarnessRegistry::load(&home)?;
+                let spec = registry.get(&id).ok_or_else(|| {
+                    format!("unknown harness '{id}' (check `gentrail harnesses list`)")
+                })?;
+                if spec.builtin {
+                    return Err(format!(
+                        "'{}' is a built-in harness. Use `gentrail hooks install --agent {} --mode {}` or `gentrail setup --agent {}`.",
+                        spec.id,
+                        spec.id,
+                        mode.name(),
+                        spec.id
+                    ));
+                }
+                let exe = std::env::current_exe()
+                    .map_err(|e| format!("resolve gentrail binary path: {e}"))?;
+                let target = spec.install_hook(&home, &exe, mode.name())?;
+                write_output(
+                    format!(
+                        "Installed {} ({}) hook for '{}' at {}.\n",
+                        spec.label,
+                        mode.name(),
+                        spec.id,
+                        target.display()
+                    )
+                    .as_bytes(),
+                )?;
+            }
+        },
         Command::Saas(action) => match action {
             SaasAction::Login {
                 agent,
@@ -1383,6 +1455,12 @@ fn parse(arguments: impl Iterator<Item = OsString>) -> Result<Command, String> {
             return Ok(Command::Help);
         }
         return parse_rules(&arguments[1..]);
+    }
+    if command == "harnesses" {
+        if arguments.iter().any(|a| a == "--help" || a == "-h") {
+            return Ok(Command::Help);
+        }
+        return parse_harnesses(&arguments[1..]);
     }
     if command == "setup" {
         if arguments.iter().any(|a| a == "--help" || a == "-h") {
@@ -2684,5 +2762,94 @@ fn parse_rules(raw_args: &[OsString]) -> Result<Command, String> {
             Ok(Command::Rules(RulesAction::List { scope, json, home }))
         }
         _ => Err("rules requires install-pack, remove-pack, or list".into()),
+    }
+}
+
+enum HarnessesAction {
+    List {
+        json: bool,
+        home: Option<PathBuf>,
+    },
+    Schema,
+    InstallHook {
+        id: String,
+        mode: Mode,
+        home: Option<PathBuf>,
+    },
+}
+
+fn parse_harnesses(raw_args: &[OsString]) -> Result<Command, String> {
+    let args: Vec<String> = raw_args
+        .iter()
+        .map(|a| a.to_str().map(str::to_owned).ok_or("non-UTF-8 argument"))
+        .collect::<Result<_, _>>()?;
+    let Some((sub, rest)) = args.split_first() else {
+        return Err("harnesses requires list, schema, or install-hook".into());
+    };
+    let mut json = false;
+    let mut home: Option<PathBuf> = None;
+    let mut id: Option<String> = None;
+    let mut mode = Mode::Observe;
+    let mut i = 0;
+    while i < rest.len() {
+        let (ignored, unprefixed) = strip_commented_flag(&rest[i]);
+        match unprefixed.as_str() {
+            "--json" => {
+                if !ignored {
+                    json = true;
+                }
+            }
+            "--home" => {
+                i += 1;
+                let value = PathBuf::from(rest.get(i).ok_or("--home requires a directory")?);
+                if !ignored {
+                    home = Some(value);
+                }
+            }
+            "--id" => {
+                i += 1;
+                let value = rest.get(i).ok_or("--id requires a harness ID")?.clone();
+                if !ignored {
+                    id = Some(value);
+                }
+            }
+            "--mode" => {
+                i += 1;
+                let value = rest.get(i).ok_or("--mode requires observe or enforce")?;
+                let parsed = match value.as_str() {
+                    "observe" => Mode::Observe,
+                    "enforce" => Mode::Enforce,
+                    _ => return Err("--mode must be observe or enforce".into()),
+                };
+                if !ignored {
+                    mode = parsed;
+                }
+            }
+            other => return Err(format!("unknown harnesses option: {other}")),
+        }
+        i += 1;
+    }
+    match sub.as_str() {
+        "list" => {
+            if id.is_some() {
+                return Err("harnesses list does not accept --id".into());
+            }
+            Ok(Command::Harnesses(HarnessesAction::List { json, home }))
+        }
+        "schema" => {
+            if !rest.is_empty() {
+                return Err("harnesses schema does not accept options".into());
+            }
+            Ok(Command::Harnesses(HarnessesAction::Schema))
+        }
+        "install-hook" => {
+            let id = id.ok_or("harnesses install-hook requires --id ID")?;
+            Ok(Command::Harnesses(HarnessesAction::InstallHook {
+                id,
+                mode,
+                home,
+            }))
+        }
+        _ => Err("harnesses requires list, schema, or install-hook".into()),
     }
 }

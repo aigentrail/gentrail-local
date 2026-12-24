@@ -663,6 +663,8 @@ pub(crate) struct AgyImportUsage {
 #[derive(Clone, Debug, Default)]
 pub(crate) struct AgyExtractedSession {
     pub session_id: String,
+    pub cascade_id: Option<String>,
+    pub has_parent_refs: bool,
     pub tool_calls: Vec<AgyImportToolCall>,
     pub usage_records: Vec<AgyImportUsage>,
     /// Reading stopped early. Import what was read, but never checkpoint it.

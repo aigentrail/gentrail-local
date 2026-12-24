@@ -275,6 +275,9 @@ fn scan_connection(
     let mut state = RecordState::default();
     state.history = history.take();
     state.detector = detector;
+    if has_parent_references(connection, watchdog) {
+        state.mark_subagent();
+    }
     let mut previous = None;
     loop {
         watchdog.store(0, Ordering::Relaxed);
@@ -345,20 +348,8 @@ fn extract_session_from_connection(
         .and_then(|s| s.to_str())
         .unwrap_or("session")
         .to_owned();
-    let session_id = if has_regular_table(connection, watchdog, "trajectory_meta")? {
-        watchdog.store(0, Ordering::Relaxed);
-        connection
-            .query_row(
-                "SELECT substr(trajectory_id, 1, 256) FROM trajectory_meta LIMIT 1",
-                [],
-                |row| row.get::<_, String>(0),
-            )
-            .ok()
-            .filter(|s| !s.trim().is_empty())
-            .unwrap_or(fallback_session)
-    } else {
-        fallback_session
-    };
+    let (session_id, cascade_id) = read_trajectory_ids(connection, watchdog, fallback_session)?;
+    let has_parent_refs = has_parent_references(connection, watchdog);
 
     let mut complete = true;
     let mut gen_rows = Vec::new();
@@ -480,8 +471,69 @@ fn extract_session_from_connection(
     let (tool_calls, usage_records) = acc.finish(gen_rows);
     Ok(crate::agy::AgyExtractedSession {
         session_id,
+        cascade_id,
+        has_parent_refs,
         tool_calls,
         usage_records,
         incomplete: !complete,
     })
+}
+
+pub(crate) fn read_trajectory_id_for_db(path: &Path) -> Option<String> {
+    let opened = open_database(path).ok()?;
+    let fallback = path
+        .file_stem()
+        .and_then(|s| s.to_str())
+        .unwrap_or("session")
+        .to_owned();
+    read_trajectory_ids(&opened.connection, &opened.watchdog, fallback)
+        .ok()
+        .map(|(session_id, _)| session_id)
+}
+
+fn read_trajectory_ids(
+    connection: &Connection,
+    watchdog: &AtomicU32,
+    fallback_session: String,
+) -> Result<(String, Option<String>), String> {
+    if !has_regular_table(connection, watchdog, "trajectory_meta")? {
+        return Ok((fallback_session, None));
+    }
+    watchdog.store(0, Ordering::Relaxed);
+    if let Ok((traj, cascade)) = connection.query_row(
+        "SELECT substr(trajectory_id, 1, 256), substr(cascade_id, 1, 256) FROM trajectory_meta LIMIT 1",
+        [],
+        |row| Ok((row.get::<_, Option<String>>(0)?, row.get::<_, Option<String>>(1)?)),
+    ) {
+        let session_id = traj
+            .filter(|s| !s.trim().is_empty())
+            .unwrap_or(fallback_session);
+        let cascade_id = cascade.filter(|s| !s.trim().is_empty());
+        return Ok((session_id, cascade_id));
+    }
+    watchdog.store(0, Ordering::Relaxed);
+    let session_id = connection
+        .query_row(
+            "SELECT substr(trajectory_id, 1, 256) FROM trajectory_meta LIMIT 1",
+            [],
+            |row| row.get::<_, String>(0),
+        )
+        .ok()
+        .filter(|s| !s.trim().is_empty())
+        .unwrap_or(fallback_session);
+    Ok((session_id, None))
+}
+
+fn has_parent_references(connection: &Connection, watchdog: &AtomicU32) -> bool {
+    if !has_regular_table(connection, watchdog, "parent_references").unwrap_or(false) {
+        return false;
+    }
+    watchdog.store(0, Ordering::Relaxed);
+    connection
+        .query_row(
+            "SELECT EXISTS(SELECT 1 FROM parent_references LIMIT 1)",
+            [],
+            |row| row.get::<_, bool>(0),
+        )
+        .unwrap_or(false)
 }

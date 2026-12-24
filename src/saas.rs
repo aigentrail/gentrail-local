@@ -1436,6 +1436,45 @@ fn tool_observation_trace_id(
     hex_id(&trace_key, 16)
 }
 
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub(crate) struct SubagentMeta {
+    pub is_subagent: bool,
+    pub parent_session_id: Option<String>,
+    pub child_session_id: Option<String>,
+    pub parent_tool_call_id: Option<String>,
+}
+
+impl SubagentMeta {
+    pub(crate) fn extra_attrs(&self) -> Vec<Value> {
+        let mut attrs = Vec::new();
+        if self.is_subagent {
+            attrs.push(attr_str("gentrail.subagent", "true"));
+        }
+        if let Some(parent) = self
+            .parent_session_id
+            .as_deref()
+            .filter(|s| !s.trim().is_empty())
+        {
+            attrs.push(attr_str("gentrail.parent_session_id", parent));
+        }
+        if let Some(child) = self
+            .child_session_id
+            .as_deref()
+            .filter(|s| !s.trim().is_empty())
+        {
+            attrs.push(attr_str("gentrail.child_session_id", child));
+        }
+        if let Some(call) = self
+            .parent_tool_call_id
+            .as_deref()
+            .filter(|s| !s.trim().is_empty())
+        {
+            attrs.push(attr_str("gentrail.parent_tool_call_id", call));
+        }
+        attrs
+    }
+}
+
 /// Build the parent `invoke_agent` + child `execute_tool` / `TOOL` OTLP span
 /// pair matching `product/cli/internal/guard/observation.go` and
 /// `product/ingestion/lambda-authproxy/extract.go`.
@@ -1475,6 +1514,20 @@ fn build_tool_observation_spans(
     ];
     root_attrs.extend(extra_attrs.iter().cloned());
 
+    let mut tool_attrs = vec![
+        attr_str("openinference.span.kind", "TOOL"),
+        attr_str("gen_ai.operation.name", "execute_tool"),
+        attr_str("tool.name", tool_name),
+        attr_str("gen_ai.tool.name", tool_name),
+        attr_str("aigentrail.agent.id", agent_id),
+        attr_str("agent.name", agent_id),
+        attr_str("session.id", session_id),
+        attr_str("gen_ai.tool.call.id", call_id),
+        attr_str("input.value", &args_json),
+        attr_str("output.value", output_text),
+    ];
+    tool_attrs.extend(extra_attrs.iter().cloned());
+
     let root = json!({
         "traceId": trace_id,
         "spanId": root_span_id,
@@ -1494,18 +1547,7 @@ fn build_tool_observation_spans(
         "startTimeUnixNano": at_str,
         "endTimeUnixNano": at_str,
         "status": { "code": status_code },
-        "attributes": [
-            attr_str("openinference.span.kind", "TOOL"),
-            attr_str("gen_ai.operation.name", "execute_tool"),
-            attr_str("tool.name", tool_name),
-            attr_str("gen_ai.tool.name", tool_name),
-            attr_str("aigentrail.agent.id", agent_id),
-            attr_str("agent.name", agent_id),
-            attr_str("session.id", session_id),
-            attr_str("gen_ai.tool.call.id", call_id),
-            attr_str("input.value", &args_json),
-            attr_str("output.value", output_text),
-        ],
+        "attributes": tool_attrs,
     });
     [root, tool]
 }
@@ -1526,7 +1568,7 @@ fn build_usage_record_span(
     cache_write_5m: i64,
     cache_write_1h: i64,
     at_ns: u64,
-    subagent: bool,
+    subagent: &SubagentMeta,
 ) -> Value {
     let total = input + output + cache_read + cache_write_5m + cache_write_1h;
     let trace_key = format!(
@@ -1563,9 +1605,10 @@ fn build_usage_record_span(
         attr_int("gentrail.usage.cache_write_1h_tokens", cache_write_1h),
         attr_int("gen_ai.usage.total_tokens", total),
     ];
-    if subagent {
+    if subagent.is_subagent {
         attrs.push(attr_str("gentrail.usage.subagent", "true"));
     }
+    attrs.extend(subagent.extra_attrs());
     json!({
         "traceId": trace_id,
         "spanId": span_id,
@@ -2273,6 +2316,88 @@ struct ParsedToolCall {
     tool_name: String,
     args: Value,
     at_ns: u64,
+    subagent: SubagentMeta,
+}
+
+fn clean_session_ref(raw: &str) -> Option<String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() || trimmed.len() > 512 {
+        return None;
+    }
+    // Some hosts record a parent transcript path; keep only the session stem so
+    // local filesystem paths never cross the telemetry boundary.
+    let id = if trimmed.contains('/') || trimmed.contains('\\') {
+        Path::new(trimmed)
+            .file_stem()
+            .and_then(|s| s.to_str())
+            .unwrap_or("")
+            .trim()
+    } else {
+        trimmed
+    };
+    if id.is_empty() || id.len() > 256 || id.chars().any(char::is_control) {
+        return None;
+    }
+    Some(id.to_owned())
+}
+
+fn detect_record_subagent(val: &Value) -> (bool, Option<String>, Option<String>) {
+    let mut is_subagent = val["isSidechain"] == true
+        || val["is_sidechain"] == true
+        || val["isSubagent"] == true
+        || val["is_subagent"] == true
+        || val["subagent"] == true;
+    let mut parent_session = None;
+    let parent_call = [
+        val.get("parentToolCallId"),
+        val.get("parent_tool_call_id"),
+        val["message"].get("parentToolCallId"),
+        val["message"].get("parent_tool_call_id"),
+    ]
+    .into_iter()
+    .flatten()
+    .filter_map(Value::as_str)
+    .find_map(clean_session_ref);
+    if parent_call.is_some() {
+        is_subagent = true;
+    }
+    match val["type"].as_str() {
+        Some("session_meta") => {
+            let p = &val["payload"];
+            if p["source"].as_str() == Some("subagent") || p["source"].get("subagent").is_some() {
+                is_subagent = true;
+            }
+            let codex_parent = [
+                p["source"]["subagent"]["thread_spawn"]["parent_thread_id"].as_str(),
+                p["source"]["subagent"]["parent_thread_id"].as_str(),
+                p["parent_thread_id"].as_str(),
+            ]
+            .into_iter()
+            .flatten()
+            .find_map(clean_session_ref);
+            if let Some(pid) = codex_parent {
+                is_subagent = true;
+                parent_session = Some(pid);
+            }
+        }
+        Some("session") => {
+            let omp_parent = [
+                val["parentSession"].as_str(),
+                val["parent_session"].as_str(),
+                val["parentSessionId"].as_str(),
+                val["parent_session_id"].as_str(),
+            ]
+            .into_iter()
+            .flatten()
+            .find_map(clean_session_ref);
+            if let Some(pid) = omp_parent {
+                is_subagent = true;
+                parent_session = Some(pid);
+            }
+        }
+        _ => {}
+    }
+    (is_subagent, parent_session, parent_call)
 }
 
 #[path = "saas_rollout.rs"]
@@ -2386,11 +2511,23 @@ fn collect_session_records(
             .and_then(|s| s.to_str())
             .unwrap_or("session")
             .to_owned();
-        let is_subagent = path
+        let path_is_subagent = path
             .components()
             .any(|c| c.as_os_str().to_str() == Some("subagents"));
+        let path_parent_session = if path_is_subagent {
+            path.parent()
+                .and_then(Path::parent)
+                .and_then(Path::file_name)
+                .and_then(|s| s.to_str())
+                .and_then(clean_session_ref)
+        } else {
+            None
+        };
 
-        let mut session_id = fallback_session;
+        let mut file_is_subagent = path_is_subagent;
+        let mut parent_session_id = path_parent_session.clone();
+        let mut raw_session_id = fallback_session.clone();
+        let mut session_id = path_parent_session.unwrap_or(fallback_session);
         let mut admitted = matches!(ctx.scope, Scope::User);
         let mut contains_future = false;
         let mut codex = rollout::Rollout::default();
@@ -2421,14 +2558,42 @@ fn collect_session_records(
                     Ok(None) => {}
                 }
             }
+            let (rec_subagent, rec_parent, rec_parent_call) = detect_record_subagent(&val);
+            if matches!(val["type"].as_str(), Some("session" | "session_meta"))
+                || val["isSidechain"] == true
+                || val["is_sidechain"] == true
+            {
+                file_is_subagent |= rec_subagent;
+            }
+            if let Some(pid) = rec_parent {
+                file_is_subagent = true;
+                parent_session_id = Some(pid);
+            }
             let id = match val["type"].as_str() {
                 Some("session") => val["id"].as_str(),
                 Some("session_meta") => val["payload"]["id"].as_str(),
                 _ => val["sessionId"].as_str(),
             };
             if let Some(id) = id.filter(|id| !id.is_empty()) {
-                session_id = id.to_owned();
+                raw_session_id = id.to_owned();
+                if parent_session_id.is_none() {
+                    session_id = id.to_owned();
+                }
             }
+            if let Some(ref pid) = parent_session_id {
+                session_id = pid.clone();
+            }
+            let child_session_id = if file_is_subagent && raw_session_id != session_id {
+                Some(raw_session_id.clone())
+            } else {
+                None
+            };
+            let record_subagent_meta = SubagentMeta {
+                is_subagent: file_is_subagent || rec_subagent,
+                parent_session_id: parent_session_id.clone(),
+                child_session_id: child_session_id.clone(),
+                parent_tool_call_id: rec_parent_call.clone(),
+            };
             observe_turn(&val, record_idx, &mut turn);
             let at_ns = parse_timestamp_ns(&val, val.get("message"), fallback_ns);
             let selected = at_ns >= start_ns && at_ns <= end_ns;
@@ -2479,11 +2644,25 @@ fn collect_session_records(
                                     .unwrap_or_else(|| json!({}));
                                 sanitize_tool_args(ctx.client_name, &raw_args)
                             };
+                            let block_parent_call = b
+                                .get("parentToolCallId")
+                                .or_else(|| b.get("parent_tool_call_id"))
+                                .and_then(Value::as_str)
+                                .and_then(clean_session_ref)
+                                .or_else(|| record_subagent_meta.parent_tool_call_id.clone());
+                            let tool_subagent = SubagentMeta {
+                                is_subagent: record_subagent_meta.is_subagent
+                                    || block_parent_call.is_some(),
+                                parent_session_id: record_subagent_meta.parent_session_id.clone(),
+                                child_session_id: record_subagent_meta.child_session_id.clone(),
+                                parent_tool_call_id: block_parent_call,
+                            };
                             tool_calls.push(ParsedToolCall {
                                 call_id: cid,
                                 tool_name: name.to_owned(),
                                 args,
                                 at_ns,
+                                subagent: tool_subagent,
                             });
                         } else if k == "tool_result"
                             && let Some(cid) = b.get("tool_use_id").and_then(Value::as_str)
@@ -2570,7 +2749,7 @@ fn collect_session_records(
                                 cache_write_5m,
                                 cache_write_1h,
                                 at_ns,
-                                is_subagent,
+                                &record_subagent_meta,
                             );
                             if let Ok(encoded) = serde_json::to_vec(&span) {
                                 session_units.push(vec![encoded]);
@@ -2598,6 +2777,7 @@ fn collect_session_records(
                 let usage_iter = session_units.into_iter().map(Ok);
                 let tool_iter = tool_calls.into_iter().map(|tc| {
                     let outcome = outcomes.get(&tc.call_id).copied().unwrap_or_default();
+                    let extra = tc.subagent.extra_attrs();
                     let pair = build_tool_observation_spans(
                         ctx.agent_id,
                         ctx.client_name,
@@ -2607,7 +2787,7 @@ fn collect_session_records(
                         &tc.args,
                         outcome,
                         tc.at_ns,
-                        &[],
+                        &extra,
                     );
                     let root_bytes = serde_json::to_vec(&pair[0])
                         .map_err(|e| format!("serialize history span: {e}"))?;
