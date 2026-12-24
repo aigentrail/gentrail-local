@@ -2611,6 +2611,67 @@ fn truncate_chars(text: &str, max: usize) -> String {
     }
 }
 
+/// The totals of the projects section: projects and tokens, then spend and savings.
+fn usage_totals(
+    palette: &Palette,
+    analysis: &Analysis,
+    usage: &crate::usage::Usage,
+) -> [Vec<Span<'static>>; 2] {
+    let muted = Style::default().fg(palette.muted);
+    let bold = |color| Style::default().fg(color).add_modifier(Modifier::BOLD);
+    let projects = analysis.report.projects.len() as u64;
+    let label = if projects == 1 {
+        " project  ·  tokens "
+    } else {
+        " projects  ·  tokens "
+    };
+    [
+        vec![
+            Span::styled(format_count(projects), bold(palette.text)),
+            Span::styled(label, muted),
+            Span::styled(usage.tokens_text(), bold(palette.accent)),
+        ],
+        vec![
+            Span::styled("est. spend ", muted),
+            Span::styled(usage.cost_text(), bold(palette.warning)),
+            Span::styled("  ·  savings ", muted),
+            Span::styled(usage.savings_text(), bold(palette.success)),
+        ],
+    ]
+}
+
+/// At most `limit` rows, by spend, but never none for a report with projects. The
+/// last row adds up the projects left out, so the rows always match the total.
+fn project_rows(
+    report: &crate::report::Report,
+    limit: usize,
+) -> Vec<(String, crate::report::ProjectMetrics)> {
+    let mut rows: Vec<_> = report
+        .projects
+        .iter()
+        .map(|(name, metrics)| (name.clone(), metrics.clone()))
+        .collect();
+    rows.sort_by(|(_, a), (_, b)| {
+        b.estimated_cost_micros
+            .cmp(&a.estimated_cost_micros)
+            .then_with(|| b.tool_calls.cmp(&a.tool_calls))
+    });
+    if rows.len() > limit {
+        let rest = rows.split_off(limit.saturating_sub(1));
+        let mut sum = crate::report::ProjectMetrics::default();
+        for (_, metrics) in &rest {
+            sum.merge(metrics);
+        }
+        let label = if rows.is_empty() {
+            "project"
+        } else {
+            "more project"
+        };
+        rows.push((navigation::widgets::plural(rest.len() as u64, label), sum));
+    }
+    rows
+}
+
 struct OverviewView<'a> {
     scored: &'a [crate::factory::ScoredFinding],
     see_focus: SeeFocus,
@@ -2706,17 +2767,7 @@ fn draw_overview_dashboard(
         .into_iter()
         .map(|i| (&analysis.recommendations[i], analysis.finding(i)))
         .collect();
-    let mut top_projects: Vec<_> = analysis
-        .report
-        .projects
-        .iter()
-        .filter(|(_, m)| m.input_tokens > 0 || m.output_tokens > 0 || m.duration_ms > 0)
-        .collect();
-    top_projects.sort_by(|a, b| {
-        b.1.estimated_cost_micros
-            .cmp(&a.1.estimated_cost_micros)
-            .then_with(|| b.1.tool_calls.cmp(&a.1.tool_calls))
-    });
+    let usage = analysis.report.usage();
     let list_rows = by_tool.len().max(cats.len()).clamp(1, 6) as u16;
     let see_height = 11 + list_rows;
     let findings_height = if top_findings.is_empty() {
@@ -2724,17 +2775,39 @@ fn draw_overview_dashboard(
     } else {
         4 + top_findings.len() as u16
     };
-    let projects_height = if top_projects.is_empty() {
-        0
-    } else {
-        5 + top_projects.len().min(4) as u16
-    };
     let ctrl_height = if scored.is_empty() {
         7
     } else {
         7 + scored.len().min(4) as u16
     };
     let single_stats_row = area.width >= 150;
+    let note_height = u16::from(usage.note.is_some());
+    let stats_height = if single_stats_row { 2 } else { 3 };
+    // List as many projects as fit beside the other sections. When none fit, SEE
+    // gives up its spare tool rows.
+    let used = stats_height
+        + see_height
+        + findings_height
+        + u16::from(findings_height > 0)
+        + ctrl_height
+        + 3;
+    let fitting = |spare: u16| {
+        (1..=6)
+            .rev()
+            .map(|rows| project_rows(&analysis.report, rows))
+            .find(|rows| used + 3 + rows.len() as u16 + note_height <= area.height + spare)
+            .map(|rows| (rows, spare))
+    };
+    let projects = fitting(0).or_else(|| fitting(3));
+    let see_height = see_height - projects.as_ref().map_or(0, |(_, spare)| *spare);
+    let projects = projects.map(|(rows, _)| rows);
+    let projects_height = projects
+        .as_ref()
+        .map_or(0, |rows| 3 + rows.len() as u16 + note_height);
+    // The totals and the reason move up when the projects have no room.
+    let stats_height = stats_height + if projects.is_none() { note_height } else { 0 };
+    let hidden = projects.is_none();
+    let projects = projects.unwrap_or_default();
     let [
         stats_row,
         _,
@@ -2747,7 +2820,7 @@ fn draw_overview_dashboard(
         ctrl_row,
         _,
     ] = Layout::vertical([
-        Constraint::Length(if single_stats_row { 1 } else { 2 }),
+        Constraint::Length(stats_height),
         Constraint::Length(1),
         Constraint::Length(see_height),
         Constraint::Length(1),
@@ -2818,7 +2891,7 @@ fn draw_overview_dashboard(
         ),
         Span::styled(" corrections", muted),
     ];
-    let stats_lines = if single_stats_row {
+    let mut stats_lines = if single_stats_row {
         let mut combined = core_spans;
         combined.push(Span::styled("  ·  ", muted));
         combined.extend(friction_spans);
@@ -2826,6 +2899,13 @@ fn draw_overview_dashboard(
     } else {
         vec![Line::from(core_spans), Line::from(friction_spans)]
     };
+    let [tokens, spend] = usage_totals(palette, analysis, &usage);
+    stats_lines.push(Line::from(
+        [tokens, vec![Span::styled("  ·  ", muted)], spend].concat(),
+    ));
+    if hidden {
+        stats_lines.extend(usage.note.clone().map(|note| Line::styled(note, muted)));
+    }
     frame.render_widget(Paragraph::new(stats_lines), stats_row);
 
     // TOP FINDINGS card (top 3 actionable recommendations with interactive selector)
@@ -3060,33 +3140,32 @@ fn draw_overview_dashboard(
     frame.render_widget(Paragraph::new(struggle_lines), struggle_col);
 
     // PROJECTS card (per-project tokens, estimated cost, duration, sub-agents, models)
-    if !top_projects.is_empty() && projects_row.height >= 5 {
-        let savings = analysis.report.cost_savings_summary();
-        let p_title = if savings.total_cost_micros > 0 && savings.total_savings_micros > 0 {
-            format!(
-                "PROJECTS · Est. spend ${:.2} · Potential savings ${:.2} ({}% recoverable)",
-                savings.total_cost_micros as f64 / 1_000_000.0,
-                savings.total_savings_micros as f64 / 1_000_000.0,
-                savings.recoverable_pct,
-            )
-        } else {
-            "PROJECTS · Tokens, estimated cost & duration".to_owned()
-        };
+    if projects_row.height > 0 {
+        let mut p_title = format!(
+            "PROJECTS · Est. spend {} · Potential savings {}",
+            usage.cost_text(),
+            usage.savings_text(),
+        );
+        if let Some(savings) = usage.savings {
+            p_title.push_str(&format!(" ({}% recoverable)", savings.recoverable_pct));
+        }
         let p_card = section_panel(palette, &p_title);
         let p_inner = p_card.inner(projects_row);
         frame.render_widget(p_card, projects_row);
-        let mut p_lines = vec![Line::from(vec![
-            Span::styled(format!("{:<22} ", "PROJECT"), muted),
-            Span::styled(format!("{:>8} ", "SESSIONS"), muted),
-            Span::styled(format!("{:>10} ", "TOKENS"), muted),
-            Span::styled(format!("{:>9} ", "EST COST"), muted),
-            Span::styled(format!("{:>8} ", "DURATION"), muted),
-            Span::styled(format!("{:>10} ", "SUB-AGENTS"), muted),
-            Span::styled("MODELS", muted),
-        ])];
-        for (name, m) in top_projects.iter().take(4) {
-            let total_tokens = m.input_tokens + m.output_tokens + m.cache_read_tokens;
-            let cost_usd = m.estimated_cost_micros as f64 / 1_000_000.0;
+        let mut p_lines = Vec::new();
+        if !projects.is_empty() {
+            p_lines.push(Line::from(vec![
+                Span::styled(format!("{:<22} ", "PROJECT"), muted),
+                Span::styled(format!("{:>8} ", "SESSIONS"), muted),
+                Span::styled(format!("{:>10} ", "TOKENS"), muted),
+                Span::styled(format!("{:>9} ", "EST COST"), muted),
+                Span::styled(format!("{:>8} ", "DURATION"), muted),
+                Span::styled(format!("{:>10} ", "SUB-AGENTS"), muted),
+                Span::styled("MODELS", muted),
+            ]));
+        }
+        for (name, m) in &projects {
+            let usage = m.usage();
             let mins = m.duration_ms as f64 / 60_000.0;
             let models = if m.models.is_empty() {
                 "—".to_owned()
@@ -3104,8 +3183,8 @@ fn draw_overview_dashboard(
                     format!("{:>8} ", format_count(u64::from(m.sessions))),
                     muted,
                 ),
-                Span::styled(format!("{:>10} ", format_count(total_tokens)), accent),
-                Span::styled(format!("{:>9} ", format!("${cost_usd:.2}")), warning),
+                Span::styled(format!("{:>10} ", usage.tokens_text()), accent),
+                Span::styled(format!("{:>9} ", usage.cost_text()), warning),
                 Span::styled(format!("{:>7.1}m ", mins), muted),
                 Span::styled(
                     format!("{:>10} ", format_count(u64::from(m.sub_agents))),
@@ -3114,6 +3193,7 @@ fn draw_overview_dashboard(
                 Span::styled(models, muted),
             ]));
         }
+        p_lines.extend(usage.note.clone().map(|note| Line::styled(note, muted)));
         frame.render_widget(Paragraph::new(p_lines), p_inner);
     }
 
@@ -3239,6 +3319,11 @@ fn scan_details(
         ),
         bold,
     )];
+    let usage = analysis.report.usage();
+    if sessions > 0 {
+        lines.extend(usage_totals(palette, analysis, &usage).map(Line::from));
+        lines.extend(usage.note.clone().map(|note| Line::styled(note, muted)));
+    }
     if !coverage.by_source.is_empty() {
         lines.push(Line::styled(result_title(analysis), bold));
         if analysis.open_suggestions() == 0 && !coverage.uncertain() && sessions > 0 {
@@ -3355,6 +3440,29 @@ fn scan_details(
                     }),
             ));
         }
+    }
+    if !analysis.report.projects.is_empty() {
+        lines.push(Line::raw(""));
+        lines.push(Line::styled("Projects", bold));
+        lines.push(Line::raw(""));
+        let rows: Vec<_> = project_rows(&analysis.report, usize::MAX)
+            .into_iter()
+            .map(|(name, metrics)| {
+                let usage = metrics.usage();
+                vec![
+                    (recommendations::display_text(&name), palette.text),
+                    (format_count(metrics.sessions.into()), palette.text),
+                    (usage.tokens_text(), palette.accent),
+                    (usage.cost_text(), palette.warning),
+                ]
+            })
+            .collect();
+        lines.extend(table_lines(
+            palette,
+            &["Project", "Sessions", "Tokens", "Est. cost"],
+            &rows,
+            TableLayout::Details { width },
+        ));
     }
     lines.push(Line::raw(""));
     lines.push(Line::styled("Scan coverage", bold));

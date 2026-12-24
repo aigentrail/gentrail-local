@@ -85,8 +85,9 @@ pub(crate) struct RecordState {
     frustration: crate::frustration::SessionSignals,
     sequence: crate::analysis::Sequence,
     seen_prompts: std::collections::BTreeSet<[u8; 32]>,
-    #[serde(skip)]
     project_name: Option<String>,
+    /// Set when the session has activity that the report counts.
+    active: bool,
     first_ts: Option<DateTime<Utc>>,
     last_ts: Option<DateTime<Utc>>,
     saw_sidechain: bool,
@@ -275,6 +276,8 @@ struct Payload<'a> {
     source: Option<&'a RawValue>,
     #[serde(borrow)]
     parent_thread_id: Option<Cow<'a, str>>,
+    #[serde(borrow)]
+    cwd: Option<&'a RawValue>,
 }
 
 #[derive(Default, Deserialize)]
@@ -374,7 +377,8 @@ impl RecordState {
     pub(crate) fn finish(&self, report: &mut Report) {
         report.coverage.unresolved_tool_calls += self.unresolved_calls();
         report.diagnostics.merge(self.diagnostics.clone());
-        if self.session_metrics.tool_calls > 0
+        if self.active
+            || self.session_metrics.tool_calls > 0
             || self.session_metrics.input_tokens > 0
             || self.session_metrics.output_tokens > 0
         {
@@ -383,7 +387,8 @@ impl RecordState {
             if self.saw_sidechain {
                 metrics.sub_agents = metrics.sub_agents.max(1);
             }
-            if let (Some(first), Some(last)) = (self.first_ts, self.last_ts) {
+            metrics.span = self.first_ts.zip(self.last_ts);
+            if let Some((first, last)) = metrics.span {
                 let elapsed = (last - first).num_milliseconds().max(0) as u64;
                 // Cap single-session wall span at 24h so resumed week-old logs don't skew totals.
                 metrics.duration_ms = elapsed.min(86_400_000);
@@ -412,12 +417,14 @@ impl RecordState {
             event.patterns = std::mem::take(&mut self.sequence.matches);
             self.history_risk_adjustment = 0;
             if event.counts != Counts::default() || !event.patterns.is_empty() {
+                self.active = true;
                 if events.len() == crate::history::EVENTS_MAX {
                     return Err("local history event limit exceeded".into());
                 }
                 events.push(event);
             }
         } else {
+            self.active |= before != after;
             self.sequence.matches.clear();
         }
         Ok(())
@@ -425,6 +432,15 @@ impl RecordState {
 
     pub(crate) fn set_timestamp(&mut self, timestamp: DateTime<Utc>) {
         self.timestamp = Some(timestamp);
+    }
+
+    /// Call for each record in the report window.
+    pub(crate) fn extend_span(&mut self, timestamp: DateTime<Utc>) {
+        self.first_ts = Some(
+            self.first_ts
+                .map_or(timestamp, |first| first.min(timestamp)),
+        );
+        self.last_ts = Some(self.last_ts.map_or(timestamp, |last| last.max(timestamp)));
     }
 
     pub(crate) fn record(
@@ -474,19 +490,22 @@ impl RecordState {
             self.sequence.break_chain();
             return Ok(());
         }
-        if self.first_ts.is_none_or(|t| timestamp < t) {
-            self.first_ts = Some(timestamp);
-        }
-        if self.last_ts.is_none_or(|t| timestamp > t) {
-            self.last_ts = Some(timestamp);
-        }
+        self.extend_span(timestamp);
         let content = entry
             .message
             .as_ref()
             .and_then(|message| message.content)
             .map(Content::parse);
+        // Codex records the directory in the payload.
+        let payload_cwd = entry
+            .payload
+            .as_ref()
+            .and_then(|payload| raw_value(payload.cwd));
         if self.project_name.is_none()
-            && let Some(cwd) = entry.cwd.as_deref()
+            && let Some(cwd) = entry
+                .cwd
+                .as_deref()
+                .or_else(|| payload_cwd.as_ref().and_then(Value::as_str))
             && let Some(base) = std::path::Path::new(cwd)
                 .file_name()
                 .and_then(|n| n.to_str())

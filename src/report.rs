@@ -57,7 +57,12 @@ pub struct ProjectMetrics {
     pub duration_ms: u64,
     pub sub_agents: u32,
     pub models: std::collections::BTreeSet<String>,
+    /// Times of the first and last record that these totals include.
+    #[serde(default)]
+    pub span: Option<(DateTime<Utc>, DateTime<Utc>)>,
 }
+
+pub(crate) type Projects = std::collections::BTreeMap<String, ProjectMetrics>;
 
 #[derive(Clone, Copy, Default, Debug, PartialEq, Eq)]
 pub struct CostSavingsSummary {
@@ -96,6 +101,10 @@ impl ProjectMetrics {
         self.duration_ms = self.duration_ms.saturating_add(other.duration_ms);
         self.sub_agents = self.sub_agents.saturating_add(other.sub_agents);
         self.models.extend(other.models.iter().cloned());
+        self.span = match (self.span, other.span) {
+            (Some(a), Some(b)) => Some((a.0.min(b.0), a.1.max(b.1))),
+            (a, b) => a.or(b),
+        };
     }
 
     /// Estimates recoverable savings from prompt cache writes that are not amortized
@@ -283,7 +292,7 @@ pub struct Report {
     #[serde(skip)]
     pub diagnostics: crate::fix::Diagnostics,
     #[serde(skip)]
-    pub projects: std::collections::BTreeMap<String, ProjectMetrics>,
+    pub projects: Projects,
 }
 
 impl PartialEq for Report {
@@ -384,7 +393,11 @@ impl Report {
         self.agy.merge(&other.agy);
         crate::history::merge_coverage(&mut self.coverage, &other.coverage);
         self.diagnostics.merge(other.diagnostics.clone());
-        for (project, metrics) in &other.projects {
+        self.merge_projects(&other.projects);
+    }
+
+    pub(crate) fn merge_projects(&mut self, projects: &Projects) {
+        for (project, metrics) in projects {
             self.projects
                 .entry(project.clone())
                 .or_default()

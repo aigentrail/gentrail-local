@@ -24,9 +24,10 @@ hides while you edit settings, confirm changes or review a fix.
    discovery checks for accessible directories, not session contents.
 3. Press Enter to scan locally. Gentrail opens logs in the selected folders to
    check dates and project metadata. Those logs can include conversations and
-   tool activity from other projects. It saves summaries, not transcript text.
-   Esc requests cancellation between files. No hooks are installed. If no source
-   is selected, Enter shows a sample instead and saves no results.
+   tool activity from other projects. It saves summaries with the project folder
+   name, not transcript text or full paths. Esc requests cancellation between
+   files. No hooks are installed. If no source is selected, Enter shows a sample
+   instead and saves no results.
 
 **Read the evidence.** Use ↑ and ↓ to browse suggestions. When there's room, the
 pane on the right shows what happened, the proposed change and how often the

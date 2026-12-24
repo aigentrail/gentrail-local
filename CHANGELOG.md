@@ -22,6 +22,14 @@ and this project adheres to
 
 ### Fixed
 
+- The See page always shows projects, estimated spend and potential savings. A
+  scan used to drop these totals, so the section disappeared. Without token
+  counts in the logs, the page says `unknown` and gives the reason. Smaller
+  terminals show the totals too, and `scan --json --recommendations` has the same
+  numbers, with `null` for unknown. Tool counts now leave out activity from
+  before the scan window, so they add up to the number of calls. For this, the
+  local `history.db` now keeps each session's project folder name, without the
+  path. The first scan after the update reads all history files again.
 - Suggestions show the same matches and sessions on every page. The preview used
   to add up only the five busiest sessions, so 9 matches across 8 sessions read
   as 6 events across 5 sessions. Suggestions now list every matched session, in

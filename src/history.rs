@@ -1,8 +1,9 @@
-//! Local-only, content-free history. No transcript strings cross this boundary.
+//! Local-only history without prompts, arguments or outputs. The only names it
+//! keeps for a session are its project folder, tools and models.
 #[cfg(test)]
 #[path = "history_tests.rs"]
 mod tests;
-use crate::report::{Counts, Coverage, Report, Source};
+use crate::report::{Counts, Coverage, Projects, Report, Source};
 use crate::scope::Scope;
 use chrono::{DateTime, Utc};
 use rusqlite::{Connection, OptionalExtension, params};
@@ -362,7 +363,12 @@ impl History {
         format!("{:x}", hash.finalize())
     }
 
-    pub(crate) fn save_enrichments(&self, key: &str, counts: &Counts) -> Result<(), String> {
+    pub(crate) fn save_enrichments(
+        &self,
+        key: &str,
+        counts: &Counts,
+        projects: &Projects,
+    ) -> Result<(), String> {
         #[derive(Serialize)]
         struct Enrichments<'a> {
             tool_stats: &'a std::collections::BTreeMap<String, crate::report::ToolStats>,
@@ -372,6 +378,7 @@ impl History {
             turns_with_three_plus_errors: u64,
             turns_with_fifty_plus_calls: u64,
             repeated_tool_approaches: u64,
+            projects: &'a Projects,
         }
         let payload = serde_json::to_string(&Enrichments {
             tool_stats: &counts.tool_stats,
@@ -381,6 +388,7 @@ impl History {
             turns_with_three_plus_errors: counts.turns_with_three_plus_errors,
             turns_with_fifty_plus_calls: counts.turns_with_fifty_plus_calls,
             repeated_tool_approaches: counts.repeated_tool_approaches,
+            projects,
         })
         .map_err(|_| DATABASE_ERROR)?;
         let mut stmt = self
@@ -394,7 +402,7 @@ impl History {
         Ok(())
     }
 
-    pub(crate) fn load_enrichments(&self, key: &str) -> Option<Counts> {
+    pub(crate) fn load_enrichments(&self, key: &str) -> Option<Enrichments> {
         let mut stmt = self
             .connection
             .prepare_cached("SELECT payload FROM session_enrichments WHERE session_key = ?")
@@ -451,6 +459,8 @@ impl History {
 
     /// Aggregates a cached session in SQL directly into `report`, avoiding
     /// per-event allocation when recommendations (`Observations`) are not needed.
+    /// Returns the totals that aren't events, or nothing when the cache has no
+    /// entry for this file.
     pub(crate) fn apply_cached_summary(
         &self,
         key: &str,
@@ -458,7 +468,7 @@ impl History {
         window_fingerprint: Option<&str>,
         source: Source,
         report: &mut Report,
-    ) -> Result<bool, String> {
+    ) -> Result<Option<Enrichments>, String> {
         let mut stmt = self
             .connection
             .prepare_cached(
@@ -474,10 +484,10 @@ impl History {
             .optional()
             .map_err(|_| DATABASE_ERROR)?;
         let Some((summary, enrichments_json)) = row else {
-            return Ok(false);
+            return Ok(None);
         };
         let Some(enriched) = parse_enrichments(&enrichments_json) else {
-            return Ok(false);
+            return Ok(None);
         };
         let coverage: Coverage = serde_json::from_str(&summary).map_err(|_| DATABASE_ERROR)?;
         let start = report
@@ -566,8 +576,7 @@ impl History {
         merge_coverage(&mut report.coverage, &coverage);
         let target_counts = source_counts_mut(report, source);
         target_counts.merge(&counts);
-        target_counts.merge_enrichments(&enriched);
-        Ok(true)
+        Ok(Some(enriched))
     }
 
     pub(crate) fn load_with_enrichments(
@@ -576,7 +585,7 @@ impl History {
         fingerprint: &str,
         window_fingerprint: Option<&str>,
         report: &Report,
-    ) -> Result<Option<(Coverage, Vec<Event>, Counts)>, String> {
+    ) -> Result<Option<(Coverage, Vec<Event>, Enrichments)>, String> {
         let mut stmt = self
             .connection
             .prepare_cached(
@@ -865,9 +874,17 @@ struct LocalMetadata {
     patterns: Vec<crate::analysis::Pattern>,
 }
 
-fn parse_enrichments(payload: &str) -> Option<Counts> {
+/// Totals that don't belong to a single event. They cover the whole file, not
+/// only the report window.
+pub(crate) struct Enrichments {
+    pub counts: Counts,
+    pub projects: Projects,
+}
+
+fn parse_enrichments(payload: &str) -> Option<Enrichments> {
     #[derive(serde::Deserialize)]
-    struct Enrichments {
+    struct Payload {
+        projects: Projects,
         #[serde(default)]
         tool_stats: std::collections::BTreeMap<String, crate::report::ToolStats>,
         #[serde(default)]
@@ -883,8 +900,8 @@ fn parse_enrichments(payload: &str) -> Option<Counts> {
         #[serde(default)]
         repeated_tool_approaches: u64,
     }
-    let parsed: Enrichments = serde_json::from_str(payload).ok()?;
-    Some(Counts {
+    let parsed: Payload = serde_json::from_str(payload).ok()?;
+    let counts = Counts {
         tool_stats: parsed.tool_stats,
         failure_categories: parsed.failure_categories,
         internal_advisor_messages: parsed.internal_advisor_messages,
@@ -893,6 +910,10 @@ fn parse_enrichments(payload: &str) -> Option<Counts> {
         turns_with_fifty_plus_calls: parsed.turns_with_fifty_plus_calls,
         repeated_tool_approaches: parsed.repeated_tool_approaches,
         ..Counts::default()
+    };
+    Some(Enrichments {
+        counts,
+        projects: parsed.projects,
     })
 }
 

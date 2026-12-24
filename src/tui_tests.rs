@@ -2058,6 +2058,50 @@ fn dst_tui_frontier_explorer_and_frame_invariants() -> Result<(), Box<dyn std::e
     Ok(())
 }
 
+// Regression: A scan dropped its project totals, so the page left out projects, spend and savings.
+#[test]
+fn see_page_always_explains_projects_spend_and_savings() -> Result<(), Box<dyn std::error::Error>> {
+    let home = crate::test_home()?;
+    let session = home.path().join(".claude/projects/shop/session.jsonl");
+    std::fs::create_dir_all(session.parent().ok_or("no parent")?)?;
+    let scan = |usage: &str| -> Result<Analysis, Box<dyn std::error::Error>> {
+        std::fs::write(
+            &session,
+            format!(
+                r#"{{"type":"assistant","cwd":"/work/shop","timestamp":"2026-01-10T10:00:00Z","message":{{"id":"m1","role":"assistant","model":"claude-sonnet-4-6","content":[{{"type":"tool_use","id":"1","name":"Read","input":{{}}}}]{usage}}}}}
+"#
+            ),
+        )?;
+        let end = "2026-02-01T00:00:00Z".parse()?;
+        Ok(crate::analysis::scan(home.path(), end, &Scope::User)?)
+    };
+    let mut app = app(Theme::Dark);
+    let mut page = |analysis, height| -> Result<String, Box<dyn std::error::Error>> {
+        app.scan = ScanState::Ready(Box::new(analysis));
+        app.view = View::Home;
+        let mut terminal = Terminal::new(TestBackend::new(120, height))?;
+        terminal.draw(|frame| app.draw(frame))?;
+        Ok(screen_text(&terminal))
+    };
+
+    let known = r#","usage":{"input_tokens":100000,"output_tokens":10000}"#;
+    let text = page(scan(known)?, 48)?;
+    assert!(text.contains("PROJECTS · Est. spend $0.45 · Potential savings $0.00"));
+    assert!(text.contains("shop                          1    110,000     $0.45"));
+    // A small terminal keeps the totals.
+    for text in [text, page(scan(known)?, 24)?] {
+        assert!(text.contains("1 project  ·  tokens 110,000"));
+        assert!(text.contains("est. spend $0.45  ·  savings $0.00"));
+    }
+
+    let text = page(scan("")?, 48)?;
+    assert!(text.contains("PROJECTS · Est. spend unknown · Potential savings unknown"));
+    assert!(text.contains("shop                          1    unknown   unknown"));
+    assert!(text.contains("These logs have no token counts that Gentrail can read"));
+    assert!(!text.contains("$0.00"));
+    Ok(())
+}
+
 // Integration: Verify currency prefix formatting, ScopePicker footer/paste, and Recommendations Evidence card/footer hints.
 #[test]
 fn visual_currency_and_footer_only_keybinds_hold() -> Result<(), Box<dyn std::error::Error>> {

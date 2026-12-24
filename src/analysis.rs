@@ -146,14 +146,7 @@ impl Analysis {
             .copied()
             .map(u64::from)
             .sum();
-        let (mut tokens, mut cost_micros) = (0_u64, 0_u64);
-        for m in self.report.projects.values() {
-            tokens = tokens
-                .saturating_add(m.input_tokens)
-                .saturating_add(m.output_tokens)
-                .saturating_add(m.cache_read_tokens);
-            cost_micros = cost_micros.saturating_add(m.estimated_cost_micros);
-        }
+        let usage = self.report.usage();
         let unknown = self.report.coverage.unknown_tool_outcomes;
         let classified = total.tool_calls.saturating_sub(unknown);
         let skipped = self
@@ -176,8 +169,8 @@ impl Analysis {
             "failed_tool_calls": total.failed_tool_calls,
             "outcomes_classified": classified,
             "outcomes_unknown": unknown,
-            "tokens": tokens,
-            "estimated_cost_usd": (cost_micros as f64) / 1_000_000.0,
+            "tokens": usage.tokens,
+            "estimated_cost_usd": usage.cost_micros.map(|micros| micros as f64 / 1_000_000.0),
             "risky_commands": total.potentially_risky_actions,
             "pii_matches": total.potential_pii_outputs,
             "security_status": if total.potentially_risky_actions == 0 && total.potential_pii_outputs == 0 {

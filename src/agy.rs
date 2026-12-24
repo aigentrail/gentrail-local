@@ -172,6 +172,7 @@ fn record_stream_inner<S: BlobSource + ?Sized>(
     if timestamp < report.window_start || timestamp >= report.window_end_exclusive {
         return Ok(());
     }
+    state.extend_span(timestamp);
     let metadata_call = step.metadata.as_ref().and_then(|metadata| {
         metadata
             .modified_tool_call
@@ -352,6 +353,7 @@ fn record_inner(step: Step, state: &mut RecordState, report: &mut Report) -> Res
     if timestamp < report.window_start || timestamp >= report.window_end_exclusive {
         return Ok(());
     }
+    state.extend_span(timestamp);
     let metadata_call = step.metadata.as_ref().and_then(|metadata| {
         metadata
             .modified_tool_call
