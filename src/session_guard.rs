@@ -707,6 +707,8 @@ pub enum RulePack {
 }
 
 impl RulePack {
+    pub const ALL: [Self; 3] = [Self::Trust, Self::Verification, Self::Thrash];
+
     pub fn parse(value: &str) -> Result<Self, String> {
         match value {
             "trust" => Ok(Self::Trust),
@@ -722,6 +724,13 @@ impl RulePack {
             Self::Verification => "verification",
             Self::Thrash => "thrash",
         }
+    }
+
+    /// A pack counts as installed only when every one of its rules is present and enabled.
+    pub fn installed(self, rules: &[RuleSummary]) -> bool {
+        self.rule_names()
+            .iter()
+            .all(|name| rules.iter().any(|rule| rule.name == *name && rule.enabled))
     }
 
     fn rules(self, action_override: Option<PackAction>) -> Vec<Value> {
@@ -790,11 +799,63 @@ impl PackAction {
         }
     }
 
-    fn as_str(self) -> &'static str {
+    pub fn as_str(self) -> &'static str {
         match self {
             Self::Block => "BLOCK",
             Self::Warn => "WARN",
         }
+    }
+}
+
+/// One executable rule proposed outside the starter packs.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct LocalRule {
+    pub name: String,
+    pub action: PackAction,
+    pub message: String,
+    pub expression: String,
+}
+
+impl LocalRule {
+    pub fn to_json(&self) -> Value {
+        json!({
+            "name": self.name,
+            "action": self.action.as_str(),
+            "enabled": true,
+            "message": self.message,
+            "condition": {"cel": self.expression},
+        })
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum RuleInstall {
+    Installed {
+        path: PathBuf,
+        total_rules: usize,
+    },
+    /// An identical rule, or an enabled rule with the same condition, already exists.
+    Present {
+        path: PathBuf,
+        name: String,
+    },
+}
+
+/// Rebuilds live session counters from recorded history, so replayed rules
+/// observe the same `e.session` fields as the hook.
+#[derive(Debug, Default)]
+pub struct ReplaySession {
+    state: SessionState,
+}
+
+impl ReplaySession {
+    pub fn pre(&mut self, tool_name: &str, tool_input: &Value) -> SessionSnapshot {
+        self.state.observe_pre_in_memory(0, tool_name, tool_input)
+    }
+
+    pub fn post(&mut self, tool_name: &str, tool_input: &Value, failed: bool) {
+        self.state
+            .observe_post_in_memory(0, tool_name, tool_input, failed);
     }
 }
 
@@ -845,17 +906,21 @@ fn canonical_rules_path(home: &Path, scope: &Scope) -> Result<PathBuf, String> {
     Ok(root.join(suffix))
 }
 
+/// Reads, edits, validates and atomically replaces rules.json. `edit` returns
+/// whether it changed the rules, so unchanged files are never rewritten.
 #[cfg(unix)]
-pub fn install_pack(
+fn edit_rules<R>(
     home: &Path,
     scope: &Scope,
-    pack: RulePack,
-    action_override: Option<PackAction>,
-) -> Result<PackInstallReport, String> {
+    create: bool,
+    edit: impl FnOnce(&mut Vec<Value>) -> Result<(R, bool), String>,
+) -> Result<(PathBuf, R, usize), String> {
     let path = canonical_rules_path(home, scope)?;
-    let target =
-        crate::hook_files::Target::open(&path, true, true)?.ok_or("cannot open rules.json")?;
-    let before = target.read()?;
+    let target = crate::hook_files::Target::open(&path, create, true)?;
+    let before = match &target {
+        Some(target) => target.read()?,
+        None => None,
+    };
     let mut document: Value = match before.as_deref() {
         Some(bytes) => {
             crate::hook::validate(bytes)?;
@@ -867,27 +932,44 @@ pub fn install_pack(
         .get_mut("rules")
         .and_then(Value::as_array_mut)
         .ok_or("rules.json is missing a rules array")?;
-
-    let mut installed = Vec::new();
-    let mut updated = Vec::new();
-    for rule in pack.rules(action_override) {
-        let name = rule["name"].as_str().unwrap_or_default().to_owned();
-        if let Some(existing) = rules
-            .iter_mut()
-            .find(|item| item["name"].as_str() == Some(name.as_str()))
-        {
-            *existing = rule;
-            updated.push(name);
-        } else {
-            rules.push(rule);
-            installed.push(name);
-        }
-    }
+    let (result, changed) = edit(rules)?;
     let total_rules = rules.len();
-    let mut encoded = serde_json::to_vec_pretty(&document).map_err(|_| "cannot encode rules")?;
-    encoded.push(b'\n');
-    crate::hook::validate(&encoded)?;
-    target.replace(&before, &Some(encoded))?;
+    if changed {
+        let target = target.ok_or("cannot open rules.json")?;
+        let mut encoded =
+            serde_json::to_vec_pretty(&document).map_err(|_| "cannot encode rules")?;
+        encoded.push(b'\n');
+        crate::hook::validate(&encoded)?;
+        target.replace(&before, &Some(encoded))?;
+    }
+    Ok((path, result, total_rules))
+}
+
+#[cfg(unix)]
+pub fn install_pack(
+    home: &Path,
+    scope: &Scope,
+    pack: RulePack,
+    action_override: Option<PackAction>,
+) -> Result<PackInstallReport, String> {
+    let (path, (installed, updated), total_rules) = edit_rules(home, scope, true, |rules| {
+        let mut installed = Vec::new();
+        let mut updated = Vec::new();
+        for rule in pack.rules(action_override) {
+            let name = rule["name"].as_str().unwrap_or_default().to_owned();
+            if let Some(existing) = rules
+                .iter_mut()
+                .find(|item| item["name"].as_str() == Some(name.as_str()))
+            {
+                *existing = rule;
+                updated.push(name);
+            } else {
+                rules.push(rule);
+                installed.push(name);
+            }
+        }
+        Ok(((installed, updated), true))
+    })?;
     Ok(PackInstallReport {
         path: path.display().to_string(),
         scope: scope.name(),
@@ -910,49 +992,22 @@ pub fn install_pack(
 
 #[cfg(unix)]
 pub fn remove_pack(home: &Path, scope: &Scope, pack: RulePack) -> Result<PackRemoveReport, String> {
-    let path = canonical_rules_path(home, scope)?;
-    let Some(target) = crate::hook_files::Target::open(&path, false, true)? else {
-        return Ok(PackRemoveReport {
-            path: path.display().to_string(),
-            scope: scope.name(),
-            pack: pack.name(),
-            removed: Vec::new(),
-            total_rules: 0,
+    let (path, removed, total_rules) = edit_rules(home, scope, false, |rules| {
+        let names = pack.rule_names();
+        let mut removed = Vec::new();
+        rules.retain(|item| {
+            if let Some(name) = item["name"].as_str()
+                && names.contains(&name)
+            {
+                removed.push(name.to_owned());
+                false
+            } else {
+                true
+            }
         });
-    };
-    let before = target.read()?;
-    let Some(bytes) = before.as_deref() else {
-        return Ok(PackRemoveReport {
-            path: path.display().to_string(),
-            scope: scope.name(),
-            pack: pack.name(),
-            removed: Vec::new(),
-            total_rules: 0,
-        });
-    };
-    crate::hook::validate(bytes)?;
-    let mut document: Value = serde_json::from_slice(bytes).map_err(|_| "invalid rules.json")?;
-    let rules = document
-        .get_mut("rules")
-        .and_then(Value::as_array_mut)
-        .ok_or("rules.json is missing a rules array")?;
-    let names = pack.rule_names();
-    let mut removed = Vec::new();
-    rules.retain(|item| {
-        if let Some(name) = item["name"].as_str()
-            && names.contains(&name)
-        {
-            removed.push(name.to_owned());
-            false
-        } else {
-            true
-        }
-    });
-    let total_rules = rules.len();
-    let mut encoded = serde_json::to_vec_pretty(&document).map_err(|_| "cannot encode rules")?;
-    encoded.push(b'\n');
-    crate::hook::validate(&encoded)?;
-    target.replace(&before, &Some(encoded))?;
+        let changed = !removed.is_empty();
+        Ok((removed, changed))
+    })?;
     Ok(PackRemoveReport {
         path: path.display().to_string(),
         scope: scope.name(),
@@ -968,6 +1023,49 @@ pub fn remove_pack(
     _scope: &Scope,
     _pack: RulePack,
 ) -> Result<PackRemoveReport, String> {
+    Err("Local rules require Unix".into())
+}
+
+/// Appends `rule` to rules.json without replacing any existing rule. A rule
+/// with the same name but different content is a conflict, never an overwrite.
+#[cfg(unix)]
+pub fn install_rule(home: &Path, scope: &Scope, rule: &LocalRule) -> Result<RuleInstall, String> {
+    let candidate = rule.to_json();
+    let (path, present, total_rules) = edit_rules(home, scope, true, |rules| {
+        if let Some(existing) = rules
+            .iter()
+            .find(|item| item["name"].as_str() == Some(rule.name.as_str()))
+        {
+            if *existing != candidate {
+                return Err(format!(
+                    "A different rule named {} already exists. Remove it before adding this one.",
+                    rule.name
+                ));
+            }
+            return Ok((Some(rule.name.clone()), false));
+        }
+        if let Some(covering) = rules.iter().find(|item| {
+            item["enabled"].as_bool() != Some(false)
+                && item["condition"]["cel"].as_str() == Some(rule.expression.as_str())
+        }) {
+            let name = covering["name"].as_str().unwrap_or("an unnamed rule");
+            return Ok((Some(name.to_owned()), false));
+        }
+        rules.push(candidate.clone());
+        Ok((None, true))
+    })?;
+    Ok(match present {
+        Some(name) => RuleInstall::Present { path, name },
+        None => RuleInstall::Installed { path, total_rules },
+    })
+}
+
+#[cfg(not(unix))]
+pub fn install_rule(
+    _home: &Path,
+    _scope: &Scope,
+    _rule: &LocalRule,
+) -> Result<RuleInstall, String> {
     Err("Local rules require Unix".into())
 }
 

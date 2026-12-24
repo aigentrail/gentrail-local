@@ -155,6 +155,9 @@ fn run_fault_suite(matcher: &cel::Matcher) -> FaultSuiteReport {
     report
 }
 
+// Calls awaiting a result. A session with more open calls drops the oldest state.
+const PENDING_CALLS_MAX: usize = 1024;
+
 fn replay_dir(dir: &Path, matcher: &cel::Matcher, result: &mut ReplayResult, depth: u8) {
     if depth > 4 {
         return;
@@ -176,6 +179,8 @@ fn replay_dir(dir: &Path, matcher: &cel::Matcher, result: &mut ReplayResult, dep
         };
         result.files_scanned += 1;
         let mut session_matched = false;
+        let mut session = crate::session_guard::ReplaySession::default();
+        let mut pending: BTreeMap<String, (String, Value)> = BTreeMap::new();
         for line in std::io::BufRead::lines(std::io::BufReader::new(file)) {
             let Ok(line) = line else {
                 continue;
@@ -183,17 +188,38 @@ fn replay_dir(dir: &Path, matcher: &cel::Matcher, result: &mut ReplayResult, dep
             let Ok(val) = serde_json::from_str::<Value>(&line) else {
                 continue;
             };
-            for (tool_name, tool_input) in extract_tool_calls(&val) {
-                result.total_calls += 1;
-                let event = json!({
-                    "hook_event_name": "PreToolUse",
-                    "tool_name": tool_name,
-                    "tool_input": tool_input,
-                });
-                if matcher.matches(&event).unwrap_or(false) {
-                    result.matched_calls += 1;
-                    session_matched = true;
-                    *result.by_tool.entry(tool_name).or_default() += 1;
+            for record in extract_records(&val) {
+                match record {
+                    Record::Call {
+                        id,
+                        tool_name,
+                        tool_input,
+                    } => {
+                        result.total_calls += 1;
+                        let snapshot = session.pre(&tool_name, &tool_input);
+                        let event = json!({
+                            "hook_event_name": "PreToolUse",
+                            "tool_name": tool_name,
+                            "tool_input": tool_input,
+                            "session": snapshot.to_json(),
+                        });
+                        if matcher.matches(&event).unwrap_or(false) {
+                            result.matched_calls += 1;
+                            session_matched = true;
+                            *result.by_tool.entry(tool_name.clone()).or_default() += 1;
+                        }
+                        if let Some(id) = id {
+                            if pending.len() >= PENDING_CALLS_MAX {
+                                pending.clear();
+                            }
+                            pending.insert(id, (tool_name, tool_input));
+                        }
+                    }
+                    Record::Result { id, failed } => {
+                        if let Some((tool_name, tool_input)) = pending.remove(&id) {
+                            session.post(&tool_name, &tool_input, failed);
+                        }
+                    }
                 }
             }
         }
@@ -203,11 +229,34 @@ fn replay_dir(dir: &Path, matcher: &cel::Matcher, result: &mut ReplayResult, dep
     }
 }
 
-fn extract_tool_calls(val: &Value) -> Vec<(String, Value)> {
-    let mut calls = Vec::new();
-    // Claude / pi / omp assistant message content blocks
-    if let Some(blocks) = val
-        .get("message")
+enum Record {
+    Call {
+        id: Option<String>,
+        tool_name: String,
+        tool_input: Value,
+    },
+    Result {
+        id: String,
+        failed: bool,
+    },
+}
+
+fn extract_records(val: &Value) -> Vec<Record> {
+    let mut records = Vec::new();
+    let message = val.get("message");
+    // pi / omp tool results are whole messages.
+    if let Some(message) = message
+        && message.get("role").and_then(Value::as_str) == Some("toolResult")
+        && let Some(id) = message.get("toolCallId").and_then(Value::as_str)
+    {
+        records.push(Record::Result {
+            id: id.to_owned(),
+            failed: message.get("isError").and_then(Value::as_bool) == Some(true),
+        });
+        return records;
+    }
+    // Claude / pi / omp message content blocks
+    if let Some(blocks) = message
         .and_then(|m| m.get("content"))
         .and_then(Value::as_array)
     {
@@ -221,12 +270,23 @@ fn extract_tool_calls(val: &Value) -> Vec<(String, Value)> {
                     .or_else(|| block.get("arguments"))
                     .cloned()
                     .unwrap_or_else(|| json!({}));
-                calls.push((name.to_owned(), input));
+                records.push(Record::Call {
+                    id: block.get("id").and_then(Value::as_str).map(str::to_owned),
+                    tool_name: name.to_owned(),
+                    tool_input: input,
+                });
+            } else if kind == "tool_result"
+                && let Some(id) = block.get("tool_use_id").and_then(Value::as_str)
+            {
+                records.push(Record::Result {
+                    id: id.to_owned(),
+                    failed: block.get("is_error").and_then(Value::as_bool) == Some(true),
+                });
             }
         }
     }
     // Generic / Codex top-level tool call
-    if calls.is_empty()
+    if records.is_empty()
         && let Some(name) = val
             .get("tool_name")
             .or_else(|| val.get("name"))
@@ -237,9 +297,13 @@ fn extract_tool_calls(val: &Value) -> Vec<(String, Value)> {
             .or_else(|| val.get("arguments"))
             .cloned()
             .unwrap_or_else(|| json!({}));
-        calls.push((name.to_owned(), input));
+        records.push(Record::Call {
+            id: None,
+            tool_name: name.to_owned(),
+            tool_input: input,
+        });
     }
-    calls
+    records
 }
 
 #[cfg(test)]
@@ -264,6 +328,13 @@ mod tests {
         assert!(res.matched_calls > 0);
         assert_eq!(res.matched_sessions, 1);
         assert_eq!(res.by_tool.get("Bash").copied(), Some(res.matched_calls));
+
+        // The fixture fails the same command three times. Only the third call
+        // follows two identical failures, so session-aware rules replay like the hook.
+        let retries = replay_cel(home, "e.session.identical_retry_streak >= 2")?;
+        assert_eq!(retries.matched_calls, 1);
+        assert_eq!(retries.matched_sessions, 1);
+        assert_eq!(retries.total_calls, res.total_calls);
         Ok(())
     }
 }

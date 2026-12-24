@@ -229,3 +229,71 @@ fn path_detection_respects_executability_precedence_and_explicit_selection()
     );
     Ok(())
 }
+
+#[test]
+fn guardrail_preview_replays_history_and_applies_without_clobbering()
+-> Result<(), Box<dyn std::error::Error>> {
+    use gentrail_local::analysis::{Recommendation, State};
+    use gentrail_local::scope::Scope;
+    use gentrail_local::session_guard::{
+        LocalRule, PackAction, RuleInstall, install_rule, list_rules,
+    };
+
+    let root = TempDir::new()?;
+    let home = root.path();
+    fs::create_dir_all(home.join(".claude/projects/demo"))?;
+    fs::copy(
+        concat!(env!("CARGO_MANIFEST_DIR"), "/tests/fixtures/claude.jsonl"),
+        home.join(".claude/projects/demo/session.jsonl"),
+    )?;
+
+    // Seed an existing user rule that must never be clobbered.
+    let existing = LocalRule {
+        name: "user:keep-existing".into(),
+        action: PackAction::Block,
+        message: "Existing rule".into(),
+        expression: "e.tool_name == 'LegacyTool'".into(),
+    };
+    install_rule(home, &Scope::User, &existing)?;
+
+    let safety = Recommendation {
+        id: "claude-corrections-safety".into(),
+        title: "Require approval for sensitive operations".into(),
+        agent: "Claude Code".into(),
+        count: 3,
+        sessions: 1,
+        evidence: Vec::new(),
+        action: "Ask for approval before destructive commands.".into(),
+        state: State::Open,
+    };
+    let preview = fix::guardrail_preview(home, &safety)?.ok_or("missing safety candidate")?;
+    assert!(preview.replay.matched_calls >= 3);
+    assert_eq!(preview.replay.matched_sessions, 1);
+    assert_eq!(
+        preview.summary(),
+        format!(
+            "This rule would have caught {}/{} historical tool calls across 1 session.",
+            preview.replay.matched_calls, preview.replay.total_calls
+        )
+    );
+
+    match install_rule(home, &Scope::User, &preview.rule)? {
+        RuleInstall::Installed { total_rules, .. } => assert_eq!(total_rules, 2),
+        other => return Err(format!("expected Installed, got {other:?}").into()),
+    }
+    // Re-applying the same rule is idempotent.
+    assert!(matches!(
+        install_rule(home, &Scope::User, &preview.rule)?,
+        RuleInstall::Present { .. }
+    ));
+    // A conflicting definition under the same name is rejected instead of clobbering.
+    let mut conflicting = preview.rule.clone();
+    conflicting.message = "Different message".into();
+    assert!(install_rule(home, &Scope::User, &conflicting).is_err());
+
+    let (_, rules) = list_rules(home, &Scope::User)?;
+    assert_eq!(rules.len(), 2);
+    assert!(rules.iter().any(|rule| rule.name == "user:keep-existing"));
+    assert!(rules.iter().any(|rule| rule.name == preview.rule.name));
+    Ok(())
+}

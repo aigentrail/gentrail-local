@@ -438,10 +438,24 @@ enum Method {
     Guidance,
     Rule,
 }
+
+/// A generated CEL rule for the item under review. Replay runs off the UI
+/// thread, and the rule is only written after an explicit Ctrl+L.
+enum Guardrail {
+    Replaying(
+        crate::session_guard::LocalRule,
+        mpsc::Receiver<Result<crate::replay::ReplayResult, String>>,
+    ),
+    Ready(fix::GuardrailPreview),
+    Applied(String),
+    Failed(String),
+}
+
 pub(super) struct Session {
     method: Option<Method>,
     rule: Option<RuleReview>,
     alternative_rule: Option<RuleReview>,
+    guardrail: Option<Guardrail>,
     conversation: Option<Conversation>,
     pub(super) reviewer: Option<fix::Agent>,
     turn: Turn,
@@ -541,6 +555,7 @@ impl Session {
                 .then_some(Method::Automatic),
             rule: None,
             alternative_rule: None,
+            guardrail: None,
             conversation: None,
             reviewer: None,
             turn,
@@ -702,6 +717,89 @@ User: {message}"#
         self.chat.offset = u16::MAX;
     }
 
+    // Template rules (Tool) have their own replay-backed review.
+    fn start_guardrail(&mut self, item: &crate::analysis::Recommendation, home: &std::path::Path) {
+        let Some(rule) = fix::guardrail_candidate(item).filter(|_| Tool::for_item(item).is_none())
+        else {
+            return;
+        };
+        let (sender, receiver) = mpsc::sync_channel(1);
+        let expression = rule.expression.clone();
+        let home = home.to_owned();
+        let spawned = std::thread::Builder::new()
+            .name("gentrail-replay".into())
+            .spawn(move || {
+                let _ = sender.send(crate::replay::replay_cel(&home, &expression));
+            });
+        if spawned.is_ok() {
+            self.guardrail = Some(Guardrail::Replaying(rule, receiver));
+        }
+    }
+
+    fn poll_guardrail(&mut self) {
+        let Some(Guardrail::Replaying(_, receiver)) = &self.guardrail else {
+            return;
+        };
+        let result = match receiver.try_recv() {
+            Ok(result) => result,
+            Err(TryRecvError::Empty) => return,
+            Err(TryRecvError::Disconnected) => Err("replay stopped".into()),
+        };
+        let Some(Guardrail::Replaying(rule, _)) = self.guardrail.take() else {
+            return;
+        };
+        match result {
+            Ok(replay) => {
+                let preview = fix::GuardrailPreview { rule, replay };
+                self.guardrail = Some(Guardrail::Ready(preview));
+            }
+            Err(error) => {
+                self.guardrail = Some(Guardrail::Failed(format!(
+                    "Guardrail replay unavailable: {error}."
+                )));
+            }
+        }
+    }
+
+    fn apply_guardrail(&mut self, configuration: &Configuration) {
+        let Some(Guardrail::Ready(preview)) = self.guardrail.take() else {
+            return;
+        };
+        match crate::session_guard::install_rule(
+            &configuration.home,
+            &configuration.scope,
+            &preview.rule,
+        ) {
+            Ok(crate::session_guard::RuleInstall::Installed { path, total_rules }) => {
+                self.guardrail = Some(Guardrail::Applied(format!(
+                    "Added {} to {} as a reminder. {total_rules} {} in total.",
+                    preview.rule.name,
+                    path.display(),
+                    if total_rules == 1 { "rule" } else { "rules" }
+                )));
+            }
+            Ok(crate::session_guard::RuleInstall::Present { name, .. }) => {
+                self.guardrail = Some(Guardrail::Applied(format!(
+                    "Already covered by {name}. rules.json is unchanged."
+                )));
+            }
+            Err(error) => {
+                self.guardrail = Some(Guardrail::Failed(format!("Rule not added: {error}")));
+            }
+        }
+    }
+
+    pub(super) fn guardrail_ready(&self) -> bool {
+        matches!(self.guardrail, Some(Guardrail::Ready(_)))
+    }
+
+    pub(super) fn guardrail_visible(&self) -> bool {
+        matches!(
+            self.guardrail,
+            Some(Guardrail::Ready(_) | Guardrail::Applied(_) | Guardrail::Failed(_))
+        )
+    }
+
     fn backtest_rejection(&self, analysis: &Analysis, test: ExactTest) -> Option<String> {
         let tool = Tool::for_item(&analysis.recommendations[self.indices[self.next()]])?;
         let all = analysis.diagnostics.replay[tool as usize];
@@ -850,6 +948,7 @@ User: {message}"#
     }
 
     pub(super) fn poll(&mut self, analysis: &Analysis, configuration: &Configuration) {
+        self.poll_guardrail();
         if matches!(self.turn, Turn::Working(start) if start.elapsed() > TURN_TIMEOUT) {
             self.fail("Reviewer timed out. Check its connection.");
         }
@@ -902,6 +1001,7 @@ User: {message}"#
         if self.method != Some(Method::Guidance) {
             self.alternative_rule = None;
         }
+        self.guardrail = None;
         self.input.clear();
         self.killed.clear();
         self.cursor = 0;
@@ -946,6 +1046,7 @@ User: {message}"#
                 Ok(p) if p.installed => "Already present".to_owned(),
                 Ok(p) if analysis.actionable(item) => {
                     self.preview = Some(p);
+                    self.start_guardrail(item, &configuration.home);
                     return;
                 }
                 Ok(_) => "No longer open".into(),
@@ -1303,6 +1404,9 @@ User: {message}"#
                         .map_or(0, |index| (index + 1) % installed.len());
                     self.reviewer = Some(installed[next].agent);
                 }
+            }
+            KeyCode::Char('l') if ctrl && self.guardrail_ready() => {
+                self.apply_guardrail(configuration)
             }
             code if self.focus == Focus::Chat
                 && key

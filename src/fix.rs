@@ -7,7 +7,7 @@ use crate::report::Report;
 use crate::scope::Scope;
 use std::ffi::OsStr;
 use std::io::Write;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::Command;
 
 const RESPONSE_STYLE: &str = "Use plain language. Skip greetings, personal identifiers and praise. Merge overlapping findings. Cite exact counts and label uncertainty.";
@@ -664,7 +664,7 @@ pub(crate) fn implementation_items(
             "instruction"
         };
         prompt.push_str(&format!(
-            "\n{}. {}: {}\n{} {} matches across {} sessions in the last 30 days. {}\nProposed {kind} (not yet approved):\n{}\n",
+            "\n{}. {}: {}\n{} {} matches across {} sessions in the last 30 days. {}\n{}Proposed {kind} (not yet approved):\n{}\n",
             index+1,
             item.agent,
             item.suggestion(),
@@ -672,6 +672,7 @@ pub(crate) fn implementation_items(
             item.count,
             item.sessions,
             distribution(item),
+            guardrail_prompt(item),
             item.action,
         ));
     }
@@ -680,13 +681,14 @@ pub(crate) fn implementation_items(
 
 pub fn recommendation_prompt(item: &crate::analysis::Recommendation) -> String {
     format!(
-        "Review this workflow for {}: {}.\nObserved: {}\nLast 30 days: {} matches in {} sessions. {}\nCandidate {} (not an approved change):\n{}\n\nReview instructions:\n{RESPONSE_STYLE}\n{REVIEW_INSTRUCTIONS}",
+        "Review this workflow for {}: {}.\nObserved: {}\nLast 30 days: {} matches in {} sessions. {}\n{}Candidate {} (not an approved change):\n{}\n\nReview instructions:\n{RESPONSE_STYLE}\n{REVIEW_INSTRUCTIONS}",
         item.agent,
         item.title,
         item.reason(),
         item.count,
         item.sessions,
         distribution(item),
+        guardrail_prompt(item),
         if item.skill().is_some() {
             "skill"
         } else {
@@ -694,6 +696,155 @@ pub fn recommendation_prompt(item: &crate::analysis::Recommendation) -> String {
         },
         item.action
     )
+}
+
+/// Executable checks come before prose. The rule is a candidate, never an approved change.
+fn guardrail_prompt(item: &crate::analysis::Recommendation) -> String {
+    guardrail_candidate(item).map_or_else(String::new, |rule| {
+        format!(
+            "Candidate Gentrail rule (not yet approved, prefer it over prose when it catches the failure):\n{} {}: {}\n",
+            rule.action.as_str(),
+            rule.name,
+            rule.expression
+        )
+    })
+}
+
+/// The recurring failure a generated rule targets. Matched by the stable
+/// recommendation id suffix, so UI copy can change without changing rules.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum GuardrailKind {
+    IdenticalRetries,
+    UnverifiedShip,
+    EditChurn,
+    DestructiveCommand,
+    TestsOutsideNix,
+}
+
+impl GuardrailKind {
+    const ALL: [(Self, &'static [&'static str]); 5] = [
+        (
+            Self::IdenticalRetries,
+            &[
+                "unchanged-retries",
+                "recovery-shell-retries",
+                "recovery-tests",
+                "recovery-build",
+            ],
+        ),
+        (
+            Self::UnverifiedShip,
+            &[
+                "corrections-tests",
+                "workflow-edit-test",
+                "workflow-format-test",
+                "workflow-generate-test",
+            ],
+        ),
+        (Self::EditChurn, &["corrections-scope"]),
+        (Self::DestructiveCommand, &["corrections-safety"]),
+        (Self::TestsOutsideNix, &["recovery-nix-tests"]),
+    ];
+
+    fn for_id(id: &str) -> Option<Self> {
+        Self::ALL.into_iter().find_map(|(kind, suffixes)| {
+            suffixes
+                .iter()
+                .any(|suffix| {
+                    id.strip_suffix(suffix)
+                        .is_some_and(|prefix| prefix.ends_with('-'))
+                })
+                .then_some(kind)
+        })
+    }
+
+    fn rule(self) -> crate::session_guard::LocalRule {
+        // Raw string keeps \t and \n as CEL escapes and avoids nested repetitions for Go/RE2 admission.
+        const DESTRUCTIVE: &str = r"(^|[;&| \t\n])(rm[ \t\n]+-[a-zA-Z]*[rf]|git[ \t\n]+(reset[ \t\n]+--hard|clean[ \t\n]+-[a-zA-Z]*f|push[ \t\n]+(-f|--force))|chmod[ \t\n]+777|chmod[ \t\n]+-R[ \t\n]+777|mkfs|dd[ \t\n]+if=)";
+        let (name, message, expression) = match self {
+            Self::IdenticalRetries => (
+                "gentrail:fix-break-identical-retries",
+                "This exact tool call already failed twice in a row. Read the first error and change one input before retrying.".to_owned(),
+                "e.session.identical_retry_streak >= 2".to_owned(),
+            ),
+            Self::UnverifiedShip => (
+                "gentrail:fix-verify-before-ship",
+                "Edits since the last passing check are unverified. Run the focused tests and confirm they pass before committing or pushing.".to_owned(),
+                "e.session.is_shipping_command == true && e.session.unverified_edits == true".to_owned(),
+            ),
+            Self::EditChurn => (
+                "gentrail:fix-limit-edit-churn",
+                "This file has been edited five times without a passing check. Restate the requested scope and run a focused check before editing again.".to_owned(),
+                "e.session.is_edit_tool == true && e.session.same_file_edit_churn >= 5".to_owned(),
+            ),
+            Self::DestructiveCommand => (
+                "gentrail:fix-confirm-destructive-commands",
+                "This command deletes data, rewrites Git history or loosens permissions. Describe the target and ask for approval first.".to_owned(),
+                format!(
+                    "(has(e.tool_input.command) && e.tool_input.command.matches('{DESTRUCTIVE}')) || (has(e.tool_input.cmd) && e.tool_input.cmd.matches('{DESTRUCTIVE}'))"
+                ),
+            ),
+            Self::TestsOutsideNix => (
+                "gentrail:fix-tests-in-nix-develop",
+                "Run tests through the project's documented nix develop environment.".to_owned(),
+                "e.session.is_verify_command == true && has(e.tool_input.command) && !e.tool_input.command.contains('nix develop') && !e.tool_input.command.contains('nix-shell')".to_owned(),
+            ),
+        };
+        crate::session_guard::LocalRule {
+            name: name.to_owned(),
+            action: crate::session_guard::PackAction::Warn,
+            message,
+            expression,
+        }
+    }
+}
+
+/// A concrete local CEL rule for a recurring failure, when one can catch it
+/// before the tool call runs. Starts as a reminder (WARN), never a block.
+pub fn guardrail_candidate(
+    item: &crate::analysis::Recommendation,
+) -> Option<crate::session_guard::LocalRule> {
+    GuardrailKind::for_id(&item.id).map(GuardrailKind::rule)
+}
+
+/// A rule candidate with its replay against local session history.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct GuardrailPreview {
+    pub rule: crate::session_guard::LocalRule,
+    pub replay: crate::replay::ReplayResult,
+}
+
+impl GuardrailPreview {
+    pub fn summary(&self) -> String {
+        let replay = &self.replay;
+        if replay.total_calls == 0 {
+            return "No local tool calls to replay. Gentrail cannot estimate this rule yet.".into();
+        }
+        format!(
+            "This rule would have caught {}/{} historical tool calls across {} session{}.",
+            replay.matched_calls,
+            replay.total_calls,
+            replay.matched_sessions,
+            if replay.matched_sessions == 1 {
+                ""
+            } else {
+                "s"
+            }
+        )
+    }
+}
+
+/// Replays the candidate for `item` against local history under `home`.
+/// Reports only counts, never tool arguments.
+pub fn guardrail_preview(
+    home: &Path,
+    item: &crate::analysis::Recommendation,
+) -> Result<Option<GuardrailPreview>, String> {
+    let Some(rule) = guardrail_candidate(item) else {
+        return Ok(None);
+    };
+    let replay = crate::replay::replay_cel(home, &rule.expression)?;
+    Ok(Some(GuardrailPreview { rule, replay }))
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]

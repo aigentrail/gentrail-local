@@ -644,7 +644,7 @@ impl Session {
     }
 
     fn review_limit(&self, area: Rect, gap: u16) -> u16 {
-        let reserve = if self.transcript.is_empty() {
+        let reserve = if self.transcript.is_empty() && !self.guardrail_visible() {
             0
         } else {
             (area.height / 3).clamp(2, 8)
@@ -723,6 +723,66 @@ impl Session {
         self.chat.draw(frame, area, lines);
     }
 
+    fn draw_guardrail(&self, frame: &mut Frame, palette: &Palette, area: Rect) {
+        if area.is_empty() {
+            return;
+        }
+        let bold = Style::default()
+            .fg(palette.text)
+            .add_modifier(Modifier::BOLD);
+        let muted = Style::default().fg(palette.muted);
+        match &self.guardrail {
+            Some(Guardrail::Ready(preview)) => {
+                let mut lines = vec![
+                    Line::styled(
+                        format!("{} {}", preview.rule.action.as_str(), preview.rule.name),
+                        bold,
+                    ),
+                    Line::styled(preview.rule.expression.as_str(), muted),
+                    Line::raw(preview.summary()),
+                ];
+                if area.height >= 6 {
+                    lines.push(Line::styled(
+                        "Press Ctrl+L to add this rule to rules.json.",
+                        muted,
+                    ));
+                    let block = review_panel(
+                        palette,
+                        "Guardrail rule (replay-verified)",
+                        bold.fg(palette.accent),
+                        0,
+                    );
+                    let target = Rect {
+                        height: area.height.min(6),
+                        ..area
+                    };
+                    let inner = block.inner(target);
+                    frame.render_widget(block, target);
+                    frame.render_widget(Paragraph::new(lines).wrap(Wrap { trim: false }), inner);
+                } else {
+                    frame.render_widget(Paragraph::new(lines).wrap(Wrap { trim: false }), area);
+                }
+            }
+            Some(Guardrail::Applied(message)) => {
+                frame.render_widget(
+                    Paragraph::new(display_text(message))
+                        .style(Style::default().fg(palette.success))
+                        .wrap(Wrap { trim: false }),
+                    area,
+                );
+            }
+            Some(Guardrail::Failed(message)) => {
+                frame.render_widget(
+                    Paragraph::new(display_text(message))
+                        .style(Style::default().fg(palette.warning))
+                        .wrap(Wrap { trim: false }),
+                    area,
+                );
+            }
+            None | Some(Guardrail::Replaying(..)) => {}
+        }
+    }
+
     fn draw_controls(
         &mut self,
         frame: &mut Frame,
@@ -733,6 +793,8 @@ impl Session {
     ) {
         if self.focus == Focus::Chat && !self.transcript.is_empty() {
             self.draw_chat(frame, palette, chat_area);
+        } else if self.focus != Focus::Chat {
+            self.draw_guardrail(frame, palette, chat_area);
         }
         let muted = Style::default().fg(palette.muted);
         let normal = Style::default().fg(palette.text);
@@ -912,6 +974,10 @@ impl Session {
             } else {
                 "←→ Mode   ↑↓ Move   Enter Select   ^G Guidance   Esc Back"
             }
+        } else if self.guardrail_ready()
+            && (!chat || matches!(self.turn, Turn::Local(_) | Turn::Failed))
+        {
+            "↑↓ Move   Enter Select   ^L Add rule   Esc Back"
         } else if !chat || matches!(self.turn, Turn::Local(_) | Turn::Failed) {
             "↑↓ Move   Enter Select   Esc Back"
         } else {

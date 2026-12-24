@@ -33,6 +33,15 @@ struct Review {
     draft: Option<String>,
     verification: Option<&'static str>,
     show_evidence: bool,
+    guardrail: Option<Guardrail>,
+}
+
+/// A generated CEL rule. Replay runs only on request, and the rule is written
+/// only after the preview has been shown.
+enum Guardrail {
+    Candidate,
+    Preview(fix::GuardrailPreview),
+    Done(Result<String, String>),
 }
 
 // On short terminals keep the entire document in one scrollable viewport.
@@ -69,6 +78,66 @@ fn draw_section(
 impl Review {
     fn has_rule(&self) -> bool {
         matches!(&self.rule, Some(Ok(rule)) if rule.current.is_some())
+    }
+
+    fn guardrail_lines(&self, palette: &Palette) -> Vec<Line<'static>> {
+        let muted = Style::default().fg(palette.muted);
+        match &self.guardrail {
+            None | Some(Guardrail::Candidate) => Vec::new(),
+            Some(Guardrail::Preview(preview)) => vec![
+                Line::raw(""),
+                Line::styled(
+                    format!(
+                        "Guardrail rule · {} {}",
+                        preview.rule.action.as_str(),
+                        preview.rule.name
+                    ),
+                    Style::default()
+                        .fg(palette.text)
+                        .add_modifier(Modifier::BOLD),
+                ),
+                Line::styled(preview.rule.expression.clone(), muted),
+                Line::raw(preview.summary()),
+            ],
+            Some(Guardrail::Done(Ok(message))) => vec![
+                Line::raw(""),
+                Line::styled(message.clone(), Style::default().fg(palette.success)),
+            ],
+            Some(Guardrail::Done(Err(error))) => vec![
+                Line::raw(""),
+                Line::styled(
+                    format!("Rule not added: {error}"),
+                    Style::default().fg(palette.warning),
+                ),
+            ],
+        }
+    }
+
+    fn guardrail_step(&mut self, configuration: &Configuration, item: &Recommendation) {
+        self.guardrail = match self.guardrail.take() {
+            Some(Guardrail::Candidate) => match fix::guardrail_preview(&configuration.home, item) {
+                Ok(preview) => preview.map(Guardrail::Preview),
+                Err(error) => Some(Guardrail::Done(Err(error))),
+            },
+            Some(Guardrail::Preview(preview)) => Some(Guardrail::Done(
+                crate::session_guard::install_rule(
+                    &configuration.home,
+                    &configuration.scope,
+                    &preview.rule,
+                )
+                .map(|installed| match installed {
+                    crate::session_guard::RuleInstall::Installed { path, total_rules } => format!(
+                        "Added {} to {} as a reminder. {total_rules} rules in total.",
+                        preview.rule.name,
+                        path.display()
+                    ),
+                    crate::session_guard::RuleInstall::Present { name, .. } => {
+                        format!("Already covered by {name}. rules.json is unchanged.")
+                    }
+                }),
+            )),
+            other => other,
+        };
     }
     fn results(
         &self,
@@ -218,6 +287,9 @@ impl Review {
             draft: None,
             verification: None,
             show_evidence: false,
+            guardrail: fix::guardrail_candidate(item)
+                .filter(|_| Tool::for_item(item).is_none())
+                .map(|_| Guardrail::Candidate),
         }
     }
 }
@@ -242,6 +314,7 @@ pub(super) enum Command {
     Draft,
     Evidence,
     Track,
+    Guardrail,
 }
 
 pub(super) enum Outcome {
@@ -500,6 +573,11 @@ impl Panel {
             if review.origin == Origin::Suggestions && self.filter == State::Open && !review.tracked
             {
                 rows.extend([("Save draft", Char('s')), ("Review with agent", Char('g'))]);
+                if matches!(review.guardrail, Some(Guardrail::Candidate)) {
+                    rows.push(("Preview guardrail rule", Char('l')));
+                } else if matches!(review.guardrail, Some(Guardrail::Preview(_))) {
+                    rows.push(("Add guardrail rule", Char('l')));
+                }
             }
             if !review.has_rule() {
                 rows.push((
@@ -1057,6 +1135,7 @@ impl Panel {
                 KeyCode::Char('n') if self.in_detail() => Command::Next,
                 KeyCode::Char('a') => Command::Change,
                 KeyCode::Char('s') if self.in_detail() => Command::Draft,
+                KeyCode::Char('l') if self.in_detail() => Command::Guardrail,
                 KeyCode::Char('e') => Command::Evidence,
                 KeyCode::Char('d') if key.modifiers.contains(KeyModifiers::CONTROL) => {
                     Command::Evidence
@@ -1295,6 +1374,16 @@ impl Panel {
                         }
                         Err(error) => self.error = Some(error),
                     }
+                }
+                Outcome::Continue
+            }
+            Command::Guardrail => {
+                if let Some(index) = self.selected_index(analysis)
+                    && let Presentation::Detail(review) = &mut self.presentation
+                    && self.filter == State::Open
+                {
+                    review.guardrail_step(configuration, &analysis.recommendations[index]);
+                    self.error = None;
                 }
                 Outcome::Continue
             }
@@ -2294,7 +2383,15 @@ impl Panel {
                             .lines()
                             .map(|line| Line::raw(display_text(line))),
                     );
-                    if draw_section(palette, frame, content, &lines, proposal_start..lines.len()) {
+                    let proposal_end = lines.len();
+                    lines.extend(review.guardrail_lines(palette));
+                    if draw_section(
+                        palette,
+                        frame,
+                        content,
+                        &lines,
+                        proposal_start..proposal_end,
+                    ) {
                         self.scroll = 0;
                         return;
                     }

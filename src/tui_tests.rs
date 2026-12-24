@@ -2133,3 +2133,172 @@ fn visual_currency_and_footer_only_keybinds_hold() -> Result<(), Box<dyn std::er
     assert!(ev_footer.contains("e preview"));
     Ok(())
 }
+
+// Integration: Verify Home displays live local guardrail pack status and toggles packs into rules.json without clobbering custom rules.
+#[test]
+fn home_guardrails_status_and_pack_toggle() -> Result<(), Box<dyn std::error::Error>> {
+    let home = crate::test_home()?;
+    let custom_rule = crate::session_guard::LocalRule {
+        name: "custom:keep-me".into(),
+        action: crate::session_guard::PackAction::Warn,
+        message: "Keep custom rule".into(),
+        expression: "e.tool_name == 'CustomTool'".into(),
+    };
+    crate::session_guard::install_rule(home.path(), &Scope::User, &custom_rule)?;
+
+    let mut app = app(Theme::Dark);
+    app.configuration.home = home.path().to_owned();
+    app.guardrails = guardrails::Status::load(&app.configuration);
+    app.view = View::Home;
+
+    let mut compact = Terminal::new(TestBackend::new(70, 24))?;
+    compact.draw(|frame| app.draw(frame))?;
+    assert!(screen_text(&compact).contains("Guardrails off"));
+
+    // Open Local Guardrails picker from Home via 'g' and toggle Trust on.
+    press(&mut app, KeyCode::Char('g'));
+    compact.draw(|frame| app.draw(frame))?;
+    let modal_text = screen_text(&compact);
+    assert!(modal_text.contains("Local guardrails"));
+    assert!(modal_text.contains("Trust"));
+    assert!(modal_text.contains("Verification"));
+    assert!(modal_text.contains("Thrash"));
+
+    press(&mut app, KeyCode::Enter);
+    let (_, rules) = crate::session_guard::list_rules(home.path(), &Scope::User)?;
+    assert_eq!(rules.len(), 4);
+    assert!(rules.iter().any(|rule| rule.name == "custom:keep-me"));
+    press(&mut app, KeyCode::Esc);
+
+    compact.draw(|frame| app.draw(frame))?;
+    assert!(screen_text(&compact).contains("Guardrails  3/3 packs · hooks off"));
+
+    // Installing an enforcing hook updates the enforcement indicator.
+    crate::hooks::run(
+        crate::hooks::Action::Install,
+        crate::hooks::Selection::One(crate::hooks::Agent::Claude),
+        &Scope::User,
+        Mode::Enforce,
+        Some(home.path()),
+    )?;
+    app.guardrails = guardrails::Status::load(&app.configuration);
+    compact.draw(|frame| app.draw(frame))?;
+    assert!(screen_text(&compact).contains("Guardrails  3/3 packs · enforcing"));
+
+    // On wide ScanDetails dashboard, 'G' opens the picker and toggling Verification off preserves Thrash and custom rules.
+    app.view = View::ScanDetails;
+    let mut wide = Terminal::new(TestBackend::new(140, 40))?;
+    wide.draw(|frame| app.draw(frame))?;
+    assert!(screen_text(&wide).contains("Guardrails  3/3 packs · enforcing (G)"));
+
+    press(&mut app, KeyCode::Char('G'));
+    press(&mut app, KeyCode::Char('2'));
+    press(&mut app, KeyCode::Esc);
+
+    let (_, rules) = crate::session_guard::list_rules(home.path(), &Scope::User)?;
+    assert_eq!(rules.len(), 3);
+    assert!(rules.iter().any(|rule| rule.name == "custom:keep-me"));
+    assert!(crate::session_guard::RulePack::Thrash.installed(&rules));
+    assert!(!crate::session_guard::RulePack::Verification.installed(&rules));
+
+    wide.draw(|frame| app.draw(frame))?;
+    assert!(screen_text(&wide).contains("Guardrails  1/3 packs · enforcing (G)"));
+    Ok(())
+}
+
+// Integration: Verify implementation review replays a generated CEL guardrail against local history and applies it safely via Ctrl+L.
+#[test]
+fn implementation_review_replays_and_applies_guardrail_rule()
+-> Result<(), Box<dyn std::error::Error>> {
+    let home = crate::test_home()?;
+    std::fs::create_dir_all(home.path().join(".claude/projects/demo"))?;
+    std::fs::copy(
+        concat!(env!("CARGO_MANIFEST_DIR"), "/tests/fixtures/claude.jsonl"),
+        home.path().join(".claude/projects/demo/session.jsonl"),
+    )?;
+    let existing = crate::session_guard::LocalRule {
+        name: "custom:preserve-me".into(),
+        action: crate::session_guard::PackAction::Block,
+        message: "Do not clobber".into(),
+        expression: "e.tool_name == 'Forbidden'".into(),
+    };
+    crate::session_guard::install_rule(home.path(), &Scope::User, &existing)?;
+
+    let mut app = app(Theme::Dark);
+    app.configuration.home = home.path().to_owned();
+    if let ScanState::Ready(analysis) = &mut app.scan {
+        analysis
+            .recommendations
+            .push(crate::analysis::Recommendation {
+                id: "claude-unchanged-retries".into(),
+                title: "Inspect the failure before repeating unchanged inputs".into(),
+                agent: "Claude Code".into(),
+                count: 3,
+                sessions: 1,
+                evidence: vec![crate::analysis::Evidence {
+                    session: "s1".into(),
+                    date: "2026-01-03".into(),
+                    count: 3,
+                }],
+                action: "After two identical failures, inspect the first error before retrying."
+                    .into(),
+                state: crate::analysis::State::Open,
+            });
+    }
+    let ScanState::Ready(analysis) = &app.scan else {
+        return Err("missing scan".into());
+    };
+    app.implementation = Some(implementation::Session::direct(
+        vec![0],
+        implementation::Operation::Recommended,
+        analysis,
+        &app.configuration,
+    ));
+
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while Instant::now() < deadline {
+        app.poll()?;
+        if app
+            .implementation
+            .as_ref()
+            .is_some_and(implementation::Session::guardrail_ready)
+        {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    assert!(
+        app.implementation
+            .as_ref()
+            .is_some_and(implementation::Session::guardrail_ready),
+        "replay should finish within timeout"
+    );
+
+    let mut terminal = Terminal::new(TestBackend::new(100, 26))?;
+    terminal.draw(|frame| app.draw(frame))?;
+    let before = screen_text(&terminal);
+    assert!(before.contains("Guardrail rule (replay-verified)"));
+    assert!(before.contains("gentrail:fix-break-identical-retries"));
+    assert!(before.contains("This rule would have caught 1/"));
+    assert!(before.contains("across 1 session."));
+    assert!(before.contains("^L Add rule"));
+
+    // One-step apply writes the rule atomically without clobbering existing rules.
+    app.event(Event::Key(KeyEvent::new(
+        KeyCode::Char('l'),
+        KeyModifiers::CONTROL,
+    )));
+    terminal.draw(|frame| app.draw(frame))?;
+    let after = screen_text(&terminal);
+    assert!(after.contains("Added gentrail:fix-break-identical-retries"));
+
+    let (_, rules) = crate::session_guard::list_rules(home.path(), &Scope::User)?;
+    assert_eq!(rules.len(), 2);
+    assert!(rules.iter().any(|rule| rule.name == "custom:preserve-me"));
+    assert!(
+        rules
+            .iter()
+            .any(|rule| rule.name == "gentrail:fix-break-identical-retries")
+    );
+    Ok(())
+}

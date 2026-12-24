@@ -1,5 +1,7 @@
 #[path = "tui_actions.rs"]
 mod actions;
+#[path = "tui_guardrails.rs"]
+mod guardrails;
 #[path = "tui_implementation.rs"]
 mod implementation;
 #[path = "tui_markdown.rs"]
@@ -357,6 +359,7 @@ struct HitTargets {
     rescan: Rect,
     highlights: Vec<(Rect, usize)>,
     home: Rect,
+    guardrails: Rect,
     help: Rect,
     tabs: [Rect; SCAN_TABS.len()],
     controls: [Option<(Rect, Control)>; HOME_CONTROLS.len()],
@@ -431,6 +434,7 @@ enum Modal {
     None,
     Commands(Commands),
     ScopePicker(scope_picker::ScopePicker),
+    Guardrails(guardrails::Picker),
 }
 
 impl Modal {
@@ -474,6 +478,7 @@ struct App {
     settings: Option<settings::Settings>,
     preferred: Option<fix::Agent>,
     notice: Option<Notice>,
+    guardrails: guardrails::Status,
 }
 
 fn analysis_label(agent: Option<fix::Agent>) -> String {
@@ -488,6 +493,7 @@ impl App {
         let palette = configuration
             .theme
             .resolve(std::env::var("COLORFGBG").ok().as_deref());
+        let guardrails = guardrails::Status::load(&configuration);
         Self {
             configuration,
             palette,
@@ -512,6 +518,7 @@ impl App {
             settings: None,
             preferred: None,
             notice: None,
+            guardrails,
         }
     }
 
@@ -870,6 +877,7 @@ impl App {
                     &self.configuration,
                 ) {
                     self.implementation = None;
+                    self.guardrails = guardrails::Status::load(&self.configuration);
                 }
                 self.progress.invalidate_status();
                 return Action::Continue;
@@ -984,6 +992,7 @@ impl App {
                 }
                 actions::ScreenAction::Back => {
                     self.screen = None;
+                    self.guardrails = guardrails::Status::load(&self.configuration);
                     Action::Continue
                 }
                 actions::ScreenAction::Review(handoff) => {
@@ -1009,6 +1018,33 @@ impl App {
                     }
                 }
             };
+        }
+        // Pack rows own the digit keys, so this runs before the Home shortcut remap.
+        if let Modal::Guardrails(picker) = &mut self.modal {
+            let action = match event {
+                Event::Key(key) if key.kind == KeyEventKind::Press => {
+                    if key.code == KeyCode::Char('q') {
+                        return Action::Quit;
+                    }
+                    picker.key(key.code)
+                }
+                Event::Mouse(m) if m.kind == MouseEventKind::Down(MouseButton::Left) => {
+                    picker.click(Position::new(m.column, m.row))
+                }
+                _ => guardrails::PickerAction::Continue,
+            };
+            match action {
+                guardrails::PickerAction::Continue => {}
+                guardrails::PickerAction::Close => self.modal = Modal::None,
+                guardrails::PickerAction::Toggle(pack) => {
+                    let result = guardrails::toggle(&self.configuration, &self.guardrails, pack);
+                    self.guardrails = guardrails::Status::load(&self.configuration);
+                    if let Modal::Guardrails(picker) = &mut self.modal {
+                        picker.message = Some(result);
+                    }
+                }
+            }
+            return Action::Continue;
         }
         // The command menu accepts the same legacy shortcuts as Home.
         if self.view == View::Home
@@ -1059,6 +1095,7 @@ impl App {
                         scope_picker::ScopeAction::Select(scope) => {
                             self.modal = Modal::None;
                             self.configuration.scope = scope;
+                            self.guardrails = guardrails::Status::load(&self.configuration);
                             return self.control(Control::Rescan);
                         }
                     }
@@ -1341,6 +1378,10 @@ impl App {
                             return self.control(control);
                         }
                     }
+                    if self.targets.guardrails.contains(position) {
+                        self.open_guardrails();
+                        return Action::Continue;
+                    }
                 }
             }
             MouseEventKind::ScrollDown | MouseEventKind::ScrollUp
@@ -1416,6 +1457,10 @@ impl App {
         }
         match key.code {
             KeyCode::Char('q') => return Action::Quit,
+            KeyCode::Char('g') if self.view == View::Home => self.open_guardrails(),
+            KeyCode::Char('G') if matches!(self.view, View::Home | View::ScanDetails) => {
+                self.open_guardrails()
+            }
             KeyCode::Char('h' | 'c') if self.view == View::ScanDetails => {
                 return self.control(Control::Hooks);
             }
@@ -1563,6 +1608,12 @@ impl App {
             && self.setup.is_none()
     }
 
+    fn open_guardrails(&mut self) {
+        self.guardrails = guardrails::Status::load(&self.configuration);
+        self.modal = Modal::Guardrails(guardrails::Picker::default());
+        self.focus = None;
+    }
+
     fn draw(&mut self, frame: &mut Frame) {
         self.draw_at(frame, Instant::now());
     }
@@ -1595,6 +1646,10 @@ impl App {
             && frame.area().height >= 10
         {
             picker.draw(frame, frame.area(), &self.palette, &self.configuration.home);
+            return;
+        }
+        if let Modal::Guardrails(picker) = &mut self.modal {
+            picker.draw(frame, &self.palette, &self.guardrails);
             return;
         }
         let stops = &self.targets.focus;
@@ -2036,9 +2091,12 @@ impl App {
                             frame,
                             body,
                             report,
-                            &self.scored_findings,
-                            self.see_focus,
-                            self.see_selected,
+                            OverviewView {
+                                scored: &self.scored_findings,
+                                see_focus: self.see_focus,
+                                see_selected: self.see_selected,
+                                guardrails: &self.guardrails,
+                            },
                         );
                     } else {
                         let lines =
@@ -2553,15 +2611,26 @@ fn truncate_chars(text: &str, max: usize) -> String {
     }
 }
 
+struct OverviewView<'a> {
+    scored: &'a [crate::factory::ScoredFinding],
+    see_focus: SeeFocus,
+    see_selected: usize,
+    guardrails: &'a guardrails::Status,
+}
+
 fn draw_overview_dashboard(
     palette: &Palette,
     frame: &mut Frame,
     area: Rect,
     analysis: &Analysis,
-    scored: &[crate::factory::ScoredFinding],
-    see_focus: SeeFocus,
-    see_selected: usize,
+    view: OverviewView<'_>,
 ) {
+    let OverviewView {
+        scored,
+        see_focus,
+        see_selected,
+        guardrails,
+    } = view;
     let bold = Style::default()
         .fg(palette.text)
         .add_modifier(Modifier::BOLD);
@@ -3075,6 +3144,15 @@ fn draw_overview_dashboard(
                 count_style(total.potentially_risky_actions, warning),
             ),
             Span::styled(" risky command matches", muted),
+            Span::styled("  ·  ", muted),
+            Span::styled(
+                format!("{} (G)", guardrails.label()),
+                match guardrails {
+                    guardrails::Status::Unavailable(_) => warning,
+                    status if status.active() => success,
+                    _ => muted,
+                },
+            ),
         ]),
         Line::raw(""),
     ];
@@ -3734,10 +3812,32 @@ impl App {
             Paragraph::new(analysis_label(self.preferred)).style(muted),
             row(if y + 1 < area.height { y + 1 } else { y }),
         );
-        if area.height >= y + 9 {
+        self.targets.guardrails = Rect::default();
+        if y + 2 < area.height {
+            let target = row(y + 2);
+            let label = self.guardrails.label();
+            let style = match &self.guardrails {
+                guardrails::Status::Unavailable(_) => muted.fg(palette.warning),
+                status if status.active() => muted.fg(palette.success),
+                _ => muted,
+            };
+            if label.chars().count() + 6 <= usize::from(target.width) {
+                frame.render_widget(
+                    Paragraph::new("g").style(muted),
+                    Rect {
+                        x: target.right() - 4,
+                        width: 1,
+                        ..target
+                    },
+                );
+            }
+            frame.render_widget(Paragraph::new(label).style(style), target);
+            self.targets.guardrails = target;
+        }
+        if area.height >= y + 10 {
             self.draw_highlights(
                 frame,
-                Rect::new(area.x, area.y + y + 3, area.width, area.height - y - 3),
+                Rect::new(area.x, area.y + y + 4, area.width, area.height - y - 4),
             );
         }
     }
@@ -3773,6 +3873,7 @@ impl App {
                     rows.extend(self.recommendations.commands());
                 } else {
                     rows.push(("Review scan with agent", Char('g')));
+                    rows.push(("Local guardrails", Char('G')));
                 }
             }
             rows.push(("Home", Esc));
@@ -3791,6 +3892,7 @@ impl App {
         if self.view == View::Home {
             rows.extend([
                 ("Agent hooks", Char('h')),
+                ("Local guardrails", Char('g')),
                 ("Protection activity", Char('a')),
                 ("Check / redact PII", Char('3')),
                 ("Connect / Update", Char('4')),

@@ -146,6 +146,8 @@ fn reviewer_contract_and_recommendation_are_reviewable() {
     Review this workflow for pi: Keep the edit/test loop.
     Observed: File reads and edits were followed by passing tests.
     Last 30 days: 8 matches in 3 sessions. Most matches in one session: 4 of 8.
+    Candidate Gentrail rule (not yet approved, prefer it over prose when it catches the failure):
+    WARN gentrail:fix-verify-before-ship: e.session.is_shipping_command == true && e.session.unverified_edits == true
     Candidate skill (not an approved change):
     Run the relevant tests after editing.
 
@@ -157,6 +159,81 @@ fn reviewer_contract_and_recommendation_are_reviewable() {
     Before editing, verify current contents, preserve unrelated work, label new files and show the exact diff. Ask for explicit approval. Launch grants none.
     When asked, compare rates over equivalent windows and scopes. Include baseline, denominator, success threshold and rollback criterion. Mark unknowns.
     ");
+}
+
+// Exhaustive: Every generated guardrail compiles, installs idempotently, and matches its target failure.
+#[test]
+fn every_guardrail_candidate_installs_and_matches_its_failure()
+-> Result<(), Box<dyn std::error::Error>> {
+    use crate::session_guard::{RuleInstall, install_rule};
+    let home = crate::test_home()?;
+    let mut names = std::collections::BTreeSet::new();
+    for (_, suffixes) in GuardrailKind::ALL {
+        for suffix in suffixes {
+            let item = crate::analysis::Recommendation {
+                id: format!("claude-{suffix}"),
+                title: String::new(),
+                agent: "Claude Code".into(),
+                count: 3,
+                sessions: 2,
+                evidence: Vec::new(),
+                action: String::new(),
+                state: crate::analysis::State::Open,
+            };
+            let rule = guardrail_candidate(&item).ok_or("missing candidate")?;
+            crate::cel::Matcher::from_expression(&rule.expression)?;
+            let fresh = names.insert(rule.name.clone());
+            match install_rule(home.path(), &Scope::User, &rule)? {
+                RuleInstall::Installed { total_rules, .. } => {
+                    assert!(fresh);
+                    assert_eq!(total_rules, names.len());
+                }
+                RuleInstall::Present { name, .. } => {
+                    assert!(!fresh);
+                    assert_eq!(name, rule.name);
+                }
+            }
+        }
+    }
+    assert_eq!(names.len(), GuardrailKind::ALL.len());
+    let item = crate::analysis::Recommendation {
+        id: "claude-corrections-safety".into(),
+        title: String::new(),
+        agent: "Claude Code".into(),
+        count: 3,
+        sessions: 2,
+        evidence: Vec::new(),
+        action: String::new(),
+        state: crate::analysis::State::Open,
+    };
+    let rule = guardrail_candidate(&item).ok_or("missing candidate")?;
+    let matcher = crate::cel::Matcher::from_expression(&rule.expression)?;
+    let matches = |key: &str, command: &str| {
+        matcher.matches(&serde_json::json!({
+            "hook_event_name": "PreToolUse",
+            "tool_name": "Bash",
+            "tool_input": {key: command},
+        }))
+    };
+    for command in [
+        "rm -rf /tmp/data",
+        "cd repo && git reset --hard HEAD~1",
+        "git push --force origin main",
+        "chmod -R 777 .",
+        "sudo dd if=/dev/zero of=/dev/sda",
+    ] {
+        assert!(matches("command", command)?, "expected match: {command}");
+        assert!(matches("cmd", command)?, "expected match: {command}");
+    }
+    for command in [
+        "git status",
+        "cargo test",
+        "echo firm",
+        "git push origin main",
+    ] {
+        assert!(!matches("command", command)?, "unexpected match: {command}");
+    }
+    Ok(())
 }
 
 // Integration: Keep private workspace data out of reviewer requests.
