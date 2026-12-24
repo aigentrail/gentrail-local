@@ -8,6 +8,23 @@ and this project adheres to
 
 ## [Unreleased]
 
+### Added
+
+- `history-import` and `saas sync` account for every history file they find.
+  Each file counts once as imported, already imported, excluded, unsupported or
+  failed. The JSON report has the same counts under `coverage`. Codex sessions
+  that Codex has compressed (`.jsonl.zst`) show as unsupported instead of being
+  skipped silently.
+- Codex sessions in `~/.codex/archived_sessions` are included in history
+  imports, replay and AI review. Archiving a session after it was imported
+  doesn't count its usage again.
+- `omp` imports report the model requests made outside the conversation, such as
+  titles, web search and compaction. They are matched by request ID and time
+  against the usage in the same import, then shown as already counted or not
+  included, with tokens and the cost that `omp` recorded. They are not added to
+  the uploaded usage. The report also counts requests that a forked session
+  repeats.
+
 ### Fixed
 
 - Stopped blocking every tool call after this CLI replaced an earlier
@@ -31,6 +48,22 @@ and this project adheres to
   They used to become local and stop live reporting without a message. Hooks
   that `gentrail setup` never connected stay local. To make a connected hook
   local only, remove it and install it again.
+- Subagent attribution for `omp` history follows the session folder layout, so
+  subagent and advisor sessions join the session that started them. Rewound,
+  forked and cloned `omp` and `pi` sessions no longer count as subagents. Every
+  imported model usage record now states whether a subagent made the call.
+- Imports keep the trace IDs used up to 0.8.10 when a subagent joins its parent
+  session. In 0.8.11 the ID changed with the parent, so importing the same Codex
+  subagent history again could count it twice.
+- `history-import` and `saas sync` send each session's project with its model
+  usage, so spend can be grouped by project. Only the name of the working folder
+  is sent, never its path, and only when the organization's settings allow it.
+  Records without a name say whether the organization hides names, no folder was
+  recorded, or the name was withheld because it could identify someone.
+- One request in imported history is one task. A message that Claude Code adds
+  itself no longer starts another, and an edited or forked `omp` session keeps
+  its request. When a Claude Code session file also holds a subagent's records,
+  the main agent's later calls are no longer attributed to the subagent.
 
 ## [0.8.11] - 2026-12-24
 
