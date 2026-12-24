@@ -834,13 +834,25 @@ pub fn rules_path(home: &Path, scope: &Scope) -> PathBuf {
 }
 
 #[cfg(unix)]
+fn canonical_rules_path(home: &Path, scope: &Scope) -> Result<PathBuf, String> {
+    let (root, suffix) = match scope {
+        Scope::User => (home, ".config/gentrail/rules.json"),
+        Scope::Repo(root) | Scope::Dir(root) => (root.as_path(), ".gentrail/rules.json"),
+    };
+    let root = root
+        .canonicalize()
+        .map_err(|_| "cannot resolve rules root")?;
+    Ok(root.join(suffix))
+}
+
+#[cfg(unix)]
 pub fn install_pack(
     home: &Path,
     scope: &Scope,
     pack: RulePack,
     action_override: Option<PackAction>,
 ) -> Result<PackInstallReport, String> {
-    let path = rules_path(home, scope);
+    let path = canonical_rules_path(home, scope)?;
     let target =
         crate::hook_files::Target::open(&path, true, true)?.ok_or("cannot open rules.json")?;
     let before = target.read()?;
@@ -898,7 +910,7 @@ pub fn install_pack(
 
 #[cfg(unix)]
 pub fn remove_pack(home: &Path, scope: &Scope, pack: RulePack) -> Result<PackRemoveReport, String> {
-    let path = rules_path(home, scope);
+    let path = canonical_rules_path(home, scope)?;
     let Some(target) = crate::hook_files::Target::open(&path, false, true)? else {
         return Ok(PackRemoveReport {
             path: path.display().to_string(),
@@ -961,7 +973,7 @@ pub fn remove_pack(
 
 #[cfg(unix)]
 pub fn list_rules(home: &Path, scope: &Scope) -> Result<(PathBuf, Vec<RuleSummary>), String> {
-    let path = rules_path(home, scope);
+    let path = canonical_rules_path(home, scope)?;
     let Some(target) = crate::hook_files::Target::open(&path, false, false)? else {
         return Ok((path, Vec::new()));
     };

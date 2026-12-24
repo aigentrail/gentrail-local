@@ -376,6 +376,7 @@ fn symlinked_policy_is_not_followed() -> TestResult {
 #[cfg(unix)]
 #[test]
 fn trust_rule_pack_enforces_verification_before_ship_and_breaks_retry_loops() -> TestResult {
+    use std::os::unix::fs::symlink;
     let fixture = Fixture::new()?;
     let home_str = fixture.home.to_str().ok_or("home")?;
 
@@ -537,5 +538,28 @@ fn trust_rule_pack_enforces_verification_before_ship_and_breaks_retry_loops() ->
     let removed: Value = serde_json::from_slice(&remove.stdout)?;
     assert_eq!(removed["removed"].as_array().map(Vec::len), Some(3));
     assert_eq!(removed["total_rules"], 1);
+
+    // 8. Mirror macOS /var -> /private/var by passing --home through a symlinked ancestor
+    // while verifying a symlinked rules.json itself is still rejected.
+    let via_symlink = fixture._directory.path().join("var_alias");
+    symlink(&fixture.home, &via_symlink)?;
+    let alias_install = Command::new(env!("CARGO_BIN_EXE_gentrail"))
+        .env("HOME", &via_symlink)
+        .args([
+            "rules",
+            "install-pack",
+            "--pack",
+            "verification",
+            "--scope",
+            "user",
+            "--home",
+            via_symlink.to_str().ok_or("alias")?,
+        ])
+        .output()?;
+    assert!(
+        alias_install.status.success(),
+        "{}",
+        String::from_utf8_lossy(&alias_install.stderr)
+    );
     Ok(())
 }
