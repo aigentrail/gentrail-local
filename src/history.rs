@@ -197,19 +197,16 @@ pub(crate) fn open_readonly(home: &Path, limit: i32) -> Result<Option<Connection
 }
 
 impl History {
-    #[cfg(unix)]
     pub fn open(home: &Path) -> Result<Self, String> {
-        use cap_fs_ext::{DirExt, FollowSymlinks, OpenOptionsFollowExt};
-        use cap_std::fs::{DirBuilder, DirBuilderExt, OpenOptions, OpenOptionsExt};
+        use cap_fs_ext::DirExt;
+        #[cfg(unix)]
         use cap_std::fs::{MetadataExt as _, PermissionsExt as _};
-        use std::os::unix::fs::{MetadataExt, PermissionsExt};
-        let home = home
-            .canonicalize()
-            .map_err(|_| "cannot open history home")?;
-        let database_path = home.join(".gentrail/history.db");
+        #[cfg(unix)]
+        use std::os::unix::fs::PermissionsExt;
+        let home = crate::hooks::canonicalize(home).map_err(|_| "cannot open history home")?;
+        let database_path = home.join(".gentrail").join("history.db");
         let home = crate::scan::open_home(&home).map_err(|_| "cannot open history home")?;
-        let mut builder = DirBuilder::new();
-        builder.mode(0o700);
+        let builder = crate::hook_files::private_directory_builder();
         match home.create_dir_with(".gentrail", &builder) {
             Ok(()) => {}
             Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {}
@@ -218,27 +215,29 @@ impl History {
         let directory = home
             .open_dir_nofollow(".gentrail")
             .map_err(|_| "history directory must not be a symlink")?;
-        let metadata = directory.dir_metadata().map_err(|_| DATABASE_ERROR)?;
-        let owner = home.dir_metadata().map_err(|_| DATABASE_ERROR)?.uid();
-        if metadata.uid() != owner || metadata.permissions().mode() & 0o077 != 0 {
-            return Err("history directory must be private (0700)".into());
-        }
-        let mut options = OpenOptions::new();
-        options
-            .read(true)
-            .write(true)
-            .create(true)
-            .mode(0o600)
-            .follow(FollowSymlinks::No)
-            .custom_flags(libc::O_NONBLOCK | libc::O_NOCTTY);
-        let lock = directory
+        #[cfg(unix)]
+        let owner = {
+            let metadata = directory.dir_metadata().map_err(|_| DATABASE_ERROR)?;
+            let owner = home.dir_metadata().map_err(|_| DATABASE_ERROR)?.uid();
+            if metadata.uid() != owner || metadata.permissions().mode() & 0o077 != 0 {
+                return Err("history directory must be private (0700)".into());
+            }
+            owner
+        };
+        let mut options = crate::hook_files::private_options();
+        options.read(true).write(true).create(true);
+        let lock_file = directory
             .open_with("history.lock", &options)
-            .map_err(|_| "cannot open private history lock")?
-            .into_std();
-        let lock_metadata = lock.metadata().map_err(|_| DATABASE_ERROR)?;
-        if !lock_metadata.is_file() || lock_metadata.nlink() != 1 || lock_metadata.uid() != owner {
+            .map_err(|_| "cannot open private history lock")?;
+        let lock_metadata = lock_file.metadata().map_err(|_| DATABASE_ERROR)?;
+        if !lock_metadata.is_file() || cap_fs_ext::MetadataExt::nlink(&lock_metadata) != 1 {
             return Err("history lock must be a regular file with one link".into());
         }
+        #[cfg(unix)]
+        if lock_metadata.uid() != owner {
+            return Err("history lock must be a regular file with one link".into());
+        }
+        let lock = lock_file.into_std();
         // Another process can briefly inherit a closing file description before exec.
         // Lock a dedicated lockfile rather than history.db so BSD flock does not
         // conflict with SQLite's own file locks on macOS.
@@ -254,16 +253,22 @@ impl History {
                 Err(std::fs::TryLockError::Error(_)) => return Err(DATABASE_ERROR.into()),
             }
         }
+        #[cfg(unix)]
         lock.set_permissions(std::fs::Permissions::from_mode(0o600))
             .map_err(|_| DATABASE_ERROR)?;
         let database_file = directory
             .open_with("history.db", &options)
-            .map_err(|_| "cannot open private history database")?
-            .into_std();
+            .map_err(|_| "cannot open private history database")?;
         let metadata = database_file.metadata().map_err(|_| DATABASE_ERROR)?;
-        if !metadata.is_file() || metadata.nlink() != 1 || metadata.uid() != owner {
+        if !metadata.is_file() || cap_fs_ext::MetadataExt::nlink(&metadata) != 1 {
             return Err("history database must be a regular file with one link".into());
         }
+        #[cfg(unix)]
+        if metadata.uid() != owner {
+            return Err("history database must be a regular file with one link".into());
+        }
+        let database_file = database_file.into_std();
+        #[cfg(unix)]
         database_file
             .set_permissions(std::fs::Permissions::from_mode(0o600))
             .map_err(|_| DATABASE_ERROR)?;
@@ -282,12 +287,6 @@ impl History {
         Ok(history)
     }
 
-    #[cfg(not(unix))]
-    pub fn open(_home: &Path) -> Result<Self, String> {
-        Err("private local history is unsupported on this platform".into())
-    }
-
-    #[cfg(unix)]
     fn initialize(&mut self) -> rusqlite::Result<()> {
         let application: u32 = self
             .connection
