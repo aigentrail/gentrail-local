@@ -10,6 +10,7 @@ let
       ./Cargo.lock
       ./build.rs
       ./install.sh
+      ./.github/workflows/nightly-release.yml
       ./src
       ./tests
     ];
