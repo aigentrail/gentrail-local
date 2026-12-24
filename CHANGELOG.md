@@ -8,6 +8,8 @@ and this project adheres to
 
 ## [Unreleased]
 
+## [0.8.12] - 2026-12-24
+
 ### Added
 
 - `history-import` and `saas sync` account for every history file they find.
