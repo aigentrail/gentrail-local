@@ -4,7 +4,7 @@ use super::{
     CHECKPOINT_FLUSH_EVERY_SESSIONS, CollectContext, CollectedImport, Connection,
     HistoryImportReport, HistoryImportState, ImportOptions, ImportProgress, SessionMeta,
     ThrottleState, build_otlp_envelope_parts, bulk_http_agent, collect, compress_batch_gzip,
-    receipts, save_import_state, send_batch_with_retry,
+    epoch_scope_key, receipts, save_import_state, send_batch_with_retry,
 };
 use std::{
     path::Path,
@@ -108,6 +108,7 @@ struct State {
     dirty: bool,
     unsaved: usize,
     sessions_completed: usize,
+    active_epoch: Option<u64>,
     error: Option<String>,
 }
 
@@ -116,7 +117,8 @@ pub(super) struct Upload<'a> {
     pub conn: &'a Connection,
     pub options: &'a ImportOptions,
     pub on_progress: Option<&'a (dyn Fn(ImportProgress) + Sync)>,
-    pub scope_key: &'a str,
+    pub scope_base: &'a str,
+    pub initial_epoch: Option<u64>,
     pub window_start: Option<Duration>,
     pub started: Instant,
 }
@@ -164,6 +166,35 @@ impl Upload<'_> {
         receipt: receipts::Receipt,
         bytes: usize,
     ) -> Result<(), String> {
+        // Detect server-side history resets mid-import before counting or
+        // checkpointing the batch. Never persist a cursor without a verified
+        // server trace epoch.
+        match (state.active_epoch, receipt.trace_epoch) {
+            (Some(expected), Some(got)) if expected != got => {
+                let stale_key = epoch_scope_key(self.scope_base, expected);
+                if state.checkpoints.remove(&stale_key).is_some() {
+                    state.dirty = true;
+                }
+                return Err(
+                    "Server trace history was reset during import (re-run to import cleanly)"
+                        .into(),
+                );
+            }
+            (Some(expected), None) => {
+                let stale_key = epoch_scope_key(self.scope_base, expected);
+                if state.checkpoints.remove(&stale_key).is_some() {
+                    state.dirty = true;
+                }
+                return Err(
+                    "Server trace epoch disappeared during import (re-run to import cleanly)"
+                        .into(),
+                );
+            }
+            (None, Some(got)) => {
+                state.active_epoch = Some(got);
+            }
+            (Some(_), Some(_)) | (None, None) => {}
+        }
         let report = &mut state.report;
         report.spans_submitted += batch.spans.len();
         report.spans_accepted += receipt.accepted;
@@ -185,6 +216,15 @@ impl Upload<'_> {
         if receipt.accepted != batch.spans.len() {
             return Ok(());
         }
+        let Some(epoch) = state.active_epoch else {
+            for (session, count) in batch.sessions {
+                if session.remaining.fetch_sub(count, Ordering::AcqRel) == count {
+                    state.sessions_completed += 1;
+                }
+            }
+            return Ok(());
+        };
+        let scope_key = epoch_scope_key(self.scope_base, epoch);
         for (session, count) in batch.sessions {
             if session.remaining.fetch_sub(count, Ordering::AcqRel) != count {
                 continue;
@@ -196,7 +236,7 @@ impl Upload<'_> {
                 fp.window_start = self.window_start;
                 state
                     .checkpoints
-                    .entry(self.scope_key.to_owned())
+                    .entry(scope_key.clone())
                     .or_default()
                     .insert(session.meta.path_key.clone(), fp);
                 state.unsaved += 1;
@@ -226,6 +266,7 @@ impl Upload<'_> {
         let state = Mutex::new(State {
             checkpoints,
             dirty,
+            active_epoch: self.initial_epoch,
             ..State::default()
         });
         let max_bytes = match self.options.batch_bytes {

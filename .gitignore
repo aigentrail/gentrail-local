@@ -4,6 +4,7 @@
 !/.github/workflows/*.yml
 !/Cargo.toml
 !/Cargo.lock
+!/build.rs
 !/flake.nix
 !/flake.lock
 !/rustfmt.toml

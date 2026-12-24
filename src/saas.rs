@@ -1363,7 +1363,11 @@ struct FileFingerprint {
     spans_accepted: usize,
     #[serde(default)]
     window_start: Option<Duration>,
+    #[serde(default)]
+    content_hash: String,
 }
+
+const COLLECTOR_HASH: &str = env!("GENTRAIL_COLLECTOR_HASH");
 
 type HistoryImportState = BTreeMap<String, BTreeMap<String, FileFingerprint>>;
 
@@ -1371,28 +1375,86 @@ fn import_state_path(home: &Path) -> PathBuf {
     home.join(".gentrail").join("history-import-state.json")
 }
 
-fn file_fingerprint(meta: &fs::Metadata, spans_accepted: usize) -> Option<FileFingerprint> {
+fn epoch_scope_key(scope_base: &str, epoch: u64) -> String {
+    format!("v3:{scope_base}:e{epoch}")
+}
+
+/// Fast bounded content fingerprint (first 4 KiB + last 4 KiB) so same-size
+/// in-place edits within a single filesystem timestamp tick cannot silently skip.
+fn hash_file_head_tail(path: &Path, byte_len: u64) -> Option<String> {
+    use std::io::{Read, Seek, SeekFrom};
+    const WINDOW: usize = 4096;
+    let mut file = fs::File::open(path).ok()?;
+    let mut hasher = Sha256::new();
+    hasher.update(byte_len.to_be_bytes());
+    let mut buf = [0u8; WINDOW];
+    let head = file.read(&mut buf).ok()?;
+    hasher.update(&buf[..head]);
+    if byte_len > WINDOW as u64 {
+        let tail_start = byte_len.saturating_sub(WINDOW as u64);
+        if file.seek(SeekFrom::Start(tail_start)).is_ok() {
+            let tail = file.read(&mut buf).ok()?;
+            hasher.update(&buf[..tail]);
+        }
+    }
+    let digest = hasher.finalize();
+    let mut out = String::with_capacity(16);
+    for &b in &digest[..8] {
+        use std::fmt::Write as _;
+        let _ = write!(&mut out, "{b:02x}");
+    }
+    Some(out)
+}
+
+fn file_fingerprint(
+    path: &Path,
+    meta: &fs::Metadata,
+    spans_accepted: usize,
+) -> Option<FileFingerprint> {
     let mtime = meta.modified().ok()?;
     let dur = mtime.duration_since(UNIX_EPOCH).ok()?;
+    let byte_len = meta.len();
+    let content_hash = hash_file_head_tail(path, byte_len)?;
     Some(FileFingerprint {
         mtime_secs: dur.as_secs(),
         mtime_nanos: dur.subsec_nanos(),
-        byte_len: meta.len(),
+        byte_len,
         spans_accepted,
         window_start: None,
+        content_hash,
     })
 }
 
-fn fingerprint_matches(stored: &FileFingerprint, meta: &fs::Metadata) -> bool {
-    let Ok(mtime) = meta.modified() else {
-        return false;
+fn fingerprint_matches(stored: &FileFingerprint, current: &FileFingerprint) -> bool {
+    !stored.content_hash.is_empty()
+        && stored.mtime_secs == current.mtime_secs
+        && stored.mtime_nanos == current.mtime_nanos
+        && stored.byte_len == current.byte_len
+        && stored.content_hash == current.content_hash
+}
+
+/// Probe the ingest server with an empty OTLP envelope to learn the
+/// organization's current monotonic trace reset epoch before consulting any
+/// local skip checkpoint. Returns `Ok(None)` if the server does not attest an
+/// epoch or the probe could not establish one (callers then fail closed by
+/// disabling local cursor skipping).
+fn probe_trace_epoch(conn: &Connection) -> Result<Option<u64>, String> {
+    let http = bulk_http_agent();
+    let auth = format!("Bearer {}", conn.api_key);
+    let Ok(mut resp) = http
+        .post(&conn.trace_url())
+        .header("Content-Type", "application/json")
+        .header("Authorization", &auth)
+        .send(br#"{"resourceSpans":[]}"#.as_slice())
+    else {
+        return Ok(None);
     };
-    let Ok(dur) = mtime.duration_since(UNIX_EPOCH) else {
-        return false;
-    };
-    stored.mtime_secs == dur.as_secs()
-        && stored.mtime_nanos == dur.subsec_nanos()
-        && stored.byte_len == meta.len()
+    let status = resp.status().as_u16();
+    if !(200..300).contains(&status) {
+        let _ = resp.body_mut().with_config().limit(16 * 1024).read_to_vec();
+        return Ok(None);
+    }
+    receipts::read_epoch(&mut resp)
 }
 
 fn load_import_state(home: &Path) -> Result<HistoryImportState, String> {
@@ -1528,11 +1590,13 @@ pub fn import_history_in_scope(
         .as_ref()
         .map(|c| c.client.clone())
         .unwrap_or_else(|| agent.name().to_owned());
-    // New collector/receipt semantics must not reuse older optimistic cursors.
-    // Bind to the credential too: two users can share agent and endpoint names.
+    // Bind the checkpoint scope to the compile-time collector hash (rotates
+    // automatically on any parser, redactor, or span-emitter change), the
+    // credential/target identity, and the server's monotonic trace reset epoch.
     // Neither a key nor the local project path is serialized in the scope ID.
     let mut hash = Sha256::new();
     for part in [
+        COLLECTOR_HASH,
         agent.name(),
         &agent_id,
         &client_name,
@@ -1551,19 +1615,43 @@ pub fn import_history_in_scope(
     if let Scope::Dir(path) | Scope::Repo(path) = scope {
         hash.update(path.as_os_str().as_encoded_bytes());
     }
-    let scope_key = format!("v2:{:x}", hash.finalize());
+    let scope_base = format!("{:x}", hash.finalize());
+    let trace_epoch = if !options.dry_run
+        && let Some(c) = conn.as_ref()
+    {
+        probe_trace_epoch(c)?
+    } else {
+        None
+    };
     let window_start = cutoff.map(|t| t.duration_since(UNIX_EPOCH).unwrap_or_default());
     let mut state = if options.resume || options.reset_cursor {
         load_import_state(home)?
     } else {
         BTreeMap::new()
     };
-    let dirty = options.reset_cursor && state.remove(&scope_key).is_some();
-    let resume_scope = state.get(&scope_key).cloned().map(|mut files| {
-        // A backdated --end may expose earlier events in an unchanged file.
-        files.retain(|_, fp| fp.window_start <= window_start);
-        files
-    });
+    let mut dirty = false;
+    if options.reset_cursor {
+        let prefix = format!("v3:{scope_base}:");
+        let before = state.len();
+        state.retain(|k, _| !k.starts_with(&prefix));
+        dirty = state.len() != before;
+    }
+    // Fail closed: only skip locally when the server explicitly attested its
+    // current trace reset epoch. Otherwise re-send and let the server dedupe.
+    let resume_scope = if !options.dry_run
+        && options.resume
+        && !options.reset_cursor
+        && let Some(epoch) = trace_epoch
+    {
+        let key = epoch_scope_key(&scope_base, epoch);
+        state.get(&key).cloned().map(|mut files| {
+            // A backdated --end may expose earlier events in an unchanged file.
+            files.retain(|_, fp| fp.window_start <= window_start);
+            files
+        })
+    } else {
+        None
+    };
     let ctx = CollectContext {
         agent,
         end,
@@ -1584,7 +1672,8 @@ pub fn import_history_in_scope(
             conn,
             options,
             on_progress,
-            scope_key: &scope_key,
+            scope_base: &scope_base,
+            initial_epoch: trace_epoch,
             window_start,
             started,
         }
@@ -2031,8 +2120,12 @@ fn collect_session_records(
         let mtime = meta.modified().ok();
         let path_text = path.display().to_string();
         let path_key = hex_id(&path_text, 32);
-        if let Some(existing) = ctx.resume_scope.and_then(|scope| scope.get(&path_key))
-            && fingerprint_matches(existing, &meta)
+        // Compute the file fingerprint before reading so any append during the
+        // scan leaves the stored checkpoint stale on the next run.
+        let current_fp = file_fingerprint(&path, &meta, 0);
+        if let Some(fp) = &current_fp
+            && let Some(existing) = ctx.resume_scope.and_then(|scope| scope.get(&path_key))
+            && fingerprint_matches(existing, fp)
         {
             out.sessions_skipped_resumed += 1;
             continue;
@@ -2281,7 +2374,10 @@ fn collect_session_records(
                         fingerprint: if contains_future {
                             None
                         } else {
-                            file_fingerprint(&meta, total_spans)
+                            current_fp.map(|fp| FileFingerprint {
+                                spans_accepted: total_spans,
+                                ..fp
+                            })
                         },
                     },
                     session_units,
@@ -2677,4 +2773,50 @@ pub fn desktop_login(
         }
     }
     Err("desktop connection expired; start again".into())
+}
+
+#[cfg(test)]
+mod cursor_invariant_tests {
+    use super::*;
+
+    // Exhaustive: build.rs hashes every importer/emitter source file and reports complete coverage so parser edits rotate the checkpoint scope key.
+    #[test]
+    fn collector_fingerprint_covers_all_importer_sources() {
+        assert_eq!(
+            env!("GENTRAIL_COLLECTOR_COMPLETE"),
+            "1",
+            "build.rs collector file list is out of sync with src/"
+        );
+        assert_eq!(COLLECTOR_HASH.len(), 16);
+        assert!(COLLECTOR_HASH.bytes().all(|b| b.is_ascii_hexdigit()));
+    }
+
+    // Regression: file_fingerprint must distinguish an in-place rewrite that preserves both byte length and modification timestamp.
+    #[test]
+    fn file_fingerprint_detects_same_size_same_mtime_content_change()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join("session.jsonl");
+        let initial = br#"{"type":"session","id":"sess-aaaa","cwd":"/work"}"#;
+        fs::write(&path, initial)?;
+        let meta1 = fs::metadata(&path)?;
+        let mtime = meta1.modified()?;
+        let fp1 = file_fingerprint(&path, &meta1, 2).ok_or("missing fp1")?;
+
+        // Overwrite with identical byte length and restore the exact mtime.
+        let mutated = br#"{"type":"session","id":"sess-bbbb","cwd":"/work"}"#;
+        assert_eq!(initial.len(), mutated.len());
+        fs::write(&path, mutated)?;
+        let file = fs::File::options().write(true).open(&path)?;
+        file.set_modified(mtime)?;
+        drop(file);
+
+        let meta2 = fs::metadata(&path)?;
+        let fp2 = file_fingerprint(&path, &meta2, 2).ok_or("missing fp2")?;
+        assert_eq!(fp1.mtime_secs, fp2.mtime_secs);
+        assert_eq!(fp1.mtime_nanos, fp2.mtime_nanos);
+        assert_eq!(fp1.byte_len, fp2.byte_len);
+        assert!(!fingerprint_matches(&fp1, &fp2));
+        Ok(())
+    }
 }

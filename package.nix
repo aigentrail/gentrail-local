@@ -8,6 +8,7 @@ let
       ./rustfmt.toml
       ./LICENSE
       ./Cargo.lock
+      ./build.rs
       ./src
       ./tests
     ];

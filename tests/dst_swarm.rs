@@ -137,10 +137,20 @@ impl FaultSaasServer {
                 }
                 let current_mode = *mode_clone.lock().unwrap_or_else(|e| e.into_inner());
 
+                let decoded_val = if path == "/v1/traces" {
+                    serde_json::from_slice::<Value>(&decoded_bytes).ok()
+                } else {
+                    None
+                };
+                let is_empty_probe = decoded_val
+                    .as_ref()
+                    .and_then(|v| v["resourceSpans"].as_array())
+                    .is_some_and(Vec::is_empty);
+
                 let (status, extra_headers, resp_body) = match current_mode {
                     SaasFaultMode::Ok => {
                         if path == "/v1/traces" {
-                            if let Ok(parsed) = serde_json::from_slice::<Value>(&decoded_bytes) {
+                            if !is_empty_probe && let Some(parsed) = decoded_val.clone() {
                                 otlp_clone
                                     .lock()
                                     .unwrap_or_else(|e| e.into_inner())
@@ -155,17 +165,21 @@ impl FaultSaasServer {
                     }
                     SaasFaultMode::PartialReject => {
                         if path == "/v1/traces" {
-                            if let Ok(parsed) = serde_json::from_slice::<Value>(&decoded_bytes) {
-                                otlp_clone
-                                    .lock()
-                                    .unwrap_or_else(|e| e.into_inner())
-                                    .push(parsed);
+                            if is_empty_probe {
+                                ("200 OK", "", r#"{}"#)
+                            } else {
+                                if let Some(parsed) = decoded_val.clone() {
+                                    otlp_clone
+                                        .lock()
+                                        .unwrap_or_else(|e| e.into_inner())
+                                        .push(parsed);
+                                }
+                                (
+                                    "200 OK",
+                                    "",
+                                    r#"{"partialSuccess":{"rejectedSpans":"1","errorMessage":"simulated partial reject"}}"#,
+                                )
                             }
-                            (
-                                "200 OK",
-                                "",
-                                r#"{"partialSuccess":{"rejectedSpans":"1","errorMessage":"simulated partial reject"}}"#,
-                            )
                         } else if path == "/api/v1/decide" {
                             ("200 OK", "", r#"{"decision":"ALLOW"}"#)
                         } else {
@@ -192,8 +206,7 @@ impl FaultSaasServer {
                         current_mode,
                         SaasFaultMode::Ok | SaasFaultMode::PartialReject
                     ) {
-                    let decoded =
-                        serde_json::from_slice::<Value>(&decoded_bytes).unwrap_or_default();
+                    let decoded = decoded_val.unwrap_or_default();
                     let n: usize = decoded["resourceSpans"]
                         .as_array()
                         .into_iter()
@@ -203,10 +216,11 @@ impl FaultSaasServer {
                         })
                         .map(|scope| scope["spans"].as_array().map_or(0, Vec::len))
                         .sum();
-                    let rejected =
-                        usize::from(matches!(current_mode, SaasFaultMode::PartialReject));
+                    let rejected = usize::from(
+                        !is_empty_probe && matches!(current_mode, SaasFaultMode::PartialReject),
+                    );
                     format!(
-                        "Gentrail-Accepted-Spans: {}\r\n",
+                        "Gentrail-Accepted-Spans: {}\r\nGentrail-Trace-Epoch: 0\r\n",
                         n.saturating_sub(rejected)
                     )
                 } else {

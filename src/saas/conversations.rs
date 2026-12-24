@@ -2,8 +2,8 @@
 //! redaction, event window and checkpoints as line-based transcripts.
 use super::{
     CollectContext, CollectedImport, FileFingerprint, SessionMeta, ToolOutcome,
-    build_tool_observation_spans, build_usage_record_span, hex_id, sanitize_tool_args,
-    timestamp_ns,
+    build_tool_observation_spans, build_usage_record_span, fingerprint_matches,
+    hash_file_head_tail, hex_id, sanitize_tool_args, timestamp_ns,
 };
 use crate::{
     agy::{self, AgyExtractedSession},
@@ -35,12 +35,31 @@ pub(super) fn modified(path: &Path) -> Option<SystemTime> {
 fn fingerprint(path: &Path) -> Option<FileFingerprint> {
     let mtime = modified(path)?.duration_since(UNIX_EPOCH).ok()?;
     let len = fs::metadata(path).ok()?.len();
+    let wal_path = (path.extension().and_then(|e| e.to_str()) == Some("db"))
+        .then(|| path.with_extension("db-wal"));
+    let wal_len = wal(path).map_or(0, |m| m.len());
+    let mut hasher = sha2::Sha256::new();
+    use sha2::Digest as _;
+    hasher.update(hash_file_head_tail(path, len)?.as_bytes());
+    if let Some(ref wp) = wal_path
+        && wal_len > 0
+    {
+        hasher.update(b":wal:");
+        hasher.update(hash_file_head_tail(wp, wal_len)?.as_bytes());
+    }
+    let digest = hasher.finalize();
+    let mut content_hash = String::with_capacity(16);
+    for &b in &digest[..8] {
+        use std::fmt::Write as _;
+        let _ = write!(&mut content_hash, "{b:02x}");
+    }
     Some(FileFingerprint {
         mtime_secs: mtime.as_secs(),
         mtime_nanos: mtime.subsec_nanos(),
-        byte_len: len.saturating_add(wal(path).map_or(0, |m| m.len())),
+        byte_len: len.saturating_add(wal_len),
         spans_accepted: 0,
         window_start: None,
+        content_hash,
     })
 }
 
@@ -108,8 +127,7 @@ pub(super) fn collect(
         let current = fingerprint(&path);
         if let Some(fp) = &current
             && let Some(saved) = ctx.resume_scope.and_then(|scope| scope.get(&path_key))
-            && (saved.mtime_secs, saved.mtime_nanos, saved.byte_len)
-                == (fp.mtime_secs, fp.mtime_nanos, fp.byte_len)
+            && fingerprint_matches(saved, fp)
         {
             out.sessions_skipped_resumed += 1;
             continue;

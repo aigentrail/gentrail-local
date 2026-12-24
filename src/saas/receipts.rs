@@ -9,6 +9,7 @@ pub(super) struct Receipt {
     pub rejected: usize,
     pub unverified: usize,
     pub writes: Option<(usize, usize)>,
+    pub trace_epoch: Option<u64>,
 }
 
 fn count(headers: &HeaderMap, key: &str) -> Result<Option<usize>, String> {
@@ -18,12 +19,35 @@ fn count(headers: &HeaderMap, key: &str) -> Result<Option<usize>, String> {
     };
     if values.next().is_none()
         && let Ok(s) = raw.to_str()
+        && !s.is_empty()
         && s.bytes().all(|b| b.is_ascii_digit())
         && let Ok(n) = s.parse()
     {
         return Ok(Some(n));
     }
     Err(format!("invalid OTLP receipt header {key}"))
+}
+
+fn epoch(headers: &HeaderMap) -> Result<Option<u64>, String> {
+    const KEY: &str = "gentrail-trace-epoch";
+    let mut values = headers.get_all(KEY).iter();
+    let Some(raw) = values.next() else {
+        return Ok(None);
+    };
+    if values.next().is_none()
+        && let Ok(s) = raw.to_str()
+        && !s.is_empty()
+        && s.bytes().all(|b| b.is_ascii_digit())
+        && let Ok(n) = s.parse()
+    {
+        return Ok(Some(n));
+    }
+    Err(format!("invalid OTLP receipt header {KEY}"))
+}
+
+pub(super) fn read_epoch(resp: &mut Response<ureq::Body>) -> Result<Option<u64>, String> {
+    let _ = resp.body_mut().with_config().limit(64 * 1024).read_to_vec();
+    epoch(resp.headers())
 }
 
 fn rejected(body: &[u8]) -> Result<usize, String> {
@@ -64,6 +88,7 @@ pub(super) fn read(resp: &mut Response<ureq::Body>, submitted: usize) -> Result<
     let accepted = count(resp.headers(), "gentrail-accepted-spans")?;
     let created = count(resp.headers(), "gentrail-created-spans")?;
     let replayed = count(resp.headers(), "gentrail-replayed-spans")?;
+    let trace_epoch = epoch(resp.headers())?;
     let rejected = rejected(&bytes)?;
     let remaining = submitted
         .checked_sub(rejected)
@@ -72,6 +97,7 @@ pub(super) fn read(resp: &mut Response<ureq::Body>, submitted: usize) -> Result<
         (None, None, None) => Ok(Receipt {
             rejected,
             unverified: remaining,
+            trace_epoch,
             ..Receipt::default()
         }),
         (Some(n), created, replayed) if resp.status().as_u16() == 200 && n == remaining => {
@@ -85,6 +111,7 @@ pub(super) fn read(resp: &mut Response<ureq::Body>, submitted: usize) -> Result<
                 rejected,
                 unverified: 0,
                 writes,
+                trace_epoch,
             })
         }
         _ => Err("inconsistent OTLP acceptance receipt".into()),

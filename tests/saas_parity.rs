@@ -18,7 +18,7 @@ use std::{
     process::Command,
     sync::{
         Arc, Mutex,
-        atomic::{AtomicBool, AtomicUsize, Ordering},
+        atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering},
     },
     thread,
 };
@@ -33,6 +33,8 @@ struct MockServer {
     policy_fetches: Arc<Mutex<Vec<bool>>>,
     gzipped_batches: Arc<AtomicUsize>,
     trace_responses: Arc<Mutex<VecDeque<ScriptedTraceResponse>>>,
+    trace_epoch: Arc<AtomicU64>,
+    emit_epoch: Arc<AtomicBool>,
 }
 
 impl MockServer {
@@ -43,6 +45,8 @@ impl MockServer {
         let gzipped_batches = Arc::new(AtomicUsize::new(0));
         let trace_responses: Arc<Mutex<VecDeque<ScriptedTraceResponse>>> =
             Arc::new(Mutex::new(VecDeque::new()));
+        let trace_epoch = Arc::new(AtomicU64::new(0));
+        let emit_epoch = Arc::new(AtomicBool::new(true));
         let decisions = Arc::new(Mutex::new(Vec::new()));
         let sent = Arc::clone(&decisions);
         let policy_fetches = Arc::new(Mutex::new(Vec::new()));
@@ -52,6 +56,8 @@ impl MockServer {
         let otlp_clone = Arc::clone(&received_otlp);
         let gz_clone = Arc::clone(&gzipped_batches);
         let scripted_clone = Arc::clone(&trace_responses);
+        let epoch_clone = Arc::clone(&trace_epoch);
+        let emit_epoch_clone = Arc::clone(&emit_epoch);
         thread::spawn(move || {
             for stream in listener.incoming().flatten() {
                 let mut stream = stream;
@@ -222,33 +228,82 @@ impl MockServer {
                     });
                     ("200 OK".to_string(), Vec::new(), result.to_string())
                 } else if method == "POST" && path == "/v1/traces" {
-                    if is_gzip {
-                        gz_clone.fetch_add(1, Ordering::Relaxed);
-                    }
-                    let scripted = scripted_clone.lock().unwrap().pop_front();
-                    if let Some((st, hdrs, resp)) = scripted {
-                        if st.starts_with('2')
-                            && let Ok(parsed) = serde_json::from_str::<Value>(&body)
-                        {
-                            otlp_clone.lock().unwrap().push(parsed);
+                    if body.trim() == r#"{"resourceSpans":[]}"# {
+                        let legacy_queued =
+                            scripted_clone
+                                .lock()
+                                .unwrap()
+                                .front()
+                                .is_some_and(|(st, hdrs, _)| {
+                                    st.starts_with('2')
+                                        && !hdrs.iter().any(|(k, _)| {
+                                            k.eq_ignore_ascii_case("gentrail-accepted-spans")
+                                                || k.eq_ignore_ascii_case("gentrail-trace-epoch")
+                                        })
+                                });
+                        let mut hdrs = Vec::new();
+                        if !legacy_queued {
+                            hdrs.push(("Gentrail-Accepted-Spans".into(), "0".into()));
+                            if emit_epoch_clone.load(Ordering::Acquire) {
+                                hdrs.push((
+                                    "Gentrail-Trace-Epoch".into(),
+                                    epoch_clone.load(Ordering::Acquire).to_string(),
+                                ));
+                            }
                         }
-                        (st, hdrs, resp)
+                        ("200 OK".to_owned(), hdrs, "{}".to_owned())
                     } else {
-                        let parsed: Value = serde_json::from_str(&body).unwrap();
-                        let total = parsed["resourceSpans"][0]["scopeSpans"][0]["spans"]
-                            .as_array()
-                            .unwrap()
-                            .len();
-                        otlp_clone.lock().unwrap().push(parsed);
-                        (
-                            "200 OK".to_owned(),
-                            vec![
+                        if is_gzip {
+                            gz_clone.fetch_add(1, Ordering::Relaxed);
+                        }
+                        let scripted = scripted_clone.lock().unwrap().pop_front();
+                        if let Some((st, mut hdrs, resp)) = scripted {
+                            if st.starts_with('2')
+                                && let Ok(parsed) = serde_json::from_str::<Value>(&body)
+                            {
+                                otlp_clone.lock().unwrap().push(parsed);
+                            }
+                            let has_accepted = hdrs
+                                .iter()
+                                .any(|(k, _)| k.eq_ignore_ascii_case("gentrail-accepted-spans"));
+                            let has_epoch = hdrs
+                                .iter()
+                                .any(|(k, _)| k.eq_ignore_ascii_case("gentrail-trace-epoch"));
+                            if st.starts_with('2')
+                                && has_accepted
+                                && !has_epoch
+                                && emit_epoch_clone.load(Ordering::Acquire)
+                            {
+                                hdrs.push((
+                                    "Gentrail-Trace-Epoch".into(),
+                                    epoch_clone.load(Ordering::Acquire).to_string(),
+                                ));
+                            }
+                            (st, hdrs, resp)
+                        } else {
+                            let parsed: Value = serde_json::from_str(&body).unwrap();
+                            let total = parsed["resourceSpans"][0]["scopeSpans"][0]["spans"]
+                                .as_array()
+                                .unwrap()
+                                .len();
+                            otlp_clone.lock().unwrap().push(parsed);
+                            let mut hdrs = vec![
                                 ("Gentrail-Accepted-Spans".into(), total.to_string()),
                                 ("Gentrail-Created-Spans".into(), total.to_string()),
                                 ("Gentrail-Replayed-Spans".into(), "0".into()),
-                            ],
-                            r#"{"partialSuccess":{}}"#.to_owned(),
-                        )
+                            ];
+                            if emit_epoch_clone.load(Ordering::Acquire) {
+                                hdrs.push((
+                                    "Gentrail-Trace-Epoch".into(),
+                                    epoch_clone.load(Ordering::Acquire).to_string(),
+                                ));
+                            }
+                            (
+                                "200 OK".to_owned(),
+                                hdrs,
+                                r#"{"partialSuccess":{}}"#.to_owned(),
+                            )
+                        }
                     }
                 } else {
                     (
@@ -277,7 +332,17 @@ impl MockServer {
             policy_fetches,
             gzipped_batches,
             trace_responses,
+            trace_epoch,
+            emit_epoch,
         }
+    }
+
+    fn bump_epoch(&self) -> u64 {
+        self.trace_epoch.fetch_add(1, Ordering::AcqRel) + 1
+    }
+
+    fn disable_epoch(&self) {
+        self.emit_epoch.store(false, Ordering::Release);
     }
 
     fn queue_trace_response(&self, status: &str, headers: &[(&str, &str)], body: &str) {
@@ -1166,7 +1231,7 @@ fn history_import_resumes_after_mid_upload_failure_reuploads_modified_and_resets
     write_omp_session(&omp_dir, "s5.jsonl", "sess-resume-5", "echo partial");
     server.queue_trace_response(
         "200 OK",
-        &[],
+        &[("Gentrail-Accepted-Spans", "2")],
         r#"{"partialSuccess":{"rejectedSpans":"1","errorMessage":"rejected"}}"#,
     );
     let rep_partial = import_history_with_options(home.path(), Agent::Omp, &opts, None).unwrap();
@@ -3272,4 +3337,187 @@ fn one_interrupted_agent_neither_hides_nor_blocks_the_others() {
         output.contains("2 rejected") && output.contains("for omp"),
         "{output}"
     );
+}
+
+#[test]
+fn history_import_invalidates_cursor_on_server_reset_epoch() {
+    let dir = tempfile::tempdir().unwrap();
+    let home = dir.path();
+    let server = MockServer::start("epoch-key", "allow");
+
+    let omp_dir = home.join(".omp/agent/sessions/proj");
+    fs::create_dir_all(&omp_dir).unwrap();
+    let now = chrono::DateTime::<chrono::Utc>::from(std::time::SystemTime::now()).to_rfc3339();
+    let session = format!(
+        "{{\"type\":\"session\",\"version\":3,\"id\":\"omp-epoch-1\",\"timestamp\":\"{now}\",\"cwd\":\"/work\"}}\n\
+         {{\"type\":\"message\",\"id\":\"m1\",\"timestamp\":\"{now}\",\"message\":{{\"role\":\"assistant\",\"model\":\"claude-opus-4-6\",\"content\":[{{\"type\":\"toolCall\",\"id\":\"call-1\",\"name\":\"read\",\"arguments\":{{\"path\":\"a.rs\"}}}}],\"usage\":{{\"input\":100,\"output\":20,\"cacheRead\":0,\"cacheWrite\":0}}}}}}\n"
+    );
+    fs::write(omp_dir.join("s1.jsonl"), session).unwrap();
+
+    let conn = Connection::new(
+        Agent::Omp,
+        &format!("{}/api/v1/decide", server.addr),
+        "epoch-key",
+        Some(&format!("{}/v1/traces", server.addr)),
+        WhenUnreachable::Allow,
+    )
+    .unwrap();
+    conn.save(home).unwrap();
+
+    let opts = ImportOptions {
+        window_days: Some(30),
+        resume: true,
+        ..ImportOptions::default()
+    };
+
+    // Initial import at epoch 0.
+    let first = import_history_with_options(home, Agent::Omp, &opts, None).unwrap();
+    assert_eq!(first.sessions_found, 1);
+    assert_eq!(first.spans_accepted, 3);
+    assert_eq!(first.sessions_skipped_resumed, 0);
+
+    // Same epoch skips unchanged file.
+    let resumed = import_history_with_options(home, Agent::Omp, &opts, None).unwrap();
+    assert_eq!(resumed.sessions_skipped_resumed, 1);
+    assert_eq!(resumed.batches_sent, 0);
+
+    // Server org reset advances epoch 0 -> 1. Client must re-import without --reset-cursor.
+    assert_eq!(server.bump_epoch(), 1);
+    let after_reset = import_history_with_options(home, Agent::Omp, &opts, None).unwrap();
+    assert_eq!(after_reset.sessions_skipped_resumed, 0);
+    assert_eq!(after_reset.sessions_found, 1);
+    assert_eq!(after_reset.spans_accepted, 3);
+
+    // Subsequent run at epoch 1 resumes cleanly again.
+    let resumed_again = import_history_with_options(home, Agent::Omp, &opts, None).unwrap();
+    assert_eq!(resumed_again.sessions_skipped_resumed, 1);
+    assert_eq!(resumed_again.batches_sent, 0);
+}
+
+#[test]
+fn history_import_fails_closed_without_server_epoch_and_aborts_on_mid_import_reset() {
+    let dir = tempfile::tempdir().unwrap();
+    let home = dir.path();
+    let server = MockServer::start("epoch-fail-key", "allow");
+
+    let omp_dir = home.join(".omp/agent/sessions/proj");
+    fs::create_dir_all(&omp_dir).unwrap();
+    let now = chrono::DateTime::<chrono::Utc>::from(std::time::SystemTime::now()).to_rfc3339();
+    for idx in 1..=2 {
+        let body = format!(
+            "{{\"type\":\"session\",\"version\":3,\"id\":\"omp-s-{idx}\",\"timestamp\":\"{now}\",\"cwd\":\"/work\"}}\n\
+             {{\"type\":\"message\",\"id\":\"m{idx}\",\"timestamp\":\"{now}\",\"message\":{{\"role\":\"assistant\",\"model\":\"claude-opus-4-6\",\"content\":[{{\"type\":\"toolCall\",\"id\":\"call-{idx}\",\"name\":\"read\",\"arguments\":{{\"path\":\"a.rs\"}}}}],\"usage\":{{\"input\":100,\"output\":20,\"cacheRead\":0,\"cacheWrite\":0}}}}}}\n"
+        );
+        fs::write(omp_dir.join(format!("s{idx}.jsonl")), body).unwrap();
+    }
+
+    let conn = Connection::new(
+        Agent::Omp,
+        &format!("{}/api/v1/decide", server.addr),
+        "epoch-fail-key",
+        Some(&format!("{}/v1/traces", server.addr)),
+        WhenUnreachable::Allow,
+    )
+    .unwrap();
+    conn.save(home).unwrap();
+
+    // 1. Server omitting gentrail-trace-epoch must never allow local skipping.
+    server.disable_epoch();
+    let opts = ImportOptions {
+        window_days: Some(30),
+        resume: true,
+        concurrency: 1,
+        batch_spans: 3,
+        ..ImportOptions::default()
+    };
+    let first = import_history_with_options(home, Agent::Omp, &opts, None).unwrap();
+    assert_eq!(first.spans_accepted, 6);
+    let second = import_history_with_options(home, Agent::Omp, &opts, None).unwrap();
+    assert_eq!(
+        second.sessions_skipped_resumed, 0,
+        "server without trace epoch must fail closed on local cursor skipping"
+    );
+    assert_eq!(second.spans_accepted, 6);
+
+    // 2. Mid-import epoch drift (probe sees epoch 0, batch 1 sees epoch 0, batch 2 sees epoch 1)
+    //    must abort and purge the stale epoch-0 checkpoint.
+    let server2 = MockServer::start("epoch-drift-key", "allow");
+    let conn2 = Connection::new(
+        Agent::Omp,
+        &format!("{}/api/v1/decide", server2.addr),
+        "epoch-drift-key",
+        Some(&format!("{}/v1/traces", server2.addr)),
+        WhenUnreachable::Allow,
+    )
+    .unwrap();
+    conn2.save(home).unwrap();
+    server2.queue_trace_response(
+        "200 OK",
+        &[
+            ("Gentrail-Accepted-Spans", "3"),
+            ("Gentrail-Trace-Epoch", "0"),
+        ],
+        "{}",
+    );
+    server2.queue_trace_response(
+        "200 OK",
+        &[
+            ("Gentrail-Accepted-Spans", "3"),
+            ("Gentrail-Trace-Epoch", "1"),
+        ],
+        "{}",
+    );
+    let err = import_history_with_options(home, Agent::Omp, &opts, None).unwrap_err();
+    assert!(
+        err.contains("Server trace history was reset during import"),
+        "{err}"
+    );
+}
+
+#[test]
+fn history_import_detects_same_size_same_mtime_rewrite() {
+    let dir = tempfile::tempdir().unwrap();
+    let home = dir.path();
+    let server = MockServer::start("rewrite-key", "allow");
+
+    let omp_dir = home.join(".omp/agent/sessions/proj");
+    fs::create_dir_all(&omp_dir).unwrap();
+    let now = chrono::DateTime::<chrono::Utc>::from(std::time::SystemTime::now()).to_rfc3339();
+    let path = omp_dir.join("s1.jsonl");
+    let initial = format!(
+        "{{\"type\":\"session\",\"version\":3,\"id\":\"omp-aaaa\",\"timestamp\":\"{now}\",\"cwd\":\"/work\"}}\n\
+         {{\"type\":\"message\",\"id\":\"m1\",\"timestamp\":\"{now}\",\"message\":{{\"role\":\"assistant\",\"model\":\"claude-opus-4-6\",\"content\":[{{\"type\":\"toolCall\",\"id\":\"call-1\",\"name\":\"read\",\"arguments\":{{\"path\":\"a.rs\"}}}}],\"usage\":{{\"input\":100,\"output\":20,\"cacheRead\":0,\"cacheWrite\":0}}}}}}\n"
+    );
+    fs::write(&path, &initial).unwrap();
+    let original_mtime = fs::metadata(&path).unwrap().modified().unwrap();
+
+    let conn = Connection::new(
+        Agent::Omp,
+        &format!("{}/api/v1/decide", server.addr),
+        "rewrite-key",
+        Some(&format!("{}/v1/traces", server.addr)),
+        WhenUnreachable::Allow,
+    )
+    .unwrap();
+    conn.save(home).unwrap();
+
+    let opts = ImportOptions {
+        window_days: Some(30),
+        resume: true,
+        ..ImportOptions::default()
+    };
+    let first = import_history_with_options(home, Agent::Omp, &opts, None).unwrap();
+    assert_eq!(first.spans_accepted, 3);
+
+    // Rewrite with identical byte length and exact same mtime.
+    let mutated = initial.replace("omp-aaaa", "omp-bbbb");
+    assert_eq!(initial.len(), mutated.len());
+    fs::write(&path, &mutated).unwrap();
+    let file = fs::File::options().write(true).open(&path).unwrap();
+    file.set_modified(original_mtime).unwrap();
+    drop(file);
+
+    let after_rewrite = import_history_with_options(home, Agent::Omp, &opts, None).unwrap();
+    assert_eq!(after_rewrite.sessions_skipped_resumed, 0);
+    assert_eq!(after_rewrite.spans_accepted, 3);
 }
