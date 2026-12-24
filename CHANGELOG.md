@@ -8,6 +8,17 @@ and this project adheres to
 
 ## [Unreleased]
 
+### Fixed
+
+- Stopped blocking every tool call after this CLI replaced an earlier
+  `gentrail-cli` binary at the same path. Its leftover
+  `gentrail guard hook --config` hooks now let calls continue and show one
+  reconnect notice per session. A saved choice to block unchecked calls still
+  blocks, with the command that reconnects.
+- Removed those leftover hooks from Claude Code and Codex settings during
+  `gentrail setup`, `gentrail hooks install`, and `gentrail hooks uninstall`.
+  Hooks that run another installed binary are kept.
+
 ## [0.8.11] - 2026-12-24
 
 ### Added

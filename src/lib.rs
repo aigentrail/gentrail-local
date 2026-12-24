@@ -27,6 +27,7 @@ mod hook_files;
 pub mod hooks;
 mod iban_validator_gen;
 mod impact;
+pub mod legacy;
 pub(crate) mod llm_scan;
 pub mod mcp;
 pub mod model_prices;

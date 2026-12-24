@@ -370,8 +370,13 @@ fn run_unix(
                 &known_entries,
             )?
         } else {
+            // An earlier binary at this path left hooks this one cannot run.
+            let cleaned = before
+                .as_deref()
+                .filter(|_| action != Action::Status)
+                .and_then(|bytes| crate::legacy::without_hooks(bytes, &executable));
             let mut plan = rewrite(
-                before.as_deref(),
+                cleaned.as_deref().or(before.as_deref()),
                 action,
                 desired,
                 requested,
