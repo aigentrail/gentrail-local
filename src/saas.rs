@@ -14,12 +14,12 @@ mod receipts;
 mod upload;
 
 pub use coverage::{HistoryCoverage, RequestTotals, SupportingRequests};
-pub use otlp_proto::OtlpWireFormat;
 pub use multi::{
     ImportAgent, InterruptedImport, MultiHistoryImportReport, discover_local_session_counts,
     empty_import_hint, import_all_history_in_scope, import_all_history_with_options,
     sync_all_sessions_with_options, zero_session_hint,
 };
+pub use otlp_proto::OtlpWireFormat;
 
 use crate::{fix::Agent, report::Report, scope::Scope};
 use attribution::{ProjectNames, project_attr};
@@ -225,12 +225,12 @@ impl Connection {
 
     pub fn save(&self, home: &Path) -> Result<PathBuf, String> {
         self.validate()?;
-        let gentrail_dir = home.join(".gentrail");
         let dir = connections_dir(home);
         fs::create_dir_all(&dir).map_err(|e| format!("create connections dir: {e}"))?;
         #[cfg(unix)]
         {
             use std::os::unix::fs::PermissionsExt;
+            let gentrail_dir = home.join(".gentrail");
             fs::set_permissions(&gentrail_dir, fs::Permissions::from_mode(0o700))
                 .map_err(|e| format!("chmod .gentrail dir: {e}"))?;
             fs::set_permissions(&dir, fs::Permissions::from_mode(0o700))

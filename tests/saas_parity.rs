@@ -5981,4 +5981,28 @@ fn protobuf_wire_format_uploads_gzipped_spans_identical_to_json() {
             .unwrap()
             .contains("bob@example.com")
     );
+
+    let proto_before = server.protobuf_count();
+    let cli = isolated_command(env!("CARGO_BIN_EXE_gentrail"), home)
+        .args([
+            "history-import",
+            "--agent",
+            "relay-agent",
+            "--all",
+            "--format",
+            "protobuf",
+            "--no-resume",
+            "--json",
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        cli.status.success(),
+        "cli stderr: {}",
+        String::from_utf8_lossy(&cli.stderr)
+    );
+    let cli_report: Value = serde_json::from_slice(&cli.stdout).unwrap();
+    assert_eq!(cli_report["agent"], "relay-agent");
+    assert_eq!(cli_report["spans_accepted"], 8);
+    assert!(server.protobuf_count() > proto_before);
 }

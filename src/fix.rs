@@ -105,7 +105,7 @@ pub fn detect(path: Option<&OsStr>) -> Vec<InstalledAgent> {
                     metadata.is_file() && metadata.permissions().mode() & 0o111 != 0
                 };
                 #[cfg(not(unix))]
-                let executable_file = false;
+                let executable_file = metadata.is_file();
                 executable_file.then_some(InstalledAgent { agent, executable })
             })
         })

@@ -287,6 +287,7 @@ impl History {
         Err("private local history is unsupported on this platform".into())
     }
 
+    #[cfg(unix)]
     fn initialize(&mut self) -> rusqlite::Result<()> {
         let application: u32 = self
             .connection

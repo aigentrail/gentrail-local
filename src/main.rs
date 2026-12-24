@@ -43,8 +43,8 @@ const HELP: &str = "Gentrail local edition. Offline by default. No account or se
 
 Usage:
   gentrail setup --agent claude|claude-code|codex|pi|omp|agy|all [--url HTTPS_URL] [--mode observe|enforce] [--scope repo|dir|user] [--import yes|no] [--strip-args] [--login-timeout SECONDS] [--home DIRECTORY]
-  gentrail saas login|connect|sync|status|disconnect --agent claude|codex|pi|omp|agy|all [--url HTTPS_URL] [--api-key KEY] [--scope repo|dir|user] [--days N|--all] [--strip-args] [--concurrency N] [--batch-size N] [--no-resume] [--reset-cursor] [--home DIRECTORY]
-  gentrail history-import --agent claude|codex|pi|omp|agy|all [--scope repo|dir|user] [--days N|--all] [--dry-run] [--json] [--strip-args] [--concurrency N] [--batch-size N] [--no-resume] [--reset-cursor] [--home DIRECTORY]
+  gentrail saas login|connect|sync|status|disconnect --agent claude|codex|pi|omp|agy|all [--url HTTPS_URL] [--api-key KEY] [--scope repo|dir|user] [--days N|--all] [--strip-args] [--format json|protobuf] [--concurrency N] [--batch-size N] [--no-resume] [--reset-cursor] [--home DIRECTORY]
+  gentrail history-import --agent claude|codex|pi|omp|agy|all|CUSTOM_ID [--connection claude|codex|pi|omp|agy] [--scope repo|dir|user] [--days N|--all] [--dry-run] [--json] [--strip-args] [--format json|protobuf] [--concurrency N] [--batch-size N] [--no-resume] [--reset-cursor] [--home DIRECTORY]
   gentrail replay --expression CEL [--home DIRECTORY]
   gentrail feedback [--output FILE] [--scope repo|dir|user] [--home DIRECTORY]
   gentrail backup NEW_FILE [--home DIRECTORY]
@@ -143,7 +143,8 @@ enum Command {
         json: bool,
     },
     HistoryImport {
-        agent: ImportAgent,
+        agent: HistoryImportTarget,
+        connection: Option<fix::Agent>,
         scope: Scope,
         options: gentrail_local::saas::ImportOptions,
         json: bool,
@@ -373,6 +374,7 @@ fn run(arguments: impl Iterator<Item = OsString>) -> Result<ExitCode, String> {
         }
         Command::HistoryImport {
             agent,
+            connection,
             scope,
             options,
             json,
@@ -384,7 +386,7 @@ fn run(arguments: impl Iterator<Item = OsString>) -> Result<ExitCode, String> {
             // numeric acknowledgements separate from the diagnostic on stderr.
             let progress = TerminalImportProgress::new(show_progress);
             let rejected = match agent {
-                ImportAgent::One(agent) => {
+                HistoryImportTarget::Builtin(ImportAgent::One(agent)) => {
                     let progress_cb = progress.callback(None);
                     let last = Mutex::new(None);
                     let remember = |p: gentrail_local::saas::ImportProgress| {
@@ -428,7 +430,56 @@ fn run(arguments: impl Iterator<Item = OsString>) -> Result<ExitCode, String> {
                     }
                     report.spans_rejected
                 }
-                ImportAgent::All => {
+                HistoryImportTarget::Custom(harness_id) => {
+                    let conn_agent = match connection {
+                        Some(agent) => agent,
+                        None if options.dry_run => fix::Agent::Claude,
+                        None => {
+                            let connected: Vec<fix::Agent> = fix::Agent::ALL
+                                .into_iter()
+                                .filter(|a| {
+                                    gentrail_local::saas::Connection::load(&home, *a)
+                                        .ok()
+                                        .flatten()
+                                        .is_some()
+                                })
+                                .collect();
+                            match connected.as_slice() {
+                                [only] => *only,
+                                [] => {
+                                    return Err(format!(
+                                        "no SaaS connection configured to upload custom harness '{harness_id}'. Pass --connection <agent> after `gentrail saas login`."
+                                    ));
+                                }
+                                _ => {
+                                    return Err(format!(
+                                        "multiple SaaS connections configured. Pass --connection claude|codex|pi|omp|agy for custom harness '{harness_id}'."
+                                    ));
+                                }
+                            }
+                        }
+                    };
+                    let progress_cb = progress.callback(None);
+                    let result = gentrail_local::saas::import_custom_history_in_scope(
+                        &home,
+                        &harness_id,
+                        conn_agent,
+                        &options,
+                        progress_cb.as_deref(),
+                        std::time::SystemTime::now(),
+                        &scope,
+                    );
+                    progress.finish();
+                    let report = result?;
+                    if json {
+                        write_json(&report)?;
+                    } else {
+                        write_output(import_text(&report).as_bytes())?;
+                        write_coverage(&report)?;
+                    }
+                    report.spans_rejected
+                }
+                HistoryImportTarget::Builtin(ImportAgent::All) => {
                     let progress_cb = progress.multi_callback();
                     let result = gentrail_local::saas::import_all_history_in_scope(
                         &home,
@@ -453,7 +504,11 @@ fn run(arguments: impl Iterator<Item = OsString>) -> Result<ExitCode, String> {
                                 multi.sessions_found(),
                                 multi.tool_calls_found(),
                                 multi.usage_records_found(),
-                                multi.reports.iter().filter(|r| r.sessions_found > 0).count(),
+                                multi
+                                    .reports
+                                    .iter()
+                                    .filter(|r| r.sessions_found > 0)
+                                    .count(),
                             )?;
                         }
                         write_unconnected(&multi)?;
@@ -640,8 +695,8 @@ fn run(arguments: impl Iterator<Item = OsString>) -> Result<ExitCode, String> {
         }
         Command::Update { check_only } => {
             // A replaced executable can no longer inspect hooks on Linux.
-            let upgrades = std::env::var_os("HOME")
-                .map(|home| hooks::upgrades(Path::new(&home), &Scope::User, false))
+            let upgrades = hooks::user_home()
+                .map(|home| hooks::upgrades(&home, &Scope::User, false))
                 .unwrap_or_default();
             let result = update::run(check_only)?;
             write_text!("{result}\n")?;
@@ -923,9 +978,7 @@ fn run(arguments: impl Iterator<Item = OsString>) -> Result<ExitCode, String> {
                 server,
                 home,
             } => {
-                let home = home
-                    .or_else(|| std::env::var_os("HOME").map(PathBuf::from))
-                    .ok_or("HOME is not set")?;
+                let home = home.or_else(hooks::user_home).ok_or("HOME is not set")?;
                 let conn = gentrail_local::saas::desktop_login(&home, agent, &server, |url| {
                     let _ = writeln!(
                         std::io::stderr().lock(),
@@ -1134,7 +1187,7 @@ fn run(arguments: impl Iterator<Item = OsString>) -> Result<ExitCode, String> {
             write_output(check.run(&home, &mut std::io::stdin().lock())?.as_bytes())?
         }
         Command::LegacyHook { config } => {
-            let home = std::env::var_os("HOME").map(PathBuf::from);
+            let home = hooks::user_home();
             let mut input = std::io::stdin().lock();
             match legacy::answer(config.as_deref(), home.as_deref(), &mut input) {
                 legacy::Outcome::Allow => {}
@@ -1157,9 +1210,7 @@ fn run(arguments: impl Iterator<Item = OsString>) -> Result<ExitCode, String> {
             home,
         } => {
             let rows = hooks::run(action, selection, &scope, mode, home.as_deref())?;
-            let account_home = home
-                .clone()
-                .or_else(|| std::env::var_os("HOME").map(PathBuf::from));
+            let account_home = home.clone().or_else(hooks::user_home);
             let rows: Vec<_> = rows
                 .into_iter()
                 .map(|status| HookRow {
@@ -1190,8 +1241,8 @@ fn run(arguments: impl Iterator<Item = OsString>) -> Result<ExitCode, String> {
                 bytes
             };
             let text = std::str::from_utf8(&bytes).map_err(|_| "PII input must be UTF-8")?;
-            let detector = || match (presidio, std::env::var_os("HOME")) {
-                (None, Some(home)) => presidio::Client::for_text(Path::new(&home)),
+            let detector = || match (presidio, hooks::user_home()) {
+                (None, Some(home)) => presidio::Client::for_text(&home),
                 (explicit, _) => Ok(explicit),
             };
             match action {
@@ -1224,7 +1275,7 @@ fn run(arguments: impl Iterator<Item = OsString>) -> Result<ExitCode, String> {
             agy,
             agent,
         } => {
-            let home = home.or_else(|| std::env::var_os("HOME").map(PathBuf::from));
+            let home = home.or_else(hooks::user_home);
             if agy {
                 if agent.is_some_and(|a| a != fix::Agent::Agy) {
                     return Err("--agy requires --agent agy".into());
@@ -1823,7 +1874,7 @@ fn scan_inputs(
     end: Option<String>,
 ) -> Result<(PathBuf, Option<DateTime<Utc>>), String> {
     let home = home
-        .or_else(|| std::env::var_os("HOME").map(PathBuf::from))
+        .or_else(hooks::user_home)
         .ok_or("cannot resolve scan home")?;
     if !home.is_absolute() || home.as_os_str().as_encoded_bytes().len() > 4096 {
         return Err("scan home must be an absolute path within 4096 bytes".into());
@@ -1967,6 +2018,12 @@ impl<'a> ArgCursor<'a> {
             "--batch-size" => {
                 let parsed = self.positive_usize("--batch-size")?;
                 keep(ignored, &mut options.batch_spans, parsed);
+            }
+            "--format" => {
+                let parsed = gentrail_local::saas::OtlpWireFormat::parse(
+                    self.value("--format requires json or protobuf")?,
+                )?;
+                keep(ignored, &mut options.wire_format, parsed);
             }
             "--no-resume" => keep(ignored, &mut options.resume, false),
             "--reset-cursor" => keep(ignored, &mut options.reset_cursor, true),
@@ -2195,8 +2252,14 @@ impl TerminalImportProgress {
     }
 }
 
+enum HistoryImportTarget {
+    Builtin(ImportAgent),
+    Custom(String),
+}
+
 fn parse_history_import(raw_args: &[OsString]) -> Result<Command, String> {
-    let mut agent = ImportAgent::One(fix::Agent::Claude);
+    let mut agent = HistoryImportTarget::Builtin(ImportAgent::One(fix::Agent::Claude));
+    let mut connection = None;
     let mut options = gentrail_local::saas::ImportOptions::default();
     let mut json = false;
     let mut scope = None;
@@ -2208,7 +2271,19 @@ fn parse_history_import(raw_args: &[OsString]) -> Result<Command, String> {
         }
         match flag {
             "--agent" => {
-                agent = ImportAgent::parse(args.value("--agent requires a harness name or all")?)?
+                let raw = args.value("--agent requires a harness name or all")?;
+                agent = match ImportAgent::parse(raw) {
+                    Ok(builtin) => HistoryImportTarget::Builtin(builtin),
+                    Err(_) if !raw.is_empty() && !raw.starts_with('-') => {
+                        HistoryImportTarget::Custom(raw.to_owned())
+                    }
+                    Err(err) => return Err(err),
+                };
+            }
+            "--connection" => {
+                connection = Some(fix::Agent::parse(
+                    args.value("--connection requires claude, codex, pi, omp, or agy")?,
+                )?);
             }
             "--scope" if scope.is_none() => {
                 scope = Some(Scope::resolve(
@@ -2223,6 +2298,7 @@ fn parse_history_import(raw_args: &[OsString]) -> Result<Command, String> {
     }
     Ok(Command::HistoryImport {
         agent,
+        connection,
         scope: scope.unwrap_or(Scope::User),
         options,
         json,
