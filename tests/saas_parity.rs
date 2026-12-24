@@ -3419,8 +3419,12 @@ fn one_interrupted_agent_neither_hides_nor_blocks_the_others() {
         &Scope::Dir("/tmp/demo".into()),
     )
     .unwrap();
-    assert_eq!(preview.reports.len(), 1);
-    assert_eq!(preview.reports[0].agent, "omp");
+    let rows: Vec<_> = preview
+        .reports
+        .iter()
+        .map(|r| (r.agent.as_str(), r.sessions_found, r.coverage.excluded))
+        .collect();
+    assert_eq!(rows, [("codex", 0, 1), ("omp", 1, 0)]);
 
     let run = |command: &[&str]| {
         isolated_command(env!("CARGO_BIN_EXE_gentrail"), &home)
@@ -4950,5 +4954,150 @@ fn claude_and_codex_imports_name_the_first_recorded_folder() {
             ("claude", Some("site".to_owned())),
             ("codex", Some("Billing Tool".to_owned())),
         ]
+    );
+}
+
+fn write_rollout(path: &std::path::Path, session: &str) {
+    fs::create_dir_all(path.parent().unwrap()).unwrap();
+    let lines = [
+        json!({"timestamp": "2026-12-20T00:00:00Z", "type": "session_meta",
+            "payload": {"id": session, "cwd": "/work/demo"}}),
+        json!({"timestamp": "2026-12-20T00:00:01Z", "type": "turn_context",
+            "payload": {"model": format!("{session}-model")}}),
+        json!({"timestamp": "2026-12-20T00:00:04Z", "type": "event_msg",
+            "payload": {"type": "token_count", "info": {
+                "last_token_usage": {"input_tokens": 50, "output_tokens": 8},
+                "total_token_usage": {"input_tokens": 50, "output_tokens": 8, "total_tokens": 58}}}}),
+    ];
+    let text: String = lines.iter().map(|line| format!("{line}\n")).collect();
+    fs::write(path, text).unwrap();
+}
+
+fn usage_trace_ids(server: &MockServer) -> BTreeMap<String, String> {
+    uploaded_spans(server)
+        .iter()
+        .filter(|s| span_text(s, "gentrail.usage.record") == Some("true"))
+        .map(|s| {
+            (
+                span_text(s, "gen_ai.request.model").unwrap().to_owned(),
+                s["traceId"].as_str().unwrap().to_owned(),
+            )
+        })
+        .collect()
+}
+
+#[test]
+fn import_coverage_accounts_for_every_history_file_once() {
+    let server = MockServer::start("coverage-key", "allow");
+    let temp = tempfile::tempdir().unwrap();
+    let home = temp.path();
+    let active = home.join(".codex/sessions/2026/12/20");
+    let archived = home.join(".codex/archived_sessions");
+    let kept = "rollout-2026-12-20T01-00-00-kept.jsonl";
+    let moved = "rollout-2026-12-20T02-00-00-moved.jsonl";
+    write_rollout(&active.join(kept), "kept");
+    write_rollout(&active.join(moved), "moved");
+    // Codex compresses old sessions. A twin of a readable file isn't another
+    // session, and neither is a second copy in the archive.
+    fs::write(
+        active.join("rollout-2026-12-20T03-00-00-old.jsonl.zst"),
+        b"zstd",
+    )
+    .unwrap();
+    fs::write(active.join(format!("{kept}.zst")), b"zstd").unwrap();
+    write_rollout(&archived.join(kept), "kept");
+    // A session that never called a model, and one that can't be parsed.
+    fs::write(
+        active.join("rollout-2026-12-20T04-00-00-idle.jsonl"),
+        "{\"type\":\"session_meta\",\"payload\":{\"id\":\"idle\"}}\nnot json\n",
+    )
+    .unwrap();
+    fs::write(
+        active.join("rollout-2026-12-20T05-00-00-bad.jsonl"),
+        "not json\n",
+    )
+    .unwrap();
+    connect(&server, home, Agent::Codex, "coverage-key");
+
+    let options = ImportOptions {
+        window_days: None,
+        retry_base_ms: 0,
+        ..ImportOptions::default()
+    };
+    let import = |options: &ImportOptions| {
+        serde_json::to_value(
+            import_history_with_options(home, Agent::Codex, options, None).unwrap(),
+        )
+        .unwrap()
+    };
+    let first = import(&options);
+    assert_eq!(
+        first["coverage"],
+        json!({"found": 6, "imported": 2, "already_imported": 0, "excluded": 2,
+            "unsupported": 1, "failed": 1, "lines_not_read": 2, "folders_not_read": 0})
+    );
+    let before = usage_trace_ids(&server);
+    assert_eq!(before.len(), 2);
+
+    // Codex moves a session here when it is archived. It stays one session.
+    fs::rename(active.join(moved), archived.join(moved)).unwrap();
+    let second = import(&options);
+    assert_eq!(second["coverage"]["found"], 6);
+    assert_eq!(second["coverage"]["already_imported"], 1);
+    assert_eq!(second["coverage"]["imported"], 1);
+    let after = usage_trace_ids(&server);
+    assert_eq!(after.get("moved-model"), before.get("moved-model"));
+
+    let output = isolated_command(env!("CARGO_BIN_EXE_gentrail"), home)
+        .args(["history-import", "--agent", "codex", "--all", "--dry-run"])
+        .output()
+        .unwrap();
+    let text = String::from_utf8(output.stdout).unwrap();
+    assert!(
+        text.contains(
+            "History files (codex): 6 found, 2 ready to import, 2 excluded (no model usage or tool calls in this window and scope, or a duplicate), 1 unsupported (compressed or unknown format), 1 failed. 2 line(s) could not be read.\n"
+        ),
+        "{text}"
+    );
+}
+
+#[test]
+fn an_agent_with_only_unsupported_history_is_still_reported() {
+    let temp = tempfile::tempdir().unwrap();
+    let home = temp.path();
+    let codex = home.join(".codex/sessions/2026/12/20");
+    let agy = home.join(".gemini/antigravity-cli/conversations");
+    fs::create_dir_all(&codex).unwrap();
+    fs::create_dir_all(&agy).unwrap();
+    fs::write(codex.join("rollout-1.jsonl.zst"), b"zstd").unwrap();
+    fs::write(agy.join("one.other"), b"unknown").unwrap();
+    fs::write(agy.join("two.db-wal"), b"log").unwrap();
+    let output = isolated_command(env!("CARGO_BIN_EXE_gentrail"), home)
+        .args([
+            "history-import",
+            "--agent",
+            "all",
+            "--all",
+            "--dry-run",
+            "--json",
+        ])
+        .output()
+        .unwrap();
+    let report: Value = serde_json::from_slice(&output.stdout).unwrap();
+    let rows: Vec<_> = report["reports"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|r| {
+            (
+                r["agent"].as_str().unwrap(),
+                r["coverage"]["found"].as_u64(),
+                r["coverage"]["unsupported"].as_u64(),
+            )
+        })
+        .collect();
+    assert_eq!(
+        rows,
+        [("codex", Some(1), Some(1)), ("agy", Some(1), Some(1))]
     );
 }

@@ -416,6 +416,7 @@ fn run(arguments: impl Iterator<Item = OsString>) -> Result<ExitCode, String> {
                         write_json(&report)?;
                     } else {
                         write_output(import_text(&report).as_bytes())?;
+                        write_coverage(&report)?;
                         write_import_hint(&home, agent, &scope, &report)?;
                     }
                     report.spans_rejected
@@ -436,6 +437,7 @@ fn run(arguments: impl Iterator<Item = OsString>) -> Result<ExitCode, String> {
                     } else {
                         for report in &multi.reports {
                             write_output(import_text(report).as_bytes())?;
+                            write_coverage(report)?;
                         }
                         if multi.dry_run {
                             write_output(
@@ -445,7 +447,7 @@ fn run(arguments: impl Iterator<Item = OsString>) -> Result<ExitCode, String> {
                                     multi.sessions_found(),
                                     multi.tool_calls_found(),
                                     multi.usage_records_found(),
-                                    multi.reports.len(),
+                                    multi.reports.iter().filter(|r| r.sessions_found > 0).count(),
                                 )
                                 .as_bytes(),
                             )?;
@@ -999,6 +1001,7 @@ fn run(arguments: impl Iterator<Item = OsString>) -> Result<ExitCode, String> {
                         progress.finish();
                         let report = result?;
                         write_output(sync_text(&report).as_bytes())?;
+                        write_coverage(&report)?;
                         write_import_hint(&home, agent, &scope, &report)?;
                         report.spans_rejected
                     }
@@ -1015,6 +1018,7 @@ fn run(arguments: impl Iterator<Item = OsString>) -> Result<ExitCode, String> {
                         let multi = result?;
                         for report in &multi.reports {
                             write_output(sync_text(report).as_bytes())?;
+                            write_coverage(report)?;
                         }
                         write_unconnected(&multi)?;
                         if let Some(error) = multi.error() {
@@ -2045,6 +2049,13 @@ fn sync_text(report: &gentrail_local::saas::HistoryImportReport) -> String {
         "{} · {totals} ({} sessions resumed{incomplete}).\n",
         report.agent, report.sessions_skipped_resumed
     )
+}
+
+fn write_coverage(report: &gentrail_local::saas::HistoryImportReport) -> Result<(), String> {
+    match report.coverage.summary(&report.agent, report.dry_run) {
+        Some(line) => write_output(format!("{line}\n").as_bytes()),
+        None => Ok(()),
+    }
 }
 
 fn write_import_hint(

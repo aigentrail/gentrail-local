@@ -5,12 +5,14 @@
 mod admission;
 mod attribution;
 mod conversations;
+mod coverage;
 mod fast_jsonl;
 pub(crate) mod live;
 mod multi;
 mod receipts;
 mod upload;
 
+pub use coverage::HistoryCoverage;
 pub use multi::{
     ImportAgent, InterruptedImport, MultiHistoryImportReport, discover_local_session_counts,
     empty_import_hint, import_all_history_in_scope, import_all_history_with_options,
@@ -20,6 +22,7 @@ pub use multi::{
 use crate::{fix::Agent, report::Report, scope::Scope};
 use attribution::{ProjectNames, project_attr};
 use chrono::{DateTime, Utc};
+use coverage::Outcome;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
@@ -938,6 +941,7 @@ pub struct HistoryImportReport {
     /// Session files that could not be read in full. Never checkpointed.
     #[serde(skip_serializing_if = "is_zero")]
     pub sessions_incomplete: usize,
+    pub coverage: HistoryCoverage,
     pub retries: usize,
     pub compressed_bytes_sent: usize,
     pub elapsed_ms: u64,
@@ -2020,6 +2024,7 @@ pub fn import_history_in_scope(
     report.usage_records_found = collected.usage_records_found;
     report.sessions_skipped_resumed = collected.sessions_skipped_resumed;
     report.sessions_incomplete = collected.sessions_incomplete;
+    report.coverage = collected.coverage;
     report.strip_args = options.strip_args;
     report.project_names = (!options.dry_run).then(|| project_names.as_str());
     report.elapsed_ms = started.elapsed().as_millis() as u64;
@@ -2051,6 +2056,7 @@ fn collect(
                 continue;
             };
             if !resolved.starts_with(&canonical_home) || resolved == canonical_home {
+                collected.coverage.folders_not_read += 1;
                 continue;
             }
             match spec.sessions.format {
@@ -2334,6 +2340,7 @@ struct CollectedImport {
     sessions_incomplete: usize,
     tool_calls_found: usize,
     usage_records_found: usize,
+    coverage: HistoryCoverage,
     writer: Option<upload::Writer>,
 }
 
@@ -2499,23 +2506,37 @@ fn observe_turn(record: &Value, index: usize, turn: &mut Option<String>) {
     }
 }
 
-fn collect_jsonl_paths(dir: &Path, depth: u8, out: &mut Vec<PathBuf>) {
-    if depth > 4 {
-        return;
-    }
-    let Ok(entries) = fs::read_dir(dir) else {
+fn collect_jsonl_paths(
+    dir: &Path,
+    depth: u8,
+    out: &mut Vec<PathBuf>,
+    coverage: &mut HistoryCoverage,
+) {
+    let Some(entries) = (depth <= 4).then(|| fs::read_dir(dir).ok()).flatten() else {
+        coverage.folders_not_read += 1;
         return;
     };
     let mut paths: Vec<PathBuf> = entries.flatten().map(|entry| entry.path()).collect();
     paths.sort();
     for path in paths {
+        let name = path.file_name().and_then(|n| n.to_str()).unwrap_or("");
+        let compressed = [".zst", ".gz"]
+            .iter()
+            .find_map(|ext| name.strip_suffix(ext))
+            .filter(|plain| plain.ends_with(".jsonl"));
         if path.is_symlink() {
-            continue;
-        }
-        if path.is_dir() {
-            collect_jsonl_paths(&path, depth + 1, out);
-        } else if path.extension().and_then(|e| e.to_str()) == Some("jsonl") {
+            if name.ends_with(".jsonl") {
+                coverage.add(Outcome::Excluded);
+            }
+        } else if path.is_dir() {
+            collect_jsonl_paths(&path, depth + 1, out, coverage);
+        } else if name.ends_with(".jsonl") {
             out.push(path);
+        } else if let Some(plain) = compressed
+            // Both exist for a moment while an agent compresses a session.
+            && !path.with_file_name(plain).exists()
+        {
+            coverage.add(Outcome::Unsupported);
         }
     }
 }
@@ -2527,7 +2548,7 @@ fn collect_session_records(
     depth: u8,
 ) -> Result<(), String> {
     let mut paths = Vec::new();
-    collect_jsonl_paths(dir, depth, &mut paths);
+    collect_jsonl_paths(dir, depth, &mut paths, &mut out.coverage);
     if paths.is_empty() {
         return Ok(());
     }
@@ -2564,7 +2585,7 @@ fn collect_session_records(
                     let Some(path) = paths.get(idx) else {
                         return;
                     };
-                    if let Err(err) = process_jsonl_file(
+                    match process_jsonl_file(
                         dir,
                         path,
                         ctx,
@@ -2574,11 +2595,18 @@ fn collect_session_records(
                         &mut line_buf,
                         &out_lock,
                     ) {
-                        if let Ok(mut slot) = first_err.lock() {
-                            slot.get_or_insert(err);
+                        Ok(outcome) => out_lock
+                            .lock()
+                            .unwrap_or_else(|e| e.into_inner())
+                            .coverage
+                            .add(outcome),
+                        Err(err) => {
+                            if let Ok(mut slot) = first_err.lock() {
+                                slot.get_or_insert(err);
+                            }
+                            aborted.store(true, Ordering::Release);
+                            return;
                         }
-                        aborted.store(true, Ordering::Release);
-                        return;
                     }
                 }
             });
@@ -2600,18 +2628,23 @@ fn process_jsonl_file(
     end_ns: u64,
     line_buf: &mut Vec<u8>,
     out_lock: &Mutex<&mut CollectedImport>,
-) -> Result<(), String> {
+) -> Result<Outcome, String> {
     let Ok(meta) = fs::metadata(path) else {
-        return Ok(());
+        return Ok(Outcome::Failed);
     };
-    if !meta.is_file() {
-        return Ok(());
+    let first_location = coverage::first_location(ctx.agent, path);
+    if !meta.is_file() || first_location.as_ref().is_some_and(|first| first.exists()) {
+        return Ok(Outcome::Excluded);
     }
     // mtime is only a fallback for undated events: appending one call
     // must not import the entire lifetime of a long-running session.
     let mtime = meta.modified().ok();
-    let path_text = path.display().to_string();
-    let path_key = hex_id(&path_text, 32);
+    let path_key = hex_id(&path.display().to_string(), 32);
+    let path_text = first_location
+        .as_deref()
+        .unwrap_or(path)
+        .display()
+        .to_string();
     // Compute the file fingerprint before reading so any append during the
     // scan leaves the stored checkpoint stale on the next run.
     let current_fp = file_fingerprint(path, &meta, 0);
@@ -2622,10 +2655,10 @@ fn process_jsonl_file(
         if let Ok(mut guard) = out_lock.lock() {
             guard.sessions_skipped_resumed += 1;
         }
-        return Ok(());
+        return Ok(Outcome::AlreadyImported);
     }
     let Ok(file) = fs::File::open(path) else {
-        return Ok(());
+        return Ok(Outcome::Failed);
     };
     let fallback_ns = mtime
         .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
@@ -2655,6 +2688,7 @@ fn process_jsonl_file(
     let mut outcomes: BTreeMap<String, ToolOutcome> = BTreeMap::new();
     let mut session_units: Vec<Vec<Vec<u8>>> = Vec::new();
     let mut turn_idx = 0usize;
+    let mut lines_not_read = 0usize;
     let mut session_usage_count = 0usize;
 
     let mut reader = std::io::BufReader::with_capacity(64 * 1024, file);
@@ -2677,6 +2711,7 @@ fn process_jsonl_file(
 
         if use_fast {
             let Ok(rec) = serde_json::from_slice::<fast_jsonl::FastLine<'_>>(line_buf) else {
+                lines_not_read += 1;
                 continue;
             };
             let record_idx = turn_idx;
@@ -2684,7 +2719,7 @@ fn process_jsonl_file(
             if !matches!(ctx.scope, Scope::User) {
                 match ctx.scope.includes_session(line_buf, source) {
                     Ok(Some(true)) => admitted = true,
-                    Ok(Some(false)) | Err(_) => return Ok(()),
+                    Ok(Some(false)) | Err(_) => return Ok(Outcome::Excluded),
                     Ok(None) if !admitted => continue,
                     Ok(None) => {}
                 }
@@ -2852,6 +2887,7 @@ fn process_jsonl_file(
 
         // Codex rollout JSONL path (also parallelized across worker threads).
         let Ok(val) = serde_json::from_slice::<Value>(line_buf) else {
+            lines_not_read += 1;
             continue;
         };
         let record_idx = turn_idx;
@@ -2859,7 +2895,7 @@ fn process_jsonl_file(
         if !matches!(ctx.scope, Scope::User) {
             match ctx.scope.includes_session(line_buf, source) {
                 Ok(Some(true)) => admitted = true,
-                Ok(Some(false)) | Err(_) => return Ok(()),
+                Ok(Some(false)) | Err(_) => return Ok(Outcome::Excluded),
                 Ok(None) if !admitted => continue,
                 Ok(None) => {}
             }
@@ -3091,27 +3127,33 @@ fn process_jsonl_file(
     let mut guard = out_lock.lock().unwrap_or_else(|e| e.into_inner());
     guard.usage_records_found += session_usage_count;
     guard.tool_calls_found += session_tool_count;
-    if session_usage_count > 0 || session_tool_count > 0 {
-        guard.sessions_found += 1;
-        if let Some(all_units) = encoded_units {
-            guard.add_session_iter(
-                SessionMeta {
-                    path_key,
-                    fingerprint: if contains_future {
-                        None
-                    } else {
-                        current_fp.map(|fp| FileFingerprint {
-                            spans_accepted: total_spans,
-                            ..fp
-                        })
-                    },
-                },
-                total_spans,
-                all_units.into_iter().map(Ok),
-            )?;
-        }
+    guard.coverage.lines_not_read += lines_not_read;
+    if session_usage_count + session_tool_count == 0 {
+        return Ok(if turn_idx == 0 && lines_not_read > 0 {
+            Outcome::Failed
+        } else {
+            Outcome::Excluded
+        });
     }
-    Ok(())
+    guard.sessions_found += 1;
+    if let Some(all_units) = encoded_units {
+        guard.add_session_iter(
+            SessionMeta {
+                path_key,
+                fingerprint: if contains_future {
+                    None
+                } else {
+                    current_fp.map(|fp| FileFingerprint {
+                        spans_accepted: total_spans,
+                        ..fp
+                    })
+                },
+            },
+            total_spans,
+            all_units.into_iter().map(Ok),
+        )?;
+    }
+    Ok(Outcome::Imported)
 }
 
 const POLICY_BUNDLE_BYTES_MAX: usize = 256 * 1024;

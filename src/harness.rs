@@ -550,7 +550,7 @@ impl HarnessRegistry {
                 label: "Codex".into(),
                 executable: "codex".into(),
                 sessions: SessionSpec {
-                    roots: vec![".codex/sessions".into()],
+                    roots: vec![".codex/sessions".into(), ".codex/archived_sessions".into()],
                     format: SessionFormat::Jsonl,
                     field_map: FieldMap::default(),
                 },

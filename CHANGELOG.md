@@ -8,6 +8,17 @@ and this project adheres to
 
 ## [Unreleased]
 
+### Added
+
+- `history-import` and `saas sync` account for every history file they find.
+  Each file counts once as imported, already imported, excluded, unsupported or
+  failed. The JSON report has the same counts under `coverage`. Codex sessions
+  that Codex has compressed (`.jsonl.zst`) show as unsupported instead of being
+  skipped silently.
+- Codex sessions in `~/.codex/archived_sessions` are included in history
+  imports, replay and AI review. Archiving a session after it was imported
+  doesn't count its usage again.
+
 ### Fixed
 
 - Stopped blocking every tool call after this CLI replaced an earlier
