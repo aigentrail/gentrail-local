@@ -18,6 +18,7 @@ pub use multi::{
 };
 
 use crate::{fix::Agent, report::Report, scope::Scope};
+use attribution::{ProjectNames, project_attr};
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -166,6 +167,16 @@ impl Connection {
             .unwrap_or(&self.endpoint)
             .trim_end_matches('/');
         format!("{base}/api/v1/access")
+    }
+
+    /// Hook settings an administrator chose for the organization.
+    fn controls_url(&self) -> String {
+        let base = self
+            .endpoint
+            .strip_suffix("/api/v1/decide")
+            .unwrap_or(&self.endpoint)
+            .trim_end_matches('/');
+        format!("{base}/api/v1/guard/controls")
     }
 
     pub fn policy_bundle_url(&self) -> String {
@@ -919,6 +930,10 @@ pub struct HistoryImportReport {
     pub spans_replayed: Option<usize>,
     pub batches_sent: usize,
     pub strip_args: bool,
+    /// `sent`, `hidden` by the organization, or `unsupported` by the server.
+    /// Absent from a dry run, which doesn't contact the server.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub project_names: Option<&'static str>,
     pub sessions_skipped_resumed: usize,
     /// Session files that could not be read in full. Never checkpointed.
     #[serde(skip_serializing_if = "is_zero")]
@@ -1592,6 +1607,7 @@ fn build_usage_record_span(
     cache_write_1h: i64,
     at_ns: u64,
     subagent: &SubagentMeta,
+    project: Option<Value>,
 ) -> Value {
     let total = input + output + cache_read + cache_write_5m + cache_write_1h;
     let writer = subagent.writer(session_id);
@@ -1640,6 +1656,7 @@ fn build_usage_record_span(
         ),
     ];
     attrs.extend(subagent.extra_attrs());
+    attrs.extend(project);
     json!({
         "traceId": trace_id,
         "spanId": span_id,
@@ -1933,6 +1950,10 @@ pub fn import_history_in_scope(
     } else {
         None
     };
+    let project_names = match conn.as_ref().filter(|_| !options.dry_run) {
+        Some(c) => ProjectNames::fetch(c, options.max_retries, options.retry_base_ms)?,
+        None => ProjectNames::Unsupported,
+    };
     let window_start = cutoff.map(|t| t.duration_since(UNIX_EPOCH).unwrap_or_default());
     let mut state = if options.resume || options.reset_cursor {
         load_import_state(home)?
@@ -1963,6 +1984,8 @@ pub fn import_history_in_scope(
         None
     };
     let ctx = CollectContext {
+        home,
+        project_names,
         agent,
         end,
         scope,
@@ -1998,6 +2021,7 @@ pub fn import_history_in_scope(
     report.sessions_skipped_resumed = collected.sessions_skipped_resumed;
     report.sessions_incomplete = collected.sessions_incomplete;
     report.strip_args = options.strip_args;
+    report.project_names = (!options.dry_run).then(|| project_names.as_str());
     report.elapsed_ms = started.elapsed().as_millis() as u64;
     Ok(report)
 }
@@ -2331,6 +2355,8 @@ impl CollectedImport {
 }
 
 struct CollectContext<'a> {
+    home: &'a Path,
+    project_names: ProjectNames,
     agent: Agent,
     end: SystemTime,
     scope: &'a Scope,
@@ -2614,6 +2640,9 @@ fn process_jsonl_file(
     let mut file_is_subagent = lineage.is_subagent;
     let mut parent_session_id = lineage.parent.clone();
     let mut forked_from: Option<String> = None;
+    // Keep the first folder. Later records can name another one after a `cd`.
+    let mut cwd_known = lineage.cwd.is_some();
+    let mut project = project_attr(ctx.project_names, ctx.home, lineage.cwd.as_deref());
     let mut raw_session_id = fallback_session.clone();
     let mut session_id = lineage.parent.clone().unwrap_or(fallback_session);
     let mut admitted = matches!(ctx.scope, Scope::User);
@@ -2659,6 +2688,10 @@ fn process_jsonl_file(
                     Ok(None) if !admitted => continue,
                     Ok(None) => {}
                 }
+            }
+            if !cwd_known && let Some(cwd) = rec.cwd.as_deref() {
+                cwd_known = true;
+                project = project_attr(ctx.project_names, ctx.home, Some(cwd));
             }
             let rec_parent = rec.parent_session().and_then(clean_session_ref);
             let rec_parent_call = rec.parent_tool_call_id().and_then(clean_session_ref);
@@ -2804,6 +2837,7 @@ fn process_jsonl_file(
                                 cache_write_1h,
                                 at_ns,
                                 &record_subagent_meta,
+                                project.clone(),
                             );
                             if let Ok(encoded) = serde_json::to_vec(&span) {
                                 session_units.push(vec![encoded]);
@@ -2829,6 +2863,10 @@ fn process_jsonl_file(
                 Ok(None) if !admitted => continue,
                 Ok(None) => {}
             }
+        }
+        if !cwd_known && let Some(cwd) = val["payload"]["cwd"].as_str() {
+            cwd_known = true;
+            project = project_attr(ctx.project_names, ctx.home, Some(cwd));
         }
         let (rec_subagent, rec_parent, rec_parent_call) = detect_record_subagent(&val);
         if matches!(val["type"].as_str(), Some("session" | "session_meta"))
@@ -3003,6 +3041,7 @@ fn process_jsonl_file(
                             cache_write_1h,
                             at_ns,
                             &record_subagent_meta,
+                            project.clone(),
                         );
                         if let Ok(encoded) = serde_json::to_vec(&span) {
                             session_units.push(vec![encoded]);

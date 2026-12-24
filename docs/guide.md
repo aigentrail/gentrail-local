@@ -248,6 +248,13 @@ conversations don’t record a project directory, so they need `--scope user`. A
 conversation that can’t be read in full counts as incomplete and is tried again
 on the next run.
 
+Each uploaded usage record names the session's project when your organization
+allows it. The name is the last part of the working folder, such as `acme-api`.
+The path is never sent. A folder name that contains masked data or unusual
+characters is withheld, and your home folder never counts as a project. The JSON
+report shows `project_names` as `sent`, `hidden` or `unsupported`. If the
+setting can’t be checked, nothing is uploaded.
+
 If an upload stops partway through, `history-import --json` reports
 `status: interrupted` and the counts confirmed so far. An unacknowledged batch
 may already be stored. Repeat the import with the same window and scope without

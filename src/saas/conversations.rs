@@ -2,8 +2,8 @@
 //! redaction, event window and checkpoints as line-based transcripts.
 use super::{
     CollectContext, CollectedImport, FileFingerprint, SessionMeta, SubagentMeta, ToolOutcome,
-    build_tool_observation_spans, build_usage_record_span, clean_session_ref, fingerprint_matches,
-    hash_file_head_tail, hex_id, timestamp_ns,
+    attribution::project_attr, build_tool_observation_spans, build_usage_record_span,
+    clean_session_ref, fingerprint_matches, hash_file_head_tail, hex_id, timestamp_ns,
 };
 use crate::{
     agy::{self, AgyExtractedSession, AgyImportAccumulator},
@@ -340,6 +340,7 @@ pub(super) fn collect(
                             child_session_id,
                             parent_tool_call_id: None,
                         };
+                        let project = project_attr(ctx.project_names, ctx.home, None);
                         let mut encoded_units = Vec::with_capacity(usage_count + tool_count);
                         let mut encode_err = None;
                         for usage in session
@@ -365,6 +366,7 @@ pub(super) fn collect(
                                 0,
                                 usage.at_ns,
                                 &subagent_meta,
+                                project.clone(),
                             );
                             match encode(&span) {
                                 Ok(bytes) => encoded_units.push(vec![bytes]),

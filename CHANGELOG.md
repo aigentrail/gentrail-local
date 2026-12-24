@@ -33,6 +33,11 @@ and this project adheres to
 - Imports keep the trace IDs used up to 0.8.10 when a subagent joins its parent
   session. In 0.8.11 the ID changed with the parent, so importing the same Codex
   subagent history again could count it twice.
+- `history-import` and `saas sync` send each session's project with its model
+  usage, so spend can be grouped by project. Only the name of the working folder
+  is sent, never its path, and only when the organization's settings allow it.
+  Records without a name say whether the organization hides names, no folder was
+  recorded, or the name was withheld because it could identify someone.
 
 ## [0.8.11] - 2026-12-24
 

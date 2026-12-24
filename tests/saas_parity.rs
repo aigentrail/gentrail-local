@@ -35,6 +35,9 @@ struct MockServer {
     trace_responses: Arc<Mutex<VecDeque<ScriptedTraceResponse>>>,
     trace_epoch: Arc<AtomicU64>,
     emit_epoch: Arc<AtomicBool>,
+    // Status and body for the organization's hook settings. None is a server
+    // without that endpoint.
+    controls: Arc<Mutex<Option<(String, Value)>>>,
 }
 
 impl MockServer {
@@ -58,6 +61,8 @@ impl MockServer {
         let scripted_clone = Arc::clone(&trace_responses);
         let epoch_clone = Arc::clone(&trace_epoch);
         let emit_epoch_clone = Arc::clone(&emit_epoch);
+        let controls: Arc<Mutex<Option<(String, Value)>>> = Arc::new(Mutex::new(None));
+        let controls_clone = Arc::clone(&controls);
         thread::spawn(move || {
             for stream in listener.incoming().flatten() {
                 let mut stream = stream;
@@ -134,6 +139,11 @@ impl MockServer {
                         Vec::new(),
                         r#"{"error":"unauthorized"}"#.to_owned(),
                     )
+                } else if method == "GET"
+                    && path == "/api/v1/guard/controls"
+                    && let Some((status, settings)) = controls_clone.lock().unwrap().clone()
+                {
+                    (status, Vec::new(), settings.to_string())
                 } else if method == "GET" && path == "/api/v1/access" {
                     let access = match decide_mode {
                         "native" => {
@@ -334,7 +344,12 @@ impl MockServer {
             trace_responses,
             trace_epoch,
             emit_epoch,
+            controls,
         }
+    }
+
+    fn set_controls(&self, status: &str, settings: Value) {
+        *self.controls.lock().unwrap() = Some((status.to_owned(), settings));
     }
 
     fn bump_epoch(&self) -> u64 {
@@ -4391,6 +4406,7 @@ fn subagent_attribution_covers_codex_omp_claude_and_agy_usage_and_tools() {
     .unwrap()
     .save(home)
     .unwrap();
+    server.set_controls("200 OK", json!({"controls": {}, "session_project": "on"}));
     let agy_rep = import_history_with_options(home, Agent::Agy, &opts, None).unwrap();
     assert_eq!(agy_rep.sessions_found, 3);
     assert_eq!(agy_rep.usage_records_found, 3);
@@ -4426,6 +4442,11 @@ fn subagent_attribution_covers_codex_omp_claude_and_agy_usage_and_tools() {
         })
         .unwrap();
     assert_eq!(span_attr(parent_usage, "session.id"), Some("traj-parent-1"));
+    // Antigravity records no folder, which differs from a hidden one.
+    assert_eq!(
+        span_attr(parent_usage, "gentrail.session.project_state"),
+        Some("none")
+    );
     let sub_tools: Vec<_> = agy_spans
         .iter()
         .filter(|s| {
@@ -4776,4 +4797,158 @@ fn attributing_a_subagent_keeps_the_trace_ids_of_earlier_imports() {
             ))
         );
     }
+}
+
+fn projects_by_model(spans: &[Value]) -> BTreeMap<&str, (Option<&str>, Option<&str>)> {
+    spans
+        .iter()
+        .filter(|s| span_text(s, "gentrail.usage.record") == Some("true"))
+        .map(|s| {
+            (
+                span_text(s, "gen_ai.request.model").unwrap(),
+                (
+                    span_text(s, "gentrail.session.project"),
+                    span_text(s, "gentrail.session.project_state"),
+                ),
+            )
+        })
+        .collect()
+}
+
+#[test]
+fn imports_send_a_folder_name_only_when_the_organization_allows_it() {
+    let server = MockServer::start("project-key", "allow");
+    let temp = tempfile::tempdir().unwrap();
+    let home = temp.path();
+    let omp = home.join(".omp/agent/sessions/-demo-");
+    let folder = |id: &str, cwd: Value| json!({"type": "session", "id": id, "cwd": cwd});
+    write_transcript(
+        &omp.join("main-1.jsonl"),
+        &folder("main-1", json!("/work/client/acme-api")),
+        "main-model",
+    );
+    // A subagent can run in a scratch copy. It still works for the project.
+    write_transcript(
+        &omp.join("main-1/Scout.jsonl"),
+        &folder("scout", json!("/work/scratch/copy-7")),
+        "scout-model",
+    );
+    write_transcript(
+        &omp.join("home.jsonl"),
+        &folder("home", json!(home)),
+        "home-model",
+    );
+    write_transcript(
+        &omp.join("missing.jsonl"),
+        &folder("missing", Value::Null),
+        "missing-model",
+    );
+    write_transcript(
+        &omp.join("private.jsonl"),
+        &folder("private", json!("/work/client/jane.doe@example.com")),
+        "private-model",
+    );
+    connect(&server, home, Agent::Omp, "project-key");
+    let import = || import_history_with_options(home, Agent::Omp, &whole_history(), None);
+
+    server.set_controls("200 OK", json!({"controls": {}, "session_project": "on"}));
+    assert_eq!(import().unwrap().project_names, Some("sent"));
+    let spans = uploaded_spans(&server);
+    let payload = serde_json::to_string(&spans).unwrap();
+    for private in ["/work", "client", "copy-7", "jane.doe"] {
+        assert!(!payload.contains(private), "{private} left the machine");
+    }
+    assert_eq!(
+        projects_by_model(&spans),
+        BTreeMap::from([
+            ("main-model", (Some("acme-api"), None)),
+            ("scout-model", (Some("acme-api"), None)),
+            ("home-model", (None, Some("none"))),
+            ("missing-model", (None, Some("none"))),
+            ("private-model", (None, Some("withheld"))),
+        ])
+    );
+
+    // The setting is off. Say so instead of leaving an unexplained gap.
+    server.set_controls("200 OK", json!({"controls": {}}));
+    assert_eq!(import().unwrap().project_names, Some("hidden"));
+    let spans = uploaded_spans(&server);
+    assert!(!serde_json::to_string(&spans).unwrap().contains("acme-api"));
+    assert!(
+        projects_by_model(&spans)
+            .values()
+            .all(|row| *row == (None, Some("hidden")))
+    );
+
+    // The server keeps the first copy of a record, so names missing from this
+    // upload could never be added. Stop before sending anything.
+    server.set_controls("503 Service Unavailable", json!({}));
+    let error = import().unwrap_err();
+    assert!(error.contains("folder names"), "{error}");
+    assert!(uploaded_spans(&server).is_empty());
+
+    // A server without the setting gets neither a name nor a reason.
+    server.controls.lock().unwrap().take();
+    assert_eq!(import().unwrap().project_names, Some("unsupported"));
+    assert!(
+        projects_by_model(&uploaded_spans(&server))
+            .values()
+            .all(|row| *row == (None, None))
+    );
+}
+
+#[test]
+fn claude_and_codex_imports_name_the_first_recorded_folder() {
+    let server = MockServer::start("projects-key", "allow");
+    server.set_controls("200 OK", json!({"controls": {}, "session_project": "on"}));
+    let temp = tempfile::tempdir().unwrap();
+    let home = temp.path();
+    let write = |rel: &str, lines: &[Value]| {
+        let path = home.join(rel);
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        let text: String = lines.iter().map(|line| format!("{line}\n")).collect();
+        fs::write(path, text).unwrap();
+    };
+    write(
+        ".claude/projects/-work-site/s1.jsonl",
+        &[json!({
+            "type": "assistant", "sessionId": "s1", "cwd": "/work/site",
+            "timestamp": "2026-12-24T00:00:01Z",
+            "message": {"id": "m1", "role": "assistant", "model": "claude-model",
+                "usage": {"input_tokens": 10, "output_tokens": 5}}
+        })],
+    );
+    write(
+        ".codex/sessions/2026/12/24/rollout-1.jsonl",
+        &[
+            json!({"timestamp": "2026-12-24T00:00:00Z", "type": "session_meta",
+                "payload": {"id": "c1", "cwd": "/work/Billing Tool"}}),
+            json!({"timestamp": "2026-12-24T00:00:01Z", "type": "turn_context",
+                "payload": {"model": "codex-model", "cwd": "/work/other"}}),
+            json!({"timestamp": "2026-12-24T00:00:04Z", "type": "event_msg",
+                "payload": {"type": "token_count", "info": {
+                    "last_token_usage": {"input_tokens": 50, "output_tokens": 8},
+                    "total_token_usage": {"input_tokens": 50, "output_tokens": 8, "total_tokens": 58}}}}),
+        ],
+    );
+    let mut rows = Vec::new();
+    for agent in [Agent::Claude, Agent::Codex] {
+        connect(&server, home, agent, "projects-key");
+        import_history_with_options(home, agent, &whole_history(), None).unwrap();
+        for span in uploaded_spans(&server) {
+            if span_text(&span, "gentrail.usage.record") == Some("true") {
+                rows.push((
+                    agent.name(),
+                    span_text(&span, "gentrail.session.project").map(str::to_owned),
+                ));
+            }
+        }
+    }
+    assert_eq!(
+        rows,
+        [
+            ("claude", Some("site".to_owned())),
+            ("codex", Some("Billing Tool".to_owned())),
+        ]
+    );
 }

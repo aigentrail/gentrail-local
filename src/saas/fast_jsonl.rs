@@ -55,6 +55,8 @@ pub(super) struct FastLine<'a> {
         deserialize_with = "de_opt_str"
     )]
     pub parent_session_id_snake: Option<Cow<'a, str>>,
+    #[serde(default, borrow, deserialize_with = "de_opt_str")]
+    pub cwd: Option<Cow<'a, str>>,
     /// Why omp created this session from its parent. Absent in older files.
     #[serde(
         rename = "forkTrigger",
