@@ -18,6 +18,7 @@
 !/README.md
 !/INSTALL.md
 !/install.sh
+!/install.ps1
 !/packaging/launch
 !/packaging/package.json
 !/docs/gentrail.gif

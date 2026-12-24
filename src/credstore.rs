@@ -1,9 +1,11 @@
 //! OS keychain credential storage (macOS Keychain via `security`, Linux
 //! Secret Service via `secret-tool`) with transparent fallback to `0600`
-//! connection files in headless/CI environments.
+//! connection files in headless/CI environments. Windows uses the
+//! connection files, which inherit the profile's owner-only ACL.
 
 #[cfg(target_os = "linux")]
 use std::io::Write;
+#[cfg(any(target_os = "macos", target_os = "linux"))]
 use std::process::{Command, Stdio};
 
 pub const SERVICE_NAME: &str = "gentrail-local";

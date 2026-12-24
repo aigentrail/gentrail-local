@@ -311,6 +311,7 @@ fn tool_evaluate_cel(args: &Value) -> Result<Value, String> {
     Ok(json!({ "matched": matched }))
 }
 
+#[cfg(unix)]
 fn tool_latest_findings(home: &Path, scope: &Scope) -> Result<Value, String> {
     let unavailable = json!({"available":false,"scope":scope.name()});
     let Some(mut connection) = crate::history::open_readonly(home, MESSAGE_BYTES_MAX as i32)?
@@ -333,6 +334,11 @@ fn tool_latest_findings(home: &Path, scope: &Scope) -> Result<Value, String> {
     Ok(
         json!({"available":true,"scope":scope.name(),"report":analysis.report,"recommendations":recommendations}),
     )
+}
+
+#[cfg(not(unix))]
+fn tool_latest_findings(_home: &Path, scope: &Scope) -> Result<Value, String> {
+    Ok(json!({"available":false,"scope":scope.name()}))
 }
 
 fn tool_run_scan(home: &Path, default_scope: &Scope, args: &Value) -> Result<Value, String> {

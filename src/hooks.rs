@@ -231,24 +231,16 @@ pub fn install_saas(
     mode: Mode,
     home: Option<&Path>,
 ) -> Result<(), String> {
-    #[cfg(unix)]
-    {
-        run_unix(
-            Action::Install,
-            Selection::One(agent),
-            scope,
-            Binding::Saas(mode),
-            home,
-            None,
-            || Ok(()),
-        )
-        .map(drop)
-    }
-    #[cfg(not(unix))]
-    {
-        let _ = (agent, scope, mode, home);
-        Err("SaaS hook installation currently requires Unix".into())
-    }
+    run_binding(
+        Action::Install,
+        Selection::One(agent),
+        scope,
+        Binding::Saas(mode),
+        home,
+        None,
+        || Ok(()),
+    )
+    .map(drop)
 }
 
 /// This is a local configuration check, not a network health probe.
@@ -270,23 +262,15 @@ pub fn run(
     mode: Mode,
     home: Option<&Path>,
 ) -> Result<Vec<Status>, String> {
-    #[cfg(unix)]
-    {
-        run_unix(
-            action,
-            selection,
-            scope,
-            Binding::Local(mode),
-            home,
-            None,
-            || Ok(()),
-        )
-    }
-    #[cfg(not(unix))]
-    {
-        let _ = (action, selection, scope, mode, home);
-        Err("hook installation currently requires Unix".into())
-    }
+    run_binding(
+        action,
+        selection,
+        scope,
+        Binding::Local(mode),
+        home,
+        None,
+        || Ok(()),
+    )
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -324,28 +308,20 @@ impl Activation {
             Self::Install(mode) => (mode, None),
             Self::Promote => (Mode::Enforce, Some(Mode::Observe)),
         };
-        #[cfg(unix)]
-        {
-            run_unix(
-                Action::Install,
-                Selection::One(agent),
-                scope,
-                Binding::Local(mode),
-                home,
-                Some(previous),
-                finish,
-            )
-            .map(drop)
-        }
-        #[cfg(not(unix))]
-        {
-            let _ = (agent, scope, home, mode, previous);
-            Err("Hook installation requires Unix".into())
-        }
+        run_binding(
+            Action::Install,
+            Selection::One(agent),
+            scope,
+            Binding::Local(mode),
+            home,
+            Some(previous),
+            finish,
+        )
+        .map(drop)
     }
 }
-#[cfg(unix)]
-fn run_unix(
+
+fn run_binding(
     action: Action,
     selection: Selection,
     scope: &Scope,
@@ -356,7 +332,7 @@ fn run_unix(
 ) -> Result<Vec<Status>, String> {
     let home = home_override
         .map(Path::to_owned)
-        .or_else(|| std::env::var_os("HOME").map(PathBuf::from))
+        .or_else(user_home)
         .ok_or("cannot resolve hook home")?;
     validate_path(&home)?;
     let root = match scope {
@@ -557,6 +533,41 @@ fn run_unix(
     Ok(statuses)
 }
 
+/// The person's home directory, where every supported agent keeps its settings.
+/// Windows agents use the profile directory rather than `HOME`, which Git Bash
+/// may set to a POSIX path that native programs cannot open.
+pub fn user_home() -> Option<PathBuf> {
+    let variable = |name: &str| std::env::var_os(name).filter(|value| !value.is_empty());
+    #[cfg(windows)]
+    if let Some(profile) = variable("USERPROFILE").or_else(|| {
+        let mut drive = variable("HOMEDRIVE")?;
+        drive.push(variable("HOMEPATH")?);
+        Some(drive)
+    }) {
+        return Some(PathBuf::from(profile));
+    }
+    variable("HOME").map(PathBuf::from)
+}
+
+/// Canonicalizes without the Windows `\\?\` prefix for local drives. Shells
+/// and agents cannot use verbatim paths as working directories.
+pub(crate) fn canonicalize(path: &Path) -> std::io::Result<PathBuf> {
+    let canonical = path.canonicalize()?;
+    #[cfg(windows)]
+    {
+        use std::path::{Component, Prefix};
+        let mut components = canonical.components();
+        if let Some(Component::Prefix(prefix)) = components.next()
+            && let Prefix::VerbatimDisk(letter) = prefix.kind()
+        {
+            let mut simple = PathBuf::from(format!("{}:\\", char::from(letter)));
+            simple.push(components.as_path());
+            return Ok(simple);
+        }
+    }
+    Ok(canonical)
+}
+
 pub(crate) fn executable_path() -> Result<PathBuf, String> {
     let path = std::env::current_exe().map_err(|_| "cannot resolve Gentrail executable")?;
     validate_path(&path)?;
@@ -719,6 +730,109 @@ pub(super) fn quote(path: &Path) -> Result<String, String> {
     Ok(format!("'{}'", path.replace('\'', "'\\''")))
 }
 
+/// The interpreter an agent hands a hook command string to. Every agent uses
+/// `sh -c` on Unix. On Windows Claude Code runs hooks in Git Bash, while Codex
+/// and Antigravity run them with `cmd.exe /C`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Shell {
+    Posix,
+    Cmd,
+}
+
+impl Shell {
+    pub(crate) fn of(agent: Agent) -> Self {
+        match agent {
+            Agent::Codex | Agent::Agy if cfg!(windows) => Self::Cmd,
+            Agent::Claude | Agent::Codex | Agent::Agy | Agent::Pi | Agent::Omp => Self::Posix,
+        }
+    }
+
+    /// One literal argument. `cmd.exe` expands `%` even inside quotes and has
+    /// no escape for `"`, so refuse paths it cannot pass through unchanged.
+    pub(crate) fn quote(self, path: &Path) -> Result<String, String> {
+        match self {
+            Self::Posix => quote(path),
+            Self::Cmd => {
+                let text = path.to_str().ok_or("hook path must be UTF-8")?;
+                if text.contains(['"', '%']) {
+                    return Err("hook paths must not contain quotes or percent signs".into());
+                }
+                Ok(format!("\"{text}\""))
+            }
+        }
+    }
+
+    /// Runs `executable` with `arguments`, optionally from `directory`, and
+    /// ends with a comment that marks the command as ours. The exit status is
+    /// the executable's own, so a policy block (status 2) reaches the agent.
+    pub(crate) fn command(
+        self,
+        directory: Option<&Path>,
+        executable: &Path,
+        arguments: &str,
+        marker: &str,
+    ) -> Result<String, String> {
+        let launch = self.launch(executable)?;
+        let directory = directory.map(|path| self.quote(path)).transpose()?;
+        Ok(match (self, directory) {
+            (Self::Posix, Some(directory)) => {
+                format!("cd {directory} && {launch} {arguments} # {marker}")
+            }
+            (Self::Posix, None) => format!("{launch} {arguments} # {marker}"),
+            // `rem` leaves ERRORLEVEL unchanged, so `cmd /C` exits with it.
+            (Self::Cmd, Some(directory)) => {
+                format!("cd /d {directory} && {launch} {arguments} & rem # {marker}")
+            }
+            (Self::Cmd, None) => format!("{launch} {arguments} & rem # {marker}"),
+        })
+    }
+
+    /// Starts `executable` in place of the shell where the shell allows it.
+    pub(crate) fn launch(self, executable: &Path) -> Result<String, String> {
+        let executable = self.quote(executable)?;
+        Ok(match self {
+            Self::Posix => format!("exec {executable}"),
+            Self::Cmd => executable,
+        })
+    }
+
+    /// The executable of a directory-less `command` whose arguments start with
+    /// `subcommand`, and the text after it. Only canonical quoting is accepted.
+    pub(crate) fn split_executable<'a>(
+        self,
+        command: &'a str,
+        subcommand: &str,
+    ) -> Option<(PathBuf, &'a str)> {
+        let (path, after) = match self {
+            Self::Posix => {
+                let mut rest = command.strip_prefix("exec '")?;
+                let mut path = String::new();
+                loop {
+                    let index = rest.find('\'')?;
+                    path.push_str(&rest[..index]);
+                    rest = &rest[index + 1..];
+                    if let Some(escaped) = rest.strip_prefix("\\''") {
+                        path.push('\'');
+                        rest = escaped;
+                    } else {
+                        break (PathBuf::from(path), rest);
+                    }
+                }
+            }
+            Self::Cmd => {
+                let (quoted, rest) = command.strip_prefix('"')?.split_once('"')?;
+                (PathBuf::from(quoted), rest)
+            }
+        };
+        let rest = after
+            .strip_prefix(' ')?
+            .strip_prefix(subcommand)?
+            .strip_prefix(' ')?;
+        let canonical = format!("{} {subcommand} ", self.launch(&path).ok()?);
+        (command.strip_suffix(rest)? == canonical).then_some((path, rest))
+    }
+}
+
 fn binding(
     agent: Agent,
     scope: &Scope,
@@ -735,15 +849,15 @@ fn binding(
         } else {
             String::new()
         };
-        return Ok(format!(
-            "cd {} && exec {} hook {}{target}--scope {} --mode {} --home {} # {marker}",
-            quote(root)?,
-            quote(executable)?,
+        let shell = Shell::of(agent);
+        let arguments = format!(
+            "hook {}{target}--scope {} --mode {} --home {}",
             if agent == Agent::Agy { "--agy " } else { "" },
             scope.name(),
             mode.name(),
-            quote(home)?
-        ));
+            shell.quote(home)?
+        );
+        return shell.command(Some(root), executable, &arguments, marker);
     }
     let mut args = vec![
         "hook",
@@ -994,4 +1108,45 @@ fn rewrite(
         state,
         mode: installed_mode,
     })
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used)]
+mod tests {
+    use super::*;
+
+    #[hegel::test]
+    fn shell_commands_round_trip_executables_and_reject_cmd_metacharacters(tc: hegel::TestCase) {
+        use hegel::generators as gs;
+        let segment = tc.draw(gs::text().min_size(1).max_size(24));
+        let shell = tc.draw(gs::sampled_from(vec![Shell::Posix, Shell::Cmd]));
+        let marker = "gentrail-protection-v1";
+        let path = PathBuf::from(match shell {
+            Shell::Posix => format!("/tmp/{segment}/gentrail"),
+            Shell::Cmd => format!(r"C:\Users\{segment}\gentrail.exe"),
+        });
+        let quoted = shell.quote(&path);
+        if shell == Shell::Cmd && segment.contains(['"', '%']) {
+            assert!(quoted.is_err());
+            return;
+        }
+        assert!(quoted.is_ok());
+        let command = shell
+            .command(None, &path, "guard prompt home", marker)
+            .unwrap();
+        assert!(command.ends_with(&format!(" # {marker}")));
+        let (parsed, rest) = shell.split_executable(&command, "guard").unwrap();
+        assert_eq!(parsed, path);
+        assert!(rest.starts_with("prompt home"));
+        assert!(rest.ends_with(&format!(" # {marker}")));
+
+        let with_dir = shell
+            .command(Some(&path), &path, "hook --scope user", marker)
+            .unwrap();
+        assert!(with_dir.ends_with(&format!(" # {marker}")));
+        match shell {
+            Shell::Posix => assert!(with_dir.starts_with("cd '")),
+            Shell::Cmd => assert!(with_dir.starts_with("cd /d \"")),
+        }
+    }
 }

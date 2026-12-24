@@ -5,12 +5,12 @@ mod tests;
 use crate::analysis::{Analysis, Observations};
 use crate::report::{Counts, Coverage, Report, Source};
 use crate::scope::Scope;
-use cap_fs_ext::{DirExt, FollowSymlinks, OpenOptionsFollowExt};
-use cap_std::fs::{Dir, OpenOptions};
+use cap_fs_ext::DirExt;
+use cap_std::fs::Dir;
 use chrono::{DateTime, Datelike, Duration, Timelike, Utc};
 use std::ffi::OsString;
 use std::io::{self, Read};
-use std::path::{Component, Path};
+use std::path::Path;
 use std::time::SystemTime;
 
 pub(crate) const RECORD_BYTES_MAX: usize = 16 << 20;
@@ -379,23 +379,10 @@ fn scan_impl(
 }
 
 // Resolve one component at a time so no intermediate symlink is ever followed.
-#[cfg(unix)]
 pub(crate) fn open_home(home: &Path) -> io::Result<Dir> {
-    let mut directory = Dir::open_ambient_dir("/", cap_std::ambient_authority())?;
-    for component in home.components() {
-        match component {
-            Component::RootDir | Component::CurDir => {}
-            Component::Normal(name) => directory = directory.open_dir_nofollow(name)?,
-            _ => return Err(io::Error::from(io::ErrorKind::InvalidInput)),
-        }
-    }
-    Ok(directory)
-}
-
-#[cfg(not(unix))]
-pub(crate) fn open_home(_home: &Path) -> io::Result<Dir> {
-    // Do not claim special-file race protection on unverified platforms.
-    Err(io::Error::from(io::ErrorKind::Unsupported))
+    crate::hook_files::open_directory(home, false)
+        .map_err(io::Error::other)?
+        .ok_or_else(|| io::Error::from(io::ErrorKind::NotFound))
 }
 
 #[derive(Default)]
@@ -1092,20 +1079,10 @@ fn excluded_entry(name: &OsString) -> bool {
         )
 }
 
-#[cfg(unix)]
 fn open_transcript(directory: &Dir, name: &OsString) -> io::Result<cap_std::fs::File> {
-    use cap_std::fs::OpenOptionsExt;
-    let mut options = OpenOptions::new();
-    options
-        .read(true)
-        .follow(FollowSymlinks::No)
-        .custom_flags(libc::O_NONBLOCK | libc::O_NOCTTY);
+    let mut options = crate::hook_files::private_options();
+    options.read(true);
     directory.open_with(name, &options)
-}
-
-#[cfg(not(unix))]
-fn open_transcript(_directory: &Dir, _name: &OsString) -> io::Result<cap_std::fs::File> {
-    Err(io::Error::from(io::ErrorKind::Unsupported))
 }
 
 fn scan_file(

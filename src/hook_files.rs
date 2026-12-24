@@ -1,8 +1,9 @@
 //! Capability-relative, bounded settings updates. Never follow agent-directory symlinks.
-use cap_fs_ext::{DirExt, FollowSymlinks, OpenOptionsFollowExt};
-use cap_std::fs::{Dir, DirBuilder, DirBuilderExt, OpenOptions, OpenOptionsExt};
+use cap_fs_ext::{DirExt, FollowSymlinks, MetadataExt, OpenOptionsFollowExt};
+use cap_std::fs::{Dir, DirBuilder, OpenOptions};
+use std::ffi::OsStr;
 use std::io::{Read, Write};
-use std::path::{Component, Path};
+use std::path::{Component, Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 
 const BYTES_MAX: u64 = 1 << 20;
@@ -53,56 +54,32 @@ pub(crate) fn commit(
 
 impl Target {
     pub(crate) fn open(path: &Path, create: bool, lock: bool) -> Result<Option<Self>, String> {
-        if !path.is_absolute() || path.as_os_str().len() > 4096 {
-            return Err("hook settings require an absolute path within 4096 bytes".into());
-        }
         let name = path
             .file_name()
             .and_then(|name| name.to_str())
             .ok_or("invalid settings filename")?
             .to_owned();
         let parent = path.parent().ok_or("invalid settings directory")?;
-        let mut directory = Dir::open_ambient_dir("/", cap_std::ambient_authority())
-            .map_err(|_| "cannot open settings root")?;
-        let mut builder = DirBuilder::new();
-        builder.mode(0o700);
-        for part in parent.components() {
-            let Component::Normal(part) = part else {
-                if part == Component::RootDir {
-                    continue;
-                }
-                return Err("invalid settings directory".into());
-            };
-            if create {
-                match directory.create_dir_with(part, &builder) {
-                    Ok(()) => {}
-                    Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {}
-                    Err(_) => return Err("cannot create settings directory".into()),
-                }
-            }
-            directory = match directory.open_dir_nofollow(part) {
-                Ok(directory) => directory,
-                Err(error) if !create && error.kind() == std::io::ErrorKind::NotFound => {
-                    return Ok(None);
-                }
-                Err(_) => return Err("settings directories must not be symlinks".into()),
-            };
-        }
+        let Some(directory) = open_directory(parent, create)? else {
+            return Ok(None);
+        };
         let lock = if lock {
-            let mut options = OpenOptions::new();
-            options
-                .read(true)
-                .write(true)
-                .create(true)
-                .mode(0o600)
-                .follow(FollowSymlinks::No)
-                .custom_flags(libc::O_NONBLOCK | libc::O_NOCTTY);
+            let mut options = private_options();
+            options.read(true).write(true).create(true);
             let file = directory
                 .open_with(".gentrail-local-hooks.lock", &options)
-                .map_err(|_| "cannot open settings lock")?
-                .into_std();
+                .map_err(|_| "cannot open settings lock")?;
             validate_file(&file)?;
-            file.try_lock().map_err(|_| "hook settings are busy")?;
+            let file = file.into_std();
+            for attempt in 0..=5 {
+                match file.try_lock() {
+                    Ok(()) => break,
+                    Err(std::fs::TryLockError::WouldBlock) if attempt < 5 => {
+                        std::thread::sleep(std::time::Duration::from_millis(5));
+                    }
+                    Err(_) => return Err("hook settings are busy".into()),
+                }
+            }
             Some(file)
         } else {
             None
@@ -119,13 +96,10 @@ impl Target {
     }
 
     fn read_name(&self, name: &str) -> Result<Option<Vec<u8>>, String> {
-        let mut options = OpenOptions::new();
-        options
-            .read(true)
-            .follow(FollowSymlinks::No)
-            .custom_flags(libc::O_NONBLOCK | libc::O_NOCTTY);
+        let mut options = private_options();
+        options.read(true);
         let mut file = match self.directory.open_with(name, &options) {
-            Ok(file) => file.into_std(),
+            Ok(file) => file,
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
             Err(_) => return Err("cannot open hook settings without following symlinks".into()),
         };
@@ -163,12 +137,8 @@ impl Target {
         }
         let sequence = NEXT_FILE.fetch_add(1, Ordering::Relaxed);
         let temporary = format!(".gentrail-local-{}-{sequence}.tmp", std::process::id());
-        let mut options = OpenOptions::new();
-        options
-            .write(true)
-            .create_new(true)
-            .mode(0o600)
-            .follow(FollowSymlinks::No);
+        let mut options = private_options();
+        options.write(true).create_new(true);
         let mut file = self
             .directory
             .open_with(&temporary, &options)
@@ -177,6 +147,8 @@ impl Target {
             file.write_all(bytes)
                 .map_err(|_| "cannot write hook settings")?;
             file.sync_all().map_err(|_| "cannot sync hook settings")?;
+            // Windows cannot rename a file over an open handle's target, so close first.
+            drop(file);
             if &self.read()? != before {
                 return Err("hook settings changed. Run the command again".into());
             }
@@ -193,8 +165,80 @@ impl Target {
     }
 }
 
-fn validate_file(file: &std::fs::File) -> Result<(), String> {
-    use std::os::unix::fs::MetadataExt;
+/// Opens an absolute directory one component at a time from its filesystem
+/// root, refusing symlinked components. Missing components are created as
+/// private directories when `create` is set. Otherwise the result is `None`.
+pub(crate) fn open_directory(path: &Path, create: bool) -> Result<Option<Dir>, String> {
+    let (root, parts) = split_root(path)?;
+    let mut directory = Dir::open_ambient_dir(root, cap_std::ambient_authority())
+        .map_err(|_| "cannot open settings root")?;
+    let builder = private_directory_builder();
+    for part in parts {
+        if create {
+            match directory.create_dir_with(part, &builder) {
+                Ok(()) => {}
+                Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {}
+                Err(_) => return Err("cannot create settings directory".into()),
+            }
+        }
+        directory = match directory.open_dir_nofollow(part) {
+            Ok(directory) => directory,
+            Err(error) if !create && error.kind() == std::io::ErrorKind::NotFound => {
+                return Ok(None);
+            }
+            Err(_) => return Err("settings directories must not be symlinks".into()),
+        };
+    }
+    Ok(Some(directory))
+}
+
+/// Splits an absolute path into its root (`/`, `C:\`, `\\?\C:\` or a UNC
+/// share) and the normal components below it.
+fn split_root(path: &Path) -> Result<(PathBuf, Vec<&OsStr>), String> {
+    if !path.is_absolute() || path.as_os_str().len() > 4096 {
+        return Err("hook settings require an absolute path within 4096 bytes".into());
+    }
+    let mut root = PathBuf::new();
+    let mut parts = Vec::new();
+    for component in path.components() {
+        match component {
+            Component::Prefix(_) | Component::RootDir if parts.is_empty() => {
+                root.push(component.as_os_str());
+            }
+            Component::Normal(part) => parts.push(part),
+            _ => return Err("invalid settings directory".into()),
+        }
+    }
+    debug_assert!(root.is_absolute());
+    Ok((root, parts))
+}
+
+/// Directories readable only by the owner. Windows inherits the profile's ACL.
+pub(crate) fn private_directory_builder() -> DirBuilder {
+    #[cfg_attr(not(unix), expect(unused_mut))]
+    let mut builder = DirBuilder::new();
+    #[cfg(unix)]
+    cap_std::fs::DirBuilderExt::mode(&mut builder, 0o700);
+    builder
+}
+
+/// Owner-only files that never follow a final symlink or block on a FIFO.
+/// Windows inherits the profile's ACL and has no FIFOs or controlling terminals.
+pub(crate) fn private_options() -> OpenOptions {
+    let mut options = OpenOptions::new();
+    options.follow(FollowSymlinks::No);
+    #[cfg(unix)]
+    {
+        use cap_std::fs::OpenOptionsExt;
+        options
+            .mode(0o600)
+            .custom_flags(libc::O_NONBLOCK | libc::O_NOCTTY);
+    }
+    options
+}
+
+fn validate_file(file: &cap_std::fs::File) -> Result<(), String> {
+    // Metadata from an open handle carries the link count on every platform.
     let metadata = file
         .metadata()
         .map_err(|_| "cannot inspect hook settings")?;

@@ -49,6 +49,7 @@ enum Asset {
     LinuxArm64,
     MacX86_64,
     MacArm64,
+    WindowsX86_64,
 }
 
 impl Asset {
@@ -58,6 +59,14 @@ impl Asset {
             Self::LinuxArm64 => "gentrail-linux-aarch64.tar.gz",
             Self::MacX86_64 => "gentrail-darwin-x86_64.tar.gz",
             Self::MacArm64 => "gentrail-darwin-arm64.tar.gz",
+            Self::WindowsX86_64 => "gentrail-windows-x86_64.tar.gz",
+        }
+    }
+
+    fn entry_name(self) -> &'static [u8] {
+        match self {
+            Self::WindowsX86_64 => b"gentrail.exe",
+            Self::LinuxX86_64 | Self::LinuxArm64 | Self::MacX86_64 | Self::MacArm64 => b"gentrail",
         }
     }
 }
@@ -68,6 +77,7 @@ fn target_asset(os: &str, arch: &str, linux_abi_supported: bool) -> Result<Asset
         ("linux", "aarch64", true) => Ok(Asset::LinuxArm64),
         ("macos", "aarch64", _) => Ok(Asset::MacArm64),
         ("macos", "x86_64", _) => Ok(Asset::MacX86_64),
+        ("windows", "x86_64", _) => Ok(Asset::WindowsX86_64),
         _ => Err("Self-update is unsupported for this OS, architecture, or ABI. Use your package manager.".into()),
     }
 }
@@ -123,7 +133,7 @@ fn download(
     if archive.len() as u64 > ARCHIVE_LIMIT || Sha256::digest(&archive).as_slice() != expected {
         return Err("Release archive checksum mismatch or size limit exceeded.".into());
     }
-    let binary = unpack(&archive)?;
+    let binary = unpack(&archive, target)?;
     validate_format(&binary, target)?;
     Ok(binary)
 }
@@ -171,7 +181,7 @@ fn checksum(bytes: &[u8], asset: &str) -> Result<[u8; 32], String> {
     result.ok_or_else(|| "Release archive checksum is missing.".into())
 }
 
-fn unpack(archive: &[u8]) -> Result<Vec<u8>, String> {
+fn unpack(archive: &[u8], target: Asset) -> Result<Vec<u8>, String> {
     // Bound decompression even when the header lies. Parse the physical layout
     // rather than accepting tar extensions, hidden entries, or trailing payloads.
     let mut bytes = Vec::new();
@@ -194,12 +204,14 @@ fn unpack(archive: &[u8]) -> Result<Vec<u8>, String> {
             }
         })
         .sum();
+    let mode = header.mode().map_err(|error| error.to_string())?;
+    let missing_exec = target != Asset::WindowsX86_64 && mode & 0o111 == 0;
     if header.cksum().map_err(|error| error.to_string())? != sum
-        || header.path_bytes().as_ref() != b"gentrail"
+        || header.path_bytes().as_ref() != target.entry_name()
         || !matches!(header.entry_type().as_byte(), 0 | b'0')
         || header.link_name_bytes().is_some()
-        || header.mode().map_err(|error| error.to_string())? & 0o111 == 0
-        || header.mode().map_err(|error| error.to_string())? & 0o6000 != 0
+        || missing_exec
+        || mode & 0o6000 != 0
     {
         return Err("Archive must contain only one regular gentrail executable.".into());
     }
@@ -228,11 +240,30 @@ fn validate_format(binary: &[u8], asset: Asset) -> Result<(), String> {
             && binary[52..54] == [64, 0]
     };
     let macho = |cpu| binary.starts_with(&[0xcf, 0xfa, 0xed, 0xfe, cpu, 0, 0, 1]);
+    let pe_amd64 = || {
+        if binary.len() < 64 || &binary[..2] != b"MZ" {
+            return false;
+        }
+        let offset = u32::from_le_bytes([binary[60], binary[61], binary[62], binary[63]]) as usize;
+        let Some(pe) = offset
+            .checked_add(26)
+            .and_then(|end| binary.get(offset..end))
+        else {
+            return false;
+        };
+        let characteristics = u16::from_le_bytes([pe[22], pe[23]]);
+        &pe[..4] == b"PE\0\0"
+            && pe[4..6] == [0x64, 0x86]
+            && characteristics & 0x0002 != 0
+            && characteristics & 0x2000 == 0
+            && pe[24..26] == [0x0b, 0x02]
+    };
     let valid = match asset {
         Asset::LinuxX86_64 => elf(62),
         Asset::LinuxArm64 => elf(183),
         Asset::MacX86_64 => macho(7),
         Asset::MacArm64 => macho(12),
+        Asset::WindowsX86_64 => pe_amd64(),
     };
     if valid {
         Ok(())
@@ -246,20 +277,8 @@ fn validate_destination(path: &Path) -> Result<(), String> {
     if !metadata.is_file() || metadata.permissions().readonly() {
         return Err("Self-update requires a writable regular executable.".into());
     }
-    let canonical = path.canonicalize().map_err(|error| error.to_string())?;
-    if [
-        "/nix/store",
-        "/usr",
-        "/bin",
-        "/sbin",
-        "/opt",
-        "/System",
-        "/Library",
-        "/Applications",
-    ]
-    .iter()
-    .any(|prefix| canonical.starts_with(prefix))
-    {
+    let canonical = crate::hooks::canonicalize(path).map_err(|error| error.to_string())?;
+    if is_system_managed(&canonical) {
         return Err("This executable is system managed. Use its package manager.".into());
     }
     #[cfg(unix)]
@@ -311,8 +330,67 @@ fn replace_binary(path: &Path, binary: &[u8]) -> Result<(), String> {
             return Err("Executable changed during update.".into());
         }
     }
-    temporary.persist(path).map_err(|error| error.to_string())?;
+    #[cfg(unix)]
+    {
+        temporary.persist(path).map_err(|error| error.to_string())?;
+    }
+    #[cfg(not(unix))]
+    {
+        // Windows refuses to overwrite a running executable, but permits
+        // renaming it out of the way in the same directory first.
+        match temporary.persist(path) {
+            Ok(_) => {}
+            Err(persist_error) => {
+                let backup = parent.join(format!(".gentrail-old-{}.exe", std::process::id()));
+                let _ = std::fs::remove_file(&backup);
+                std::fs::rename(path, &backup).map_err(|_| persist_error.error.to_string())?;
+                if let Err(error) = persist_error.file.persist(path) {
+                    let _ = std::fs::rename(&backup, path);
+                    return Err(error.error.to_string());
+                }
+                let _ = std::fs::remove_file(&backup);
+            }
+        }
+    }
     Ok(())
+}
+
+fn is_system_managed(canonical: &Path) -> bool {
+    #[cfg(windows)]
+    {
+        let text = canonical.to_string_lossy().to_ascii_lowercase();
+        let matches = |prefix: &str| {
+            let prefix = prefix.trim_end_matches(['\\', '/']).to_ascii_lowercase();
+            !prefix.is_empty()
+                && (text == prefix
+                    || text
+                        .strip_prefix(&prefix)
+                        .is_some_and(|rest| rest.starts_with(['\\', '/'])))
+        };
+        for variable in ["SystemRoot", "ProgramFiles", "ProgramFiles(x86)"] {
+            if let Some(value) = std::env::var_os(variable)
+                && matches(&value.to_string_lossy())
+            {
+                return true;
+            }
+        }
+        false
+    }
+    #[cfg(not(windows))]
+    {
+        [
+            "/nix/store",
+            "/usr",
+            "/bin",
+            "/sbin",
+            "/opt",
+            "/System",
+            "/Library",
+            "/Applications",
+        ]
+        .iter()
+        .any(|prefix| canonical.starts_with(prefix))
+    }
 }
 
 #[cfg(test)]
@@ -415,6 +493,17 @@ mod tests {
         }
     }
 
+    fn pe_executable() -> Vec<u8> {
+        let mut bytes = vec![0; 90];
+        bytes[..2].copy_from_slice(b"MZ");
+        bytes[60..64].copy_from_slice(&64_u32.to_le_bytes());
+        bytes[64..68].copy_from_slice(b"PE\0\0");
+        bytes[68..70].copy_from_slice(&0x8664_u16.to_le_bytes());
+        bytes[86..88].copy_from_slice(&0x0002_u16.to_le_bytes());
+        bytes[88..90].copy_from_slice(&0x020b_u16.to_le_bytes());
+        bytes
+    }
+
     // Exhaustive: Cross all supported targets with every truncated or altered header field.
     #[test]
     fn executable_headers_identify_exactly_one_supported_target() -> Result<(), String> {
@@ -423,28 +512,35 @@ mod tests {
             ("linux", "aarch64", "linux-aarch64", 183),
             ("macos", "aarch64", "darwin-arm64", 12),
             ("macos", "x86_64", "darwin-x86_64", 7),
+            ("windows", "x86_64", "windows-x86_64", 0),
         ];
         for (os, arch, name, machine) in targets {
             let asset = target_asset(os, arch, true)?;
             assert_eq!(asset.filename(), format!("gentrail-{name}.tar.gz"));
-            assert_eq!(target_asset(os, arch, false).is_ok(), os == "macos");
-            for unsupported in ["windows", "freebsd"] {
-                assert!(target_asset(unsupported, arch, true).is_err());
-            }
+            assert_eq!(target_asset(os, arch, false).is_ok(), os != "linux");
+            assert!(target_asset("freebsd", arch, true).is_err());
             for unsupported in ["x86", "arm", "riscv64"] {
                 assert!(target_asset(os, unsupported, true).is_err());
             }
-            let (binary, identity): (Vec<u8>, Vec<usize>) = if os == "linux" {
-                let mut binary = executable();
-                binary[18] = machine;
-                validate_format(&binary, asset)?;
-                binary[16] = 2;
-                (binary, (0..7).chain(16..24).chain(52..54).collect())
-            } else {
-                (
+            let (binary, identity): (Vec<u8>, Vec<usize>) = match os {
+                "linux" => {
+                    let mut binary = executable();
+                    binary[18] = machine;
+                    validate_format(&binary, asset)?;
+                    binary[16] = 2;
+                    (binary, (0..7).chain(16..24).chain(52..54).collect())
+                }
+                "macos" => (
                     vec![0xcf, 0xfa, 0xed, 0xfe, machine, 0, 0, 1],
                     (0..8).collect(),
-                )
+                ),
+                _ => {
+                    let binary = pe_executable();
+                    let mut dll = binary.clone();
+                    dll[87] |= 0x20;
+                    assert!(validate_format(&dll, asset).is_err());
+                    (binary, (0..2).chain(60..70).chain(86..90).collect())
+                }
             };
             for (other_os, other_arch, _, _) in targets {
                 let other = target_asset(other_os, other_arch, true)?;
@@ -459,6 +555,7 @@ mod tests {
                 assert!(validate_format(&invalid, asset).is_err(), "{index}");
             }
         }
+        assert!(target_asset("windows", "aarch64", true).is_err());
         Ok(())
     }
 
@@ -519,7 +616,7 @@ mod tests {
         let mut altered = archive_raw(b"gentrail", b'0', 64)?;
         altered[512 + 32] = 1;
         let altered = compress(&altered)?;
-        assert!(unpack(&altered).is_ok());
+        assert!(unpack(&altered, Asset::LinuxX86_64).is_ok());
         assert!(
             download(
                 &mut |url, _| if url.ends_with("SHA256SUMS") {
@@ -570,24 +667,49 @@ mod tests {
     #[test]
     fn archives_reject_unsafe_layouts_and_corruption() -> Result<(), Box<dyn std::error::Error>> {
         let raw = archive_raw(b"gentrail", b'0', 64)?;
-        assert_eq!(unpack(&compress(&raw)?)?, executable());
+        assert_eq!(unpack(&compress(&raw)?, Asset::LinuxX86_64)?, executable());
+        let win_raw = archive_raw(b"gentrail.exe", b'0', 64)?;
+        assert_eq!(
+            unpack(&compress(&win_raw)?, Asset::WindowsX86_64)?,
+            executable()
+        );
+        assert!(unpack(&compress(&win_raw)?, Asset::LinuxX86_64).is_err());
+        assert!(unpack(&compress(&raw)?, Asset::WindowsX86_64).is_err());
         for name in [
             b"../gentrail".as_slice(),
             b"/gentrail",
             b"./gentrail",
             b"other",
         ] {
-            assert!(unpack(&compress(&archive_raw(name, b'0', 64)?)?).is_err());
+            assert!(
+                unpack(
+                    &compress(&archive_raw(name, b'0', 64)?)?,
+                    Asset::LinuxX86_64
+                )
+                .is_err()
+            );
         }
         for &kind in b"125xgLS" {
-            assert!(unpack(&compress(&archive_raw(b"gentrail", kind, 64)?)?).is_err());
+            assert!(
+                unpack(
+                    &compress(&archive_raw(b"gentrail", kind, 64)?)?,
+                    Asset::LinuxX86_64
+                )
+                .is_err()
+            );
         }
         for size in [0, BINARY_LIMIT + 1, 4096] {
-            assert!(unpack(&compress(&archive_raw(b"gentrail", b'0', size)?)?).is_err());
+            assert!(
+                unpack(
+                    &compress(&archive_raw(b"gentrail", b'0', size)?)?,
+                    Asset::LinuxX86_64
+                )
+                .is_err()
+            );
         }
         let mut duplicate = raw[..1024].to_vec();
         duplicate.extend(&raw);
-        assert!(unpack(&compress(&duplicate)?).is_err());
+        assert!(unpack(&compress(&duplicate)?, Asset::LinuxX86_64).is_err());
         for mode in [0o644, 0o4755, 0o2755] {
             let mut unsafe_mode = raw.clone();
             let header = tar::Header::from_byte_slice(&raw[..512]);
@@ -595,16 +717,16 @@ mod tests {
             header.set_mode(mode);
             header.set_cksum();
             unsafe_mode[..512].copy_from_slice(header.as_bytes());
-            assert!(unpack(&compress(&unsafe_mode)?).is_err());
+            assert!(unpack(&compress(&unsafe_mode)?, Asset::LinuxX86_64).is_err());
         }
         let mut bad_header = raw.clone();
         bad_header[0] ^= 1;
-        assert!(unpack(&compress(&bad_header)?).is_err());
+        assert!(unpack(&compress(&bad_header)?, Asset::LinuxX86_64).is_err());
         let mut compressed = compress(&raw)?;
         let index = compressed.len() - 8;
         compressed[index] ^= 1;
-        assert!(unpack(&compressed).is_err());
-        assert!(unpack(&compress(&raw[..1024])?).is_err());
+        assert!(unpack(&compressed, Asset::LinuxX86_64).is_err());
+        assert!(unpack(&compress(&raw[..1024])?, Asset::LinuxX86_64).is_err());
         Ok(())
     }
 

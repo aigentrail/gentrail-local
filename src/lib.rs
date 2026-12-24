@@ -22,7 +22,6 @@ pub mod guard;
 pub mod harness;
 pub mod history;
 pub mod hook;
-#[cfg(unix)]
 mod hook_files;
 pub mod hooks;
 mod iban_validator_gen;

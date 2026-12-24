@@ -152,7 +152,6 @@ pub fn run_for_agent(
     run_checked(scope, home, mode, agent, input).unwrap_or(Outcome::Allow)
 }
 
-#[cfg(unix)]
 fn run_checked(
     scope: &Scope,
     home: Option<&Path>,
@@ -384,18 +383,6 @@ fn evaluate_policy_bundle(
     (best_action, best_reason, escalate || !enabled)
 }
 
-#[cfg(not(unix))]
-fn run_checked(
-    _scope: &Scope,
-    _home: Option<&Path>,
-    _mode: Mode,
-    _agent: Option<crate::fix::Agent>,
-    _input: &mut impl Read,
-) -> Result<Outcome, String> {
-    // No weaker filesystem boundary on unsupported platforms.
-    Ok(Outcome::Allow)
-}
-
 pub(crate) fn read_bounded(input: &mut impl Read) -> Result<Vec<u8>, String> {
     let mut bytes = Vec::new();
     input
@@ -575,11 +562,7 @@ fn compile(rules: &[u8]) -> Result<Vec<Compiled>, String> {
     Ok(compiled)
 }
 
-#[cfg(unix)]
 fn storage(scope: &Scope, home: Option<&Path>) -> Result<cap_std::fs::Dir, String> {
-    use cap_fs_ext::DirExt;
-    use cap_std::fs::{Dir, DirBuilder, DirBuilderExt};
-    use std::path::Component;
     let root = match scope {
         Scope::User => home.ok_or("missing hook home")?,
         Scope::Repo(root) | Scope::Dir(root) => root,
@@ -590,54 +573,21 @@ fn storage(scope: &Scope, home: Option<&Path>) -> Result<cap_std::fs::Dir, Strin
     let root = root
         .canonicalize()
         .map_err(|_| "cannot resolve hook root")?;
-    let mut directory = Dir::open_ambient_dir("/", cap_std::ambient_authority())
-        .map_err(|_| "cannot open hook root")?;
-    for component in root.components() {
-        match component {
-            Component::RootDir => {}
-            Component::Normal(name) => {
-                directory = directory
-                    .open_dir_nofollow(name)
-                    .map_err(|_| "cannot open hook root")?;
-            }
-            _ => return Err("invalid hook root".into()),
-        }
-    }
-    let components: &[&str] = match scope {
-        Scope::User => &[".config", "gentrail"],
-        Scope::Repo(_) | Scope::Dir(_) => &[".gentrail"],
+    let directory = match scope {
+        Scope::User => root.join(".config").join("gentrail"),
+        Scope::Repo(_) | Scope::Dir(_) => root.join(".gentrail"),
     };
-    let mut builder = DirBuilder::new();
-    builder.mode(0o700);
-    for component in components {
-        match directory.create_dir_with(component, &builder) {
-            Ok(()) => {}
-            Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {}
-            Err(_) => return Err("cannot create hook directory".into()),
-        }
-        directory = directory
-            .open_dir_nofollow(component)
-            .map_err(|_| "cannot open hook directory")?;
-    }
-    Ok(directory)
+    crate::hook_files::open_directory(&directory, true)?
+        .ok_or_else(|| "cannot open hook directory".into())
 }
 
-#[cfg(unix)]
 fn open_file(
     directory: &cap_std::fs::Dir,
     name: &str,
     append: bool,
 ) -> std::io::Result<cap_std::fs::File> {
-    use cap_fs_ext::{FollowSymlinks, OpenOptionsFollowExt};
-    use cap_std::fs::{OpenOptions, OpenOptionsExt};
-    let mut options = OpenOptions::new();
-    options
-        .read(!append)
-        .append(append)
-        .create(append)
-        .mode(0o600)
-        .follow(FollowSymlinks::No)
-        .custom_flags(libc::O_NONBLOCK | libc::O_NOCTTY);
+    let mut options = crate::hook_files::private_options();
+    options.read(!append).append(append).create(append);
     let file = directory.open_with(name, &options)?;
     let metadata = file.metadata()?;
     if !metadata.is_file() || (!append && metadata.len() > INPUT_MAX) {
@@ -646,19 +596,26 @@ fn open_file(
     Ok(file)
 }
 
-#[cfg(unix)]
 fn record(directory: &cap_std::fs::Dir, record: &Record) -> Result<(), String> {
+    use cap_fs_ext::MetadataExt;
     use std::io::Write;
-    use std::os::unix::fs::MetadataExt;
-    let mut file = open_file(directory, "hook-events.jsonl", true)
+    let file = open_file(directory, "hook-events.jsonl", true)
         .map_err(|_| "cannot open hook audit")?
         .into_std();
     file.try_lock().map_err(|_| "hook audit is busy")?;
+    // Metadata from the capability handle carries the link count on Windows too.
+    let file = cap_std::fs::File::from_std(file);
     let metadata = file.metadata().map_err(|_| "cannot inspect hook audit")?;
+    let mut file = file.into_std();
     let mut line = serde_json::to_vec(record).map_err(|_| "cannot encode hook audit")?;
     line.push(b'\n');
+    #[cfg(unix)]
+    let private = cap_std::fs::PermissionsExt::mode(&metadata.permissions()) & 0o077 == 0;
+    // Windows files inherit the profile's owner-only ACL rather than mode bits.
+    #[cfg(not(unix))]
+    let private = true;
     if metadata.nlink() != 1
-        || metadata.mode() & 0o077 != 0
+        || !private
         || metadata.len().saturating_add(line.len() as u64) > AUDIT_MAX
     {
         return Err("hook audit unavailable".into());

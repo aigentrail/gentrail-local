@@ -268,8 +268,81 @@ jobs:
       - *smoke
       - *upload
 
+  windows:
+    needs: version
+    if: needs.version.outputs.version != ''
+    runs-on: windows-latest
+    timeout-minutes: 30
+    env:
+      TARGET: x86_64-pc-windows-msvc
+      ARTIFACT: gentrail-windows-x86_64
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Rust toolchain
+        shell: bash
+        run: rustup toolchain install 1.99.1 --profile minimal --target "$TARGET" --no-self-update
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          cache-bin: false
+          save-if: ${{ github.ref == 'refs/heads/main' && github.event_name == 'push' }}
+          key: candidate-x86_64-pc-windows-msvc
+      - name: Build and package Windows executable
+        shell: bash
+        run: |
+          set -euo pipefail
+          cargo +1.99.1 build --release --locked --target "$TARGET" --bin gentrail
+          mkdir -p dist
+          tar --format=ustar -C "target/$TARGET/release" -czf "dist/$ARTIFACT.tar.gz" gentrail.exe
+      - name: Check, extract, and smoke-test Windows archive
+        shell: pwsh
+        env:
+          VERSION: ${{ needs.version.outputs.version }}
+        run: |
+          $ErrorActionPreference = "Stop"
+          $tar = Join-Path $env:SystemRoot "System32\tar.exe"
+          $archive = "dist\$env:ARTIFACT.tar.gz"
+          $entries = @(& $tar -tzf $archive)
+          if ($LASTEXITCODE -ne 0 -or $entries.Count -ne 1 -or $entries[0].Trim() -cne "gentrail.exe") {
+            throw "Unexpected archive entries: $($entries -join ', ')"
+          }
+          & $tar -xzf $archive gentrail.exe
+          if ($LASTEXITCODE -ne 0) { throw "Failed to extract gentrail.exe" }
+          $exe = (Resolve-Path "gentrail.exe").Path
+          $reported = & $exe --version
+          if ($LASTEXITCODE -ne 0 -or $reported -cne "gentrail $env:VERSION") {
+            throw "Unexpected version: $reported"
+          }
+          $redacted = "demo@example.com" | & $exe redact -
+          if ($LASTEXITCODE -ne 0 -or $redacted -cne "[EMAIL]") {
+            throw "Unexpected redact output: $redacted"
+          }
+          $homeDir = Join-Path $env:RUNNER_TEMP ("gentrail-release-smoke-" + [guid]::NewGuid().ToString("N"))
+          New-Item -ItemType Directory -Force -Path $homeDir | Out-Null
+          try {
+            & $exe hooks install --agent claude --scope user --mode enforce --home $homeDir | Out-Null
+            if ($LASTEXITCODE -ne 0) { throw "claude hooks install failed" }
+            & $exe hooks install --agent codex --scope user --mode observe --home $homeDir | Out-Null
+            if ($LASTEXITCODE -ne 0) { throw "codex hooks install failed" }
+            & $exe hooks install --agent pi --protection --home $homeDir | Out-Null
+            if ($LASTEXITCODE -ne 0) { throw "pi protection install failed" }
+            & $exe rules install-pack --pack trust --scope user --home $homeDir | Out-Null
+            if ($LASTEXITCODE -ne 0) { throw "rules install-pack failed" }
+            $hookInput = '{"hook_event_name":"PreToolUse","tool_name":"Bash","tool_input":{"command":"echo ok"}}'
+            $hookInput | & $exe hook --scope user --mode enforce --home $homeDir | Out-Null
+            if ($LASTEXITCODE -ne 0) { throw "hook check failed" }
+            & $exe hooks remove --agent all --scope user --home $homeDir | Out-Null
+            if ($LASTEXITCODE -ne 0) { throw "hooks remove failed" }
+            & $exe hooks remove --agent pi --protection --home $homeDir | Out-Null
+            if ($LASTEXITCODE -ne 0) { throw "pi protection remove failed" }
+          } finally {
+            Remove-Item -LiteralPath $homeDir -Recurse -Force -ErrorAction SilentlyContinue
+          }
+      - *upload
+
   publish:
-    needs: [linux, darwin, macos]
+    needs: [linux, darwin, macos, windows]
     runs-on: ubuntu-24.04
     timeout-minutes: 10
     permissions:
@@ -294,8 +367,8 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
-          assets=(gentrail-darwin-arm64.tar.gz gentrail-darwin-x86_64.tar.gz gentrail-linux-aarch64.tar.gz gentrail-linux-x86_64.tar.gz)
-          test "$(find . -mindepth 1 -maxdepth 1 | wc -l)" -eq 5
+          assets=(gentrail-darwin-arm64.tar.gz gentrail-darwin-x86_64.tar.gz gentrail-linux-aarch64.tar.gz gentrail-linux-x86_64.tar.gz gentrail-windows-x86_64.tar.gz)
+          test "$(find . -mindepth 1 -maxdepth 1 | wc -l)" -eq 6
           sha256sum "${assets[@]}" LICENSE > SHA256SUMS
           sha256sum --check SHA256SUMS
           cosign sign-blob --yes --bundle SHA256SUMS.sigstore.json SHA256SUMS
@@ -322,6 +395,12 @@ jobs:
 
           \`\`\`sh
           curl -fsSL https://raw.githubusercontent.com/aigentrail/gentrail-local/main/install.sh | sh -s -- --version $TAG
+          \`\`\`
+
+          Windows (PowerShell):
+
+          \`\`\`powershell
+          & ([scriptblock]::Create((irm https://raw.githubusercontent.com/aigentrail/gentrail-local/main/install.ps1))) -Version $TAG
           \`\`\`
 
           ### Agent prompt
@@ -351,7 +430,7 @@ jobs:
     outputs:
       revision: ${{ steps.pin.outputs.revision }}
     steps:
-      - name: Read published checksums and installer
+      - name: Read published checksums and installers
         env:
           GH_TOKEN: ${{ github.token }}
           GH_REPO: ${{ github.repository }}
@@ -361,7 +440,9 @@ jobs:
           gh release download "$GITHUB_REF_NAME" --pattern SHA256SUMS
           gh api "repos/$GH_REPO/contents/install.sh?ref=main" > install.json
           jq -r .content install.json | base64 -d > install.sh
-      - name: Pin the four published archives in the installer
+          gh api "repos/$GH_REPO/contents/install.ps1?ref=main" > install-ps1.json
+          jq -r .content install-ps1.json | base64 -d > install.ps1
+      - name: Pin the published archives in the installers
         run: |
           set -euo pipefail
           old=$(sed -nE 's|.*releases/download/(v[0-9]+\.[0-9]+\.[0-9]+)/.*|\1|p' install.sh)
@@ -376,18 +457,28 @@ jobs:
           done
           sh -n install.sh
           grep -Fq "releases/download/$GITHUB_REF_NAME/" install.sh
-      - name: Publish the pinned installer
+          win_digest=$(awk '$2 == "gentrail-windows-x86_64.tar.gz" {print $1}' SHA256SUMS)
+          [[ $win_digest =~ ^[0-9a-f]{64}$ ]]
+          sed -i -E "s|^\\\$PinnedVersion = \".*\"\$|\$PinnedVersion = \"$GITHUB_REF_NAME\"|" install.ps1
+          sed -i -E "s|^\\\$PinnedDigest = \".*\"\$|\$PinnedDigest = \"$win_digest\"|" install.ps1
+          grep -Fq "\$PinnedVersion = \"$GITHUB_REF_NAME\"" install.ps1
+          grep -Fq "\$PinnedDigest = \"$win_digest\"" install.ps1
+      - name: Publish the pinned installers
         id: pin
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
           set -euo pipefail
-          if jq -r .content install.json | base64 -d | cmp -s - install.sh; then
-            revision=$(gh api "repos/$GITHUB_REPOSITORY/commits/main" --jq .sha)
-          else
+          revision=$(gh api "repos/$GITHUB_REPOSITORY/commits/main" --jq .sha)
+          if ! jq -r .content install.json | base64 -d | cmp -s - install.sh; then
             revision=$(gh api --method PUT "repos/$GITHUB_REPOSITORY/contents/install.sh" \
               -f branch=main -f sha="$(jq -r .sha install.json)" \
               -f message="build: pin $GITHUB_REF_NAME downloads" -f content="$(base64 -w0 install.sh)" --jq .commit.sha)
+          fi
+          if ! jq -r .content install-ps1.json | base64 -d | cmp -s - install.ps1; then
+            revision=$(gh api --method PUT "repos/$GITHUB_REPOSITORY/contents/install.ps1" \
+              -f branch=main -f sha="$(jq -r .sha install-ps1.json)" \
+              -f message="build: pin $GITHUB_REF_NAME Windows download" -f content="$(base64 -w0 install.ps1)" --jq .commit.sha)
           fi
           echo "revision=$revision" >> "$GITHUB_OUTPUT"
 
@@ -407,3 +498,30 @@ jobs:
           test "$("$GENTRAIL_BIN_DIR/gentrail-local" --version)" = "gentrail ${GITHUB_REF_NAME#v}"
           test "$("$GENTRAIL_BIN_DIR/gentrail" --version)" = "gentrail ${GITHUB_REF_NAME#v}"
           test "$(printf 'demo@example.com' | "$GENTRAIL_BIN_DIR/gentrail" redact -)" = '[EMAIL]'
+
+  verify-installer-windows:
+    needs: distribute
+    runs-on: windows-latest
+    timeout-minutes: 10
+    permissions: {}
+    steps:
+      - name: Install the published release on Windows
+        shell: pwsh
+        env:
+          REVISION: ${{ needs.distribute.outputs.revision }}
+          EXPECTED_VERSION: ${{ github.ref_name }}
+        run: |
+          $ErrorActionPreference = "Stop"
+          $env:GENTRAIL_BIN_DIR = Join-Path $env:RUNNER_TEMP "gentrail-bin"
+          $script = Invoke-RestMethod "https://raw.githubusercontent.com/aigentrail/gentrail-local/$env:REVISION/install.ps1"
+          & ([scriptblock]::Create($script))
+          $ver = $env:EXPECTED_VERSION.TrimStart('v')
+          if ((& "$env:GENTRAIL_BIN_DIR\gentrail.exe" --version) -cne "gentrail $ver") {
+            throw "Unexpected gentrail.exe version"
+          }
+          if ((& "$env:GENTRAIL_BIN_DIR\gentrail-local.exe" --version) -cne "gentrail $ver") {
+            throw "Unexpected gentrail-local.exe version"
+          }
+          if (("demo@example.com" | & "$env:GENTRAIL_BIN_DIR\gentrail.exe" redact -) -cne "[EMAIL]") {
+            throw "Unexpected redact output"
+          }

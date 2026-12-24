@@ -16,6 +16,7 @@ use std::{
     time::Duration,
 };
 
+const MARKER_NAME: &str = "gentrail-protection-v1";
 const MARKER: &str = " # gentrail-protection-v1";
 const BLOCKED: &str =
     "Gentrail withheld sensitive or uncheckable text. Remove sensitive values before retrying.";
@@ -120,7 +121,7 @@ pub(crate) struct WeeklyActivity {
 pub(crate) fn weekly_activity(home: Option<&Path>) -> Result<WeeklyActivity, String> {
     let root = home
         .map(Path::to_owned)
-        .or_else(|| std::env::var_os("HOME").map(PathBuf::from))
+        .or_else(hooks::user_home)
         .ok_or("missing protection home")?;
     let (mut summary, checks) = activity::read(&root)?;
     let agents = Agent::ALL
@@ -194,7 +195,8 @@ fn rebind_json(agent: Agent, home: &Path, bytes: &[u8]) -> Result<Vec<u8>, Strin
         .and_then(Value::as_object_mut)
         .ok_or(UNSAFE_REPAIR)?;
     let executable = hooks::executable_path()?;
-    let current = hooks::quote(&executable)?;
+    let shell = hooks::Shell::of(agent);
+    let current = shell.launch(&executable)?;
     let mut previous = None;
     let mut changed = 0;
     for (event, entries) in groups {
@@ -210,20 +212,15 @@ fn rebind_json(agent: Agent, home: &Path, bytes: &[u8]) -> Result<Vec<u8>, Strin
             let Some(command) = value.as_str().filter(|s| s.ends_with(MARKER)) else {
                 continue;
             };
-            let (quoted, rest) = command
-                .strip_prefix("exec '")
-                .and_then(|s| s.split_once("' guard "))
+            let (path, rest) = shell
+                .split_executable(command, "guard")
                 .ok_or(UNSAFE_REPAIR)?;
-            let path = PathBuf::from(quoted.replace("'\\''", "'"));
             hooks::validate_path(&path)?;
-            if hooks::quote(&path)? != format!("'{quoted}'")
-                || path == executable
-                || previous.as_ref().is_some_and(|old| old != &path)
-            {
+            if path == executable || previous.as_ref().is_some_and(|old| old != &path) {
                 return Err(UNSAFE_REPAIR.into());
             }
             previous = Some(path);
-            *value = Value::String(format!("exec {current} guard {rest}"));
+            *value = Value::String(format!("{current} guard {rest}"));
             changed += 1;
         }
     }
@@ -313,12 +310,10 @@ pub(crate) fn paths(
 ) -> Result<(PathBuf, PathBuf), String> {
     let home = home_override
         .map(Path::to_owned)
-        .or_else(|| std::env::var_os("HOME").map(PathBuf::from))
+        .or_else(hooks::user_home)
         .ok_or("missing protection home")?;
     hooks::validate_path(&home)?;
-    let home = home
-        .canonicalize()
-        .map_err(|_| "cannot resolve protection home")?;
+    let home = hooks::canonicalize(&home).map_err(|_| "cannot resolve protection home")?;
     hooks::validate_path(&home)?;
     let mut path = hooks::target(agent, &Scope::User, &home, home_override.is_none())?;
     if matches!(agent, Agent::Pi | Agent::Omp) {
@@ -346,12 +341,10 @@ fn json_update(
     use Check::*;
     let checks = checks(agent);
     let executable = hooks::executable_path()?;
+    let shell = hooks::Shell::of(agent);
     let command = |argument: &str| -> Result<String, String> {
-        Ok(format!(
-            "exec {} guard {argument} {}{MARKER}",
-            hooks::quote(&executable)?,
-            hooks::quote(home)?
-        ))
+        let arguments = format!("guard {argument} {}", shell.quote(home)?);
+        shell.command(None, &executable, &arguments, MARKER_NAME)
     };
     let tagged = |argument: &str| command(&format!("{}:{argument}", agent.name()));
     if agent == Agent::Agy {

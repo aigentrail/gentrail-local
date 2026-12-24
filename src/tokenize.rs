@@ -2,7 +2,6 @@ use gentrail_local::pii::{self, Kind, TEXT_BYTES_MAX};
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 use std::io::{Read, Write};
-use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
 use std::path::Path;
 
 const TOKEN_PREFIX: &str = "[GT_";
@@ -35,20 +34,33 @@ pub(crate) fn save(text: &str, path: &Path) -> Result<String, String> {
 }
 
 pub(crate) fn load(text: &str, path: &Path) -> Result<String, String> {
-    let file = std::fs::OpenOptions::new()
-        .read(true)
-        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK | libc::O_NOCTTY)
+    let mut options = std::fs::OpenOptions::new();
+    options.read(true);
+    #[cfg(unix)]
+    std::os::unix::fs::OpenOptionsExt::custom_flags(
+        &mut options,
+        libc::O_NOFOLLOW | libc::O_NONBLOCK | libc::O_NOCTTY,
+    );
+    // FILE_FLAG_OPEN_REPARSE_POINT opens a symlink itself, which is not a file.
+    #[cfg(windows)]
+    std::os::windows::fs::OpenOptionsExt::custom_flags(&mut options, 0x0020_0000);
+    let file = options
         .open(path)
         .map_err(|_| "cannot open private token map")?;
-    let meta = file.metadata().map_err(|_| "cannot inspect token map")?;
-    if !meta.is_file()
-        || meta.nlink() != 1
-        || meta.uid() != rustix::process::geteuid().as_raw()
-        || meta.mode() & 0o077 != 0
-        || meta.len() > MAP_BYTES_MAX
+    #[cfg(unix)]
     {
+        use std::os::unix::fs::MetadataExt;
+        let meta = file.metadata().map_err(|_| "cannot inspect token map")?;
+        if meta.uid() != rustix::process::geteuid().as_raw() || meta.mode() & 0o077 != 0 {
+            return Err("expected a private, owner-only token map".into());
+        }
+    }
+    let file = cap_std::fs::File::from_std(file);
+    let meta = file.metadata().map_err(|_| "cannot inspect token map")?;
+    if !meta.is_file() || cap_fs_ext::MetadataExt::nlink(&meta) != 1 || meta.len() > MAP_BYTES_MAX {
         return Err("expected a private, owner-only token map".into());
     }
+    let file = file.into_std();
     let mut bytes = Vec::new();
     file.take(MAP_BYTES_MAX + 1)
         .read_to_end(&mut bytes)

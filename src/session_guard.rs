@@ -645,14 +645,13 @@ fn tokenize_shell(command: &str) -> Vec<String> {
     tokens
 }
 
-#[cfg(unix)]
 fn update_store<R>(
     home: &Path,
     now_epoch: i64,
     session_key: &str,
     apply: impl FnOnce(&mut SessionState) -> R,
 ) -> Result<R, String> {
-    let home = home.canonicalize().map_err(|_| "cannot resolve home")?;
+    let home = crate::hooks::canonicalize(home).map_err(|_| "cannot resolve home")?;
     let target = crate::hook_files::Target::open(&home.join(STATE_FILE), true, true)?
         .ok_or("cannot open session guard state")?;
     let before = target.read()?;
@@ -685,17 +684,6 @@ fn update_store<R>(
     let encoded = serde_json::to_vec(&store).map_err(|_| "cannot encode session guard state")?;
     target.replace(&before, &Some(encoded))?;
     Ok(result)
-}
-
-#[cfg(not(unix))]
-fn update_store<R>(
-    _home: &Path,
-    _now_epoch: i64,
-    _session_key: &str,
-    apply: impl FnOnce(&mut SessionState) -> R,
-) -> Result<R, String> {
-    let mut state = SessionState::default();
-    Ok(apply(&mut state))
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
@@ -894,21 +882,17 @@ pub fn rules_path(home: &Path, scope: &Scope) -> PathBuf {
     }
 }
 
-#[cfg(unix)]
 fn canonical_rules_path(home: &Path, scope: &Scope) -> Result<PathBuf, String> {
     let (root, suffix) = match scope {
         Scope::User => (home, ".config/gentrail/rules.json"),
         Scope::Repo(root) | Scope::Dir(root) => (root.as_path(), ".gentrail/rules.json"),
     };
-    let root = root
-        .canonicalize()
-        .map_err(|_| "cannot resolve rules root")?;
+    let root = crate::hooks::canonicalize(root).map_err(|_| "cannot resolve rules root")?;
     Ok(root.join(suffix))
 }
 
 /// Reads, edits, validates and atomically replaces rules.json. `edit` returns
 /// whether it changed the rules, so unchanged files are never rewritten.
-#[cfg(unix)]
 fn edit_rules<R>(
     home: &Path,
     scope: &Scope,
@@ -945,7 +929,6 @@ fn edit_rules<R>(
     Ok((path, result, total_rules))
 }
 
-#[cfg(unix)]
 pub fn install_pack(
     home: &Path,
     scope: &Scope,
@@ -980,17 +963,6 @@ pub fn install_pack(
     })
 }
 
-#[cfg(not(unix))]
-pub fn install_pack(
-    _home: &Path,
-    _scope: &Scope,
-    _pack: RulePack,
-    _action_override: Option<PackAction>,
-) -> Result<PackInstallReport, String> {
-    Err("Local rules require Unix".into())
-}
-
-#[cfg(unix)]
 pub fn remove_pack(home: &Path, scope: &Scope, pack: RulePack) -> Result<PackRemoveReport, String> {
     let (path, removed, total_rules) = edit_rules(home, scope, false, |rules| {
         let names = pack.rule_names();
@@ -1017,18 +989,8 @@ pub fn remove_pack(home: &Path, scope: &Scope, pack: RulePack) -> Result<PackRem
     })
 }
 
-#[cfg(not(unix))]
-pub fn remove_pack(
-    _home: &Path,
-    _scope: &Scope,
-    _pack: RulePack,
-) -> Result<PackRemoveReport, String> {
-    Err("Local rules require Unix".into())
-}
-
 /// Appends `rule` to rules.json without replacing any existing rule. A rule
 /// with the same name but different content is a conflict, never an overwrite.
-#[cfg(unix)]
 pub fn install_rule(home: &Path, scope: &Scope, rule: &LocalRule) -> Result<RuleInstall, String> {
     let candidate = rule.to_json();
     let (path, present, total_rules) = edit_rules(home, scope, true, |rules| {
@@ -1060,16 +1022,6 @@ pub fn install_rule(home: &Path, scope: &Scope, rule: &LocalRule) -> Result<Rule
     })
 }
 
-#[cfg(not(unix))]
-pub fn install_rule(
-    _home: &Path,
-    _scope: &Scope,
-    _rule: &LocalRule,
-) -> Result<RuleInstall, String> {
-    Err("Local rules require Unix".into())
-}
-
-#[cfg(unix)]
 pub fn list_rules(home: &Path, scope: &Scope) -> Result<(PathBuf, Vec<RuleSummary>), String> {
     let path = canonical_rules_path(home, scope)?;
     let Some(target) = crate::hook_files::Target::open(&path, false, false)? else {
@@ -1094,11 +1046,6 @@ pub fn list_rules(home: &Path, scope: &Scope) -> Result<(PathBuf, Vec<RuleSummar
         })
         .collect();
     Ok((path, summaries))
-}
-
-#[cfg(not(unix))]
-pub fn list_rules(home: &Path, scope: &Scope) -> Result<(PathBuf, Vec<RuleSummary>), String> {
-    Ok((rules_path(home, scope), Vec::new()))
 }
 
 #[cfg(all(test, unix))]

@@ -99,8 +99,7 @@ fn agent_key(agent: hooks::Agent) -> Result<&'static str, String> {
 }
 
 fn canonical_home(home: &Path) -> Result<PathBuf, String> {
-    home.canonicalize()
-        .map_err(|_| "Cannot locate protection home.".into())
+    hooks::canonicalize(home).map_err(|_| "Cannot locate protection home.".into())
 }
 
 fn agent_path(agent: hooks::Agent, home: &Path, native: bool) -> Result<PathBuf, String> {
@@ -110,7 +109,7 @@ fn agent_path(agent: hooks::Agent, home: &Path, native: bool) -> Result<PathBuf,
 }
 
 fn path(home: &Path) -> Result<PathBuf, String> {
-    let native = std::env::var_os("HOME").as_deref() == Some(home.as_os_str());
+    let native = hooks::user_home().as_deref() == Some(home);
     agent_path(hooks::Agent::Pi, home, native)
 }
 
@@ -310,7 +309,7 @@ pub(crate) fn save(
     set_mode(
         hooks::Agent::Pi,
         home,
-        std::env::var_os("HOME").as_deref() == Some(home.as_os_str()),
+        hooks::user_home().as_deref() == Some(home),
         mode,
         finish,
     )

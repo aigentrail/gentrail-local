@@ -437,7 +437,6 @@ impl Policy {
             ),
         }
     }
-    #[cfg(unix)]
     pub fn load(home: &Path, scope: &Scope, tool: Tool) -> Result<Self, String> {
         let path = match scope {
             Scope::User => home.join(".config/gentrail/rules.json"),
@@ -502,10 +501,6 @@ impl Policy {
             index,
         })
     }
-    #[cfg(not(unix))]
-    pub fn load(_: &Path, _: &Scope, _: Tool) -> Result<Self, String> {
-        Err("Local rules require Unix".into())
-    }
 
     pub fn hook_status(&self, home: Option<&Path>, scope: &Scope) -> &'static str {
         let status = hooks::run(
@@ -527,10 +522,7 @@ impl Policy {
         }
     }
 
-    #[cfg(unix)]
     pub fn audit(&self) -> Result<String, String> {
-        use cap_fs_ext::OpenOptionsFollowExt;
-        use cap_std::fs::OpenOptionsExt;
         use std::io::{BufRead, BufReader, Read};
         if self.current == Some(Stage::Disabled) {
             return Ok("Disabled. This rule no longer evaluates tool calls.".into());
@@ -543,10 +535,7 @@ impl Policy {
             crate::scan::open_home(parent).map_err(|_| "Cannot access audit directory")?;
         let file = match directory.open_with(
             "hook-events.jsonl",
-            cap_std::fs::OpenOptions::new()
-                .read(true)
-                .follow(cap_fs_ext::FollowSymlinks::No)
-                .custom_flags(libc::O_NONBLOCK | libc::O_NOCTTY),
+            crate::hook_files::private_options().read(true),
         ) {
             Ok(file) => file,
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
@@ -601,12 +590,7 @@ impl Policy {
             "{matches} matches in {calls} calls · {enforcing} in enforce mode"
         ))
     }
-    #[cfg(not(unix))]
-    pub fn audit(&self) -> Result<String, String> {
-        Err("Hook audit unavailable".into())
-    }
 
-    #[cfg(unix)]
     pub fn commit(
         mut self,
         stage: Stage,
@@ -648,10 +632,6 @@ impl Policy {
             return Err(error);
         }
         Ok(())
-    }
-    #[cfg(not(unix))]
-    pub fn commit(self, _: Stage, _: impl FnOnce() -> Result<(), String>) -> Result<(), String> {
-        Err("Local rules require Unix".into())
     }
     pub fn allowed(&self, stage: Stage) -> bool {
         match self.current {

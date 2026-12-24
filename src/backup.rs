@@ -13,7 +13,6 @@ use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::{
     io::{BufRead, BufReader, BufWriter, Read, Write},
-    os::unix::fs::{MetadataExt, OpenOptionsExt},
     path::Path,
 };
 
@@ -139,21 +138,39 @@ enum Cell {
     Text(String),
 }
 
-pub fn restore(home: &Path, path: &Path, replace: bool) -> Result<(), String> {
-    let file = std::fs::OpenOptions::new()
-        .read(true)
-        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK | libc::O_NOCTTY)
-        .open(path)
-        .map_err(|_| "cannot open backup file")?;
-    let meta = file.metadata().map_err(|_| INVALID)?;
-    if !meta.is_file()
-        || meta.nlink() != 1
-        || meta.mode() & 0o077 != 0
-        || meta.uid() != rustix::process::geteuid().as_raw()
-        || meta.len() > LIMIT
+/// Opens an owner-only, single-link regular backup without following a final symlink.
+fn open_backup(path: &Path) -> Result<std::fs::File, String> {
+    const REFUSED: &str = "expected an owner-only backup file (0600) up to 512 MiB";
+    let mut options = std::fs::OpenOptions::new();
+    options.read(true);
+    #[cfg(unix)]
+    std::os::unix::fs::OpenOptionsExt::custom_flags(
+        &mut options,
+        libc::O_NOFOLLOW | libc::O_NONBLOCK | libc::O_NOCTTY,
+    );
+    // FILE_FLAG_OPEN_REPARSE_POINT opens a symlink itself, which is not a file.
+    #[cfg(windows)]
+    std::os::windows::fs::OpenOptionsExt::custom_flags(&mut options, 0x0020_0000);
+    let file = options.open(path).map_err(|_| "cannot open backup file")?;
+    #[cfg(unix)]
     {
-        return Err("expected an owner-only backup file (0600) up to 512 MiB".into());
+        use std::os::unix::fs::MetadataExt;
+        let meta = file.metadata().map_err(|_| INVALID)?;
+        if meta.mode() & 0o077 != 0 || meta.uid() != rustix::process::geteuid().as_raw() {
+            return Err(REFUSED.into());
+        }
     }
+    // Windows profiles grant owner-only access through inherited ACLs.
+    let file = cap_std::fs::File::from_std(file);
+    let meta = file.metadata().map_err(|_| INVALID)?;
+    if !meta.is_file() || cap_fs_ext::MetadataExt::nlink(&meta) != 1 || meta.len() > LIMIT {
+        return Err(REFUSED.into());
+    }
+    Ok(file.into_std())
+}
+
+pub fn restore(home: &Path, path: &Path, replace: bool) -> Result<(), String> {
+    let file = open_backup(path)?;
     let mut input = BufReader::new(file.take(LIMIT + 1));
     let mut digest = Sha256::new();
     let mut line = || -> Result<String, String> {

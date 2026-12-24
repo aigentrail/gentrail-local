@@ -157,7 +157,7 @@ pub fn run(home: &Path, scope: &Scope, online: bool) -> DoctorReport {
     }
 
     // Agent-specific directories apply only to the person's own home.
-    let native = std::env::var_os("HOME").as_deref() == Some(home.as_os_str());
+    let native = crate::hooks::user_home().as_deref() == Some(home);
     for upgrade in crate::hooks::upgrades(home, scope, !native) {
         checks.push(DoctorCheck {
             id: "live_reporting",

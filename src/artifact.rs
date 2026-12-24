@@ -61,7 +61,7 @@ pub(crate) fn preview(
         _ => return Err("No supported instruction or skill file".into()),
     };
     let skill = item.skill();
-    let real_home = std::env::var_os("HOME").is_some_and(|value| Path::new(&value) == home);
+    let real_home = crate::hooks::user_home().as_deref() == Some(home);
     let agent_directory = if user && real_home {
         let variable = match item.agent.as_str() {
             "Claude Code" => "CLAUDE_CONFIG_DIR",
@@ -270,7 +270,6 @@ impl Preview {
         self.change(true)
     }
 
-    #[cfg(unix)]
     fn change(&self, undo: bool) -> Result<(), String> {
         let after = Some(self.after.clone());
         let (expected, desired) = if undo {
@@ -290,15 +289,9 @@ impl Preview {
         }
         target.replace(expected, desired)
     }
-
-    #[cfg(not(unix))]
-    fn change(&self, _undo: bool) -> Result<(), String> {
-        Err("local artifact changes currently require Unix".into())
-    }
 }
 
 /// A draft is independent of the agent's installation, including managed or linked files.
-#[cfg(unix)]
 pub(crate) fn draft(home: &Path, item: &Recommendation) -> Result<String, String> {
     validate_slug(&item.id)?;
     let path = home
@@ -325,17 +318,15 @@ pub(crate) fn draft(home: &Path, item: &Recommendation) -> Result<String, String
     Ok(path.display().to_string())
 }
 
-#[cfg(not(unix))]
-pub(crate) fn draft(_home: &Path, _item: &Recommendation) -> Result<String, String> {
-    Err("Saving drafts requires Unix.".into())
-}
-
 fn validate_path(path: &Path) -> Result<(), String> {
     if !path.is_absolute()
         || path.as_os_str().len() > 4096
-        || path
-            .components()
-            .any(|part| !matches!(part, Component::RootDir | Component::Normal(_)))
+        || path.components().any(|part| {
+            !matches!(
+                part,
+                Component::Prefix(_) | Component::RootDir | Component::Normal(_)
+            )
+        })
         || path
             .to_str()
             .is_none_or(|text| text.chars().any(char::is_control))
@@ -361,17 +352,11 @@ fn validate_slug(slug: &str) -> Result<(), String> {
     Ok(())
 }
 
-#[cfg(unix)]
 fn read(path: &Path) -> Result<Option<Vec<u8>>, String> {
     crate::hook_files::Target::open(path, false, false)?
         .map(|target| target.read())
         .transpose()
         .map(Option::flatten)
-}
-
-#[cfg(not(unix))]
-fn read(_path: &Path) -> Result<Option<Vec<u8>>, String> {
-    Err("local artifact review currently requires Unix".into())
 }
 
 #[cfg(all(test, unix))]

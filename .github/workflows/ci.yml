@@ -73,3 +73,76 @@ jobs:
           test -x target/debug/gentrail
           target/debug/gentrail --version | grep -E '^gentrail [0-9]+\.[0-9]+\.[0-9]+'
           test "$(printf 'hello\n' | target/debug/gentrail redact -)" = hello
+
+  windows:
+    name: check (windows-latest)
+    runs-on: windows-latest
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Rust toolchain
+        shell: bash
+        run: rustup toolchain install "$RUSTUP_TOOLCHAIN" --profile minimal --no-self-update
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          key: ci-windows-x64
+          cache-bin: false
+          save-if: ${{ github.event_name != 'pull_request' && github.ref == 'refs/heads/main' }}
+      - name: Build Windows binary
+        run: cargo build --locked --bin gentrail
+      - name: Portable integration tests
+        env:
+          GENTRAIL_CREDSTORE: file
+        run: cargo test --locked --test cel_conformance --test regex_conformance --test pii_parity --test tui_cli
+      - name: CLI and installer smoke check
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          $exe = (Resolve-Path "target\debug\gentrail.exe").Path
+          $version = & $exe --version
+          if ($LASTEXITCODE -ne 0 -or $version -notmatch '^gentrail [0-9]+\.[0-9]+\.[0-9]+') {
+            throw "Unexpected --version output: $version"
+          }
+          $redacted = "demo@example.com" | & $exe redact -
+          if ($LASTEXITCODE -ne 0 -or $redacted -ne "[EMAIL]") {
+            throw "Unexpected redact output: $redacted"
+          }
+          $homeDir = Join-Path $env:RUNNER_TEMP ("gentrail-win-ci-" + [guid]::NewGuid().ToString("N"))
+          New-Item -ItemType Directory -Force -Path $homeDir | Out-Null
+          try {
+            & $exe hooks install --agent claude --scope user --mode enforce --home $homeDir | Out-Null
+            if ($LASTEXITCODE -ne 0) { throw "claude hooks install failed" }
+            & $exe hooks install --agent codex --scope user --mode observe --home $homeDir | Out-Null
+            if ($LASTEXITCODE -ne 0) { throw "codex hooks install failed" }
+            & $exe hooks install --agent pi --protection --home $homeDir | Out-Null
+            if ($LASTEXITCODE -ne 0) { throw "pi protection install failed" }
+            $status = (& $exe hooks status --agent all --scope user --home $homeDir) | ConvertFrom-Json
+            if ($LASTEXITCODE -ne 0) { throw "hooks status failed" }
+            $claude = $status | Where-Object { $_.agent -eq "claude" }
+            $codex = $status | Where-Object { $_.agent -eq "codex" }
+            if ($claude.state -ne "configured" -or $claude.mode -ne "enforce") {
+              throw "Unexpected claude hook status"
+            }
+            if ($codex.state -ne "configured" -or $codex.mode -ne "observe") {
+              throw "Unexpected codex hook status"
+            }
+            & $exe rules install-pack --pack trust --scope user --home $homeDir | Out-Null
+            if ($LASTEXITCODE -ne 0) { throw "rules install-pack failed" }
+            $hookInput = '{"hook_event_name":"PreToolUse","tool_name":"Bash","tool_input":{"command":"echo hi"}}'
+            $hookInput | & $exe hook --scope user --mode enforce --home $homeDir | Out-Null
+            if ($LASTEXITCODE -ne 0) { throw "hook allow check failed" }
+            & $exe hooks remove --agent all --scope user --home $homeDir | Out-Null
+            if ($LASTEXITCODE -ne 0) { throw "hooks remove failed" }
+            & $exe hooks remove --agent pi --protection --home $homeDir | Out-Null
+            if ($LASTEXITCODE -ne 0) { throw "pi protection remove failed" }
+          } finally {
+            Remove-Item -LiteralPath $homeDir -Recurse -Force -ErrorAction SilentlyContinue
+          }
+          $tokens = $null
+          $errors = $null
+          [void][System.Management.Automation.Language.Parser]::ParseFile("$PWD\install.ps1", [ref]$tokens, [ref]$errors)
+          if ($errors.Count -gt 0) {
+            throw ($errors | Out-String)
+          }
