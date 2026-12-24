@@ -13,7 +13,7 @@ use std::process::Command;
 const RESPONSE_STYLE: &str = "Use plain language. Skip greetings, personal identifiers and praise. Merge overlapping findings. Cite exact counts and label uncertainty.";
 
 const REVIEW_INSTRUCTIONS: &str = "Prioritize all distinct concrete issues backed by tool failures, error signatures, and recurring cross-session user prompts.\n\
-Distinguish harness/tool fixes (hooks, schemas, timeouts, recovery) from guidance promotions (repeated user instructions for AGENTS.md, rules, or skills).\n\
+Fix root causes in code, types, linters, tests, or deterministic hooks (such as gentrail rules) before adding AGENTS.md prose.\n\
 Check existing guidance for gaps or conflicts without editing. Ask before reading paths, running commands, installing or using the network. Never read raw transcripts or secrets, upload logs, bypass safeguards or run destructive commands.\n\
 Before editing, verify current contents, preserve unrelated work, label new files and show the exact diff. Ask for explicit approval. Launch grants none.\n\
 When asked, compare rates over equivalent windows and scopes. Include baseline, denominator, success threshold and rollback criterion. Mark unknowns.\n";
@@ -462,6 +462,7 @@ Return newline-delimited JSON, one complete object per line, no markdown or comm
 Schema: {"title":"Short imperative title","reason":"Punchy one-line summary.","details":"Fuller explanation with counts and root cause.","evidence_ids":["finding-1"],"proposed_change":"One concrete change.","confidence":"high"}
 Use high, medium or low confidence. Title at most 58 characters, reason 90 (punchy for list), details 600 (fuller explanation with counts for side preview), proposed_change 300. No digits in title, reason, or proposed_change; put exact counts and context in details.
 Prioritize the user's goals. Merge the same problem across harnesses into one suggestion. Tailor every suggestion dynamically to the user's actual tool failures, failure categories, excessive turns, aborts, repeated prompts, and project files. Cite matching finding IDs when applicable, or use [] for newly synthesized findings. Never invent statistics or causes.
+Prefer deterministic fixes in this order: (1) codebase structure, types, or tooling, (2) executable checks like linters, ast-grep rules, tests, or Gentrail CEL hook rules (`gentrail rules install-pack --pack trust`), (3) runtime verification gates, and (4) AGENTS.md or skill prose only when an executable check cannot catch the mistake.
 "#);
     if !analysis.ranking.work.is_empty() {
         output.push_str("Work: ");

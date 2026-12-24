@@ -3698,3 +3698,251 @@ fn agy_import_streams_beyond_16_mib_blobs_and_live_wal_and_orphan_wal() {
     assert_eq!(orphan.tool_calls_found, 1);
     assert_eq!(orphan.spans_accepted, 3);
 }
+
+#[cfg(unix)]
+#[test]
+fn setup_resumes_pending_browser_login_without_minting_duplicate_device_codes() {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = format!("http://{}", listener.local_addr().unwrap());
+    let start_calls = Arc::new(AtomicUsize::new(0));
+    let poll_calls = Arc::new(AtomicUsize::new(0));
+    let approved = Arc::new(AtomicBool::new(false));
+    let start_calls_srv = Arc::clone(&start_calls);
+    let poll_calls_srv = Arc::clone(&poll_calls);
+    let approved_srv = Arc::clone(&approved);
+
+    thread::spawn(move || {
+        for mut stream in listener.incoming().flatten() {
+            let mut reader = std::io::BufReader::new(&stream);
+            let mut first = String::new();
+            if std::io::BufRead::read_line(&mut reader, &mut first).unwrap_or(0) == 0 {
+                continue;
+            }
+            let mut content_length = 0usize;
+            loop {
+                let mut line = String::new();
+                if std::io::BufRead::read_line(&mut reader, &mut line).unwrap_or(0) == 0
+                    || line == "\r\n"
+                    || line == "\n"
+                {
+                    break;
+                }
+                if let Some((k, v)) = line.split_once(':')
+                    && k.eq_ignore_ascii_case("content-length")
+                {
+                    content_length = v.trim().parse().unwrap_or(0);
+                }
+            }
+            let mut body_bytes = vec![0u8; content_length];
+            if content_length > 0 {
+                let _ = reader.read_exact(&mut body_bytes);
+            }
+            let body = String::from_utf8_lossy(&body_bytes);
+            let mut parts = first.split_whitespace();
+            let method = parts.next().unwrap_or_default();
+            let path = parts.next().unwrap_or_default();
+
+            let (status, resp_body) = match (method, path) {
+                ("POST", "/api/v1/desktop/connections") => {
+                    start_calls_srv.fetch_add(1, Ordering::SeqCst);
+                    (
+                        "201 Created",
+                        json!({
+                            "device_code": "resume-dev-code-1",
+                            "verification_path": "/approve/resume-1",
+                            "expires_in": 300,
+                            "interval": 1
+                        })
+                        .to_string(),
+                    )
+                }
+                ("POST", "/api/v1/desktop/connections/poll") => {
+                    poll_calls_srv.fetch_add(1, Ordering::SeqCst);
+                    let req: Value = serde_json::from_str(&body).unwrap();
+                    assert_eq!(req["device_code"], "resume-dev-code-1");
+                    if approved_srv.load(Ordering::SeqCst) {
+                        (
+                            "200 OK",
+                            json!({
+                                "status": "authorized",
+                                "credential": {
+                                    "api_key": "resume-api-key",
+                                    "agent_id": "gentrail-omp",
+                                    "org_id": "org-resume"
+                                }
+                            })
+                            .to_string(),
+                        )
+                    } else {
+                        ("200 OK", json!({"status": "pending"}).to_string())
+                    }
+                }
+                ("GET", "/api/v1/access") => (
+                    "200 OK",
+                    json!({
+                        "agent_id": "gentrail-omp",
+                        "organization_id": "org-resume",
+                        "permissions": ["decide"]
+                    })
+                    .to_string(),
+                ),
+                ("GET", "/api/v1/policy-bundle") => {
+                    ("200 OK", serde_json::to_string(&fresh_policy()).unwrap())
+                }
+                _ => ("404 Not Found", r#"{"error":"not found"}"#.to_owned()),
+            };
+            let reply = format!(
+                "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{resp_body}",
+                resp_body.len()
+            );
+            let _ = stream.write_all(reply.as_bytes());
+        }
+    });
+
+    let temp = tempfile::tempdir().unwrap();
+    let home = temp.path().canonicalize().unwrap();
+    let run_setup = |extra: &[&str]| {
+        Command::new(env!("CARGO_BIN_EXE_gentrail"))
+            .env("HOME", &home)
+            .env("GENTRAIL_CREDSTORE", "file")
+            .current_dir(&home)
+            .args([
+                "setup", "--agent", "omp", "--url", &addr, "--import", "no", "--home",
+            ])
+            .arg(&home)
+            .args(extra)
+            .output()
+            .unwrap()
+    };
+
+    // Pass 1: --login-timeout 0 prints the link, persists device_code, and returns approval-pending (exit 2).
+    let first = run_setup(&["--login-timeout", "0"]);
+    assert_eq!(first.status.code(), Some(2));
+    assert!(
+        String::from_utf8_lossy(&first.stdout)
+            .ends_with("gentrail setup status: approval-pending\n"),
+        "stdout: {}",
+        String::from_utf8_lossy(&first.stdout)
+    );
+    assert!(
+        String::from_utf8_lossy(&first.stderr).contains("/approve/resume-1"),
+        "stderr: {}",
+        String::from_utf8_lossy(&first.stderr)
+    );
+    assert_eq!(start_calls.load(Ordering::SeqCst), 1);
+    let pending_path = home.join(".gentrail/pending_logins.json");
+    assert!(pending_path.exists());
+
+    // Pass 2: approve in browser, then re-run setup. It must reuse the SAME device_code without minting a second link.
+    approved.store(true, Ordering::SeqCst);
+    let second = run_setup(&[]);
+    assert!(
+        second.status.success(),
+        "second setup failed: {}",
+        String::from_utf8_lossy(&second.stderr)
+    );
+    assert!(
+        String::from_utf8_lossy(&second.stdout).ends_with("gentrail setup status: complete\n"),
+        "stdout: {}",
+        String::from_utf8_lossy(&second.stdout)
+    );
+    assert_eq!(
+        start_calls.load(Ordering::SeqCst),
+        1,
+        "resumed setup must not mint a duplicate device_code"
+    );
+    assert!(poll_calls.load(Ordering::SeqCst) >= 1);
+    assert!(
+        home.join(".omp/agent/extensions/gentrail-local-user.js")
+            .exists()
+    );
+    assert!(
+        !pending_path.exists(),
+        "completed pending login file should be removed cleanly"
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn setup_all_discovers_agents_and_strip_args_uploads_metadata_only() {
+    let server = MockServer::start("multi-setup-key", "allow");
+    let temp = tempfile::tempdir().unwrap();
+    let home = temp.path().canonicalize().unwrap();
+    let now = (chrono::DateTime::<chrono::Utc>::from(std::time::SystemTime::now())
+        - chrono::Duration::seconds(5))
+    .to_rfc3339();
+
+    // Seed local session files for both omp and pi with a distinctive shell command argument.
+    let omp_dir = home.join(".omp/agent/sessions");
+    write_omp_session(&omp_dir, "s1.jsonl", "omp-multi-1", "omp-call-1");
+    let omp_text = fs::read_to_string(omp_dir.join("s1.jsonl"))
+        .unwrap()
+        .replace("2026-01-10T00:01:00Z", &now)
+        .replace("echo hi", "SUPER_PROPRIETARY_INTERNAL_CMD_TOKEN");
+    fs::write(omp_dir.join("s1.jsonl"), omp_text).unwrap();
+
+    let pi_dir = home.join(".pi/agent/sessions");
+    write_omp_session(&pi_dir, "p1.jsonl", "pi-multi-1", "pi-call-1");
+    let pi_text = fs::read_to_string(pi_dir.join("p1.jsonl"))
+        .unwrap()
+        .replace("2026-01-10T00:01:00Z", &now)
+        .replace("echo hi", "ANOTHER_PROPRIETARY_INTERNAL_TOKEN");
+    fs::write(pi_dir.join("p1.jsonl"), pi_text).unwrap();
+
+    for agent in [Agent::Omp, Agent::Pi] {
+        Connection::new(
+            agent,
+            &server.addr,
+            "multi-setup-key",
+            None,
+            WhenUnreachable::Allow,
+        )
+        .unwrap()
+        .save(&home)
+        .unwrap();
+    }
+
+    let out = Command::new(env!("CARGO_BIN_EXE_gentrail"))
+        .env("HOME", &home)
+        .env("PATH", "")
+        .env("GENTRAIL_CREDSTORE", "file")
+        .current_dir(&home)
+        .args([
+            "setup",
+            "--agent",
+            "all",
+            "--url",
+            &server.addr,
+            "--import",
+            "yes",
+            "--strip-args",
+            "--home",
+        ])
+        .arg(&home)
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "setup --agent all failed:\nstdout: {}\nstderr: {}",
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    assert!(stdout.contains("SaaS hook configured for pi"));
+    assert!(stdout.contains("SaaS hook configured for omp"));
+    assert!(stdout.ends_with("gentrail setup status: complete\n"));
+    assert!(
+        home.join(".pi/agent/extensions/gentrail-local-user.js")
+            .exists()
+    );
+    assert!(
+        home.join(".omp/agent/extensions/gentrail-local-user.js")
+            .exists()
+    );
+
+    let uploaded = serde_json::to_string(&server.take_otlp()).unwrap();
+    assert!(uploaded.contains("omp-multi-1"));
+    assert!(uploaded.contains("pi-multi-1"));
+    assert!(!uploaded.contains("SUPER_PROPRIETARY_INTERNAL_CMD_TOKEN"));
+    assert!(!uploaded.contains("ANOTHER_PROPRIETARY_INTERNAL_TOKEN"));
+}

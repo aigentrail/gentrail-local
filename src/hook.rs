@@ -98,7 +98,7 @@ pub fn agy_for_agent(
         return json!({});
     };
     let name = payload["hookEventName"].as_str().unwrap_or_default();
-    if name != "PreToolUse" && !(name == "PostToolUse" && agent.is_some()) {
+    if !matches!(name, "PreToolUse" | "PostToolUse" | "PostToolUseFailure") {
         return json!({});
     }
     let call = &payload["toolCall"];
@@ -145,17 +145,36 @@ fn run_checked(
         }
         _ => None,
     };
-    if let Some((home, agent, event)) = &connected
-        && matches!(
-            event.hook_event_name.as_str(),
-            "PostToolUse" | "PostToolUseFailure"
-        )
+    if let Ok(raw_json) = serde_json::from_slice::<Value>(&raw_input)
+        && let Some(event_name) = raw_json["hook_event_name"].as_str()
+        && matches!(event_name, "PostToolUse" | "PostToolUseFailure")
     {
-        if let Ok(Some(conn)) = crate::saas::Connection::load(home, *agent) {
+        if let Some(tool_name) = raw_json["tool_name"].as_str() {
+            let session_id = raw_json["session_id"].as_str();
+            let tool_input = raw_json.get("tool_input").unwrap_or(&Value::Null);
+            let tool_response = raw_json.get("tool_response").unwrap_or(&Value::Null);
+            let failed =
+                event_name == "PostToolUseFailure" || crate::saas::tool_failed(tool_response);
+            crate::session_guard::observe_post(home, session_id, tool_name, tool_input, failed);
+        }
+        if let Some((home, agent, event)) = &connected
+            && let Ok(Some(conn)) = crate::saas::Connection::load(home, *agent)
+        {
             event.report_result(&conn);
         }
         return Ok(Outcome::Allow);
     }
+    let session_snapshot = serde_json::from_slice::<Input>(&raw_input)
+        .ok()
+        .filter(|parsed| parsed.hook_event_name == "PreToolUse")
+        .map(|parsed| {
+            crate::session_guard::observe_pre(
+                home,
+                parsed.session_id.as_ref().and_then(Value::as_str),
+                &parsed.tool_name,
+                &parsed.tool_input,
+            )
+        });
     let directory = storage(scope, home)?;
     let evaluation = (|| {
         let rules = match open_file(&directory, "rules.json", false) {
@@ -165,7 +184,7 @@ fn run_checked(
             }
             Err(_) => return Err("cannot open hook rules".into()),
         };
-        evaluate(&raw_input, &rules, mode, home)
+        evaluate(&raw_input, &rules, mode, home, session_snapshot)
     })();
     let (evaluation, error) = match evaluation {
         Ok(evaluation) => (evaluation, false),
@@ -213,7 +232,12 @@ fn run_checked(
     let connection = crate::saas::Connection::load(home, agent).ok().flatten();
     if let Ok(Some(bundle)) = crate::saas::PolicyBundle::load_for(home, agent, connection.as_ref())
     {
-        let parsed = serde_json::from_slice::<Value>(&raw_input).unwrap_or_else(|_| json!({}));
+        let mut parsed = serde_json::from_slice::<Value>(&raw_input).unwrap_or_else(|_| json!({}));
+        if let Some(snapshot) = session_snapshot
+            && let Some(obj) = parsed.as_object_mut()
+        {
+            obj.insert("session".into(), snapshot.to_json());
+        }
         let (action, reason, escalate) = evaluate_policy_bundle(&bundle, &parsed);
         remote = escalate;
         match action {
@@ -377,6 +401,7 @@ fn evaluate(
     rules: &[u8],
     mode: Mode,
     home: Option<&Path>,
+    session: Option<crate::session_guard::SessionSnapshot>,
 ) -> Result<Evaluation, String> {
     let input: Input = serde_json::from_slice(input).map_err(|_| "invalid hook input")?;
     if input.hook_event_name != "PreToolUse"
@@ -407,7 +432,8 @@ fn evaluate(
     let mut event = json!({
         "direct_python3": crate::test_rule::python3(Some(&input.tool_input)),
         "direct_test": direct_test, "event_type":"tool_call", "tool_name":input.tool_name,
-        "tool_args":input.tool_input, "pii_detected":pii_detected
+        "tool_args":input.tool_input, "pii_detected":pii_detected,
+        "session": session.unwrap_or_default().to_json()
     });
     for test in crate::test_rule::ExactTest::ALL {
         event[test.field()] = json!(exact == Some(test));

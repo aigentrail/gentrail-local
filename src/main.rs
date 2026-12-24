@@ -9,7 +9,7 @@ use gentrail_local::{
     saas::ImportAgent,
     scan,
     scope::{Mode, Scope},
-    tui, update,
+    session_guard, tui, update,
 };
 use serde::Serialize;
 use serde_json::Value;
@@ -42,7 +42,7 @@ fn main() -> ExitCode {
 const HELP: &str = "Gentrail local edition. Offline by default. No account or service required.
 
 Usage:
-  gentrail setup --agent claude|claude-code|codex|pi|omp|agy [--url HTTPS_URL] [--mode observe|enforce] [--scope repo|dir|user] [--import yes|no] [--home DIRECTORY]
+  gentrail setup --agent claude|claude-code|codex|pi|omp|agy|all [--url HTTPS_URL] [--mode observe|enforce] [--scope repo|dir|user] [--import yes|no] [--strip-args] [--login-timeout SECONDS] [--home DIRECTORY]
   gentrail saas login|connect|sync|status|disconnect --agent claude|codex|pi|omp|agy|all [--url HTTPS_URL] [--api-key KEY] [--scope repo|dir|user] [--days N|--all] [--strip-args] [--concurrency N] [--batch-size N] [--no-resume] [--reset-cursor] [--home DIRECTORY]
   gentrail history-import --agent claude|codex|pi|omp|agy|all [--scope repo|dir|user] [--days N|--all] [--dry-run] [--json] [--strip-args] [--concurrency N] [--batch-size N] [--no-resume] [--reset-cursor] [--home DIRECTORY]
   gentrail replay --expression CEL [--home DIRECTORY]
@@ -57,6 +57,8 @@ Usage:
   gentrail verify --repair --agent claude|codex|pi|omp|agy [--home DIRECTORY]
   gentrail hooks install|remove|uninstall|status --protection --agent claude|claude-code|codex|pi|omp|agy [--home DIRECTORY]
   gentrail hooks install|remove|uninstall|status [--agent claude|claude-code|codex|pi|omp|agy|all] [--scope repo|dir|user] [--mode observe|enforce] [--home DIRECTORY]
+  gentrail rules install-pack|remove-pack [--pack trust|verification|thrash] [--action block|warn] [--scope repo|dir|user] [--json] [--home DIRECTORY]
+  gentrail rules list [--scope repo|dir|user] [--json] [--home DIRECTORY]
   gentrail hook [--scope repo|dir|user] [--mode observe|enforce] [--home DIRECTORY]
   gentrail pii [FILE|-] [--presidio-url LOOPBACK_ORIGIN]
   gentrail redact [FILE|-] [--presidio-url LOOPBACK_ORIGIN]
@@ -251,11 +253,14 @@ enum Command {
         theme: tui::Theme,
     },
     Saas(SaasAction),
+    Rules(RulesAction),
     Setup {
-        agent: fix::Agent,
+        agent: ImportAgent,
         mode: Mode,
         scope: Scope,
         import: Option<bool>,
+        strip_args: bool,
+        login_timeout: Option<u64>,
         server: Option<String>,
         home: Option<PathBuf>,
     },
@@ -621,65 +626,210 @@ fn run(arguments: impl Iterator<Item = OsString>) -> Result<ExitCode, String> {
             mode,
             scope,
             import,
+            strip_args,
+            login_timeout,
             server,
             home,
         } => {
             let explicit_home = home.is_some();
             let (home, _) = scan_inputs(home, None)?;
-            let mut conn = match gentrail_local::saas::Connection::load(&home, agent)? {
-                Some(existing) => {
-                    if server
-                        .as_ref()
-                        .is_some_and(|url| !existing.matches_server(url))
-                    {
-                        return Err("saved connection uses another server. Run saas login for the requested server before setup".into());
+            let agents: Vec<fix::Agent> = match agent {
+                ImportAgent::One(single) => vec![single],
+                ImportAgent::All => discover_setup_agents(&home),
+            };
+            if agents.is_empty() {
+                return Err(
+                    "no supported local agents detected. Specify one with --agent claude|codex|pi|omp|agy"
+                        .into(),
+                );
+            }
+            let mut any_pending = false;
+            let mut any_needs_import_answer = false;
+            let mut any_partial = false;
+            let multi = agents.len() > 1;
+            for target_agent in agents {
+                let mut conn = match gentrail_local::saas::Connection::load(&home, target_agent)? {
+                    Some(existing) => {
+                        if server
+                            .as_ref()
+                            .is_some_and(|url| !existing.matches_server(url))
+                        {
+                            return Err("saved connection uses another server. Run saas login for the requested server before setup".into());
+                        }
+                        existing
                     }
-                    existing
-                }
-                None => match gentrail_local::saas::desktop_login(
-                    &home,
-                    agent,
-                    server.as_deref().unwrap_or("https://app.gentrail.ai"),
-                    |url| {
-                        let _ = writeln!(
-                            std::io::stderr().lock(),
-                            "Open this link in your browser to approve:\n  {url}"
-                        );
+                    None => match gentrail_local::saas::desktop_login_with_timeout(
+                        &home,
+                        target_agent,
+                        server.as_deref().unwrap_or("https://app.gentrail.ai"),
+                        login_timeout,
+                        |url| {
+                            let mut err = std::io::stderr().lock();
+                            let _ = writeln!(
+                                err,
+                                "Open this link in your browser to approve ({}):\n  {url}",
+                                target_agent.name()
+                            );
+                            let _ = err.flush();
+                        },
+                    ) {
+                        Ok(conn) => conn,
+                        Err(err)
+                            if err.starts_with("desktop connection expired")
+                                || err.starts_with("desktop connection approval pending") =>
+                        {
+                            let _ = writeln!(std::io::stderr().lock(), "gentrail: {err}");
+                            any_pending = true;
+                            if !multi {
+                                write_output(b"gentrail setup status: approval-pending\n")?;
+                                return Ok(ExitCode::from(2));
+                            }
+                            continue;
+                        }
+                        Err(err) => return Err(err),
                     },
-                ) {
-                    Ok(conn) => conn,
-                    Err(err) if err.starts_with("desktop connection expired") => {
-                        let _ = writeln!(std::io::stderr().lock(), "gentrail: {err}");
-                        write_output(b"gentrail setup status: approval-pending\n")?;
-                        return Ok(ExitCode::from(2));
-                    }
-                    Err(err) => return Err(err),
-                },
-            };
-            gentrail_local::saas::verify_setup_access(&home, &mut conn)?;
-            hooks::install_saas(
-                hooks::Agent::parse(agent.name())?,
-                &scope,
-                mode,
-                explicit_home.then_some(home.as_path()),
-            )?;
-            let next_step = if agent == fix::Agent::Codex {
-                "In Codex, type /hooks, select the Gentrail hooks, choose Trust, and restart Codex."
+                };
+                gentrail_local::saas::verify_setup_access(&home, &mut conn)?;
+                hooks::install_saas(
+                    hooks::Agent::parse(target_agent.name())?,
+                    &scope,
+                    mode,
+                    explicit_home.then_some(home.as_path()),
+                )?;
+                let next_step = if target_agent == fix::Agent::Codex {
+                    "In Codex, type /hooks, select the Gentrail hooks, choose Trust, and restart Codex."
+                } else {
+                    "Restart the agent and review any trust prompt."
+                };
+                write_output(
+                    format!(
+                        "SaaS hook configured for {} ({} mode, {} scope). {next_step}\n",
+                        target_agent.name(),
+                        mode.name(),
+                        scope.name()
+                    )
+                    .as_bytes(),
+                )?;
+                gentrail_local::saas::refresh_policy(&home, target_agent, &conn);
+                match setup_history(&home, target_agent, &scope, import, strip_args, !multi)? {
+                    SetupHistoryOutcome::Complete => {}
+                    SetupHistoryOutcome::NeedsImportAnswer => any_needs_import_answer = true,
+                    SetupHistoryOutcome::Partial => any_partial = true,
+                }
+            }
+            if multi {
+                if any_pending {
+                    write_output(b"gentrail setup status: approval-pending\n")?;
+                    return Ok(ExitCode::from(2));
+                }
+                if any_partial {
+                    write_output(b"gentrail setup status: import-partial\n")?;
+                    return Ok(ExitCode::from(2));
+                }
+                if any_needs_import_answer {
+                    write_output(b"gentrail setup status: needs-import-answer\n")?;
+                    return Ok(ExitCode::SUCCESS);
+                }
+                write_output(b"gentrail setup status: complete\n")?;
+                return Ok(ExitCode::SUCCESS);
+            }
+            return Ok(if any_partial {
+                ExitCode::from(2)
             } else {
-                "Restart the agent and review any trust prompt."
-            };
-            write_output(
-                format!(
-                    "SaaS hook configured for {} ({} mode, {} scope). {next_step}\n",
-                    agent.name(),
-                    mode.name(),
-                    scope.name()
-                )
-                .as_bytes(),
-            )?;
-            gentrail_local::saas::refresh_policy(&home, agent, &conn);
-            return setup_history(&home, agent, &scope, import);
+                ExitCode::SUCCESS
+            });
         }
+        Command::Rules(action) => match action {
+            RulesAction::InstallPack {
+                pack,
+                action,
+                scope,
+                json,
+                home,
+            } => {
+                let (home, _) = scan_inputs(home, None)?;
+                let report = session_guard::install_pack(&home, &scope, pack, action)?;
+                if json {
+                    write_json(&report)?;
+                } else {
+                    let mut out = format!(
+                        "Installed '{}' rule pack in {} ({} total rule(s)).\n",
+                        report.pack, report.path, report.total_rules
+                    );
+                    if !report.installed.is_empty() {
+                        out.push_str(&format!("  added: {}\n", report.installed.join(", ")));
+                    }
+                    if !report.updated.is_empty() {
+                        out.push_str(&format!("  updated: {}\n", report.updated.join(", ")));
+                    }
+                    out.push_str(
+                        "Ensure enforce hooks are active with `gentrail hooks install --mode enforce` or `gentrail setup`.\n",
+                    );
+                    write_output(out.as_bytes())?;
+                }
+            }
+            RulesAction::RemovePack {
+                pack,
+                scope,
+                json,
+                home,
+            } => {
+                let (home, _) = scan_inputs(home, None)?;
+                let report = session_guard::remove_pack(&home, &scope, pack)?;
+                if json {
+                    write_json(&report)?;
+                } else if report.removed.is_empty() {
+                    write_output(
+                        format!(
+                            "No '{}' pack rules found in {}.\n",
+                            report.pack, report.path
+                        )
+                        .as_bytes(),
+                    )?;
+                } else {
+                    write_output(
+                        format!(
+                            "Removed {} rule(s) from {} ({} remaining): {}\n",
+                            report.removed.len(),
+                            report.path,
+                            report.total_rules,
+                            report.removed.join(", ")
+                        )
+                        .as_bytes(),
+                    )?;
+                }
+            }
+            RulesAction::List { scope, json, home } => {
+                let (home, _) = scan_inputs(home, None)?;
+                let (path, rules) = session_guard::list_rules(&home, &scope)?;
+                if json {
+                    write_json(&serde_json::json!({
+                        "path": path.display().to_string(),
+                        "scope": scope.name(),
+                        "rules": rules,
+                    }))?;
+                } else if rules.is_empty() {
+                    write_output(
+                        format!("No local rules configured in {}.\n", path.display()).as_bytes(),
+                    )?;
+                } else {
+                    let mut out = format!("Local rules in {} ({}):\n", path.display(), rules.len());
+                    for rule in rules {
+                        let status = if rule.enabled { "enabled" } else { "disabled" };
+                        let cel = rule
+                            .condition
+                            .get("cel")
+                            .and_then(Value::as_str)
+                            .unwrap_or("<structured>");
+                        out.push_str(&format!(
+                            "- [{} · {}] {}  ({})\n",
+                            rule.action, status, rule.name, cel
+                        ));
+                    }
+                    write_output(out.as_bytes())?;
+                }
+            }
+        },
         Command::Saas(action) => match action {
             SaasAction::Login {
                 agent,
@@ -1227,6 +1377,12 @@ fn parse(arguments: impl Iterator<Item = OsString>) -> Result<Command, String> {
             return Ok(Command::Help);
         }
         return parse_saas(&arguments[1..]);
+    }
+    if command == "rules" {
+        if arguments.iter().any(|a| a == "--help" || a == "-h") {
+            return Ok(Command::Help);
+        }
+        return parse_rules(&arguments[1..]);
     }
     if command == "setup" {
         if arguments.iter().any(|a| a == "--help" || a == "-h") {
@@ -2054,20 +2210,55 @@ fn parse_feedback(raw_args: &[OsString]) -> Result<Command, String> {
     })
 }
 
+enum SetupHistoryOutcome {
+    Complete,
+    NeedsImportAnswer,
+    Partial,
+}
+
+fn discover_setup_agents(home: &Path) -> Vec<fix::Agent> {
+    let installed: Vec<fix::Agent> = fix::detect(std::env::var_os("PATH").as_deref())
+        .into_iter()
+        .map(|entry| entry.agent)
+        .collect();
+    let with_sessions: Vec<fix::Agent> =
+        gentrail_local::saas::discover_local_session_counts(home, None)
+            .into_iter()
+            .filter_map(|(agent, count)| (count > 0).then_some(agent))
+            .collect();
+    fix::Agent::ALL
+        .into_iter()
+        .filter(|agent| {
+            installed.contains(agent)
+                || with_sessions.contains(agent)
+                || gentrail_local::saas::Connection::load(home, *agent)
+                    .ok()
+                    .flatten()
+                    .is_some()
+        })
+        .collect()
+}
+
 fn setup_history(
     home: &Path,
     agent: fix::Agent,
     scope: &Scope,
     import: Option<bool>,
-) -> Result<ExitCode, String> {
+    strip_args: bool,
+    emit_status_line: bool,
+) -> Result<SetupHistoryOutcome, String> {
     if import == Some(false) {
-        write_output(b"Skipped history import.\ngentrail setup status: complete\n")?;
-        return Ok(ExitCode::SUCCESS);
+        write_output(b"Skipped history import.\n")?;
+        if emit_status_line {
+            write_output(b"gentrail setup status: complete\n")?;
+        }
+        return Ok(SetupHistoryOutcome::Complete);
     }
 
     // Never upload when the caller hasn't explicitly opted in.
     let options = gentrail_local::saas::ImportOptions {
         dry_run: import.is_none(),
+        strip_args,
         ..Default::default()
     };
     let progress = TerminalImportProgress::new(!options.dry_run && std::io::stderr().is_terminal());
@@ -2086,24 +2277,35 @@ fn setup_history(
     if options.dry_run {
         if report.sessions_found > 0 {
             write_output(format!(
-                "Last 30 days · Sessions found: {} · Tool calls: {}. No history uploaded.\nRun setup again with --import yes to send model usage and tool calls with masked arguments, or --import no to skip.\ngentrail setup status: needs-import-answer\n",
-                report.sessions_found, report.tool_calls_found,
+                "Last 30 days ({}) · Sessions found: {} · Tool calls: {}. No history uploaded.\nRun setup again with --import yes to send model usage and tool calls with masked arguments (add --strip-args for metadata-only), or --import no to skip.\n",
+                agent.name(),
+                report.sessions_found,
+                report.tool_calls_found,
             ).as_bytes())?;
-            return Ok(ExitCode::SUCCESS);
+            if emit_status_line {
+                write_output(b"gentrail setup status: needs-import-answer\n")?;
+            }
+            return Ok(SetupHistoryOutcome::NeedsImportAnswer);
         }
         write_output(b"No new sessions found in the last 30 days.\n")?;
     } else {
         write_output(
             format!(
-                "History spans: {}. Sessions resumed: {}.\n",
+                "History spans ({}): {}. Sessions resumed: {}.\n",
+                agent.name(),
                 report.span_summary(),
                 report.sessions_skipped_resumed,
             )
             .as_bytes(),
         )?;
         if report.spans_rejected > 0 {
-            write_output(b"The server rejected some history. Review the rejected spans before retrying.\ngentrail setup status: import-partial\n")?;
-            return Ok(ExitCode::from(2));
+            write_output(
+                b"The server rejected some history. Review the rejected spans before retrying.\n",
+            )?;
+            if emit_status_line {
+                write_output(b"gentrail setup status: import-partial\n")?;
+            }
+            return Ok(SetupHistoryOutcome::Partial);
         }
         if report.spans_unverified > 0 {
             return Err(
@@ -2111,8 +2313,10 @@ fn setup_history(
             );
         }
     }
-    write_output(b"gentrail setup status: complete\n")?;
-    Ok(ExitCode::SUCCESS)
+    if emit_status_line {
+        write_output(b"gentrail setup status: complete\n")?;
+    }
+    Ok(SetupHistoryOutcome::Complete)
 }
 
 fn parse_setup(raw_args: &[OsString]) -> Result<Command, String> {
@@ -2122,9 +2326,17 @@ fn parse_setup(raw_args: &[OsString]) -> Result<Command, String> {
     let mut mode = None;
     let mut scope = None;
     let mut import = None;
+    let mut strip_args = false;
+    let mut login_timeout = None;
     let mut args = raw_args.iter();
     while let Some(arg) = args.next() {
         let (ignored, flag) = strip_commented_flag(arg.to_str().ok_or("argument must be UTF-8")?);
+        if flag == "--strip-args" {
+            if !ignored {
+                strip_args = true;
+            }
+            continue;
+        }
         let value = args
             .next()
             .and_then(|s| s.to_str())
@@ -2133,7 +2345,7 @@ fn parse_setup(raw_args: &[OsString]) -> Result<Command, String> {
             continue;
         }
         match flag.as_str() {
-            "--agent" if agent.is_none() => agent = Some(fix::Agent::parse(value)?),
+            "--agent" if agent.is_none() => agent = Some(ImportAgent::parse(value)?),
             "--server" | "--url" if server.is_none() => server = Some(value.to_owned()),
             "--home" if home.is_none() => home = Some(PathBuf::from(value)),
             "--scope" if scope.is_none() => scope = Some(Scope::resolve(value)?),
@@ -2151,6 +2363,12 @@ fn parse_setup(raw_args: &[OsString]) -> Result<Command, String> {
                     _ => return Err("--import must be yes or no".into()),
                 });
             }
+            "--login-timeout" if login_timeout.is_none() => {
+                let parsed: u64 = value
+                    .parse()
+                    .map_err(|_| "--login-timeout must be a non-negative integer")?;
+                login_timeout = Some(parsed.min(600));
+            }
             other => return Err(format!("unknown or repeated setup option: {other}")),
         }
     }
@@ -2161,6 +2379,8 @@ fn parse_setup(raw_args: &[OsString]) -> Result<Command, String> {
         mode: mode.unwrap_or(Mode::Enforce),
         scope: scope.unwrap_or(Scope::User),
         import,
+        strip_args,
+        login_timeout,
     })
 }
 
@@ -2357,5 +2577,112 @@ fn parse_saas(raw_args: &[OsString]) -> Result<Command, String> {
             home,
         })),
         _ => Err("saas requires connect, sync, status, or disconnect".into()),
+    }
+}
+
+enum RulesAction {
+    InstallPack {
+        pack: session_guard::RulePack,
+        action: Option<session_guard::PackAction>,
+        scope: Scope,
+        json: bool,
+        home: Option<PathBuf>,
+    },
+    RemovePack {
+        pack: session_guard::RulePack,
+        scope: Scope,
+        json: bool,
+        home: Option<PathBuf>,
+    },
+    List {
+        scope: Scope,
+        json: bool,
+        home: Option<PathBuf>,
+    },
+}
+
+fn parse_rules(raw_args: &[OsString]) -> Result<Command, String> {
+    let args: Vec<String> = raw_args
+        .iter()
+        .map(|a| a.to_str().map(str::to_owned).ok_or("non-UTF-8 argument"))
+        .collect::<Result<_, _>>()?;
+    let Some((sub, rest)) = args.split_first() else {
+        return Err("rules requires install-pack, remove-pack, or list".into());
+    };
+    let mut pack = session_guard::RulePack::Trust;
+    let mut action: Option<session_guard::PackAction> = None;
+    let mut scope = Scope::User;
+    let mut json = false;
+    let mut home: Option<PathBuf> = None;
+    let mut i = 0;
+    while i < rest.len() {
+        let (ignored, unprefixed) = strip_commented_flag(&rest[i]);
+        match unprefixed.as_str() {
+            "--pack" => {
+                i += 1;
+                let value = rest.get(i).ok_or("--pack requires a value")?;
+                let parsed = session_guard::RulePack::parse(value)?;
+                if !ignored {
+                    pack = parsed;
+                }
+            }
+            "--action" => {
+                i += 1;
+                let value = rest.get(i).ok_or("--action requires block or warn")?;
+                let parsed = session_guard::PackAction::parse(value)?;
+                if !ignored {
+                    action = Some(parsed);
+                }
+            }
+            "--scope" => {
+                i += 1;
+                let value = rest.get(i).ok_or("--scope requires repo, dir, or user")?;
+                let parsed = Scope::resolve(value)?;
+                if !ignored {
+                    scope = parsed;
+                }
+            }
+            "--home" => {
+                i += 1;
+                let value = PathBuf::from(rest.get(i).ok_or("--home requires a directory")?);
+                if !ignored {
+                    home = Some(value);
+                }
+            }
+            "--json" => {
+                if !ignored {
+                    json = true;
+                }
+            }
+            other => return Err(format!("unknown rules option: {other}")),
+        }
+        i += 1;
+    }
+    match sub.as_str() {
+        "install-pack" => Ok(Command::Rules(RulesAction::InstallPack {
+            pack,
+            action,
+            scope,
+            json,
+            home,
+        })),
+        "remove-pack" => {
+            if action.is_some() {
+                return Err("rules remove-pack does not accept --action".into());
+            }
+            Ok(Command::Rules(RulesAction::RemovePack {
+                pack,
+                scope,
+                json,
+                home,
+            }))
+        }
+        "list" => {
+            if action.is_some() {
+                return Err("rules list does not accept --action".into());
+            }
+            Ok(Command::Rules(RulesAction::List { scope, json, home }))
+        }
+        _ => Err("rules requires install-pack, remove-pack, or list".into()),
     }
 }

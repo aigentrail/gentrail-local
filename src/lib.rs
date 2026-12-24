@@ -45,6 +45,7 @@ pub mod report;
 pub mod saas;
 pub mod scan;
 pub mod scope;
+pub mod session_guard;
 mod sqlite_snapshot;
 pub mod structures;
 mod test_rule;

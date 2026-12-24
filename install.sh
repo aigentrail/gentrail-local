@@ -7,10 +7,12 @@
   channel="${GENTRAIL_CHANNEL:-stable}"
   version=""
   manifest_digest=""
+  force=false
   while [ "$#" -gt 0 ]; do
     case "$1" in
       --nightly) channel=nightly ;;
       --stable)  channel=stable ;;
+      --force)   force=true ;;
       --version)
         shift
         if [ "$#" -eq 0 ]; then
@@ -28,7 +30,7 @@
         fi
         manifest_digest="$1"
         ;;
-      *) echo "Unknown option: $1 (expected --nightly, --stable, --version TAG or --checksums-sha256 HEX)" >&2; exit 1 ;;
+      *) echo "Unknown option: $1 (expected --nightly, --stable, --force, --version TAG or --checksums-sha256 HEX)" >&2; exit 1 ;;
     esac
     shift
   done
@@ -69,8 +71,10 @@
     existing=true
   elif [ -e "$dir/gentrail" ] || [ -L "$dir/gentrail" ] ||
        [ -e "$dir/gentrail-local" ] || [ -L "$dir/gentrail-local" ]; then
-    echo "Refusing to replace existing files in $dir. Set GENTRAIL_BIN_DIR to another directory." >&2
-    exit 1
+    if [ "$force" != true ] || [ -d "$dir/gentrail" ] || [ -d "$dir/gentrail-local" ]; then
+      echo "Refusing to replace existing files in $dir. Re-run with --force or set GENTRAIL_BIN_DIR." >&2
+      exit 1
+    fi
   fi
   mkdir -p "$dir"
   tmp=$(mktemp -d "$dir/.gentrail.XXXXXXXX")
@@ -100,18 +104,32 @@
   verify_digest "$digest" archive.tar.gz
   tar -xzf archive.tar.gz gentrail
   chmod 755 gentrail
+  path_hint() {
+    case ":${PATH:-}:" in
+      *":$dir:"*) ;;
+      *)
+        printf 'Note: %s is not on PATH. Add it to your shell with:\n  export PATH="%s:$PATH"\n' "$dir" "$dir"
+        ;;
+    esac
+  }
   if [ "$existing" = true ]; then
     if cmp -s gentrail "$dir/gentrail"; then
       printf 'Gentrail Local (%s) is already up to date. Run: "%s/gentrail"\n' "$channel" "$dir"
+      path_hint
       exit 0
     fi
     ./gentrail --version
     mv -f gentrail "$dir/gentrail"
     printf 'Updated Gentrail Local (%s). Run: "%s/gentrail"\n' "$channel" "$dir"
+    path_hint
     exit 0
   fi
   ./gentrail --version
+  if [ "$force" = true ]; then
+    rm -f "$dir/gentrail" "$dir/gentrail-local"
+  fi
   ln gentrail "$dir/"
   ln -s gentrail "$dir/gentrail-local"
   printf 'Installed Gentrail Local (%s). Run: "%s/gentrail"\n' "$channel" "$dir"
+  path_hint
 )

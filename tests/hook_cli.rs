@@ -372,3 +372,170 @@ fn symlinked_policy_is_not_followed() -> TestResult {
     silent(&fixture.run(&["--mode", "enforce"], &event())?);
     Ok(())
 }
+
+#[cfg(unix)]
+#[test]
+fn trust_rule_pack_enforces_verification_before_ship_and_breaks_retry_loops() -> TestResult {
+    let fixture = Fixture::new()?;
+    let home_str = fixture.home.to_str().ok_or("home")?;
+
+    // Preserve any existing user rule when installing/removing a pack.
+    fixture.write_policy("user", &json!({"rules": [rule("LOG")]}))?;
+    let install = Command::new(env!("CARGO_BIN_EXE_gentrail"))
+        .env("HOME", &fixture.home)
+        .args([
+            "rules",
+            "install-pack",
+            "--pack",
+            "trust",
+            "--scope",
+            "user",
+            "--json",
+            "--home",
+            home_str,
+        ])
+        .output()?;
+    assert!(
+        install.status.success(),
+        "{}",
+        String::from_utf8_lossy(&install.stderr)
+    );
+    let report: Value = serde_json::from_slice(&install.stdout)?;
+    assert_eq!(report["installed"].as_array().map(Vec::len), Some(3));
+    assert_eq!(report["total_rules"], 4);
+
+    let list = Command::new(env!("CARGO_BIN_EXE_gentrail"))
+        .env("HOME", &fixture.home)
+        .args([
+            "rules", "list", "--scope", "user", "--json", "--home", home_str,
+        ])
+        .output()?;
+    assert!(list.status.success());
+    let listed: Value = serde_json::from_slice(&list.stdout)?;
+    assert_eq!(listed["rules"].as_array().map(Vec::len), Some(4));
+
+    let hook = |payload: Value| -> Result<Output, Box<dyn std::error::Error>> {
+        fixture.run(
+            &["--mode", "enforce", "--scope", "user", "--home", home_str],
+            payload.to_string().as_bytes(),
+        )
+    };
+
+    // 1. Editing a file marks the session unverified.
+    silent(&hook(json!({
+        "hook_event_name": "PreToolUse",
+        "session_id": "sess-e2e-canary",
+        "tool_name": "Edit",
+        "tool_input": {"file_path": "/repo/src/secret_app.rs"}
+    }))?);
+
+    // 2. Attempting to push before verification is blocked.
+    let push_blocked = hook(json!({
+        "hook_event_name": "PreToolUse",
+        "session_id": "sess-e2e-canary",
+        "tool_name": "Bash",
+        "tool_input": {"command": "git push origin main"}
+    }))?;
+    assert_eq!(push_blocked.status.code(), Some(2));
+    assert!(
+        String::from_utf8_lossy(&push_blocked.stderr).contains("Unverified edits"),
+        "{}",
+        String::from_utf8_lossy(&push_blocked.stderr)
+    );
+
+    // 3. Running cargo test that FAILS must NOT clear unverified_edits.
+    silent(&hook(json!({
+        "hook_event_name": "PreToolUse",
+        "session_id": "sess-e2e-canary",
+        "tool_name": "Bash",
+        "tool_input": {"command": "cargo test"}
+    }))?);
+    silent(&hook(json!({
+        "hook_event_name": "PostToolUseFailure",
+        "session_id": "sess-e2e-canary",
+        "tool_name": "Bash",
+        "tool_input": {"command": "cargo test"}
+    }))?);
+    let still_blocked = hook(json!({
+        "hook_event_name": "PreToolUse",
+        "session_id": "sess-e2e-canary",
+        "tool_name": "Bash",
+        "tool_input": {"command": "git push origin main"}
+    }))?;
+    assert_eq!(still_blocked.status.code(), Some(2));
+
+    // 4. A second identical failing cargo test arms the identical retry loop warning.
+    silent(&hook(json!({
+        "hook_event_name": "PreToolUse",
+        "session_id": "sess-e2e-canary",
+        "tool_name": "Bash",
+        "tool_input": {"command": "cargo test"}
+    }))?);
+    silent(&hook(json!({
+        "hook_event_name": "PostToolUse",
+        "session_id": "sess-e2e-canary",
+        "tool_name": "Bash",
+        "tool_input": {"command": "cargo test"},
+        "tool_response": {"exit_code": 1}
+    }))?);
+    let retry_warn = hook(json!({
+        "hook_event_name": "PreToolUse",
+        "session_id": "sess-e2e-canary",
+        "tool_name": "Bash",
+        "tool_input": {"command": "cargo test"}
+    }))?;
+    assert_eq!(retry_warn.status.code(), Some(0));
+    let warn_json: Value = serde_json::from_slice(&retry_warn.stdout)?;
+    assert!(
+        warn_json["hookSpecificOutput"]["additionalContext"]
+            .as_str()
+            .is_some_and(|s| s.contains("failed twice in a row")),
+        "{warn_json}"
+    );
+
+    // 5. Passing cargo test clears unverified_edits and unlocks git push.
+    silent(&hook(json!({
+        "hook_event_name": "PostToolUse",
+        "session_id": "sess-e2e-canary",
+        "tool_name": "Bash",
+        "tool_input": {"command": "cargo test"},
+        "tool_response": {"exit_code": 0}
+    }))?);
+    silent(&hook(json!({
+        "hook_event_name": "PreToolUse",
+        "session_id": "sess-e2e-canary",
+        "tool_name": "Bash",
+        "tool_input": {"command": "git push origin main"}
+    }))?);
+
+    // 6. Persisted state contains zero raw paths, commands, or session IDs.
+    let guard_state =
+        fs::read_to_string(fixture.home.join(".config/gentrail/session-guard-v1.json"))?;
+    for secret in ["sess-e2e-canary", "secret_app.rs", "cargo test", "git push"] {
+        assert!(
+            !guard_state.contains(secret),
+            "leaked {secret}: {guard_state}"
+        );
+    }
+
+    // 7. Removing the pack preserves the custom rule.
+    let remove = Command::new(env!("CARGO_BIN_EXE_gentrail"))
+        .env("HOME", &fixture.home)
+        .args([
+            "rules",
+            "remove-pack",
+            "--pack",
+            "trust",
+            "--scope",
+            "user",
+            "--json",
+            "--home",
+            home_str,
+        ])
+        .output()?;
+    assert!(remove.status.success());
+    let removed: Value = serde_json::from_slice(&remove.stdout)?;
+    assert_eq!(removed["removed"].as_array().map(Vec::len), Some(3));
+    assert_eq!(removed["total_rules"], 1);
+    Ok(())
+}

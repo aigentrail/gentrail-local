@@ -347,22 +347,27 @@ fn run_unix(
         } else if agent == Agent::Agy {
             let entry = |command: &str, kind: Binding| {
                 let group = json!([{"matcher":"*","hooks":[{"type":"command","command":command,"timeout":kind.timeout_seconds()}]}]);
-                if kind.is_saas() {
-                    json!({"PreToolUse": group, "PostToolUse": group})
-                } else {
-                    json!({"PreToolUse": group})
-                }
+                json!({"PreToolUse": group, "PostToolUse": group})
             };
-            let known: Vec<_> = known
+            let legacy_entry = |command: &str, kind: Binding| {
+                let group = json!([{"matcher":"*","hooks":[{"type":"command","command":command,"timeout":kind.timeout_seconds()}]}]);
+                json!({"PreToolUse": group})
+            };
+            let mut known_entries: Vec<_> = known
                 .iter()
                 .map(|(command, kind)| (entry(command, *kind), *kind))
                 .collect();
+            for (command, kind) in &known {
+                if !kind.is_saas() {
+                    known_entries.push((legacy_entry(command, *kind), *kind));
+                }
+            }
             agy_settings(
                 before.as_deref(),
                 action,
                 &marker,
                 &entry(desired, requested),
-                &known,
+                &known_entries,
             )?
         } else {
             let mut plan = rewrite(
@@ -374,32 +379,28 @@ fn run_unix(
                 &marker,
                 "PreToolUse",
             )?;
-            if requested.is_saas() || plan.mode.is_some_and(Binding::is_saas) {
-                let events: &[&str] = if agent == Agent::Claude {
-                    &["PostToolUse", "PostToolUseFailure"]
-                } else {
-                    &["PostToolUse"]
-                };
-                for event in events {
-                    let event_action = if action == Action::Install && !requested.is_saas() {
-                        Action::Remove
-                    } else {
-                        action
-                    };
-                    let post = rewrite(
-                        plan.bytes.as_deref(),
-                        event_action,
-                        desired,
-                        requested,
-                        &known,
-                        &marker,
-                        event,
-                    )?;
-                    if action == Action::Status && post.mode != plan.mode {
-                        plan.state = State::Modified;
-                    }
-                    plan.bytes = post.bytes;
+            let events: &[&str] = if agent == Agent::Claude {
+                &["PostToolUse", "PostToolUseFailure"]
+            } else {
+                &["PostToolUse"]
+            };
+            for event in events {
+                let post = rewrite(
+                    plan.bytes.as_deref(),
+                    action,
+                    desired,
+                    requested,
+                    &known,
+                    &marker,
+                    event,
+                )?;
+                if action == Action::Status
+                    && post.mode != plan.mode
+                    && !(post.state == State::Absent && plan.mode.is_some_and(|m| !m.is_saas()))
+                {
+                    plan.state = State::Modified;
                 }
+                plan.bytes = post.bytes;
             }
             plan
         };
@@ -565,7 +566,16 @@ fn pi_mode(
     if kind.is_saas() {
         return None;
     }
+    let with_results = PI_ADAPTER
+        .strip_suffix("}\n")
+        .map(|body| format!("{body}{PI_RESULTS}"))?;
     let previous = PI_ADAPTER
+        .replace(
+            "tool_use_id: event.toolCallId ?? event.tool_call_id ?? event.toolUseId, ",
+            "",
+        )
+        .replace("configuration.timeout ?? 1500", "1500");
+    let previous_with_results = with_results
         .replace(
             "tool_use_id: event.toolCallId ?? event.tool_call_id ?? event.toolUseId, ",
             "",
@@ -575,7 +585,11 @@ fn pi_mode(
         "session_id: context?.sessionManager?.getSessionId?.(), ",
         "",
     );
-    ((adapter == previous || adapter == original) && expected.replace(PI_ADAPTER, adapter) == text)
+    ((adapter == PI_ADAPTER
+        || adapter == previous
+        || adapter == previous_with_results
+        || adapter == original)
+        && expected.replace(&with_results, adapter) == text)
         .then_some(kind)
 }
 
@@ -626,14 +640,10 @@ fn binding(
     if kind.is_saas() {
         configuration["timeout"] = json!(kind.timeout_seconds() * 1000);
     }
-    let adapter = if kind.is_saas() {
-        let body = PI_ADAPTER
-            .strip_suffix("}\n")
-            .ok_or("invalid extension template")?;
-        format!("{body}{PI_RESULTS}")
-    } else {
-        PI_ADAPTER.to_owned()
-    };
+    let body = PI_ADAPTER
+        .strip_suffix("}\n")
+        .ok_or("invalid extension template")?;
+    let adapter = format!("{body}{PI_RESULTS}");
     Ok(format!(
         "// {marker}\nconst configuration = {configuration};\n{adapter}"
     ))

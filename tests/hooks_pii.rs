@@ -489,7 +489,10 @@ fn protection_bindings_withhold_sensitive_events_and_preserve_rule_hooks()
         let mut settings: Value = serde_json::from_slice(&installed)?;
         for event in ["UserPromptSubmit", "PreToolUse", "PostToolUse"] {
             let groups = settings["hooks"][event].as_array().ok_or("missing hooks")?;
-            for group in groups.iter().skip(usize::from(event == "PreToolUse")) {
+            for group in groups
+                .iter()
+                .skip(usize::from(matches!(event, "PreToolUse" | "PostToolUse")))
+            {
                 let command = group["hooks"][0]["command"]
                     .as_str()
                     .ok_or("missing command")?;
@@ -527,7 +530,7 @@ fn protection_bindings_withhold_sensitive_events_and_preserve_rule_hooks()
                 }
             }
         }
-        settings["hooks"]["PostToolUse"][0]["matcher"] = json!("custom");
+        settings["hooks"]["PostToolUse"][1]["matcher"] = json!("custom");
         let edited = serde_json::to_vec(&settings)?;
         fs::write(&path, &edited)?;
         assert!(!protect("remove")?.status.success());
