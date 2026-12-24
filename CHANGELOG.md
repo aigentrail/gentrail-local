@@ -8,6 +8,36 @@ and this project adheres to
 
 ## [Unreleased]
 
+## [0.8.8] - 2026-12-23
+
+### Added
+
+- Fast gzipped, concurrent, throttled, and resumable bulk history upload with
+  per-session streaming, server storage-receipt verification before
+  checkpointing, `--all`, `--strip-args`, `--scope`, `--end`, and
+  `--reset-cursor`.
+- History import support for Antigravity SQLite databases (including active WAL
+  and `gen_metadata` usage), Codex JSONL rollouts, and `--agent all`, plus
+  zero-session hints pointing to detected harnesses.
+- Full CLI-to-TUI parity across SaaS login/disconnect/import/feedback, in-app
+  self-update, online/offline doctor checks, `--fault-suite` replay, and custom
+  CEL rule editing.
+- Automated 200-model pricing table synced from `models.dev`.
+- `--nightly`, `--version`, and `--checksums-sha256` flags in `install.sh`.
+
+### Changed
+
+- Separated local hooks from SaaS-connected hooks in `gentrail hooks` and
+  `gentrail setup`, made history import opt-in via `--import yes|no`, and
+  unified live and historical tool call IDs for single-counting.
+- Kept all TUI keybinding hints exclusively in the footer and formatted spend
+  as `$12.34`.
+
+### Fixed
+
+- Opened streaming SQLite databases safely, guarded narrow-terminal TUI modal
+  bounds, and unblocked release publishing from macOS arm64 runner queues.
+
 ## [0.8.7] - 2026-12-22
 
 ### Fixed
@@ -109,4 +139,5 @@ and this project adheres to
 [0.8.5]: https://github.com/aigentrail/gentrail-local/compare/v0.8.4...v0.8.5
 [0.8.6]: https://github.com/aigentrail/gentrail-local/compare/v0.8.5...v0.8.6
 [0.8.7]: https://github.com/aigentrail/gentrail-local/compare/v0.8.6...v0.8.7
-[unreleased]: https://github.com/aigentrail/gentrail-local/compare/v0.8.7...HEAD
+[0.8.8]: https://github.com/aigentrail/gentrail-local/compare/v0.8.7...v0.8.8
+[unreleased]: https://github.com/aigentrail/gentrail-local/compare/v0.8.8...HEAD
