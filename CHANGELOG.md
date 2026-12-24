@@ -8,6 +8,37 @@ and this project adheres to
 
 ## [Unreleased]
 
+## [0.8.11] - 2026-12-24
+
+### Added
+
+- Cross-harness subagent spend and tool lineage attribution across all five
+  primary harnesses (`claude`, `codex`, `pi`, `omp`, and `agy`), folding child
+  subagent and swarm sessions into their parent `session.id` with
+  `gentrail.usage.subagent`, `gentrail.subagent`, `gentrail.parent_session_id`,
+  `gentrail.child_session_id`, and `gentrail.parent_tool_call_id` attributes on
+  both historical imports and live hooks.
+- Custom harness CLI and documentation (`gentrail harnesses list`,
+  `gentrail harnesses schema`, `gentrail harnesses install-hook`, and
+  `docs/custom-harnesses.md`) with declarative subagent `FieldMap` support,
+  bounded recursive JSONL scanning, and `PreToolUse` plus `PostToolUse` /
+  `tool_result` hook installation.
+- Resumable browser device-code login (`~/.gentrail/pending_logins.json` and
+  `setup --login-timeout`), `setup --agent all` multi-agent discovery,
+  `setup --strip-args`, live `session_guard` proof-of-work and thrash tracking,
+  and built-in local CEL rule packs
+  (`gentrail rules install-pack|remove-pack|list`).
+- Streaming Antigravity SQLite page reader, streaming protobuf blob decoder, and
+  incremental span batching with no fixed per-file or per-session caps.
+
+### Fixed
+
+- Atomically replaced existing binaries in `install.sh` on upgrade instead of
+  exiting with a hard stop, preserving the current binary on failed checksum
+  verification and never clobbering symlink targets.
+- Canonicalized local rules root paths for symlinked macOS `/var` ancestors and
+  kept `pi` and `omp` extension upgrades backward-compatible across versions.
+
 ## [0.8.10] - 2026-12-23
 
 ### Added
