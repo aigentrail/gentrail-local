@@ -19,8 +19,40 @@ env:
   RUSTUP_TOOLCHAIN: 1.99.1
 
 jobs:
+  gate:
+    # Dispatch and pull request CI runs also reach this workflow. Publish only a
+    # commit whose own push run of ci passed on main.
+    if: >-
+      github.event_name == 'workflow_dispatch' ||
+      (github.event.workflow_run.conclusion == 'success' &&
+      github.event.workflow_run.event == 'push' &&
+      github.event.workflow_run.head_repository.full_name == github.repository)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    permissions:
+      actions: read
+    outputs:
+      sha: ${{ steps.ci.outputs.sha }}
+      ci: ${{ steps.ci.outputs.url }}
+    steps:
+      - name: Require a passing main CI run for this commit
+        id: ci
+        env:
+          GH_TOKEN: ${{ github.token }}
+          SHA: ${{ github.event.workflow_run.head_sha || github.sha }}
+        run: |
+          set -euo pipefail
+          run=$(gh api "repos/$GITHUB_REPOSITORY/actions/workflows/ci.yml/runs?branch=main&event=push&head_sha=$SHA&per_page=1" \
+            --jq '.workflow_runs[0] // {} | "\(.conclusion // .status // "missing") \(.html_url // "")"')
+          if [[ ${run%% *} != success ]]; then
+            echo "::error::No nightly for $SHA. Its main CI run is ${run%% *}. ${run#* }"
+            exit 1
+          fi
+          echo "sha=$SHA" >> "$GITHUB_OUTPUT"
+          echo "url=${run#* }" >> "$GITHUB_OUTPUT"
+
   build-linux:
-    if: github.event_name == 'workflow_dispatch' || github.event.workflow_run.conclusion == 'success'
+    needs: gate
     strategy:
       fail-fast: false
       matrix:
@@ -39,7 +71,7 @@ jobs:
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
-          ref: ${{ github.event.workflow_run.head_sha || github.sha }}
+          ref: ${{ needs.gate.outputs.sha }}
           persist-credentials: false
       - name: Rust toolchain
         run: rustup toolchain install 1.99.1 --profile minimal --target "$TARGET" --no-self-update
@@ -73,13 +105,13 @@ jobs:
           retention-days: 7
 
   build-darwin:
-    if: github.event_name == 'workflow_dispatch' || github.event.workflow_run.conclusion == 'success'
+    needs: gate
     runs-on: ubuntu-24.04
     timeout-minutes: 30
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
-          ref: ${{ github.event.workflow_run.head_sha || github.sha }}
+          ref: ${{ needs.gate.outputs.sha }}
           persist-credentials: false
       - uses: cachix/install-nix-action@3dc140bfc76c49fbd4dd958429132e3746bcb086 # v31
         with:
@@ -114,7 +146,7 @@ jobs:
           retention-days: 7
 
   publish-nightly:
-    needs: [build-linux, build-darwin]
+    needs: [gate, build-linux, build-darwin]
     runs-on: ubuntu-24.04
     timeout-minutes: 10
     permissions:
@@ -129,7 +161,9 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
           GH_REPO: ${{ github.repository }}
-          SHA: ${{ github.event.workflow_run.head_sha || github.sha }}
+          SHA: ${{ needs.gate.outputs.sha }}
+          CI_URL: ${{ needs.gate.outputs.ci }}
+          RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
         run: |
           set -euo pipefail
           cd dist
@@ -137,6 +171,7 @@ jobs:
           sha256sum "${assets[@]}" > SHA256SUMS
           cat > notes.md <<EOF
           Rolling nightly build from \`main\` (\`${SHA}\`).
+          [Build run](${RUN_URL}) after [passing CI](${CI_URL}).
 
           ### Install or update
 
