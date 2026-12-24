@@ -1876,6 +1876,134 @@ fn hosted_hooks_respect_custom_agent_directories_unless_home_is_explicit() {
     assert!(server.received_otlp.lock().unwrap().is_empty());
 }
 
+/// Extensions exactly as official releases wrote them. v0.8.5 only checked calls
+/// on this machine, even after its own setup had connected an account.
+#[cfg(unix)]
+#[test]
+fn hooks_left_by_an_older_release_name_the_command_that_restores_reporting() {
+    let releases: std::collections::BTreeMap<String, Vec<String>> =
+        serde_json::from_str(include_str!("fixtures/omp_extensions.json")).unwrap();
+    let extension = |release: &str| releases[release].join("\n") + "\n";
+    let local = extension("0.8.5");
+    let connected = extension("0.8.10");
+    let observing = local
+        .replace("\"enforce\",\"--home\"", "\"observe\",\"--home\"")
+        .replace("\"enforce\":true", "\"enforce\":false");
+    for (released, mode, reports) in [
+        (local, "enforce", false),
+        (observing, "observe", false),
+        (connected, "observe", true),
+    ] {
+        let temp = tempfile::tempdir().unwrap();
+        let home = temp.path().canonicalize().unwrap();
+        let run = |args: &[&str]| {
+            let output = isolated_command(env!("CARGO_BIN_EXE_gentrail"), &home)
+                .args(args)
+                .output()
+                .unwrap();
+            assert!(output.status.success(), "{args:?}: {output:?}");
+            String::from_utf8(output.stdout).unwrap()
+        };
+        let status = |args: &[&str]| -> Value {
+            let output = run(&[&["hooks", "status", "--agent", "omp"], args].concat());
+            serde_json::from_str::<Value>(&output).unwrap()[0].take()
+        };
+        let live_reporting = |args: &[&str]| -> Vec<Value> {
+            let report: Value =
+                serde_json::from_str(&run(&[&["doctor", "--json"], args].concat())).unwrap();
+            let checks = report["checks"].as_array().unwrap().iter();
+            checks
+                .filter(|check| check["id"] == "live_reporting")
+                .cloned()
+                .collect()
+        };
+        let extension = home.join(".omp/agent/extensions/gentrail-local-user.js");
+        fs::create_dir_all(extension.parent().unwrap()).unwrap();
+        let installed = released
+            .replace("{HOME}", home.to_str().unwrap())
+            .replace("{EXECUTABLE}", env!("CARGO_BIN_EXE_gentrail"));
+        fs::write(&extension, &installed).unwrap();
+        let rules = home.join(".config/gentrail/rules.json");
+        fs::create_dir_all(rules.parent().unwrap()).unwrap();
+        fs::write(&rules, r#"{"rules":[]}"#).unwrap();
+
+        // Without an account there is nothing to report to.
+        let offline = status(&[]);
+        assert_eq!(offline["state"], "configured");
+        assert_eq!(offline["outdated"], true);
+        assert_eq!(offline["warning"], Value::Null);
+        assert!(live_reporting(&[]).is_empty());
+
+        let server = MockServer::start("synthetic-upgrade", "allow");
+        Connection::new(
+            Agent::Omp,
+            &server.addr,
+            "synthetic-upgrade",
+            None,
+            WhenUnreachable::Block,
+        )
+        .unwrap()
+        .save(&home)
+        .unwrap();
+        let fix = format!("gentrail setup --agent omp --mode {mode} --import no");
+        let row = status(&[]);
+        assert_eq!(row["mode"], mode);
+        assert_eq!(row["saas"] == true, reports);
+        assert_eq!(row["fix_command"], fix.as_str());
+        let warning = row["warning"].as_str().unwrap();
+        assert!(warning.contains("Restart omp"), "{warning}");
+        assert_eq!(warning.contains("does not report live"), !reports);
+        assert_eq!(
+            status(&["--home", home.to_str().unwrap()])["fix_command"],
+            format!("{fix} --home '{}'", home.display())
+        );
+        assert!(run(&["saas", "status"]).contains(&format!("fix: {fix}\n")));
+        let checks = live_reporting(&[]);
+        assert_eq!(checks.len(), 1);
+        assert_eq!(checks[0]["status"], "warn");
+        assert_eq!(checks[0]["fix_command"], fix.as_str());
+        // Looking never changes the hook.
+        assert_eq!(fs::read_to_string(&extension).unwrap(), installed);
+
+        // Leaving out the mode keeps the installed one.
+        let setup = run(&["setup", "--agent", "omp", "--import", "no"]);
+        assert!(setup.contains(&format!("({mode} mode, user scope)")));
+        assert!(setup.contains("Restart omp"), "{setup}");
+        assert_eq!(
+            setup.contains("Kept the installed observe mode."),
+            mode == "observe"
+        );
+        let row = status(&[]);
+        assert_eq!((&row["mode"], &row["saas"]), (&json!(mode), &json!(true)));
+        assert_eq!(row["outdated"], Value::Null);
+        assert_eq!(row["warning"], Value::Null);
+        assert!(live_reporting(&[]).is_empty());
+        assert_eq!(fs::read_to_string(&rules).unwrap(), r#"{"rules":[]}"#);
+        let saved = Connection::load(&home, Agent::Omp).unwrap().unwrap();
+        assert_eq!(saved.when_unreachable, WhenUnreachable::Block);
+        let upgraded = fs::read_to_string(&extension).unwrap();
+        // The printed command and a plain setup agree.
+        fs::write(&extension, &installed).unwrap();
+        run(&fix.split(' ').skip(1).collect::<Vec<_>>());
+        assert_eq!(fs::read_to_string(&extension).unwrap(), upgraded);
+        run(&[
+            "setup", "--agent", "omp", "--import", "no", "--mode", "enforce",
+        ]);
+        assert_eq!(status(&[])["mode"], "enforce");
+
+        // A connected project hook already covers a local hook for every project.
+        if !reports {
+            fs::create_dir(home.join(".git")).unwrap();
+            fs::write(&extension, &installed).unwrap();
+            assert_eq!(live_reporting(&["--scope", "repo"]).len(), 1);
+            run(&[
+                "setup", "--agent", "omp", "--import", "no", "--scope", "repo",
+            ]);
+            assert!(live_reporting(&["--scope", "repo"]).is_empty());
+        }
+    }
+}
+
 #[cfg(unix)]
 #[test]
 fn setup_opts_in_per_harness_and_never_claims_an_uninstalled_hook() {

@@ -87,7 +87,10 @@ esac"#,
         "{}",
         String::from_utf8_lossy(&installed.stderr)
     );
-    assert!(String::from_utf8_lossy(&installed.stdout).contains("export PATH="));
+    let printed = String::from_utf8_lossy(&installed.stdout);
+    assert!(printed.contains("export PATH="));
+    // Replacing the binary leaves hooks alone, so an upgrade says how to check them.
+    assert!(printed.contains("/gentrail\" doctor"), "{printed}");
     assert!(root.join("ran").exists());
     assert!(bin_dir.join("gentrail-local").is_symlink());
 

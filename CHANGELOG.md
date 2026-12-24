@@ -18,6 +18,14 @@ and this project adheres to
 - Removed those leftover hooks from Claude Code and Codex settings during
   `gentrail setup`, `gentrail hooks install`, and `gentrail hooks uninstall`.
   Hooks that run another installed binary are kept.
+- Named the hooks that an update leaves behind. Hooks from v0.8.7 and earlier
+  check calls only on your machine, so a connected omp, pi or other agent kept
+  running without live reporting. `gentrail doctor`, `gentrail hooks status`,
+  `gentrail saas status` and `gentrail update` now say so, with the command that
+  fixes it and a reminder to restart the agent. Updating still never changes
+  hooks by itself.
+- Kept the installed observe or enforce mode when `gentrail setup` runs again
+  without `--mode`. It used to switch an observe hook to enforce.
 
 ## [0.8.11] - 2026-12-24
 

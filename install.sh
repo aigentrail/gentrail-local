@@ -120,5 +120,8 @@
   ln -s gentrail gentrail-local
   mv -f gentrail-local "$dir/gentrail-local"
   printf '%s Gentrail Local (%s). Run: "%s/gentrail"\n' "$verb" "$channel" "$dir"
+  if [ "$verb" = Updated ]; then
+    printf 'Agent hooks were not changed. Check them with: "%s/gentrail" doctor\n' "$dir"
+  fi
   path_hint
 )
