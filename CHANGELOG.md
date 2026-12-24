@@ -30,8 +30,8 @@ and this project adheres to
 - Separated local hooks from SaaS-connected hooks in `gentrail hooks` and
   `gentrail setup`, made history import opt-in via `--import yes|no`, and
   unified live and historical tool call IDs for single-counting.
-- Kept all TUI keybinding hints exclusively in the footer and formatted spend
-  as `$12.34`.
+- Kept all TUI keybinding hints exclusively in the footer and formatted spend as
+  `$12.34`.
 
 ### Fixed
 

@@ -14,11 +14,11 @@ archive and checks its pinned SHA-256 digest before extraction. It needs `curl`,
 `tar` and either `sha256sum` or `shasum`. It doesn’t use sudo or change your
 shell configuration.
 
-For a reproducible roll-out, obtain the reviewed installer at its full commit
-ID and the SHA-256 of the release's `SHA256SUMS` from your deployment record.
-Run `sh install.sh --version "$TAG" --checksums-sha256 "$CHECKSUMS_SHA256"`.
-This checks the manifest before using its platform-specific archive digest.
-Using `--version` alone downloads both files from the release.
+For a reproducible roll-out, obtain the reviewed installer at its full commit ID
+and the SHA-256 of the release's `SHA256SUMS` from your deployment record. Run
+`sh install.sh --version "$TAG" --checksums-sha256 "$CHECKSUMS_SHA256"`. This
+checks the manifest before using its platform-specific archive digest. Using
+`--version` alone downloads both files from the release.
 
 On a repeat install, the installer compares the executable with a fresh verified
 download and checks the alias. An exact match prints the launch path. Any other

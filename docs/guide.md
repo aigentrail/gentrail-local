@@ -249,9 +249,9 @@ conversation that can’t be read in full counts as incomplete and is tried agai
 on the next run.
 
 If an upload stops partway through, `history-import --json` reports
-`status: interrupted` and the counts confirmed so far. An unacknowledged
-batch may already be stored. Repeat the import with the same window and scope
-without `--reset-cursor` or `--no-resume` to use the saved progress.
+`status: interrupted` and the counts confirmed so far. An unacknowledged batch
+may already be stored. Repeat the import with the same window and scope without
+`--reset-cursor` or `--no-resume` to use the saved progress.
 
 When a server rejects spans, both commands print the report and exit with code
 `2`. A legacy server may return no storage receipt. Both commands label these
