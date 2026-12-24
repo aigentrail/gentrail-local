@@ -5,7 +5,7 @@ use gentrail_local::{
     activity, analysis,
     cel::Condition,
     cel::Matcher,
-    connect, fix, guard, harness, hook, hooks, pii, presidio,
+    connect, fix, guard, harness, hook, hooks, legacy, pii, presidio,
     saas::ImportAgent,
     scan,
     scope::{Mode, Scope},
@@ -196,6 +196,9 @@ enum Command {
         mode: ProtectionMode,
         agent: hooks::Agent,
         home: Option<PathBuf>,
+    },
+    LegacyHook {
+        config: Option<PathBuf>,
     },
     GuardEvent {
         agent: Option<hooks::Agent>,
@@ -1117,6 +1120,17 @@ fn run(arguments: impl Iterator<Item = OsString>) -> Result<ExitCode, String> {
         Command::ProtectText { check, home } => {
             write_output(check.run(&home, &mut std::io::stdin().lock())?.as_bytes())?
         }
+        Command::LegacyHook { config } => {
+            let home = std::env::var_os("HOME").map(PathBuf::from);
+            let mut input = std::io::stdin().lock();
+            match legacy::answer(config.as_deref(), home.as_deref(), &mut input) {
+                legacy::Outcome::Allow => {}
+                legacy::Outcome::Notice(text) => {
+                    write_json(&serde_json::json!({"systemMessage":text}))?
+                }
+                legacy::Outcome::Block(text) => return Err(text),
+            }
+        }
         Command::GuardEvent { agent, check, home } => {
             if let Some(response) = check.run(agent, &home, &mut std::io::stdin().lock()) {
                 write_json(&response)?;
@@ -1386,6 +1400,14 @@ fn parse(arguments: impl Iterator<Item = OsString>) -> Result<Command, String> {
             check,
             home: home.into(),
         });
+    }
+    if command == "guard" && arguments.get(1).is_some_and(|value| value == "hook") {
+        let config = arguments
+            .iter()
+            .position(|value| value == "--config")
+            .and_then(|index| arguments.get(index + 1))
+            .map(PathBuf::from);
+        return Ok(Command::LegacyHook { config });
     }
     if command == "guard" {
         let [_, event, home] = arguments.as_slice() else {
