@@ -7,12 +7,10 @@
   channel="${GENTRAIL_CHANNEL:-stable}"
   version=""
   manifest_digest=""
-  force=false
   while [ "$#" -gt 0 ]; do
     case "$1" in
       --nightly) channel=nightly ;;
       --stable)  channel=stable ;;
-      --force)   force=true ;;
       --version)
         shift
         if [ "$#" -eq 0 ]; then
@@ -30,7 +28,7 @@
         fi
         manifest_digest="$1"
         ;;
-      *) echo "Unknown option: $1 (expected --nightly, --stable, --force, --version TAG or --checksums-sha256 HEX)" >&2; exit 1 ;;
+      *) echo "Unknown option: $1 (expected --nightly, --stable, --version TAG or --checksums-sha256 HEX)" >&2; exit 1 ;;
     esac
     shift
   done
@@ -64,18 +62,12 @@
     /*) ;;
     *) echo 'GENTRAIL_BIN_DIR must be an absolute path.' >&2; exit 1 ;;
   esac
-  # Only compare regular files. Never invoke a binary found at the destination.
-  existing=false
-  if [ -f "$dir/gentrail" ] && [ ! -L "$dir/gentrail" ] && [ -x "$dir/gentrail" ] &&
-     [ -L "$dir/gentrail-local" ] && [ "$(readlink "$dir/gentrail-local")" = gentrail ]; then
-    existing=true
-  elif [ -e "$dir/gentrail" ] || [ -L "$dir/gentrail" ] ||
-       [ -e "$dir/gentrail-local" ] || [ -L "$dir/gentrail-local" ]; then
-    if [ "$force" != true ] || [ -d "$dir/gentrail" ] || [ -d "$dir/gentrail-local" ]; then
-      echo "Refusing to replace existing files in $dir. Re-run with --force or set GENTRAIL_BIN_DIR." >&2
+  for name in gentrail gentrail-local; do
+    if [ -d "$dir/$name" ] && [ ! -L "$dir/$name" ]; then
+      echo "Refusing to replace directory $dir/$name. Set GENTRAIL_BIN_DIR to another directory." >&2
       exit 1
     fi
-  fi
+  done
   mkdir -p "$dir"
   tmp=$(mktemp -d "$dir/.gentrail.XXXXXXXX")
   trap 'rm -rf "$tmp"' EXIT
@@ -112,24 +104,21 @@
         ;;
     esac
   }
-  if [ "$existing" = true ]; then
-    if cmp -s gentrail "$dir/gentrail"; then
-      printf 'Gentrail Local (%s) is already up to date. Run: "%s/gentrail"\n' "$channel" "$dir"
-      path_hint
-      exit 0
-    fi
-    ./gentrail --version
-    mv -f gentrail "$dir/gentrail"
-    printf 'Updated Gentrail Local (%s). Run: "%s/gentrail"\n' "$channel" "$dir"
+  if [ -f "$dir/gentrail" ] && [ ! -L "$dir/gentrail" ] && [ -x "$dir/gentrail" ] &&
+     [ -L "$dir/gentrail-local" ] && [ "$(readlink "$dir/gentrail-local")" = gentrail ] &&
+     cmp -s gentrail "$dir/gentrail"; then
+    printf 'Gentrail Local (%s) is already up to date. Run: "%s/gentrail"\n' "$channel" "$dir"
     path_hint
     exit 0
   fi
-  ./gentrail --version
-  if [ "$force" = true ]; then
-    rm -f "$dir/gentrail" "$dir/gentrail-local"
+  verb=Installed
+  if [ -e "$dir/gentrail" ] || [ -L "$dir/gentrail" ]; then
+    verb=Updated
   fi
-  ln gentrail "$dir/"
-  ln -s gentrail "$dir/gentrail-local"
-  printf 'Installed Gentrail Local (%s). Run: "%s/gentrail"\n' "$channel" "$dir"
+  ./gentrail --version
+  mv -f gentrail "$dir/gentrail"
+  ln -s gentrail gentrail-local
+  mv -f gentrail-local "$dir/gentrail-local"
+  printf '%s Gentrail Local (%s). Run: "%s/gentrail"\n' "$verb" "$channel" "$dir"
   path_hint
 )
