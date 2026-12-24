@@ -14,6 +14,7 @@ use crate::report::Report;
 use rusqlite::config::DbConfig;
 use rusqlite::limits::Limit;
 use rusqlite::{Connection, MAIN_DB, OpenFlags};
+use sha2::{Digest, Sha256};
 use std::ffi::OsString;
 use std::fs::{self, File};
 use std::io;
@@ -230,6 +231,113 @@ fn has_regular_table(
         .map_err(|_| "cannot inspect conversation database".into())
 }
 
+const BLOB_HASH_WINDOW: usize = 4096;
+
+pub(crate) struct SqliteResume {
+    pub last_idx: i64,
+    pub prefix_count: i64,
+    pub prefix_payload_bytes: i64,
+    pub last_row_hash: [u8; 32],
+    pub core_counts: crate::history::CoreCounts,
+    pub prior_enrichments: crate::report::Counts,
+    pub pre_finish_coverage: crate::report::Coverage,
+    pub state: RecordState,
+    pub prior_events: Vec<crate::history::Event>,
+}
+
+pub(crate) struct SqliteTailState {
+    pub last_idx: i64,
+    pub prefix_count: i64,
+    pub prefix_payload_bytes: i64,
+    pub last_row_hash: [u8; 32],
+    pub pre_finish_coverage: crate::report::Coverage,
+    pub state: RecordState,
+}
+
+pub(crate) struct SqliteScanOutcome {
+    pub resumed: bool,
+    pub base_history_len: usize,
+    pub modified_history_indices: Vec<usize>,
+    pub tail_state: Option<SqliteTailState>,
+}
+
+fn non_blob_row_hash() -> [u8; 32] {
+    Sha256::digest(b"non-blob").into()
+}
+
+fn blob_prefix_suffix_hash(blob: &rusqlite::blob::Blob<'_>) -> Result<[u8; 32], String> {
+    let len = blob.len();
+    let mut hasher = Sha256::new();
+    hasher.update(b"blob:");
+    hasher.update((len as u64).to_le_bytes());
+    let mut buf = [0_u8; BLOB_HASH_WINDOW];
+    let head = len.min(BLOB_HASH_WINDOW);
+    if head > 0 {
+        blob.read_at_exact(&mut buf[..head], 0)
+            .map_err(|_| "cannot read conversation blob head")?;
+        hasher.update(&buf[..head]);
+    }
+    if len > BLOB_HASH_WINDOW {
+        let tail = (len - BLOB_HASH_WINDOW).min(BLOB_HASH_WINDOW);
+        let start = len - tail;
+        blob.read_at_exact(&mut buf[..tail], start)
+            .map_err(|_| "cannot read conversation blob tail")?;
+        hasher.update(&buf[..tail]);
+    }
+    Ok(hasher.finalize().into())
+}
+
+fn verify_steps_prefix(
+    connection: &Connection,
+    watchdog: &AtomicU32,
+    resume: &SqliteResume,
+) -> bool {
+    watchdog.store(0, Ordering::Relaxed);
+    let Ok((count, min_idx, max_idx, payload_bytes)) = connection.query_row(
+        "SELECT count(*), COALESCE(min(idx), -1), COALESCE(max(idx), -1), \
+         COALESCE(sum(CASE WHEN typeof(step_payload)='blob' THEN length(step_payload) ELSE 0 END), 0) \
+         FROM steps WHERE idx <= ?1",
+        [resume.last_idx],
+        |row| {
+            Ok((
+                row.get::<_, i64>(0)?,
+                row.get::<_, i64>(1)?,
+                row.get::<_, i64>(2)?,
+                row.get::<_, i64>(3)?,
+            ))
+        },
+    ) else {
+        return false;
+    };
+    if min_idx < 0
+        || count != resume.prefix_count
+        || max_idx != resume.last_idx
+        || payload_bytes != resume.prefix_payload_bytes
+    {
+        return false;
+    }
+    watchdog.store(0, Ordering::Relaxed);
+    let Ok((rowid, kind)) = connection.query_row(
+        "SELECT rowid, typeof(step_payload) FROM steps WHERE idx = ?1",
+        [resume.last_idx],
+        |row| Ok((row.get::<_, i64>(0)?, row.get::<_, String>(1)?)),
+    ) else {
+        return false;
+    };
+    let actual_hash = if kind == "blob" {
+        let Ok(blob) = connection.blob_open(MAIN_DB, "steps", "step_payload", rowid, true) else {
+            return false;
+        };
+        let Ok(hash) = blob_prefix_suffix_hash(&blob) else {
+            return false;
+        };
+        hash
+    } else {
+        non_blob_row_hash()
+    };
+    actual_hash == resume.last_row_hash
+}
+
 /// Stream rows directly from an on-disk SQLite conversation database in
 /// read-only mode without loading full files or large blobs into memory.
 pub(crate) fn scan_path(
@@ -238,6 +346,18 @@ pub(crate) fn scan_path(
     history: &mut Option<Vec<crate::history::Event>>,
     detector: Option<crate::records::ScanDetector>,
 ) -> Result<(), String> {
+    scan_path_incremental(path, report, history, detector, None).map(|_| ())
+}
+
+/// Stream rows from an on-disk SQLite conversation database, resuming from
+/// `idx > last_idx` when a valid prefix checkpoint is supplied.
+pub(crate) fn scan_path_incremental(
+    path: &Path,
+    report: &mut Report,
+    history: &mut Option<Vec<crate::history::Event>>,
+    detector: Option<crate::records::ScanDetector>,
+    resume: Option<SqliteResume>,
+) -> Result<SqliteScanOutcome, String> {
     let opened = open_database(path)?;
     scan_connection(
         &opened.connection,
@@ -245,6 +365,7 @@ pub(crate) fn scan_path(
         report,
         history,
         detector,
+        resume,
     )
 }
 
@@ -254,31 +375,80 @@ fn scan_connection(
     report: &mut Report,
     history: &mut Option<Vec<crate::history::Event>>,
     detector: Option<crate::records::ScanDetector>,
-) -> Result<(), String> {
+    resume: Option<SqliteResume>,
+) -> Result<SqliteScanOutcome, String> {
     if !has_regular_table(connection, watchdog, "steps")? {
         report.coverage.unsupported_files += 1;
-        return Ok(());
+        return Ok(SqliteScanOutcome {
+            resumed: false,
+            base_history_len: 0,
+            modified_history_indices: Vec::new(),
+            tail_state: None,
+        });
     }
+    let valid_resume = resume.filter(|r| verify_steps_prefix(connection, watchdog, r));
+    let (
+        resumed,
+        start_after_idx,
+        mut previous,
+        mut prefix_count,
+        mut prefix_payload_bytes,
+        mut last_row_hash,
+        mut state,
+    ) = if let Some(resume) = valid_resume {
+        let base_len = resume.prior_events.len();
+        report.coverage = resume.pre_finish_coverage;
+        resume.core_counts.apply_to(&mut report.agy);
+        report.agy.merge_enrichments(&resume.prior_enrichments);
+        let mut state = resume.state;
+        state.base_history_len = base_len;
+        state.modified_history_indices.clear();
+        state.history = Some(resume.prior_events);
+        state.detector = detector;
+        (
+            true,
+            resume.last_idx,
+            Some(resume.last_idx),
+            resume.prefix_count,
+            resume.prefix_payload_bytes,
+            Some(resume.last_row_hash),
+            state,
+        )
+    } else {
+        let mut state = RecordState::default();
+        state.history = history.take();
+        state.detector = detector;
+        (false, -1_i64, None, 0_i64, 0_i64, None, state)
+    };
+    let base_history_len = state.base_history_len;
     watchdog.store(0, Ordering::Relaxed);
-    let mut query = match connection
-        .prepare("SELECT rowid, idx, typeof(step_payload) FROM steps ORDER BY idx")
-    {
+    let sql = if resumed {
+        "SELECT rowid, idx, typeof(step_payload) FROM steps WHERE idx > ?1 ORDER BY idx"
+    } else {
+        "SELECT rowid, idx, typeof(step_payload) FROM steps ORDER BY idx"
+    };
+    let mut query = match connection.prepare(sql) {
         Ok(query) => query,
         Err(_) => {
             report.coverage.unsupported_files += 1;
-            return Ok(());
+            return Ok(SqliteScanOutcome {
+                resumed: false,
+                base_history_len: 0,
+                modified_history_indices: Vec::new(),
+                tail_state: None,
+            });
         }
     };
-    let mut rows = query
-        .query([])
-        .map_err(|_| "cannot query conversation database")?;
-    let mut state = RecordState::default();
-    state.history = history.take();
-    state.detector = detector;
+    let mut rows = if resumed {
+        query.query([start_after_idx])
+    } else {
+        query.query([])
+    }
+    .map_err(|_| "cannot query conversation database")?;
     if has_parent_references(connection, watchdog) {
         state.mark_subagent();
     }
-    let mut previous = None;
+    let mut last_new_row: Option<(i64, bool)> = None;
     loop {
         watchdog.store(0, Ordering::Relaxed);
         let Some(row) = rows
@@ -293,27 +463,62 @@ fn scan_connection(
             return Err("invalid conversation step order".into());
         }
         previous = Some(index);
+        prefix_count += 1;
         let kind = row
             .get_ref(2)
             .ok()
             .and_then(|v| v.as_str().ok())
             .unwrap_or("");
         if kind != "blob" {
+            last_new_row = Some((rowid, false));
             report.coverage.invalid_records += 1;
             continue;
         }
         let Ok(blob) = connection.blob_open(MAIN_DB, "steps", "step_payload", rowid, true) else {
+            last_new_row = Some((rowid, false));
             report.coverage.invalid_records += 1;
             continue;
         };
+        prefix_payload_bytes += blob.len() as i64;
+        last_new_row = Some((rowid, true));
         match decode_scan_step_stream(&blob) {
             Ok(step) => crate::agy::record_stream_step(&blob, step, &mut state, report)?,
             Err(_) => report.coverage.invalid_records += 1,
         }
     }
+    if let Some((rowid, is_blob)) = last_new_row {
+        last_row_hash = if is_blob {
+            connection
+                .blob_open(MAIN_DB, "steps", "step_payload", rowid, true)
+                .ok()
+                .and_then(|blob| blob_prefix_suffix_hash(&blob).ok())
+        } else {
+            Some(non_blob_row_hash())
+        };
+    }
     *history = state.history.take();
+    let modified_history_indices = std::mem::take(&mut state.modified_history_indices);
+    let pre_finish_coverage = report.coverage.clone();
     state.finish(report);
-    Ok(())
+    let tail_state = match (previous, last_row_hash) {
+        (Some(last_idx), Some(last_row_hash)) if report.coverage.bounded.is_none() => {
+            Some(SqliteTailState {
+                last_idx,
+                prefix_count,
+                prefix_payload_bytes,
+                last_row_hash,
+                pre_finish_coverage,
+                state,
+            })
+        }
+        _ => None,
+    };
+    Ok(SqliteScanOutcome {
+        resumed,
+        base_history_len,
+        modified_history_indices,
+        tail_state,
+    })
 }
 
 /// Extract tool-call observations and model usage records from a native

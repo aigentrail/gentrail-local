@@ -11,7 +11,77 @@ use sha2::{Digest, Sha256};
 use std::path::Path;
 
 pub(crate) const EVENTS_MAX: usize = 200_000;
+pub(crate) const TAIL_CURSOR_SCHEMA_VERSION: u32 = 1;
+const TAIL_CURSOR_BYTES_MAX: usize = (1 << 20) - 4096;
 const DATABASE_ERROR: &str = "cannot read or update local history";
+
+#[derive(Clone, Default, serde::Serialize, serde::Deserialize)]
+pub(crate) struct CoreCounts {
+    pub tasks: u64,
+    pub tool_calls: u64,
+    pub failed_tool_calls: u64,
+    pub retry_loops: u64,
+    pub potentially_risky_actions: u64,
+    pub potential_pii_outputs: u64,
+    pub frustration: crate::frustration::FrustrationSignals,
+}
+
+impl CoreCounts {
+    pub(crate) fn from_counts(counts: &Counts) -> Self {
+        Self {
+            tasks: counts.tasks,
+            tool_calls: counts.tool_calls,
+            failed_tool_calls: counts.failed_tool_calls,
+            retry_loops: counts.retry_loops,
+            potentially_risky_actions: counts.potentially_risky_actions,
+            potential_pii_outputs: counts.potential_pii_outputs,
+            frustration: counts.frustration,
+        }
+    }
+
+    pub(crate) fn apply_to(&self, counts: &mut Counts) {
+        counts.tasks = self.tasks;
+        counts.tool_calls = self.tool_calls;
+        counts.failed_tool_calls = self.failed_tool_calls;
+        counts.retry_loops = self.retry_loops;
+        counts.potentially_risky_actions = self.potentially_risky_actions;
+        counts.potential_pii_outputs = self.potential_pii_outputs;
+        counts.frustration = self.frustration;
+    }
+}
+
+#[derive(Clone, serde::Serialize, serde::Deserialize)]
+pub(crate) enum TailKind {
+    JsonLines {
+        dev: u64,
+        ino: u64,
+        offset: u64,
+        head_len: u32,
+        head_hash: [u8; 32],
+        tail_len: u32,
+        tail_hash: [u8; 32],
+    },
+    SqliteAgy {
+        dev: u64,
+        ino: u64,
+        last_idx: i64,
+        prefix_count: i64,
+        prefix_payload_bytes: i64,
+        last_row_hash: [u8; 32],
+    },
+}
+
+/// Content-free incremental resume checkpoint for an active transcript.
+#[derive(Clone, serde::Serialize, serde::Deserialize)]
+pub(crate) struct TailCursor {
+    pub schema_version: u32,
+    pub analysis_version: String,
+    pub kind: TailKind,
+    pub attribution_selected: bool,
+    pub core_counts: CoreCounts,
+    pub pre_finish_coverage: Coverage,
+    pub state: crate::records::RecordState,
+}
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize)]
 pub struct Event {
@@ -265,6 +335,10 @@ impl History {
                 session_key TEXT PRIMARY KEY REFERENCES sessions ON DELETE CASCADE,
                 payload TEXT NOT NULL
             );
+            CREATE TABLE IF NOT EXISTS tail_cursors (
+                session_key TEXT PRIMARY KEY REFERENCES sessions ON DELETE CASCADE,
+                payload TEXT NOT NULL
+            );
             CREATE INDEX IF NOT EXISTS sessions_revision ON sessions(revision);
             CREATE INDEX IF NOT EXISTS events_timestamp ON tool_events(session_key,timestamp);
         ")?;
@@ -309,71 +383,218 @@ impl History {
             repeated_tool_approaches: counts.repeated_tool_approaches,
         })
         .map_err(|_| DATABASE_ERROR)?;
-        self.connection
-            .execute(
+        let mut stmt = self
+            .connection
+            .prepare_cached(
                 "INSERT OR REPLACE INTO session_enrichments(session_key, payload) VALUES(?, ?)",
-                params![key, payload],
             )
+            .map_err(|_| DATABASE_ERROR)?;
+        stmt.execute(params![key, payload])
             .map_err(|_| DATABASE_ERROR)?;
         Ok(())
     }
 
     pub(crate) fn load_enrichments(&self, key: &str) -> Option<Counts> {
-        #[derive(serde::Deserialize)]
-        struct Enrichments {
-            #[serde(default)]
-            tool_stats: std::collections::BTreeMap<String, crate::report::ToolStats>,
-            #[serde(default)]
-            failure_categories: std::collections::BTreeMap<String, u64>,
-            #[serde(default)]
-            internal_advisor_messages: u64,
-            #[serde(default)]
-            turns_with_errors: u64,
-            #[serde(default)]
-            turns_with_three_plus_errors: u64,
-            #[serde(default)]
-            turns_with_fifty_plus_calls: u64,
-            #[serde(default)]
-            repeated_tool_approaches: u64,
-        }
-        let payload: String = self
+        let mut stmt = self
             .connection
-            .query_row(
-                "SELECT payload FROM session_enrichments WHERE session_key = ?",
-                [key],
-                |row| row.get(0),
-            )
+            .prepare_cached("SELECT payload FROM session_enrichments WHERE session_key = ?")
             .ok()?;
-        let parsed: Enrichments = serde_json::from_str(&payload).ok()?;
-        Some(Counts {
-            tool_stats: parsed.tool_stats,
-            failure_categories: parsed.failure_categories,
-            internal_advisor_messages: parsed.internal_advisor_messages,
-            turns_with_errors: parsed.turns_with_errors,
-            turns_with_three_plus_errors: parsed.turns_with_three_plus_errors,
-            turns_with_fifty_plus_calls: parsed.turns_with_fifty_plus_calls,
-            repeated_tool_approaches: parsed.repeated_tool_approaches,
-            ..Counts::default()
-        })
+        let payload: String = stmt.query_row([key], |row| row.get(0)).ok()?;
+        parse_enrichments(&payload)
     }
 
-    pub(crate) fn load(
+    pub(crate) fn load_tail_cursor(
+        &self,
+        key: &str,
+        expected_analysis_version: &str,
+    ) -> Option<TailCursor> {
+        let mut stmt = self
+            .connection
+            .prepare_cached("SELECT payload FROM tail_cursors WHERE session_key = ?")
+            .ok()?;
+        let payload: String = stmt.query_row([key], |row| row.get(0)).ok()?;
+        let cursor: TailCursor = serde_json::from_str(&payload).ok()?;
+        (cursor.schema_version == TAIL_CURSOR_SCHEMA_VERSION
+            && cursor.analysis_version == expected_analysis_version)
+            .then_some(cursor)
+    }
+
+    pub(crate) fn save_tail_cursor(&self, key: &str, cursor: &TailCursor) -> Result<(), String> {
+        let Ok(payload) = serde_json::to_string(cursor) else {
+            return Ok(());
+        };
+        if payload.len() > TAIL_CURSOR_BYTES_MAX {
+            let _ = self
+                .connection
+                .execute("DELETE FROM tail_cursors WHERE session_key = ?", [key]);
+            return Ok(());
+        }
+        let mut stmt = self
+            .connection
+            .prepare_cached(
+                "INSERT OR REPLACE INTO tail_cursors(session_key, payload) VALUES(?, ?)",
+            )
+            .map_err(|_| DATABASE_ERROR)?;
+        stmt.execute(params![key, payload])
+            .map_err(|_| DATABASE_ERROR)?;
+        Ok(())
+    }
+
+    pub(crate) fn clear_tail_cursor(&self, key: &str) -> Result<(), String> {
+        let mut stmt = self
+            .connection
+            .prepare_cached("DELETE FROM tail_cursors WHERE session_key = ?")
+            .map_err(|_| DATABASE_ERROR)?;
+        stmt.execute([key]).map_err(|_| DATABASE_ERROR)?;
+        Ok(())
+    }
+
+    /// Aggregates a cached session in SQL directly into `report`, avoiding
+    /// per-event allocation when recommendations (`Observations`) are not needed.
+    pub(crate) fn apply_cached_summary(
+        &self,
+        key: &str,
+        fingerprint: &str,
+        window_fingerprint: Option<&str>,
+        source: Source,
+        report: &mut Report,
+    ) -> Result<bool, String> {
+        let mut stmt = self
+            .connection
+            .prepare_cached(
+                "SELECT s.summary, e.payload FROM sessions s \
+                 JOIN session_enrichments e ON e.session_key = s.session_key \
+                 WHERE s.session_key=? AND s.fingerprint IN (?,?)",
+            )
+            .map_err(|_| DATABASE_ERROR)?;
+        let row: Option<(String, String)> = stmt
+            .query_row(params![key, fingerprint, window_fingerprint], |row| {
+                Ok((row.get(0)?, row.get(1)?))
+            })
+            .optional()
+            .map_err(|_| DATABASE_ERROR)?;
+        let Some((summary, enrichments_json)) = row else {
+            return Ok(false);
+        };
+        let Some(enriched) = parse_enrichments(&enrichments_json) else {
+            return Ok(false);
+        };
+        let coverage: Coverage = serde_json::from_str(&summary).map_err(|_| DATABASE_ERROR)?;
+        let start = report
+            .window_start
+            .to_rfc3339_opts(chrono::SecondsFormat::Nanos, true);
+        let end = report
+            .window_end_exclusive
+            .to_rfc3339_opts(chrono::SecondsFormat::Nanos, true);
+        let mut agg = self
+            .connection
+            .prepare_cached(
+                "SELECT COUNT(*), COALESCE(SUM(tasks),0), COALESCE(SUM(calls),0), \
+                 COALESCE(SUM(failed),0), COALESCE(SUM(retries),0), \
+                 COALESCE(SUM(correction_turns),0), COALESCE(SUM(repeated_prompts),0), \
+                 COALESCE(SUM(rapid_aborts),0), COALESCE(SUM(tool_failure_streaks),0) \
+                 FROM tool_events WHERE session_key=? AND timestamp>=? AND timestamp<?",
+            )
+            .map_err(|_| DATABASE_ERROR)?;
+        let (event_count, mut counts) = agg
+            .query_row(params![key, &start, &end], |row| {
+                let event_count = read_count(row, 0)?;
+                Ok((
+                    event_count,
+                    Counts {
+                        tasks: read_count(row, 1)?,
+                        tool_calls: read_count(row, 2)?,
+                        failed_tool_calls: read_count(row, 3)?,
+                        retry_loops: read_count(row, 4)?,
+                        frustration: crate::frustration::FrustrationSignals {
+                            correction_turns: read_count(row, 5)?,
+                            repeated_prompts: read_count(row, 6)?,
+                            rapid_aborts: read_count(row, 7)?,
+                            tool_failure_streaks: read_count(row, 8)?,
+                        },
+                        ..Counts::default()
+                    },
+                ))
+            })
+            .map_err(|_| DATABASE_ERROR)?;
+        if event_count > EVENTS_MAX as u64 {
+            return Err("local history event limit exceeded".into());
+        }
+        if event_count > 0 {
+            let mut findings_stmt = self
+                .connection
+                .prepare_cached(
+                    "SELECT f.kind, COALESCE(SUM(f.count),0) FROM findings f \
+                     JOIN tool_events e ON e.session_key=f.session_key AND e.event_index=f.event_index \
+                     WHERE e.session_key=? AND e.timestamp>=? AND e.timestamp<? GROUP BY f.kind",
+                )
+                .map_err(|_| DATABASE_ERROR)?;
+            let finding_rows = findings_stmt
+                .query_map(params![key, &start, &end], |row| {
+                    Ok((row.get::<_, i64>(0)?, read_count(row, 1)?))
+                })
+                .map_err(|_| DATABASE_ERROR)?;
+            for row in finding_rows {
+                let (kind, count) = row.map_err(|_| DATABASE_ERROR)?;
+                match kind {
+                    0 => counts.potentially_risky_actions += count,
+                    1 => counts.potential_pii_outputs += count,
+                    _ => {}
+                }
+            }
+            let mut diag_stmt = self
+                .connection
+                .prepare_cached(
+                    "SELECT timestamp, diagnostics FROM tool_events \
+                     WHERE session_key=? AND timestamp>=? AND timestamp<? AND diagnostics IS NOT NULL \
+                     ORDER BY event_index",
+                )
+                .map_err(|_| DATABASE_ERROR)?;
+            let diag_rows = diag_stmt
+                .query_map(params![key, &start, &end], |row| {
+                    Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
+                })
+                .map_err(|_| DATABASE_ERROR)?;
+            for row in diag_rows {
+                let (timestamp, diagnostics) = row.map_err(|_| DATABASE_ERROR)?;
+                let timestamp: DateTime<Utc> = timestamp.parse().map_err(|_| DATABASE_ERROR)?;
+                let metadata: LocalMetadata =
+                    serde_json::from_str(&diagnostics).map_err(|_| DATABASE_ERROR)?;
+                merge_event_diagnostics(report, timestamp, metadata.diagnostics);
+            }
+        }
+        merge_coverage(&mut report.coverage, &coverage);
+        let target_counts = source_counts_mut(report, source);
+        target_counts.merge(&counts);
+        target_counts.merge_enrichments(&enriched);
+        Ok(true)
+    }
+
+    pub(crate) fn load_with_enrichments(
         &self,
         key: &str,
         fingerprint: &str,
         window_fingerprint: Option<&str>,
         report: &Report,
-    ) -> Result<Option<(Coverage, Vec<Event>)>, String> {
-        let summary: Option<String> = self
+    ) -> Result<Option<(Coverage, Vec<Event>, Counts)>, String> {
+        let mut stmt = self
             .connection
-            .query_row(
-                "SELECT summary FROM sessions WHERE session_key=? AND fingerprint IN (?,?)",
-                params![key, fingerprint, window_fingerprint],
-                |row| row.get(0),
+            .prepare_cached(
+                "SELECT s.summary, e.payload FROM sessions s \
+                 JOIN session_enrichments e ON e.session_key = s.session_key \
+                 WHERE s.session_key=? AND s.fingerprint IN (?,?)",
             )
+            .map_err(|_| DATABASE_ERROR)?;
+        let row: Option<(String, String)> = stmt
+            .query_row(params![key, fingerprint, window_fingerprint], |row| {
+                Ok((row.get(0)?, row.get(1)?))
+            })
             .optional()
             .map_err(|_| DATABASE_ERROR)?;
-        let Some(summary) = summary else {
+        let Some((summary, enrichments_json)) = row else {
+            return Ok(None);
+        };
+        let Some(enriched) = parse_enrichments(&enrichments_json) else {
             return Ok(None);
         };
         let coverage: Coverage = serde_json::from_str(&summary).map_err(|_| DATABASE_ERROR)?;
@@ -381,16 +602,19 @@ impl History {
             key,
             Some((report.window_start, report.window_end_exclusive)),
         )?;
-        Ok(Some((coverage, events)))
+        Ok(Some((coverage, events, enriched)))
+    }
+
+    pub(crate) fn all_events(&self, key: &str) -> Result<Vec<Event>, String> {
+        self.events(key, None)
     }
 
     pub(crate) fn has_events(&self, key: &str) -> Result<bool, String> {
-        self.connection
-            .query_row(
-                "SELECT EXISTS(SELECT 1 FROM tool_events WHERE session_key=?)",
-                [key],
-                |row| row.get(0),
-            )
+        let mut stmt = self
+            .connection
+            .prepare_cached("SELECT EXISTS(SELECT 1 FROM tool_events WHERE session_key=?)")
+            .map_err(|_| DATABASE_ERROR)?;
+        stmt.query_row([key], |row| row.get(0))
             .map_err(|_| DATABASE_ERROR.into())
     }
 
@@ -434,41 +658,68 @@ impl History {
                     summary
                 ],
             )?;
-            let mut insert =
-                transaction.prepare("INSERT INTO tool_events VALUES(?,?,?,?,?,?,?,?,?,?,?,?)")?;
-            let mut finding = transaction.prepare("INSERT INTO findings VALUES(?,?,?,?)")?;
+            let mut insert = transaction
+                .prepare_cached("INSERT INTO tool_events VALUES(?,?,?,?,?,?,?,?,?,?,?,?)")?;
+            let mut finding = transaction.prepare_cached("INSERT INTO findings VALUES(?,?,?,?)")?;
             for (index, event) in events.iter().enumerate() {
-                let counts = &event.counts;
-                insert.execute(params![
-                    key,
-                    index as i64,
-                    event
-                        .timestamp
-                        .to_rfc3339_opts(chrono::SecondsFormat::Nanos, true),
-                    sql_count(counts.tasks)?,
-                    sql_count(counts.tool_calls)?,
-                    sql_count(counts.failed_tool_calls)?,
-                    sql_count(counts.retry_loops)?,
-                    (event.diagnostics != crate::fix::Diagnostics::default()
-                        || !event.patterns.is_empty())
-                    .then(|| serde_json::to_string(&LocalMetadata {
-                        diagnostics: event.diagnostics.clone(),
-                        patterns: event.patterns.clone(),
-                    }))
-                    .transpose()
-                    .map_err(|_| rusqlite::Error::InvalidQuery)?,
-                    sql_count(counts.frustration.correction_turns)?,
-                    sql_count(counts.frustration.repeated_prompts)?,
-                    sql_count(counts.frustration.rapid_aborts)?,
-                    sql_count(counts.frustration.tool_failure_streaks)?,
-                ])?;
-                for (kind, count) in [
-                    (0, counts.potentially_risky_actions),
-                    (1, counts.potential_pii_outputs),
-                ] {
-                    if count > 0 {
-                        finding.execute(params![key, index as i64, kind, sql_count(count)?])?;
+                insert_event(&mut insert, &mut finding, key, index, event)?;
+            }
+            Ok(())
+        };
+        write().map_err(|_| DATABASE_ERROR)?;
+        transaction.commit().map_err(|_| DATABASE_ERROR.into())
+    }
+
+    /// Incrementally updates a session in place, touching only mutated earlier
+    /// events and newly appended tail events while advancing the sync revision.
+    pub(crate) fn append_tail(
+        &mut self,
+        key: &str,
+        fingerprint: &str,
+        coverage: &Coverage,
+        events: &[Event],
+        base_len: usize,
+        modified_indices: &[usize],
+    ) -> Result<(), String> {
+        let summary = serde_json::to_string(coverage).map_err(|_| DATABASE_ERROR)?;
+        let transaction = self.connection.savepoint().map_err(|_| DATABASE_ERROR)?;
+        let write = || -> rusqlite::Result<()> {
+            transaction.execute("INSERT INTO revisions DEFAULT VALUES", [])?;
+            let revision = transaction.last_insert_rowid();
+            transaction.execute("DELETE FROM revisions WHERE revision < ?", [revision])?;
+            let updated = transaction.execute(
+                "UPDATE sessions SET fingerprint=?, revision=?, summary=? WHERE session_key=?",
+                params![fingerprint, revision, summary, key],
+            )?;
+            if updated != 1 {
+                return Err(rusqlite::Error::InvalidQuery);
+            }
+            if !modified_indices.is_empty() {
+                let mut seen = std::collections::BTreeSet::new();
+                let mut delete_event = transaction.prepare_cached(
+                    "DELETE FROM tool_events WHERE session_key=? AND event_index=?",
+                )?;
+                let mut insert = transaction
+                    .prepare_cached("INSERT INTO tool_events VALUES(?,?,?,?,?,?,?,?,?,?,?,?)")?;
+                let mut finding =
+                    transaction.prepare_cached("INSERT INTO findings VALUES(?,?,?,?)")?;
+                for &index in modified_indices {
+                    if index < base_len
+                        && seen.insert(index)
+                        && let Some(event) = events.get(index)
+                    {
+                        delete_event.execute(params![key, index as i64])?;
+                        insert_event(&mut insert, &mut finding, key, index, event)?;
                     }
+                }
+            }
+            if base_len < events.len() {
+                let mut insert = transaction
+                    .prepare_cached("INSERT INTO tool_events VALUES(?,?,?,?,?,?,?,?,?,?,?,?)")?;
+                let mut finding =
+                    transaction.prepare_cached("INSERT INTO findings VALUES(?,?,?,?)")?;
+                for (offset, event) in events[base_len..].iter().enumerate() {
+                    insert_event(&mut insert, &mut finding, key, base_len + offset, event)?;
                 }
             }
             Ok(())
@@ -482,10 +733,18 @@ impl History {
         key: &str,
         window: Option<(DateTime<Utc>, DateTime<Utc>)>,
     ) -> Result<Vec<Event>, String> {
-        let mut query = self.connection.prepare("SELECT timestamp,tasks,calls,failed,retries,correction_turns,repeated_prompts,rapid_aborts,tool_failure_streaks,
-            COALESCE((SELECT count FROM findings f WHERE f.session_key=e.session_key AND f.event_index=e.event_index AND kind=0),0),
-            COALESCE((SELECT count FROM findings f WHERE f.session_key=e.session_key AND f.event_index=e.event_index AND kind=1),0),diagnostics
-            FROM tool_events e WHERE session_key=? AND (? IS NULL OR timestamp>=?) AND (? IS NULL OR timestamp<?) ORDER BY event_index LIMIT ?")
+        let mut query = self
+            .connection
+            .prepare_cached(
+                "SELECT e.timestamp,e.tasks,e.calls,e.failed,e.retries,e.correction_turns,\
+                 e.repeated_prompts,e.rapid_aborts,e.tool_failure_streaks,\
+                 COALESCE(f0.count,0),COALESCE(f1.count,0),e.diagnostics \
+                 FROM tool_events e \
+                 LEFT JOIN findings f0 ON f0.session_key=e.session_key AND f0.event_index=e.event_index AND f0.kind=0 \
+                 LEFT JOIN findings f1 ON f1.session_key=e.session_key AND f1.event_index=e.event_index AND f1.kind=1 \
+                 WHERE e.session_key=? AND (? IS NULL OR e.timestamp>=?) AND (? IS NULL OR e.timestamp<?) \
+                 ORDER BY e.event_index LIMIT ?",
+            )
             .map_err(|_| DATABASE_ERROR)?;
         let start = window.map(|w| w.0.to_rfc3339_opts(chrono::SecondsFormat::Nanos, true));
         let end = window.map(|w| w.1.to_rfc3339_opts(chrono::SecondsFormat::Nanos, true));
@@ -606,6 +865,107 @@ struct LocalMetadata {
     patterns: Vec<crate::analysis::Pattern>,
 }
 
+fn parse_enrichments(payload: &str) -> Option<Counts> {
+    #[derive(serde::Deserialize)]
+    struct Enrichments {
+        #[serde(default)]
+        tool_stats: std::collections::BTreeMap<String, crate::report::ToolStats>,
+        #[serde(default)]
+        failure_categories: std::collections::BTreeMap<String, u64>,
+        #[serde(default)]
+        internal_advisor_messages: u64,
+        #[serde(default)]
+        turns_with_errors: u64,
+        #[serde(default)]
+        turns_with_three_plus_errors: u64,
+        #[serde(default)]
+        turns_with_fifty_plus_calls: u64,
+        #[serde(default)]
+        repeated_tool_approaches: u64,
+    }
+    let parsed: Enrichments = serde_json::from_str(payload).ok()?;
+    Some(Counts {
+        tool_stats: parsed.tool_stats,
+        failure_categories: parsed.failure_categories,
+        internal_advisor_messages: parsed.internal_advisor_messages,
+        turns_with_errors: parsed.turns_with_errors,
+        turns_with_three_plus_errors: parsed.turns_with_three_plus_errors,
+        turns_with_fifty_plus_calls: parsed.turns_with_fifty_plus_calls,
+        repeated_tool_approaches: parsed.repeated_tool_approaches,
+        ..Counts::default()
+    })
+}
+
+fn insert_event(
+    insert: &mut rusqlite::CachedStatement<'_>,
+    finding: &mut rusqlite::CachedStatement<'_>,
+    key: &str,
+    index: usize,
+    event: &Event,
+) -> rusqlite::Result<()> {
+    let counts = &event.counts;
+    insert.execute(params![
+        key,
+        index as i64,
+        event
+            .timestamp
+            .to_rfc3339_opts(chrono::SecondsFormat::Nanos, true),
+        sql_count(counts.tasks)?,
+        sql_count(counts.tool_calls)?,
+        sql_count(counts.failed_tool_calls)?,
+        sql_count(counts.retry_loops)?,
+        (event.diagnostics != crate::fix::Diagnostics::default() || !event.patterns.is_empty())
+            .then(|| serde_json::to_string(&LocalMetadata {
+                diagnostics: event.diagnostics.clone(),
+                patterns: event.patterns.clone(),
+            }))
+            .transpose()
+            .map_err(|_| rusqlite::Error::InvalidQuery)?,
+        sql_count(counts.frustration.correction_turns)?,
+        sql_count(counts.frustration.repeated_prompts)?,
+        sql_count(counts.frustration.rapid_aborts)?,
+        sql_count(counts.frustration.tool_failure_streaks)?,
+    ])?;
+    for (kind, count) in [
+        (0, counts.potentially_risky_actions),
+        (1, counts.potential_pii_outputs),
+    ] {
+        if count > 0 {
+            finding.execute(params![key, index as i64, kind, sql_count(count)?])?;
+        }
+    }
+    Ok(())
+}
+
+fn source_counts_mut(report: &mut Report, source: Source) -> &mut Counts {
+    match source {
+        Source::Claude => &mut report.claude,
+        Source::Codex => &mut report.codex,
+        Source::Pi => &mut report.pi,
+        Source::Omp => &mut report.omp,
+        Source::Agy => &mut report.agy,
+    }
+}
+
+fn merge_event_diagnostics(
+    report: &mut Report,
+    timestamp: DateTime<Utc>,
+    diagnostics: crate::fix::Diagnostics,
+) {
+    if diagnostics.replay.iter().any(|row| row.matches > 0) {
+        let day = report
+            .diagnostics
+            .replay_days
+            .entry(timestamp.date_naive())
+            .or_default();
+        for (total, sample) in day.iter_mut().zip(diagnostics.replay) {
+            total.merge(sample);
+        }
+        debug_assert!(report.diagnostics.replay_days.len() <= 31);
+    }
+    report.diagnostics.merge(diagnostics);
+}
+
 fn target_key(target: &str) -> Result<String, String> {
     if target.is_empty() || target.len() > 4096 {
         return Err("invalid local sync target".into());
@@ -645,28 +1005,10 @@ fn sql_count(count: u64) -> rusqlite::Result<i64> {
 
 pub(crate) fn apply(report: &mut Report, source: Source, coverage: &Coverage, events: &[Event]) {
     merge_coverage(&mut report.coverage, coverage);
-    let counts = match source {
-        Source::Claude => &mut report.claude,
-        Source::Codex => &mut report.codex,
-        Source::Pi => &mut report.pi,
-        Source::Omp => &mut report.omp,
-        Source::Agy => &mut report.agy,
-    };
     for event in events {
         if event.timestamp >= report.window_start && event.timestamp < report.window_end_exclusive {
-            counts.merge(&event.counts);
-            if event.diagnostics.replay.iter().any(|row| row.matches > 0) {
-                let day = report
-                    .diagnostics
-                    .replay_days
-                    .entry(event.timestamp.date_naive())
-                    .or_default();
-                for (total, sample) in day.iter_mut().zip(event.diagnostics.replay) {
-                    total.merge(sample);
-                }
-                debug_assert!(report.diagnostics.replay_days.len() <= 31);
-            }
-            report.diagnostics.merge(event.diagnostics.clone());
+            source_counts_mut(report, source).merge(&event.counts);
+            merge_event_diagnostics(report, event.timestamp, event.diagnostics.clone());
         }
     }
 }

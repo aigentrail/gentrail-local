@@ -320,3 +320,172 @@ fn restricted_scope_cache_cannot_widen_results_or_duplicate_exports() -> TestRes
     );
     Ok(())
 }
+
+#[test]
+fn jsonl_incremental_tail_matches_full_scan_and_falls_back_on_rewrites() -> TestResult {
+    let home = tempfile::tempdir()?;
+    let relative = ".claude/projects/p/active.jsonl";
+    let path = home.path().join(relative);
+    let part1 = concat!(
+        r#"{"timestamp":"2026-01-03T00:00:00Z","type":"user","message":{"content":"first canary-prompt-alpha"}}"#,
+        "\n",
+        r#"{"timestamp":"2026-01-03T00:00:01Z","type":"assistant","message":{"content":[{"type":"tool_use","id":"c1","name":"Bash","input":{"command":"rm -rf /tmp/canary-path"}}]}}"#,
+        "\n",
+        r#"{"timestamp":"2026-01-03T00:00:02Z","type":"user","message":{"content":[{"type":"tool_result","tool_use_id":"c1","is_error":true,"content":"failed 1"}]}}"#,
+        "\n",
+        r#"{"timestamp":"2026-01-03T00:00:03Z","type":"assistant","message":{"content":[{"type":"tool_use","id":"c2","name":"Bash","input":{"command":"rm -rf /tmp/canary-path"}}]}}"#,
+        "\n",
+        r#"{"timestamp":"2026-01-03T00:00:04Z","type":"user","message":{"content":[{"type":"tool_result","tool_use_id":"c2","is_error":true,"content":"failed 2"}]}}"#,
+        "\n",
+        r#"{"timestamp":"2026-01-03T00:00:05Z","type":"assistant","message":{"content":[{"type":"tool_use","id":"c3","name":"Bash","input":{"command":"rm -rf /tmp/canary-path"}}]}}"#,
+        "\n"
+    );
+    install(home.path(), relative, part1.as_bytes())?;
+    let end = END.parse()?;
+    let first = scan::scan_cached(home.path(), end, &Scope::User)?;
+    assert_eq!(first, scan::scan(home.path(), end)?);
+    assert_eq!(first.claude.tool_calls, 3);
+    assert_eq!(first.claude.retry_loops, 0);
+    assert_eq!(first.coverage.unresolved_tool_calls, 1);
+
+    let rev1 = History::open(home.path())?
+        .pending("cloud")?
+        .through_revision;
+
+    // Append resolution of pending call c3 (completes retry loop) plus PII output.
+    let part2 = concat!(
+        r#"{"timestamp":"2026-01-03T00:00:06Z","type":"user","message":{"content":[{"type":"tool_result","tool_use_id":"c3","is_error":true,"content":"jane@example.com failed 3"}]}}"#,
+        "\n",
+        r#"{"timestamp":"2026-01-03T00:00:07Z","type":"user","message":{"content":"second task"}}"#,
+        "\n"
+    );
+    fs::OpenOptions::new()
+        .append(true)
+        .open(&path)?
+        .write_all(part2.as_bytes())?;
+    let second = scan::scan_cached(home.path(), end, &Scope::User)?;
+    let expected_second = scan::scan(home.path(), end)?;
+    assert_eq!(second, expected_second);
+    assert_eq!(second.claude.tasks, 2);
+    assert_eq!(second.claude.retry_loops, 1);
+    assert_eq!(second.claude.potential_pii_outputs, 1);
+    assert_eq!(second.coverage.unresolved_tool_calls, 0);
+    let rev2 = History::open(home.path())?
+        .pending("cloud")?
+        .through_revision;
+    assert!(rev2 > rev1);
+
+    // Same-inode rewrite with larger size but changed prefix must trigger full rescan.
+    let rewritten = format!(
+        "{}{}{}",
+        r#"{"timestamp":"2026-01-04T00:00:00Z","type":"user","message":{"content":"rewritten task 1"}}"#,
+        "\n",
+        r#"{"timestamp":"2026-01-04T00:00:01Z","type":"user","message":{"content":"rewritten task 2 with extra padding to exceed previous file length completely"}}"#.repeat(12),
+    );
+    let rewritten = format!("{rewritten}\n");
+    {
+        let mut f = fs::OpenOptions::new()
+            .write(true)
+            .truncate(true)
+            .open(&path)?;
+        f.write_all(rewritten.as_bytes())?;
+    }
+    let after_rewrite = scan::scan_cached(home.path(), end, &Scope::User)?;
+    assert_eq!(after_rewrite, scan::scan(home.path(), end)?);
+
+    // Atomic rename (new inode, larger size) must trigger full rescan.
+    let replaced = format!(
+        "{}\n{}\n",
+        rewritten.trim_end(),
+        r#"{"timestamp":"2026-01-04T00:00:02Z","type":"user","message":{"content":"replaced inode task"}}"#
+    );
+    let tmp = home.path().join(".claude/projects/p/active.tmp");
+    fs::write(&tmp, replaced.as_bytes())?;
+    fs::rename(&tmp, &path)?;
+    let after_rename = scan::scan_cached(home.path(), end, &Scope::User)?;
+    assert_eq!(after_rename, scan::scan(home.path(), end)?);
+
+    // Corrupted / future-schema tail cursor must cleanly fall back without failing scan.
+    let db_path = home.path().join(".gentrail/history.db");
+    {
+        let conn = Connection::open(&db_path)?;
+        conn.execute(
+            "UPDATE tail_cursors SET payload = '{\"schema_version\":999}'",
+            [],
+        )?;
+    }
+    fs::OpenOptions::new()
+        .append(true)
+        .open(&path)?
+        .write_all(
+            b"{\"timestamp\":\"2026-01-04T00:00:03Z\",\"type\":\"user\",\"message\":{\"content\":\"after schema mismatch\"}}\n",
+        )?;
+    let after_mismatch = scan::scan_cached(home.path(), end, &Scope::User)?;
+    assert_eq!(after_mismatch, scan::scan(home.path(), end)?);
+
+    // Verify zero canary/transcript text leaked into history.db (including tail_cursors).
+    let db_bytes = fs::read(&db_path)?;
+    for private in [
+        "canary-prompt-alpha",
+        "canary-path",
+        "jane@example.com",
+        "rm -rf",
+    ] {
+        assert!(
+            !db_bytes
+                .windows(private.len())
+                .any(|w| w == private.as_bytes()),
+            "tail cursor leaked private text: {private}"
+        );
+    }
+    Ok(())
+}
+
+#[test]
+fn sqlite_antigravity_incremental_tail_and_prefix_fallback() -> TestResult {
+    let home = tempfile::tempdir()?;
+    let root = home.path().join(".gemini/antigravity-cli/conversations");
+    fs::create_dir_all(&root)?;
+    let db_path = root.join("session.db");
+    let lines: Vec<&str> = include_str!("fixtures/agy.sql")
+        .lines()
+        .filter(|l| !l.starts_with("--") && !l.trim().is_empty())
+        .collect();
+    // Create table + steps 0..=1 (leaves synthetic-call-1 unresolved).
+    let db = Connection::open(&db_path)?;
+    db.execute_batch(&lines[..3].join("\n"))?;
+    drop(db);
+
+    let end = "2026-05-31T00:00:00Z".parse()?;
+    let first = scan::scan_cached(home.path(), end, &Scope::User)?;
+    assert_eq!(first, scan::scan(home.path(), end)?);
+    assert_eq!(first.agy.tool_calls, 1);
+    assert_eq!(first.coverage.unresolved_tool_calls, 1);
+
+    // Append steps 2..=5 into the same SQLite DB (resolves call 1 + adds MCP/generic/PII).
+    let db = Connection::open(&db_path)?;
+    db.execute_batch(&lines[3..].join("\n"))?;
+    drop(db);
+
+    let second = scan::scan_cached(home.path(), end, &Scope::User)?;
+    assert_eq!(second, scan::scan(home.path(), end)?);
+    assert_eq!(second.agy.tool_calls, 3);
+    assert_eq!(second.agy.failed_tool_calls, 1);
+    assert_eq!(second.coverage.unresolved_tool_calls, 0);
+
+    // In-place edit of earlier step idx=1 plus new step idx=6 must fall back to full rescan.
+    let db = Connection::open(&db_path)?;
+    db.execute(
+        "UPDATE steps SET step_payload = (SELECT step_payload FROM steps WHERE idx = 5) WHERE idx = 1",
+        [],
+    )?;
+    db.execute(
+        "INSERT INTO steps(idx, step_payload) SELECT 6, step_payload FROM steps WHERE idx = 0",
+        [],
+    )?;
+    drop(db);
+
+    let after_edit = scan::scan_cached(home.path(), end, &Scope::User)?;
+    assert_eq!(after_edit, scan::scan(home.path(), end)?);
+    Ok(())
+}

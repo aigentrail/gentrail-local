@@ -64,9 +64,9 @@ fn check_size(raw: &[u8]) -> Result<(), String> {
 }
 
 fn record(step: Step, state: &mut RecordState, report: &mut Report) -> Result<(), String> {
-    let before = report.totals();
+    let before = crate::records::event_totals(report);
     record_inner(step, state, report)?;
-    state.capture(&before, &report.totals())
+    state.capture(&before, &crate::records::event_totals(report))
 }
 
 /// Process a streamed protobuf `Step` directly from a `BlobSource` without
@@ -77,9 +77,9 @@ pub(crate) fn record_stream_step<S: BlobSource + ?Sized>(
     state: &mut RecordState,
     report: &mut Report,
 ) -> Result<(), String> {
-    let before = report.totals();
+    let before = crate::records::event_totals(report);
     record_stream_inner(source, step, state, report)?;
-    state.capture(&before, &report.totals())
+    state.capture(&before, &crate::records::event_totals(report))
 }
 
 fn stream_timestamp(ts: &StreamTimestamp) -> Option<DateTime<Utc>> {

@@ -1,10 +1,12 @@
+use std::borrow::Cow;
 use std::collections::HashMap;
 use std::sync::LazyLock;
 
 use chrono::{DateTime, Utc};
 use regex::Regex;
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use serde_json::Value;
+use serde_json::value::RawValue;
 use sha2::{Digest, Sha256};
 
 use crate::fix::{Diagnostics, RiskPattern, ToolClass};
@@ -19,6 +21,7 @@ pub(crate) enum CallPhase {
     Executed,
 }
 
+#[derive(Clone, Serialize, Deserialize)]
 struct PendingCall {
     signature: [u8; 32],
     risk: Option<RiskPattern>,
@@ -30,19 +33,47 @@ struct PendingCall {
     exact_test: Option<crate::test_rule::ExactTest>,
 }
 
+mod pending_map {
+    use super::PendingCall;
+    use serde::{Deserialize, Deserializer, Serialize, Serializer};
+    use std::collections::HashMap;
+
+    pub fn serialize<S: Serializer>(
+        map: &HashMap<[u8; 32], PendingCall>,
+        serializer: S,
+    ) -> Result<S::Ok, S::Error> {
+        let entries: Vec<(&[u8; 32], &PendingCall)> = map.iter().collect();
+        entries.serialize(serializer)
+    }
+
+    pub fn deserialize<'de, D: Deserializer<'de>>(
+        deserializer: D,
+    ) -> Result<HashMap<[u8; 32], PendingCall>, D::Error> {
+        let entries = Vec::<([u8; 32], PendingCall)>::deserialize(deserializer)?;
+        Ok(entries.into_iter().collect())
+    }
+}
+
 pub(crate) struct ScanDetector {
     pub client: crate::presidio::Client,
     pub window: std::ops::Range<DateTime<Utc>>,
-    pub partial: std::rc::Rc<std::cell::Cell<bool>>,
+    pub partial: std::sync::Arc<std::sync::atomic::AtomicBool>,
 }
 
-#[derive(Default)]
+#[derive(Default, Clone, Serialize, Deserialize)]
 pub(crate) struct RecordState {
+    #[serde(skip)]
     pub(crate) detector: Option<ScanDetector>,
+    #[serde(skip)]
     pub(crate) history: Option<Vec<crate::history::Event>>,
+    #[serde(skip)]
+    pub(crate) base_history_len: usize,
+    #[serde(skip)]
+    pub(crate) modified_history_indices: Vec<usize>,
     source: Option<Source>,
     timestamp: Option<DateTime<Utc>>,
     history_risk_adjustment: i64,
+    #[serde(with = "pending_map")]
     pending: HashMap<[u8; 32], PendingCall>,
     previous: [u8; 32],
     failures: u32,
@@ -53,7 +84,8 @@ pub(crate) struct RecordState {
     diagnostics: Diagnostics,
     frustration: crate::frustration::SessionSignals,
     sequence: crate::analysis::Sequence,
-    seen_prompts: std::collections::BTreeSet<String>,
+    seen_prompts: std::collections::BTreeSet<[u8; 32]>,
+    #[serde(skip)]
     project_name: Option<String>,
     first_ts: Option<DateTime<Utc>>,
     last_ts: Option<DateTime<Utc>>,
@@ -61,20 +93,84 @@ pub(crate) struct RecordState {
     session_metrics: crate::report::ProjectMetrics,
 }
 
+impl Clone for ScanDetector {
+    fn clone(&self) -> Self {
+        Self {
+            client: self.client.clone(),
+            window: self.window.clone(),
+            partial: self.partial.clone(),
+        }
+    }
+}
+
+// Records borrow from the line buffer. Nested values stay unparsed `RawValue`
+// slices until a rule needs them, so prose and outputs never become a DOM.
 #[derive(Default, Deserialize)]
 #[serde(default)]
-struct Block {
-    #[serde(rename = "type")]
-    kind: Option<String>,
-    id: Option<String>,
-    name: Option<String>,
-    #[serde(deserialize_with = "present_value")]
-    input: Option<Value>,
-    tool_use_id: Option<String>,
-    arguments: Option<Value>,
+struct Block<'a> {
+    #[serde(rename = "type", borrow)]
+    kind: Option<Cow<'a, str>>,
+    #[serde(borrow)]
+    id: Option<Cow<'a, str>>,
+    #[serde(borrow)]
+    name: Option<Cow<'a, str>>,
+    #[serde(borrow, deserialize_with = "present_raw")]
+    input: Option<&'a RawValue>,
+    #[serde(borrow)]
+    tool_use_id: Option<Cow<'a, str>>,
+    #[serde(borrow)]
+    arguments: Option<&'a RawValue>,
     is_error: Option<bool>,
-    content: Option<Value>,
-    text: Option<String>,
+    #[serde(borrow)]
+    content: Option<&'a RawValue>,
+    #[serde(borrow)]
+    text: Option<Cow<'a, str>>,
+}
+
+/// A message `content` value, parsed once per record.
+enum Content<'a> {
+    Text(Cow<'a, str>),
+    Blocks(Vec<Option<Block<'a>>>),
+    /// An array whose items are not all valid blocks.
+    InvalidBlocks,
+    Other,
+}
+
+impl<'a> Content<'a> {
+    fn parse(raw: &'a RawValue) -> Self {
+        #[derive(Deserialize)]
+        struct Text<'a>(#[serde(borrow)] Cow<'a, str>);
+        let text = raw.get();
+        match text.as_bytes().first() {
+            Some(b'"') => {
+                serde_json::from_str::<Text>(text).map_or(Self::Other, |t| Self::Text(t.0))
+            }
+            Some(b'[') => serde_json::from_str(text).map_or(Self::InvalidBlocks, Self::Blocks),
+            _ => Self::Other,
+        }
+    }
+
+    fn text(&self) -> Cow<'_, str> {
+        match self {
+            Self::Text(text) => Cow::Borrowed(text),
+            Self::Blocks(blocks) => {
+                let mut text = String::new();
+                for block in blocks.iter().flatten() {
+                    if matches!(block.kind.as_deref(), Some("text" | "output_text")) {
+                        text.push_str(block.text.as_deref().unwrap_or_default());
+                        text.push('\n');
+                    }
+                }
+                Cow::Owned(text)
+            }
+            Self::InvalidBlocks | Self::Other => Cow::Borrowed(""),
+        }
+    }
+}
+
+fn output_text(raw: Option<&RawValue>) -> String {
+    raw.map(Content::parse)
+        .map_or_else(String::new, |content| content.text().into_owned())
 }
 
 #[derive(Default, Deserialize)]
@@ -92,22 +188,19 @@ fn is_frontier_model(model: &str) -> bool {
         || lower.contains("ultra")
 }
 
-fn is_routine_read_only_turn(content: &Option<Value>) -> bool {
-    let Some(items) = content.as_ref().and_then(Value::as_array) else {
+fn is_routine_read_only_turn(content: Option<&Content>) -> bool {
+    let Some(Content::Blocks(blocks)) = content else {
         return false;
     };
     let mut saw_tool = false;
-    for item in items {
-        let Some(kind) = item.get("type").and_then(Value::as_str) else {
-            continue;
-        };
-        if kind != "tool_use" && kind != "toolCall" {
+    for block in blocks.iter().flatten() {
+        if !matches!(block.kind.as_deref(), Some("tool_use" | "toolCall")) {
             continue;
         }
         saw_tool = true;
-        let name = item
-            .get("name")
-            .and_then(Value::as_str)
+        let name = block
+            .name
+            .as_deref()
             .unwrap_or_default()
             .to_ascii_lowercase();
         let routine = matches!(
@@ -139,47 +232,59 @@ struct Usage {
 
 #[derive(Default, Deserialize)]
 #[serde(default)]
-struct Message {
-    content: Option<Value>,
-    role: Option<String>,
-    model: Option<String>,
+struct Message<'a> {
+    #[serde(borrow)]
+    content: Option<&'a RawValue>,
+    #[serde(borrow)]
+    role: Option<Cow<'a, str>>,
+    #[serde(borrow)]
+    model: Option<Cow<'a, str>>,
     usage: Option<Usage>,
-    #[serde(rename = "toolCallId")]
-    tool_call_id: Option<String>,
+    #[serde(rename = "toolCallId", borrow)]
+    tool_call_id: Option<Cow<'a, str>>,
     #[serde(rename = "isError")]
     is_error: Option<bool>,
-    #[serde(rename = "stopReason")]
-    stop_reason: Option<String>,
+    #[serde(rename = "stopReason", borrow)]
+    stop_reason: Option<Cow<'a, str>>,
 }
 
 #[derive(Default, Deserialize)]
 #[serde(default)]
-struct Payload {
-    #[serde(rename = "type")]
-    kind: Option<String>,
-    role: Option<String>,
-    name: Option<String>,
-    call_id: Option<String>,
-    #[serde(deserialize_with = "present_value")]
-    arguments: Option<Value>,
-    #[serde(deserialize_with = "present_value")]
-    input: Option<Value>,
-    #[serde(deserialize_with = "present_value")]
-    action: Option<Value>,
-    output: Option<Value>,
-    content: Option<Value>,
-    message: Option<String>,
-    source: Option<Value>,
-    parent_thread_id: Option<String>,
+struct Payload<'a> {
+    #[serde(rename = "type", borrow)]
+    kind: Option<Cow<'a, str>>,
+    #[serde(borrow)]
+    role: Option<Cow<'a, str>>,
+    #[serde(borrow)]
+    name: Option<Cow<'a, str>>,
+    #[serde(borrow)]
+    call_id: Option<Cow<'a, str>>,
+    #[serde(borrow, deserialize_with = "present_raw")]
+    arguments: Option<&'a RawValue>,
+    #[serde(borrow, deserialize_with = "present_raw")]
+    input: Option<&'a RawValue>,
+    #[serde(borrow, deserialize_with = "present_raw")]
+    action: Option<&'a RawValue>,
+    #[serde(borrow)]
+    output: Option<&'a RawValue>,
+    #[serde(borrow)]
+    content: Option<&'a RawValue>,
+    #[serde(borrow)]
+    message: Option<Cow<'a, str>>,
+    #[serde(borrow)]
+    source: Option<&'a RawValue>,
+    #[serde(borrow)]
+    parent_thread_id: Option<Cow<'a, str>>,
 }
 
 #[derive(Default, Deserialize)]
 #[serde(default)]
-struct Entry {
-    #[serde(rename = "type")]
-    kind: Option<String>,
+struct Entry<'a> {
+    #[serde(rename = "type", borrow)]
+    kind: Option<Cow<'a, str>>,
     timestamp: Option<DateTime<Utc>>,
-    cwd: Option<String>,
+    #[serde(borrow)]
+    cwd: Option<Cow<'a, str>>,
     #[serde(rename = "isMeta")]
     is_meta: Option<bool>,
     #[serde(rename = "isSidechain", alias = "is_sidechain")]
@@ -190,13 +295,16 @@ struct Entry {
         rename = "parentSession",
         alias = "parent_session",
         alias = "parentSessionId",
-        alias = "parent_session_id"
+        alias = "parent_session_id",
+        borrow
     )]
-    parent_session: Option<String>,
-    #[serde(rename = "parentToolCallId", alias = "parent_tool_call_id")]
-    parent_tool_call_id: Option<String>,
-    message: Option<Message>,
-    payload: Option<Payload>,
+    parent_session: Option<Cow<'a, str>>,
+    #[serde(rename = "parentToolCallId", alias = "parent_tool_call_id", borrow)]
+    parent_tool_call_id: Option<Cow<'a, str>>,
+    #[serde(borrow)]
+    message: Option<Message<'a>>,
+    #[serde(borrow)]
+    payload: Option<Payload<'a>>,
 }
 
 impl RecordState {
@@ -211,7 +319,9 @@ impl RecordState {
                 .timestamp
                 .is_some_and(|time| detector.window.contains(&time))
             {
-                detector.partial.set(true);
+                detector
+                    .partial
+                    .store(true, std::sync::atomic::Ordering::Relaxed);
                 return Ok(());
             }
             detected = !detector
@@ -242,7 +352,9 @@ impl RecordState {
                 .timestamp
                 .is_some_and(|time| detector.window.contains(&time))
             {
-                detector.partial.set(true);
+                detector
+                    .partial
+                    .store(true, std::sync::atomic::Ordering::Relaxed);
                 return Ok(());
             }
             detected = !detector
@@ -259,28 +371,28 @@ impl RecordState {
         self.saw_sidechain = true;
     }
 
-    pub(crate) fn finish(mut self, report: &mut Report) {
+    pub(crate) fn finish(&self, report: &mut Report) {
         report.coverage.unresolved_tool_calls += self.unresolved_calls();
-        report.diagnostics.merge(self.diagnostics);
+        report.diagnostics.merge(self.diagnostics.clone());
         if self.session_metrics.tool_calls > 0
             || self.session_metrics.input_tokens > 0
             || self.session_metrics.output_tokens > 0
         {
-            self.session_metrics.sessions = 1;
+            let mut metrics = self.session_metrics.clone();
+            metrics.sessions = 1;
             if self.saw_sidechain {
-                self.session_metrics.sub_agents = self.session_metrics.sub_agents.max(1);
+                metrics.sub_agents = metrics.sub_agents.max(1);
             }
             if let (Some(first), Some(last)) = (self.first_ts, self.last_ts) {
                 let elapsed = (last - first).num_milliseconds().max(0) as u64;
                 // Cap single-session wall span at 24h so resumed week-old logs don't skew totals.
-                self.session_metrics.duration_ms = elapsed.min(86_400_000);
+                metrics.duration_ms = elapsed.min(86_400_000);
             }
-            let name = self.project_name.unwrap_or_else(|| "other".to_owned());
-            report
-                .projects
-                .entry(name)
-                .or_default()
-                .merge(&self.session_metrics);
+            let name = self
+                .project_name
+                .clone()
+                .unwrap_or_else(|| "other".to_owned());
+            report.projects.entry(name).or_default().merge(&metrics);
         }
     }
 
@@ -323,9 +435,9 @@ impl RecordState {
     ) -> Result<(), String> {
         self.source = Some(source);
         self.timestamp = None;
-        let before = report.totals();
+        let before = event_totals(report);
         self.record_inner(raw, source, report)?;
-        self.capture(&before, &report.totals())
+        self.capture(&before, &event_totals(report))
     }
 
     fn record_inner(
@@ -368,6 +480,11 @@ impl RecordState {
         if self.last_ts.is_none_or(|t| timestamp > t) {
             self.last_ts = Some(timestamp);
         }
+        let content = entry
+            .message
+            .as_ref()
+            .and_then(|message| message.content)
+            .map(Content::parse);
         if self.project_name.is_none()
             && let Some(cwd) = entry.cwd.as_deref()
             && let Some(base) = std::path::Path::new(cwd)
@@ -392,8 +509,10 @@ impl RecordState {
                     p.parent_thread_id
                         .as_deref()
                         .is_some_and(|s| !s.trim().is_empty())
-                        || p.source.as_ref().is_some_and(|src| {
-                            src.as_str() == Some("subagent") || src.get("subagent").is_some()
+                        || p.source.is_some_and(|src| {
+                            let src = raw_value(Some(src));
+                            src.as_ref().and_then(Value::as_str) == Some("subagent")
+                                || src.as_ref().and_then(|src| src.get("subagent")).is_some()
                         })
                 }))
         {
@@ -453,7 +572,7 @@ impl RecordState {
                     .saturating_add(micros);
                 if let Some(model) = msg.model.as_deref()
                     && is_frontier_model(model)
-                    && is_routine_read_only_turn(&msg.content)
+                    && is_routine_read_only_turn(content.as_ref())
                 {
                     self.session_metrics.frontier_routine_turns = self
                         .session_metrics
@@ -473,12 +592,12 @@ impl RecordState {
             Source::Omp => &mut report.omp,
             Source::Agy => &mut report.agy,
         };
-        self.observe_frustration(&entry, source, timestamp, counts);
+        self.observe_frustration(&entry, content.as_ref(), source, timestamp, counts);
         if matches!(source, Source::Pi | Source::Omp) {
             if entry.kind.as_deref() == Some("message")
                 && let Some(message) = entry.message
             {
-                self.pi_message(message, counts, &mut report.coverage)?;
+                self.pi_message(message, content.as_ref(), counts, &mut report.coverage)?;
             }
             return Ok(());
         }
@@ -486,60 +605,57 @@ impl RecordState {
             return Err("Antigravity records require the conversation adapter".into());
         }
         if matches!(source, Source::Claude) {
-            let Some(content) = entry.message.and_then(|message| message.content) else {
+            let Some(content) = content else {
                 return Ok(());
             };
             let prompt = entry.kind.as_deref() == Some("user")
                 && !entry.is_meta.unwrap_or(false)
                 && !entry.is_sidechain.unwrap_or(false);
-            if content.is_string() {
-                if prompt {
-                    let text = content.as_str().unwrap_or_default();
+            let assistant = entry.kind.as_deref() == Some("assistant");
+            match &content {
+                Content::Text(text) if prompt => {
                     if crate::frustration::is_internal_advisor_message(text) {
                         counts.internal_advisor_messages += 1;
                     } else {
                         counts.tasks += 1;
                     }
                 }
-                if entry.kind.as_deref() == Some("assistant") {
-                    self.count_output(&output_text(Some(&content)), counts)?;
-                }
-                return Ok(());
-            }
-            let Ok(blocks) = serde_json::from_value::<Vec<Option<Block>>>(content.clone()) else {
-                report.coverage.invalid_records += 1;
-                return Ok(());
-            };
-            let mut has_prompt = false;
-            for block in blocks.into_iter().flatten() {
-                match block.kind.as_deref() {
-                    Some("text") if prompt => has_prompt = true,
-                    Some("tool_use") if entry.kind.as_deref() == Some("assistant") => {
-                        self.call(
-                            block.id.as_deref().unwrap_or_default(),
-                            block.name.as_deref().unwrap_or_default(),
-                            block.input.as_ref(),
-                            CallPhase::Requested,
-                            counts,
-                        )?;
+                Content::Text(_) => {}
+                Content::Blocks(blocks) => {
+                    let mut has_prompt = false;
+                    for block in blocks.iter().flatten() {
+                        match block.kind.as_deref() {
+                            Some("text") if prompt => has_prompt = true,
+                            Some("tool_use") if assistant => {
+                                self.call(
+                                    block.id.as_deref().unwrap_or_default(),
+                                    block.name.as_deref().unwrap_or_default(),
+                                    raw_value(block.input).as_ref(),
+                                    CallPhase::Requested,
+                                    counts,
+                                )?;
+                            }
+                            Some("tool_result") if entry.kind.as_deref() == Some("user") => {
+                                self.tool_output(
+                                    block.tool_use_id.as_deref().unwrap_or_default(),
+                                    Some(block.is_error.unwrap_or(false)),
+                                    &output_text(block.content),
+                                    counts,
+                                    &mut report.coverage,
+                                )?;
+                            }
+                            _ => {}
+                        }
                     }
-                    Some("tool_result") if entry.kind.as_deref() == Some("user") => {
-                        self.tool_output(
-                            block.tool_use_id.as_deref().unwrap_or_default(),
-                            Some(block.is_error.unwrap_or(false)),
-                            block.content.as_ref(),
-                            counts,
-                            &mut report.coverage,
-                        )?;
-                    }
-                    _ => {}
+                    counts.tasks += u64::from(has_prompt);
+                }
+                Content::InvalidBlocks | Content::Other => {
+                    report.coverage.invalid_records += 1;
+                    return Ok(());
                 }
             }
-            if has_prompt {
-                counts.tasks += 1;
-            }
-            if entry.kind.as_deref() == Some("assistant") {
-                self.count_output(&output_text(Some(&content)), counts)?;
+            if assistant {
+                self.count_output(&content.text(), counts)?;
             }
             return Ok(());
         }
@@ -556,30 +672,31 @@ impl RecordState {
         match payload.kind.as_deref() {
             Some(kind @ ("function_call" | "custom_tool_call" | "local_shell_call")) => {
                 let input = match kind {
-                    "custom_tool_call" => payload.input.as_ref().or(payload.action.as_ref()),
-                    "local_shell_call" => payload.action.as_ref(),
-                    _ => payload.arguments.as_ref(),
+                    "custom_tool_call" => payload.input.or(payload.action),
+                    "local_shell_call" => payload.action,
+                    _ => payload.arguments,
                 };
                 let name = payload.name.as_deref().filter(|name| !name.is_empty());
                 self.call(
                     payload.call_id.as_deref().unwrap_or_default(),
                     name.unwrap_or(if kind == "function_call" { "" } else { kind }),
-                    input,
+                    raw_value(input).as_ref(),
                     CallPhase::Requested,
                     counts,
                 )?;
             }
             Some("function_call_output" | "custom_tool_call_output") => {
+                let text = output_text(payload.output);
                 self.tool_output(
                     payload.call_id.as_deref().unwrap_or_default(),
-                    exit_code(payload.output.as_ref()).map(|code| code != 0),
-                    payload.output.as_ref(),
+                    exit_code_text(&text).map(|code| code != 0),
+                    &text,
                     counts,
                     &mut report.coverage,
                 )?;
             }
             Some("message") if payload.role.as_deref() == Some("assistant") => {
-                self.count_output(&output_text(payload.content.as_ref()), counts)?;
+                self.count_output(&output_text(payload.content), counts)?;
             }
             _ => {}
         }
@@ -589,6 +706,7 @@ impl RecordState {
     fn observe_frustration(
         &mut self,
         entry: &Entry,
+        content: Option<&Content>,
         source: Source,
         timestamp: DateTime<Utc>,
         counts: &mut Counts,
@@ -599,12 +717,7 @@ impl RecordState {
                     && !entry.is_meta.unwrap_or(false)
                     && !entry.is_sidechain.unwrap_or(false) =>
             {
-                let text = output_text(
-                    entry
-                        .message
-                        .as_ref()
-                        .and_then(|message| message.content.as_ref()),
-                );
+                let text = content.map_or(Cow::Borrowed(""), Content::text);
                 if matches!(
                     text.trim(),
                     "[Request interrupted by user]" | "[Request interrupted by user for tool use]"
@@ -618,7 +731,7 @@ impl RecordState {
                 if let Some(message) = &entry.message {
                     match message.role.as_deref() {
                         Some("user") => self.observe_prompt(
-                            &output_text(message.content.as_ref()),
+                            &content.map_or(Cow::Borrowed(""), Content::text),
                             timestamp,
                             counts,
                         ),
@@ -668,13 +781,15 @@ impl RecordState {
         if crate::frustration::is_internal_advisor_message(text) {
             return;
         }
-        if let Some(sig) = normalize_prompt_signature(text)
-            && self.seen_prompts.len() < 64
-            && self.seen_prompts.insert(sig.clone())
-            && (counts.recurring_prompts.len() < crate::report::RECURRING_PROMPTS_MAX
-                || counts.recurring_prompts.contains_key(&sig))
-        {
-            *counts.recurring_prompts.entry(sig).or_default() += 1;
+        if let Some(sig) = normalize_prompt_signature(text) {
+            let sig_hash: [u8; 32] = Sha256::digest(sig.as_bytes()).into();
+            if self.seen_prompts.len() < 64
+                && self.seen_prompts.insert(sig_hash)
+                && (counts.recurring_prompts.len() < crate::report::RECURRING_PROMPTS_MAX
+                    || counts.recurring_prompts.contains_key(&sig))
+            {
+                *counts.recurring_prompts.entry(sig).or_default() += 1;
+            }
         }
         let before = counts.frustration.correction_turns;
         self.frustration
@@ -687,12 +802,14 @@ impl RecordState {
     fn pi_message(
         &mut self,
         message: Message,
+        content: Option<&Content>,
         counts: &mut Counts,
         coverage: &mut Coverage,
     ) -> Result<(), String> {
+        let text = || content.map_or(Cow::Borrowed(""), Content::text);
         match message.role.as_deref() {
             Some("user") => {
-                let text = output_text(message.content.as_ref());
+                let text = text();
                 if !text.is_empty() {
                     if crate::frustration::is_internal_advisor_message(&text) {
                         counts.internal_advisor_messages += 1;
@@ -702,34 +819,38 @@ impl RecordState {
                 }
             }
             Some("assistant") => {
-                if let Some(Value::Array(content)) = &message.content {
-                    let blocks: Vec<Block> =
-                        match serde_json::from_value(Value::Array(content.clone())) {
-                            Ok(blocks) => blocks,
-                            Err(_) => {
-                                coverage.invalid_records += 1;
-                                return Ok(());
+                match content {
+                    // Native assistant content has no null blocks.
+                    Some(Content::InvalidBlocks) => {
+                        coverage.invalid_records += 1;
+                        return Ok(());
+                    }
+                    Some(Content::Blocks(blocks)) if blocks.iter().any(Option::is_none) => {
+                        coverage.invalid_records += 1;
+                        return Ok(());
+                    }
+                    Some(Content::Blocks(blocks)) => {
+                        for block in blocks.iter().flatten() {
+                            if block.kind.as_deref() == Some("toolCall") {
+                                self.call(
+                                    block.id.as_deref().unwrap_or_default(),
+                                    block.name.as_deref().unwrap_or_default(),
+                                    raw_value(block.arguments).as_ref(),
+                                    CallPhase::Requested,
+                                    counts,
+                                )?;
                             }
-                        };
-                    for block in blocks {
-                        if block.kind.as_deref() == Some("toolCall") {
-                            self.call(
-                                block.id.as_deref().unwrap_or_default(),
-                                block.name.as_deref().unwrap_or_default(),
-                                block.arguments.as_ref(),
-                                CallPhase::Requested,
-                                counts,
-                            )?;
                         }
                     }
+                    Some(Content::Text(_) | Content::Other) | None => {}
                 }
-                self.count_output(&output_text(message.content.as_ref()), counts)?;
+                self.count_output(&text(), counts)?;
             }
             Some("toolResult") => {
                 self.tool_output(
                     message.tool_call_id.as_deref().unwrap_or_default(),
                     message.is_error,
-                    message.content.as_ref(),
+                    &text(),
                     counts,
                     coverage,
                 )?;
@@ -757,7 +878,7 @@ impl RecordState {
         if !self.pending.contains_key(&key) && self.pending.len() >= PENDING_MAX {
             return Err("too many unresolved tool calls".into());
         }
-        let normalized = normalize_input(input)?;
+        let (normalized, raw_serialized) = normalize_and_raw_input(input)?;
         let mut fingerprint = Sha256::new();
         fingerprint.update(name.as_bytes());
         fingerprint.update([0]);
@@ -775,6 +896,9 @@ impl RecordState {
             (self.pending.get(&key), &mut self.history, history_index)
             && let Some(event) = events.get_mut(index)
         {
+            if index < self.base_history_len {
+                self.modified_history_indices.push(index);
+            }
             diagnostics = &mut event.diagnostics;
             let adjustment = i64::from(risk.is_some()) - i64::from(previous.risk.is_some());
             event.counts.potentially_risky_actions = event
@@ -794,7 +918,8 @@ impl RecordState {
         }
         counts.potentially_risky_actions += u64::from(risk.is_some());
         diagnostics.risk_add(risk);
-        let operation = crate::analysis::Operation::detect(ToolClass::from_name(name), input);
+        let tool_class = ToolClass::from_name(name);
+        let operation = crate::analysis::Operation::detect(tool_class, input);
         use crate::test_rule::{self, Tool};
         let tool = Tool::for_call(self.source, name);
         let exact_test = test_rule::ExactTest::detect(operation, input);
@@ -824,13 +949,11 @@ impl RecordState {
                 row.exact[test as usize].matches += 1;
             }
         }
-        if let Some(val) = input
-            && let Ok(serialized) = serde_json::to_string(val)
-        {
-            if crate::pii::contains_pii(&serialized).unwrap_or(false) {
+        if let Some(serialized) = raw_serialized.as_deref() {
+            if crate::pii::contains_pii(serialized).unwrap_or(false) {
                 counts.tool_call_pii_inputs += 1;
             }
-            if crate::pii::has_combined_signal(&serialized) {
+            if crate::pii::has_combined_signal(serialized) {
                 counts.combined_pii_signals += 1;
             }
         }
@@ -842,7 +965,7 @@ impl RecordState {
             self.session_metrics.sub_agents = self.session_metrics.sub_agents.saturating_add(1);
         }
         let raw_tool: String = name.trim().chars().take(32).collect();
-        let tool_name = sanitize_tool_name(&raw_tool, crate::fix::ToolClass::from_name(name));
+        let tool_name = sanitize_tool_name(&raw_tool, tool_class);
         if !tool_name.is_empty() {
             counts
                 .tool_stats
@@ -859,7 +982,7 @@ impl RecordState {
             PendingCall {
                 signature: fingerprint.finalize().into(),
                 risk,
-                tool: ToolClass::from_name(name),
+                tool: tool_class,
                 tool_name,
                 history_index,
                 operation,
@@ -875,11 +998,10 @@ impl RecordState {
         &mut self,
         id: &str,
         failed: Option<bool>,
-        raw: Option<&Value>,
+        text: &str,
         counts: &mut Counts,
         coverage: &mut Coverage,
     ) -> Result<(), String> {
-        let text = output_text(raw);
         // Attribute the result to the original call, not the result's date.
         if let Some(failed) = failed
             && let Some(call) = self
@@ -890,10 +1012,16 @@ impl RecordState {
                 if !matched {
                     continue;
                 }
-                let diagnostics = call
-                    .history_index
-                    .and_then(|i| self.history.as_mut()?.get_mut(i))
-                    .map_or(&mut self.diagnostics, |event| &mut event.diagnostics);
+                let diagnostics = if let Some(i) = call.history_index
+                    && let Some(event) = self.history.as_mut().and_then(|h| h.get_mut(i))
+                {
+                    if i < self.base_history_len {
+                        self.modified_history_indices.push(i);
+                    }
+                    &mut event.diagnostics
+                } else {
+                    &mut self.diagnostics
+                };
                 let row = &mut diagnostics.replay[tool as usize];
                 if let Some(test) = call.exact_test {
                     let counts = &mut row.exact[test as usize];
@@ -915,8 +1043,8 @@ impl RecordState {
                 }
             }
         }
-        self.result(id, failed, &text, counts, coverage);
-        self.count_output(&text, counts)
+        self.result(id, failed, text, counts, coverage);
+        self.count_output(text, counts)
     }
 
     pub(crate) fn result(
@@ -971,14 +1099,12 @@ impl RecordState {
             .or_default() += 1;
         let tool_label = sanitize_tool_name(&pending.tool_name, pending.tool);
         if let Some(sig) = normalize_error_signature(output) {
-            let key = (tool_label.clone(), sig);
+            let key = (tool_label.clone(), sig.clone());
             if counts.error_signatures.len() < crate::report::ERROR_SIGNATURE_MAX
                 || counts.error_signatures.contains_key(&key)
             {
                 *counts.error_signatures.entry(key).or_default() += 1;
             }
-        }
-        if let Some(snippet) = normalize_error_signature(output) {
             let mut ring =
                 crate::structures::RingBuffer::with_capacity(crate::report::SAMPLED_EVIDENCE_MAX);
             for item in counts.sampled_evidence.drain(..) {
@@ -987,7 +1113,7 @@ impl RecordState {
             ring.push(crate::report::EvidenceSample {
                 category: category.to_owned(),
                 tool: tool_label,
-                snippet,
+                snippet: sig,
             });
             counts.sampled_evidence = ring.into_vec();
         }
@@ -1029,61 +1155,88 @@ static EXIT_CODE: LazyLock<Regex> = LazyLock::new(|| {
         .expect("static exit status pattern")
 });
 
-fn present_value<'de, D: serde::Deserializer<'de>>(
-    deserializer: D,
-) -> Result<Option<Value>, D::Error> {
-    Value::deserialize(deserializer).map(Some)
-}
-
-fn normalize_input(input: Option<&Value>) -> Result<String, String> {
-    let Some(input) = input else {
-        return Ok(String::new());
-    };
-    let decoded;
-    let value = if let Value::String(text) = input {
-        match serde_json::from_str::<Value>(text) {
-            Ok(value) => {
-                decoded = value;
-                &decoded
-            }
-            Err(_) => return Ok(text.clone()),
-        }
-    } else {
-        input
-    };
-    // serde_json's default map is key-sorted. Go's encoder also HTML-escapes.
-    serde_json::to_string(value)
-        .map(|text| {
-            text.replace('&', "\\u0026")
-                .replace('<', "\\u003c")
-                .replace('>', "\\u003e")
-                .replace('\u{2028}', "\\u2028")
-                .replace('\u{2029}', "\\u2029")
-        })
-        .map_err(|_| "cannot normalize tool input".into())
-}
-
-fn output_text(raw: Option<&Value>) -> String {
-    match raw {
-        Some(Value::String(text)) => text.clone(),
-        Some(value @ Value::Array(_)) => {
-            let Ok(blocks) = serde_json::from_value::<Vec<Option<Block>>>(value.clone()) else {
-                return String::new();
-            };
-            let mut text = String::new();
-            for block in blocks.into_iter().flatten() {
-                if matches!(block.kind.as_deref(), Some("text" | "output_text")) {
-                    text.push_str(block.text.as_deref().unwrap_or_default());
-                    text.push('\n');
-                }
-            }
-            text
-        }
-        _ => String::new(),
+/// Sums only the counters a history event records. `Report::totals` also
+/// merges every map, which dominated the per-record cost.
+pub(crate) fn event_totals(report: &Report) -> Counts {
+    let mut total = Counts::default();
+    for counts in [
+        &report.claude,
+        &report.codex,
+        &report.pi,
+        &report.omp,
+        &report.agy,
+    ] {
+        total.tasks += counts.tasks;
+        total.tool_calls += counts.tool_calls;
+        total.failed_tool_calls += counts.failed_tool_calls;
+        total.retry_loops += counts.retry_loops;
+        total.potentially_risky_actions += counts.potentially_risky_actions;
+        total.potential_pii_outputs += counts.potential_pii_outputs;
+        let (sum, part) = (&mut total.frustration, &counts.frustration);
+        sum.correction_turns += part.correction_turns;
+        sum.repeated_prompts += part.repeated_prompts;
+        sum.rapid_aborts += part.rapid_aborts;
+        sum.tool_failure_streaks += part.tool_failure_streaks;
     }
+    total
+}
+
+/// Keeps an explicit `null` as a present value, as tool inputs require.
+fn present_raw<'de, D: serde::Deserializer<'de>>(
+    deserializer: D,
+) -> Result<Option<&'de RawValue>, D::Error> {
+    <&RawValue>::deserialize(deserializer).map(Some)
+}
+
+/// Builds a DOM only for the small values rules inspect, such as tool inputs.
+fn raw_value(raw: Option<&RawValue>) -> Option<Value> {
+    raw.and_then(|raw| serde_json::from_str(raw.get()).ok())
+}
+
+fn html_escape_json(text: String) -> String {
+    if !text.bytes().any(|b| matches!(b, b'&' | b'<' | b'>' | 0xe2)) {
+        return text;
+    }
+    text.replace('&', "\\u0026")
+        .replace('<', "\\u003c")
+        .replace('>', "\\u003e")
+        .replace('\u{2028}', "\\u2028")
+        .replace('\u{2029}', "\\u2029")
+}
+
+/// Returns `(normalized_for_fingerprint, raw_json_for_pii)` while serializing
+/// non-string JSON inputs only once.
+fn normalize_and_raw_input(input: Option<&Value>) -> Result<(String, Option<String>), String> {
+    let Some(input) = input else {
+        return Ok((String::new(), None));
+    };
+    if let Value::String(text) = input {
+        let raw = serde_json::to_string(input).ok();
+        let normalized = match serde_json::from_str::<Value>(text) {
+            Ok(decoded) => html_escape_json(
+                serde_json::to_string(&decoded).map_err(|_| "cannot normalize tool input")?,
+            ),
+            Err(_) => text.clone(),
+        };
+        return Ok((normalized, raw));
+    }
+    // serde_json's default map is key-sorted. Go's encoder also HTML-escapes.
+    let serialized = serde_json::to_string(input).map_err(|_| "cannot normalize tool input")?;
+    let normalized = html_escape_json(serialized.clone());
+    Ok((normalized, Some(serialized)))
+}
+
+#[cfg(test)]
+fn normalize_input(input: Option<&Value>) -> Result<String, String> {
+    normalize_and_raw_input(input).map(|(normalized, _)| normalized)
 }
 
 pub(crate) fn exit_code(raw: Option<&Value>) -> Option<i64> {
+    let raw = raw.and_then(|value| serde_json::value::to_raw_value(value).ok());
+    exit_code_text(&output_text(raw.as_deref()))
+}
+
+fn exit_code_text(text: &str) -> Option<i64> {
     #[derive(Default, Deserialize)]
     #[serde(default)]
     struct ExitStatus {
@@ -1095,8 +1248,7 @@ pub(crate) fn exit_code(raw: Option<&Value>) -> Option<i64> {
     struct Metadata {
         exit_code: Option<i64>,
     }
-    let text = output_text(raw);
-    if let Ok(status) = serde_json::from_str::<Option<ExitStatus>>(&text)
+    if let Ok(status) = serde_json::from_str::<Option<ExitStatus>>(text)
         && let Some(code) = status.and_then(|status| {
             status
                 .exit_code
@@ -1108,7 +1260,7 @@ pub(crate) fn exit_code(raw: Option<&Value>) -> Option<i64> {
     // Never infer status from a command printing an exit-code lookalike.
     let header = text
         .split_once("Output:")
-        .map_or(text.as_str(), |(header, _)| header);
+        .map_or(text, |(header, _)| header);
     EXIT_CODE.captures(header)?[1].parse().ok()
 }
 

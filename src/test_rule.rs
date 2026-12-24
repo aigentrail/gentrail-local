@@ -20,7 +20,7 @@ pub(crate) fn direct(operation: Operation) -> bool {
     matches!(operation, Operation::TestRun(_, TestEnvironment::Direct))
 }
 
-#[derive(Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub(crate) enum Tool {
     Claude,
     Pi,

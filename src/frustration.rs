@@ -73,7 +73,7 @@ impl FrustrationScorer for LinearScorer {
     }
 }
 
-#[derive(Default)]
+#[derive(Clone, Default, Serialize, serde::Deserialize)]
 pub(crate) struct SessionSignals {
     previous_prompt: Option<[u8; 32]>,
     prompt_time: Option<DateTime<Utc>>,

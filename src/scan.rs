@@ -9,11 +9,14 @@ use cap_fs_ext::DirExt;
 use cap_std::fs::Dir;
 use chrono::{DateTime, Datelike, Duration, Timelike, Utc};
 use std::ffi::OsString;
-use std::io::{self, Read};
+use std::io::{self, BufRead, BufReader, Read, Seek, SeekFrom};
 use std::path::Path;
 use std::time::SystemTime;
 
 pub(crate) const RECORD_BYTES_MAX: usize = 16 << 20;
+const ANALYSIS_VERSION: &str = "analysis-v14";
+const PREFIX_HASH_WINDOW: usize = 4096;
+const LINE_READER_CAPACITY: usize = 64 * 1024;
 const DEPTH_MAX: u32 = 32;
 
 /// A fixed end remains reproducible. Live rescans advance the exclusive window.
@@ -439,16 +442,39 @@ impl ScanCache {
     }
 }
 
+enum PendingResume {
+    JsonLines {
+        offset: u64,
+        cursor: crate::history::TailCursor,
+        prior_enrichments: Counts,
+        prior_events: Vec<crate::history::Event>,
+    },
+    Sqlite(crate::agy_database::SqliteResume),
+}
+
 struct PendingTranscript {
     name: OsString,
     disk_path: std::path::PathBuf,
     format: TranscriptFormat,
     transcript: cap_std::fs::File,
+    identity: Option<(u64, u64)>,
     has_wal: bool,
     opened_len: u64,
     key: String,
     fingerprint: String,
     cache_key: String,
+    resume: Option<PendingResume>,
+}
+
+struct ScannedPayload {
+    item: PendingTranscript,
+    file_report: Report,
+    events: Option<Vec<crate::history::Event>>,
+    bytes: u64,
+    resumed: bool,
+    base_history_len: usize,
+    modified_history_indices: Vec<usize>,
+    next_cursor: Option<crate::history::TailCursor>,
 }
 
 fn empty_file_report(template: &Report, cached: bool) -> Report {
@@ -475,15 +501,27 @@ fn empty_file_report(template: &Report, cached: bool) -> Report {
     }
 }
 
-type ScannedTranscript = Result<
-    (
-        PendingTranscript,
-        Report,
-        Option<Vec<crate::history::Event>>,
-        u64,
-    ),
-    String,
->;
+type ScannedTranscript = Result<ScannedPayload, String>;
+
+fn source_counts(report: &Report, source: Source) -> &Counts {
+    match source {
+        Source::Claude => &report.claude,
+        Source::Codex => &report.codex,
+        Source::Pi => &report.pi,
+        Source::Omp => &report.omp,
+        Source::Agy => &report.agy,
+    }
+}
+
+fn source_counts_mut(report: &mut Report, source: Source) -> &mut Counts {
+    match source {
+        Source::Claude => &mut report.claude,
+        Source::Codex => &mut report.codex,
+        Source::Pi => &mut report.pi,
+        Source::Omp => &mut report.omp,
+        Source::Agy => &mut report.agy,
+    }
+}
 
 fn process_pending_transcript(
     mut item: PendingTranscript,
@@ -495,18 +533,71 @@ fn process_pending_transcript(
     let mut file_report = empty_file_report(template, cached);
     let mut events = cached.then(Vec::new);
     let mut bytes = 0_u64;
+    let mut resumed = false;
+    let mut base_history_len = 0_usize;
+    let mut modified_history_indices = Vec::new();
+    let mut next_cursor = None;
     match item.format {
         TranscriptFormat::JsonLines => {
             if cached {
-                scan_file_records(
-                    &mut (&mut item.transcript).take(item.opened_len),
+                let (read_len, jsonl_resume) = match item.resume.take() {
+                    Some(PendingResume::JsonLines {
+                        offset,
+                        cursor,
+                        prior_enrichments,
+                        prior_events,
+                    }) => (
+                        item.opened_len.saturating_sub(offset),
+                        Some(JsonLinesResume {
+                            cursor,
+                            prior_enrichments,
+                            prior_events,
+                        }),
+                    ),
+                    _ => (item.opened_len, None),
+                };
+                resumed = jsonl_resume.is_some();
+                base_history_len = jsonl_resume.as_ref().map_or(0, |r| r.prior_events.len());
+                let outcome = scan_file_records_impl(
+                    &mut (&mut item.transcript).take(read_len),
                     source,
                     &mut file_report,
                     &mut bytes,
                     scope,
                     &mut events,
                     None,
+                    jsonl_resume,
                 )?;
+                modified_history_indices = outcome.modified_history_indices;
+                if outcome.ended_with_newline
+                    && outcome.attribution_selected
+                    && item.opened_len > 0
+                    && file_report.coverage.bounded.is_none()
+                    && let Some((dev, ino)) = item.identity
+                    && let Ok((head_len, head_hash, tail_len, tail_hash)) =
+                        file_prefix_hashes(&mut item.transcript, item.opened_len)
+                {
+                    next_cursor = Some(crate::history::TailCursor {
+                        schema_version: crate::history::TAIL_CURSOR_SCHEMA_VERSION,
+                        analysis_version: ANALYSIS_VERSION.to_owned(),
+                        kind: crate::history::TailKind::JsonLines {
+                            dev,
+                            ino,
+                            offset: item.opened_len,
+                            head_len,
+                            head_hash,
+                            tail_len,
+                            tail_hash,
+                        },
+                        attribution_selected: true,
+                        core_counts: crate::history::CoreCounts::from_counts(source_counts(
+                            &file_report,
+                            source,
+                        )),
+                        pre_finish_coverage: outcome.pre_finish_coverage,
+                        state: outcome.state,
+                    });
+                }
             } else {
                 scan_file(
                     &mut item.transcript,
@@ -519,17 +610,65 @@ fn process_pending_transcript(
             }
         }
         TranscriptFormat::Sqlite => {
-            if item.has_wal {
-                file_report.coverage.files += 1;
-            }
-            if crate::agy_database::scan_path(&item.disk_path, &mut file_report, &mut events, None)
-                .is_err()
-            {
-                file_report.coverage.bound().skipped_files += 1;
+            let sqlite_resume = match item.resume.take() {
+                Some(PendingResume::Sqlite(r)) => Some(r),
+                _ => None,
+            };
+            match crate::agy_database::scan_path_incremental(
+                &item.disk_path,
+                &mut file_report,
+                &mut events,
+                None,
+                sqlite_resume,
+            ) {
+                Ok(outcome) => {
+                    resumed = outcome.resumed;
+                    base_history_len = outcome.base_history_len;
+                    modified_history_indices = outcome.modified_history_indices;
+                    if cached
+                        && let Some((dev, ino)) = item.identity
+                        && let Some(tail) = outcome.tail_state
+                    {
+                        next_cursor = Some(crate::history::TailCursor {
+                            schema_version: crate::history::TAIL_CURSOR_SCHEMA_VERSION,
+                            analysis_version: ANALYSIS_VERSION.to_owned(),
+                            kind: crate::history::TailKind::SqliteAgy {
+                                dev,
+                                ino,
+                                last_idx: tail.last_idx,
+                                prefix_count: tail.prefix_count,
+                                prefix_payload_bytes: tail.prefix_payload_bytes,
+                                last_row_hash: tail.last_row_hash,
+                            },
+                            attribution_selected: true,
+                            core_counts: crate::history::CoreCounts::from_counts(&file_report.agy),
+                            pre_finish_coverage: tail.pre_finish_coverage,
+                            state: tail.state,
+                        });
+                    }
+                    if item.has_wal {
+                        file_report.coverage.files += 1;
+                    }
+                }
+                Err(_) => {
+                    if item.has_wal {
+                        file_report.coverage.files += 1;
+                    }
+                    file_report.coverage.bound().skipped_files += 1;
+                }
             }
         }
     }
-    Ok((item, file_report, events, bytes))
+    Ok(ScannedPayload {
+        item,
+        file_report,
+        events,
+        bytes,
+        resumed,
+        base_history_len,
+        modified_history_indices,
+        next_cursor,
+    })
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -641,23 +780,30 @@ fn scan_directory(
                 cache_key.push_str(":presidio");
                 window_key = Some(format!("{cache_key}:{}", report.window_end_exclusive));
             }
-            if let Some(history) = cache.history.as_ref()
-                && let Some(enriched) = history.load_enrichments(&key)
-                && let Some((coverage, events)) =
-                    history.load(&key, &cache_key, window_key.as_deref(), report)?
-            {
-                if cache.observations.is_some() && events.is_empty() && history.has_events(&key)? {
-                    cache.outside_window += 1;
+            if let Some(history) = cache.history.as_ref() {
+                if cache.observations.is_none() {
+                    if history.apply_cached_summary(
+                        &key,
+                        &cache_key,
+                        window_key.as_deref(),
+                        source,
+                        report,
+                    )? {
+                        continue;
+                    }
+                } else if let Some((coverage, events, enriched)) = history.load_with_enrichments(
+                    &key,
+                    &cache_key,
+                    window_key.as_deref(),
+                    report,
+                )? {
+                    if events.is_empty() && history.has_events(&key)? {
+                        cache.outside_window += 1;
+                    }
+                    cache.apply(report, source, &key, &coverage, &events);
+                    source_counts_mut(report, source).merge_enrichments(&enriched);
+                    continue;
                 }
-                cache.apply(report, source, &key, &coverage, &events);
-                match source {
-                    Source::Claude => report.claude.merge_enrichments(&enriched),
-                    Source::Codex => report.codex.merge_enrichments(&enriched),
-                    Source::Pi => report.pi.merge_enrichments(&enriched),
-                    Source::Omp => report.omp.merge_enrichments(&enriched),
-                    Source::Agy => report.agy.merge_enrichments(&enriched),
-                }
-                continue;
             }
             if cache.presidio.is_none() {
                 let has_wal = if matches!(format, TranscriptFormat::Sqlite) {
@@ -694,16 +840,29 @@ fn scan_directory(
                 } else {
                     false
                 };
+                let identity = file_identity(&opened);
+                let resume = cache.history.as_ref().and_then(|history| {
+                    prepare_resume(
+                        history,
+                        &key,
+                        format,
+                        identity,
+                        opened.len(),
+                        &mut transcript,
+                    )
+                });
                 pending.push(PendingTranscript {
                     disk_path: dir_path.join(&name),
                     name,
                     format,
                     transcript,
+                    identity,
                     has_wal,
                     opened_len: opened.len(),
                     key,
                     fingerprint,
                     cache_key,
+                    resume,
                 });
                 continue;
             }
@@ -720,7 +879,7 @@ fn scan_directory(
                 file_report.window_end_exclusive = DateTime::<Utc>::MAX_UTC;
             }
             let mut events = cache.history.as_ref().map(|_| Vec::new());
-            let partial = std::rc::Rc::new(std::cell::Cell::new(false));
+            let partial = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
             let detector = cache
                 .presidio
                 .clone()
@@ -834,7 +993,7 @@ fn scan_directory(
                     cache.apply(report, source, &key, &file_report.coverage, &events);
                     continue;
                 }
-                if partial.get()
+                if partial.load(std::sync::atomic::Ordering::Relaxed)
                     && let Some(window_key) = window_key
                 {
                     cache_key = window_key;
@@ -924,7 +1083,16 @@ fn scan_directory(
                 .collect()
         };
         for result in results {
-            let (item, mut file_report, events, bytes) = result?;
+            let ScannedPayload {
+                item,
+                mut file_report,
+                events,
+                bytes,
+                resumed,
+                base_history_len,
+                modified_history_indices,
+                next_cursor,
+            } = result?;
             budget.bytes += bytes;
             if let Some(history) = cache.history.as_mut() {
                 let after = item
@@ -965,29 +1133,35 @@ fn scan_directory(
                     cache.apply(report, source, &item.key, &file_report.coverage, &events);
                     continue;
                 }
-                history.replace(
-                    &item.key,
-                    &item.cache_key,
-                    source,
-                    &file_report.coverage,
-                    matches!(scope, Scope::User),
-                    events.as_deref().unwrap_or_default(),
-                )?;
-                let source_counts = match source {
-                    Source::Claude => &file_report.claude,
-                    Source::Codex => &file_report.codex,
-                    Source::Pi => &file_report.pi,
-                    Source::Omp => &file_report.omp,
-                    Source::Agy => &file_report.agy,
-                };
-                history.save_enrichments(&item.key, source_counts)?;
-                cache.apply(
-                    report,
-                    source,
-                    &item.key,
-                    &file_report.coverage,
-                    events.as_deref().unwrap_or_default(),
-                );
+                let slice = events.as_deref().unwrap_or_default();
+                let appended = resumed
+                    && history
+                        .append_tail(
+                            &item.key,
+                            &item.cache_key,
+                            &file_report.coverage,
+                            slice,
+                            base_history_len,
+                            &modified_history_indices,
+                        )
+                        .is_ok();
+                if !appended {
+                    history.replace(
+                        &item.key,
+                        &item.cache_key,
+                        source,
+                        &file_report.coverage,
+                        matches!(scope, Scope::User),
+                        slice,
+                    )?;
+                }
+                history.save_enrichments(&item.key, source_counts(&file_report, source))?;
+                if let Some(cursor) = &next_cursor {
+                    history.save_tail_cursor(&item.key, cursor)?;
+                } else {
+                    history.clear_tail_cursor(&item.key)?;
+                }
+                cache.apply(report, source, &item.key, &file_report.coverage, slice);
                 report.claude.merge_enrichments(&file_report.claude);
                 report.codex.merge_enrichments(&file_report.codex);
                 report.pi.merge_enrichments(&file_report.pi);
@@ -1023,7 +1197,7 @@ fn fingerprint(
         ))
     }
     // Project metadata may follow an unattributed preamble.
-    let mut result = format!("analysis-v14:{}", stamp(metadata)?);
+    let mut result = format!("{ANALYSIS_VERSION}:{}", stamp(metadata)?);
     if sqlite {
         for suffix in ["-wal", "-journal"] {
             let mut sidecar = name.clone();
@@ -1085,6 +1259,142 @@ fn open_transcript(directory: &Dir, name: &OsString) -> io::Result<cap_std::fs::
     directory.open_with(name, &options)
 }
 
+#[cfg(unix)]
+fn file_identity(metadata: &cap_std::fs::Metadata) -> Option<(u64, u64)> {
+    use cap_std::fs::MetadataExt as _;
+    Some((metadata.dev(), metadata.ino()))
+}
+
+#[cfg(not(unix))]
+fn file_identity(_metadata: &cap_std::fs::Metadata) -> Option<(u64, u64)> {
+    None
+}
+
+fn file_prefix_hashes(
+    file: &mut cap_std::fs::File,
+    offset: u64,
+) -> io::Result<(u32, [u8; 32], u32, [u8; 32])> {
+    use sha2::{Digest, Sha256};
+    let head_len = offset.min(PREFIX_HASH_WINDOW as u64) as usize;
+    let mut buf = [0_u8; PREFIX_HASH_WINDOW];
+    file.seek(SeekFrom::Start(0))?;
+    file.read_exact(&mut buf[..head_len])?;
+    let head_hash: [u8; 32] = Sha256::digest(&buf[..head_len]).into();
+    let (tail_len, tail_hash) = if offset <= PREFIX_HASH_WINDOW as u64 {
+        (head_len, head_hash)
+    } else {
+        let tail_len = PREFIX_HASH_WINDOW;
+        file.seek(SeekFrom::Start(offset - tail_len as u64))?;
+        file.read_exact(&mut buf[..tail_len])?;
+        (tail_len, Sha256::digest(&buf[..tail_len]).into())
+    };
+    Ok((head_len as u32, head_hash, tail_len as u32, tail_hash))
+}
+
+fn prepare_resume(
+    history: &crate::history::History,
+    key: &str,
+    format: TranscriptFormat,
+    identity: Option<(u64, u64)>,
+    opened_len: u64,
+    transcript: &mut cap_std::fs::File,
+) -> Option<PendingResume> {
+    let (dev, ino) = identity?;
+    let cursor = history.load_tail_cursor(key, ANALYSIS_VERSION)?;
+    if !cursor.attribution_selected {
+        return None;
+    }
+    match (format, &cursor.kind) {
+        (
+            TranscriptFormat::JsonLines,
+            &crate::history::TailKind::JsonLines {
+                dev: cdev,
+                ino: cino,
+                offset,
+                head_len,
+                head_hash,
+                tail_len,
+                tail_hash,
+            },
+        ) => {
+            if dev != cdev || ino != cino || offset == 0 || opened_len <= offset {
+                return None;
+            }
+            let verified =
+                file_prefix_hashes(transcript, offset)
+                    .ok()
+                    .is_some_and(|(hl, hh, tl, th)| {
+                        hl == head_len && hh == head_hash && tl == tail_len && th == tail_hash
+                    });
+            if !verified {
+                let _ = transcript.seek(SeekFrom::Start(0));
+                return None;
+            }
+            let Some(prior_enrichments) = history.load_enrichments(key) else {
+                let _ = transcript.seek(SeekFrom::Start(0));
+                return None;
+            };
+            let Ok(prior_events) = history.all_events(key) else {
+                let _ = transcript.seek(SeekFrom::Start(0));
+                return None;
+            };
+            if transcript.seek(SeekFrom::Start(offset)).is_err() {
+                let _ = transcript.seek(SeekFrom::Start(0));
+                return None;
+            }
+            Some(PendingResume::JsonLines {
+                offset,
+                cursor,
+                prior_enrichments,
+                prior_events,
+            })
+        }
+        (
+            TranscriptFormat::Sqlite,
+            &crate::history::TailKind::SqliteAgy {
+                dev: cdev,
+                ino: cino,
+                last_idx,
+                prefix_count,
+                prefix_payload_bytes,
+                last_row_hash,
+            },
+        ) => {
+            if dev != cdev || ino != cino || last_idx < 0 {
+                return None;
+            }
+            let prior_enrichments = history.load_enrichments(key)?;
+            let prior_events = history.all_events(key).ok()?;
+            Some(PendingResume::Sqlite(crate::agy_database::SqliteResume {
+                last_idx,
+                prefix_count,
+                prefix_payload_bytes,
+                last_row_hash,
+                core_counts: cursor.core_counts,
+                prior_enrichments,
+                pre_finish_coverage: cursor.pre_finish_coverage,
+                state: cursor.state,
+                prior_events,
+            }))
+        }
+        _ => None,
+    }
+}
+
+struct JsonLinesResume {
+    cursor: crate::history::TailCursor,
+    prior_enrichments: Counts,
+    prior_events: Vec<crate::history::Event>,
+}
+
+struct JsonLinesScanOutcome {
+    ended_with_newline: bool,
+    attribution_selected: bool,
+    pre_finish_coverage: Coverage,
+    state: crate::records::RecordState,
+    modified_history_indices: Vec<usize>,
+}
+
 fn scan_file(
     reader: &mut impl Read,
     source: Source,
@@ -1128,49 +1438,121 @@ fn scan_file_records(
     history: &mut Option<Vec<crate::history::Event>>,
     detector: Option<crate::records::ScanDetector>,
 ) -> Result<(), String> {
-    let mut attribution = if matches!(scope, Scope::User) {
-        Attribution::Selected
+    scan_file_records_impl(
+        reader,
+        source,
+        report,
+        total_bytes,
+        scope,
+        history,
+        detector,
+        None,
+    )
+    .map(|_| ())
+}
+
+#[allow(clippy::too_many_arguments)]
+fn scan_file_records_impl(
+    reader: &mut impl Read,
+    source: Source,
+    report: &mut Report,
+    total_bytes: &mut u64,
+    scope: &Scope,
+    history: &mut Option<Vec<crate::history::Event>>,
+    detector: Option<crate::records::ScanDetector>,
+    resume: Option<JsonLinesResume>,
+) -> Result<JsonLinesScanOutcome, String> {
+    let (mut attribution, mut state) = if let Some(resume) = resume {
+        report.coverage = resume.cursor.pre_finish_coverage;
+        let counts = source_counts_mut(report, source);
+        resume.cursor.core_counts.apply_to(counts);
+        counts.merge_enrichments(&resume.prior_enrichments);
+        let mut state = resume.cursor.state;
+        state.base_history_len = resume.prior_events.len();
+        state.modified_history_indices.clear();
+        state.history = Some(resume.prior_events);
+        state.detector = detector;
+        (Attribution::Selected, state)
     } else {
-        Attribution::Awaiting { skipped: 0 }
+        let attribution = if matches!(scope, Scope::User) {
+            Attribution::Selected
+        } else {
+            Attribution::Awaiting { skipped: 0 }
+        };
+        let mut state = crate::records::RecordState::default();
+        state.history = history.take();
+        state.detector = detector;
+        (attribution, state)
     };
-    let mut state = crate::records::RecordState::default();
-    state.history = history.take();
-    state.detector = detector;
-    let mut buffer = [0_u8; 8192];
+    let mut buf_reader = BufReader::with_capacity(LINE_READER_CAPACITY, reader);
     let mut record = Vec::new();
     let mut skipping_record = false;
+    let mut last_byte: Option<u8> = None;
     loop {
-        let consumed = match reader.read(&mut buffer) {
-            Ok(consumed) => consumed,
+        let available = match buf_reader.fill_buf() {
+            Ok(buf) => buf,
             Err(error) if error.kind() == io::ErrorKind::Interrupted => continue,
             Err(_) => return Err("local scan transcript read failed".into()),
         };
-        *total_bytes += consumed as u64;
-        if consumed == 0 {
+        if available.is_empty() {
             if !record.is_empty() {
                 match attribution.admit(&record, source, scope, &mut report.coverage)? {
-                    Admission::Read => record_line(&mut record, source, &mut state, report)?,
+                    Admission::Read => record_line(&record, source, &mut state, report)?,
                     Admission::Skip => {}
-                    Admission::Outside => return Ok(()),
+                    Admission::Outside => {
+                        return Ok(JsonLinesScanOutcome {
+                            ended_with_newline: false,
+                            attribution_selected: false,
+                            pre_finish_coverage: report.coverage.clone(),
+                            state,
+                            modified_history_indices: Vec::new(),
+                        });
+                    }
                 }
             }
             if matches!(attribution, Attribution::Awaiting { skipped: 1.. }) {
                 report.coverage.unsupported_files += 1;
             }
             *history = state.history.take();
+            let modified_history_indices = std::mem::take(&mut state.modified_history_indices);
+            let pre_finish_coverage = report.coverage.clone();
             state.finish(report);
-            return Ok(());
+            return Ok(JsonLinesScanOutcome {
+                ended_with_newline: last_byte == Some(b'\n'),
+                attribution_selected: matches!(attribution, Attribution::Selected),
+                pre_finish_coverage,
+                state,
+                modified_history_indices,
+            });
         }
-        let mut remaining = &buffer[..consumed];
-        while !remaining.is_empty() {
+        // Fast path: process complete lines directly from the BufReader slice
+        // without copying into `record`.
+        let mut consumed = 0_usize;
+        while consumed < available.len() {
+            let remaining = &available[consumed..];
             let end = memchr::memchr(b'\n', remaining);
             let newline = end.is_some();
             let content = &remaining[..end.unwrap_or(remaining.len())];
-            remaining = &remaining[content.len() + usize::from(newline)..];
+            let step = content.len() + usize::from(newline);
+            consumed += step;
+            *total_bytes += step as u64;
+            if step > 0 {
+                last_byte = Some(if newline {
+                    b'\n'
+                } else {
+                    content[content.len() - 1]
+                });
+            }
             if !skipping_record && record.len() + content.len() >= RECORD_BYTES_MAX {
                 report.coverage.bound().oversized_records += 1;
                 if !matches!(scope, Scope::User) {
-                    return Ok(());
+                    return Ok(JsonLinesScanOutcome {
+                        ended_with_newline: false,
+                        attribution_selected: false,
+                        pre_finish_coverage: report.coverage.clone(),
+                        state,
+                        modified_history_indices: Vec::new(),
+                    });
                 }
                 record.clear();
                 let events = state.history.take();
@@ -1187,16 +1569,41 @@ fn scan_file_records(
                 }
                 continue;
             }
-            record.extend_from_slice(content);
-            if newline {
-                match attribution.admit(&record, source, scope, &mut report.coverage)? {
-                    Admission::Read => record_line(&mut record, source, &mut state, report)?,
+            if newline && record.is_empty() {
+                match attribution.admit(content, source, scope, &mut report.coverage)? {
+                    Admission::Read => record_line(content, source, &mut state, report)?,
                     Admission::Skip => {}
-                    Admission::Outside => return Ok(()),
+                    Admission::Outside => {
+                        return Ok(JsonLinesScanOutcome {
+                            ended_with_newline: false,
+                            attribution_selected: false,
+                            pre_finish_coverage: report.coverage.clone(),
+                            state,
+                            modified_history_indices: Vec::new(),
+                        });
+                    }
                 }
-                record.clear();
+            } else {
+                record.extend_from_slice(content);
+                if newline {
+                    match attribution.admit(&record, source, scope, &mut report.coverage)? {
+                        Admission::Read => record_line(&record, source, &mut state, report)?,
+                        Admission::Skip => {}
+                        Admission::Outside => {
+                            return Ok(JsonLinesScanOutcome {
+                                ended_with_newline: false,
+                                attribution_selected: false,
+                                pre_finish_coverage: report.coverage.clone(),
+                                state,
+                                modified_history_indices: Vec::new(),
+                            });
+                        }
+                    }
+                    record.clear();
+                }
             }
         }
+        buf_reader.consume(consumed);
     }
 }
 
@@ -1246,14 +1653,12 @@ impl Attribution {
 }
 
 fn record_line(
-    record: &mut Vec<u8>,
+    record: &[u8],
     source: Source,
     state: &mut crate::records::RecordState,
     report: &mut Report,
 ) -> Result<(), String> {
-    if record.last() == Some(&b'\r') {
-        record.pop();
-    }
+    let record = record.strip_suffix(b"\r").unwrap_or(record);
     if source == Source::Agy {
         crate::agy::record_json(record, state, report)
     } else {

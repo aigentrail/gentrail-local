@@ -847,7 +847,9 @@ pub fn guardrail_preview(
     Ok(Some(GuardrailPreview { rule, replay }))
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+#[derive(
+    Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, serde::Serialize, serde::Deserialize,
+)]
 pub(crate) enum ToolClass {
     Shell,
     Read,
@@ -899,7 +901,7 @@ impl ToolClass {
     }
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub(crate) enum RiskPattern {
     FileRemoval,
     GitHistory,

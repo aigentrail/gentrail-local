@@ -475,7 +475,7 @@ impl Pattern {
     }
 }
 
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub(crate) enum Operation {
     Read,
     Search,
@@ -492,7 +492,7 @@ pub(crate) enum Operation {
     Other,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub(crate) enum TestEnvironment {
     Direct,
     Nix,
@@ -735,7 +735,7 @@ fn shell_words(command: &str) -> Option<Vec<&str>> {
     Some(words)
 }
 
-#[derive(Default)]
+#[derive(Clone, Default, serde::Serialize, serde::Deserialize)]
 pub(crate) struct Sequence {
     workflow: Workflow,
     failed: Option<FailedRun>,
@@ -744,13 +744,14 @@ pub(crate) struct Sequence {
     pub(crate) matches: Vec<Pattern>,
 }
 
+#[derive(Clone, serde::Serialize, serde::Deserialize)]
 struct FailedRun {
     operation: Operation,
     signature: [u8; 32],
     attempts: u32,
 }
 
-#[derive(Default)]
+#[derive(Clone, Default, serde::Serialize, serde::Deserialize)]
 enum Workflow {
     #[default]
     Idle,
