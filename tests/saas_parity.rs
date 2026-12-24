@@ -2107,6 +2107,94 @@ fn setup_opts_in_per_harness_and_never_claims_an_uninstalled_hook() {
 
 #[cfg(unix)]
 #[test]
+fn hooks_install_keeps_a_connection_until_the_hook_is_removed() {
+    for (agent, filename) in [
+        (Agent::Claude, ".claude/settings.json"),
+        (Agent::Codex, ".codex/hooks.json"),
+        (Agent::Pi, ".pi/agent/extensions/gentrail-local-user.js"),
+        (Agent::Omp, ".omp/agent/extensions/gentrail-local-user.js"),
+        (Agent::Agy, ".gemini/config/hooks.json"),
+    ] {
+        let temp = tempfile::tempdir().unwrap();
+        let home = temp.path().canonicalize().unwrap();
+        let run = |args: &[&str]| {
+            let output = isolated_command(env!("CARGO_BIN_EXE_gentrail"), &home)
+                .args(args)
+                .output()
+                .unwrap();
+            assert!(output.status.success(), "{args:?}: {output:?}");
+            String::from_utf8(output.stdout).unwrap()
+        };
+        let rows = |args: &[&str]| -> Vec<Value> { serde_json::from_str(&run(args)).unwrap() };
+        let name = agent.name();
+        let file = home.join(filename);
+        let server = MockServer::start("synthetic-keep", "allow");
+        let setup = |mode: &str| {
+            run(&[
+                "setup",
+                "--agent",
+                name,
+                "--url",
+                &server.addr,
+                "--mode",
+                mode,
+                "--import",
+                "no",
+            ]);
+            fs::read_to_string(&file).unwrap()
+        };
+        Connection::new(
+            agent,
+            &server.addr,
+            "synthetic-keep",
+            None,
+            WhenUnreachable::Allow,
+        )
+        .unwrap()
+        .save(&home)
+        .unwrap();
+
+        // Reinstalling or changing the mode writes what a setup in that mode would.
+        let observing = setup("observe");
+        let enforcing = setup("enforce");
+        assert_ne!(observing, enforcing);
+        for (mode, expected) in [
+            ("enforce", &enforcing),
+            ("observe", &observing),
+            ("enforce", &enforcing),
+        ] {
+            let row = &rows(&["hooks", "install", "--agent", name, "--mode", mode])[0];
+            assert_eq!(row["saas"], true, "{name} {mode}");
+            assert_eq!(row["mode"], mode);
+            assert_eq!(row["warning"], Value::Null);
+            assert_eq!(&fs::read_to_string(&file).unwrap(), expected);
+            assert_eq!(&rows(&["hooks", "status", "--agent", name])[0], row);
+        }
+
+        // Installing every agent connects none of the others.
+        for command in ["install", "status"] {
+            for row in rows(&["hooks", command, "--agent", "all", "--mode", "observe"]) {
+                assert_eq!(row["state"], "configured");
+                assert_eq!(row["mode"], "observe");
+                assert_eq!(row["saas"] == true, row["agent"] == name, "{name}: {row}");
+            }
+        }
+
+        // Removing the hook ends the connection. The saved account does not renew it.
+        run(&["hooks", "remove", "--agent", name]);
+        let row = &rows(&["hooks", "status", "--agent", name])[0];
+        assert_eq!(
+            (&row["state"], &row["saas"]),
+            (&json!("absent"), &json!(null))
+        );
+        run(&["hooks", "install", "--agent", name, "--mode", "enforce"]);
+        assert!(!fs::read_to_string(&file).unwrap().contains("--agent"));
+        assert!(run(&["saas", "status"]).contains("SaaS user hook: local only"));
+    }
+}
+
+#[cfg(unix)]
+#[test]
 fn setup_keeps_history_opt_in_and_scoped_and_reports_the_servers_receipt() {
     let server = MockServer::start("synthetic-scope", "allow");
     let temp = tempfile::tempdir().unwrap();

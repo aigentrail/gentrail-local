@@ -111,6 +111,10 @@ gentrail hooks install --agent <claude|codex|pi|omp|agy> --scope user --mode obs
 gentrail hooks status --agent <claude|codex|pi|omp|agy> --scope user
 ```
 
+If `gentrail setup` already connected the hook, this changes its mode and keeps
+the connection. To make it local only, run
+`gentrail hooks remove --agent <claude|codex|pi|omp|agy> --scope user` first.
+
 ## 5. Presenting findings to the user
 
 Keep the report **tight and scannable** (no walls of text or half-page dumps):
