@@ -26,9 +26,9 @@ command -v gentrail && gentrail --version
   gentrail --version
   ```
 - After an upgrade, check the agent hooks. Replacing the executable leaves them
-  unchanged, so a hook from an older release can miss live reporting. If
-  `gentrail doctor` lists `live_reporting`, show the user its fix command. Run
-  it only with their approval, then ask them to restart that agent:
+  unchanged, so a hook from an older release can miss live reporting. If a
+  `live_reporting` line in `gentrail doctor` has a fix command, show it to the
+  user. Run it only with their approval, then ask them to restart that agent:
   ```sh
   gentrail doctor
   ```
@@ -79,12 +79,23 @@ results for the current Git repository while keeping enforcement off, run
 
 ```sh
 gentrail setup --agent omp --url <SERVER_URL> --scope repo --mode observe --import no
-gentrail hooks status --agent omp --scope repo
 ```
 
+Setup prints how to restart the agent and the command that checks the result:
+
+```sh
+gentrail doctor --online --scope repo
+```
+
+- The `live_reporting` line says whether live reporting and enforcement are on
+  for each connected agent. `--online` also asks the server to accept the saved
+  credentials for policy checks and live reports. It sends no activity. The
+  check reads the hook configuration. It cannot see whether a running agent has
+  loaded the hook.
 - Choose `claude` (also `claude-code`), `codex`, `pi`, `omp` or `agy`. Restart
-  the agent and review its trust prompt. Setup can start browser approval if
-  there are no saved credentials.
+  the agent and review its trust prompt. In Codex, type `/hooks` and trust the
+  Gentrail hooks before restarting. Setup can start browser approval if there
+  are no saved credentials.
 - `--scope user` is the default. Use `--scope dir` for the current directory or
   `--scope repo` for its Git repository. Scope also limits the history import.
   Check project configuration before sharing it.
@@ -140,7 +151,7 @@ Report back to the user with:
 
 1. Installed `gentrail --version` and binary path (`command -v gentrail`).
 2. Scan summary (sessions, tool calls, failed calls, and top 3 recommendations).
-3. If a workspace connection was requested, report `saas status` and the
-   selected scope's `hooks status` separately. Include the final setup status
-   and import counts if applicable.
+3. If a workspace connection was requested, report the `live_reporting` and
+   `saas` lines of `gentrail doctor --online` for the selected scope. Include
+   the final setup status and import counts if applicable.
 4. Any errors, with credentials and approval links removed.

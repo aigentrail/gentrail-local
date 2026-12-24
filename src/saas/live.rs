@@ -227,6 +227,22 @@ pub(super) fn report_check(
     );
 }
 
+/// Sends an empty batch, which stores nothing, to learn whether the collector
+/// accepts this credential's reports.
+pub(crate) fn verify_reporting(conn: &Connection) -> Result<(), String> {
+    let response = super::http_agent()
+        .post(&conn.trace_url())
+        .header("Content-Type", "application/json")
+        .header("Authorization", &format!("Bearer {}", conn.api_key))
+        .send(br#"{"resourceSpans":[]}"#.as_slice())
+        .map_err(|error| format!("live report check failed: {error}"))?;
+    match response.status().as_u16() {
+        // Another collector may refuse an empty batch after accepting the key.
+        200..300 | 400 => Ok(()),
+        status => Err(format!("live report check rejected with HTTP {status}")),
+    }
+}
+
 fn send(conn: &Connection, spans: &[Value]) {
     let payload = json!({
         "resourceSpans": [{

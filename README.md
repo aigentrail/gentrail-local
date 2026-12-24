@@ -84,7 +84,8 @@ curl -fsSL https://raw.githubusercontent.com/aigentrail/gentrail-local/main/inst
 - **Optional workspace sync.** Use
   `gentrail saas login --agent omp --url <SERVER_URL>` to save credentials only.
   See [Workspace sync](docs/guide.md#workspace-sync) for separate choices about
-  live hooks and history imports.
+  live hooks and history imports. `gentrail doctor --online` shows whether live
+  reporting and enforcement are on.
 
 Local analysis works offline with no account or telemetry.
 [Privacy](docs/guide.md#what-can-leave-your-machine) | [Security](SECURITY.md) |

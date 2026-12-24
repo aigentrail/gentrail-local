@@ -2125,7 +2125,7 @@ fn hooks_left_by_an_older_release_name_the_command_that_restores_reporting() {
                 serde_json::from_str(&run(&[&["doctor", "--json"], args].concat())).unwrap();
             let checks = report["checks"].as_array().unwrap().iter();
             checks
-                .filter(|check| check["id"] == "live_reporting")
+                .filter(|check| check["id"] == "live_reporting" && check["status"] == "warn")
                 .cloned()
                 .collect()
         };
@@ -2214,6 +2214,123 @@ fn hooks_left_by_an_older_release_name_the_command_that_restores_reporting() {
             assert!(live_reporting(&["--scope", "repo"]).is_empty());
         }
     }
+}
+
+#[cfg(unix)]
+#[test]
+fn every_connection_step_leads_to_a_check_that_shows_reporting_and_enforcement() {
+    let temp = tempfile::tempdir().unwrap();
+    let home = temp.path().canonicalize().unwrap();
+    let server = MockServer::start("synthetic-login", "login");
+    let run = |args: &[&str]| {
+        let output = isolated_command(env!("CARGO_BIN_EXE_gentrail"), &home)
+            .args(args)
+            .output()
+            .unwrap();
+        (
+            output.status.code().unwrap(),
+            String::from_utf8(output.stdout).unwrap(),
+        )
+    };
+    let help = run(&["--help"]).1;
+    assert!(help.contains("\n  gentrail doctor [--online]"), "{help}");
+    let step = "Check live reporting and enforcement with: gentrail doctor --online\n";
+    let doctor = |args: &[&str], id: &str| -> Value {
+        let (_, report) = run(&[&["doctor", "--json"], args].concat());
+        let report: Value = serde_json::from_str(&report).unwrap();
+        let mut checks = report["checks"].as_array().unwrap().iter();
+        checks
+            .find(|check| check["id"] == id)
+            .cloned()
+            .unwrap_or_default()
+    };
+    // Without an account there is nothing to report to.
+    assert_eq!(doctor(&[], "live_reporting"), Value::Null);
+
+    // Signing in reports and enforces nothing by itself. Nothing may claim it does.
+    let login = [
+        "saas",
+        "login",
+        "--agent",
+        "omp",
+        "--url",
+        server.addr.as_str(),
+    ];
+    let (code, out) = run(&login);
+    assert_eq!(code, 0);
+    assert!(out.ends_with(step), "{out}");
+    let missing = doctor(&[], "live_reporting");
+    assert_eq!(missing["status"], "warn");
+    let text = missing["summary"].as_str().unwrap();
+    assert!(
+        text.contains("Live reporting and enforcement are off"),
+        "{text}"
+    );
+
+    // The printed command turns reporting on and leaves enforcement off.
+    let fix = missing["fix_command"].as_str().unwrap();
+    assert_eq!(fix, "gentrail setup --agent omp --mode observe --import no");
+    let (code, out) = run(&fix.split(' ').skip(1).collect::<Vec<_>>());
+    assert_eq!(code, 0);
+    assert!(out.contains(step), "{out}");
+    assert!(out.ends_with("gentrail setup status: complete\n"));
+    let observed = doctor(&["--online"], "live_reporting");
+    assert_eq!(observed["status"], "ok");
+    let text = observed["summary"].as_str().unwrap();
+    assert!(
+        text.contains("live reporting is on and enforcement is off (observe mode)"),
+        "{text}"
+    );
+    assert!(text.contains("Restart omp"), "{text}");
+    run(&[
+        "setup", "--agent", "omp", "--mode", "enforce", "--import", "no",
+    ]);
+    let enforced = doctor(&["--online"], "live_reporting");
+    let text = enforced["summary"].as_str().unwrap();
+    assert!(
+        text.contains("live reporting is on and enforcement is on"),
+        "{text}"
+    );
+    assert_eq!(doctor(&["--online"], "saas")["status"], "ok");
+    // The check itself never adds activity to the account.
+    assert!(server.take_otlp().is_empty());
+
+    // An edited hook proves nothing in either direction.
+    let extension = home.join(".omp/agent/extensions/gentrail-local-user.js");
+    let installed = fs::read_to_string(&extension).unwrap();
+    fs::write(&extension, installed.replacen("--agent", "--other", 1)).unwrap();
+    let edited = doctor(&[], "live_reporting");
+    assert_eq!(edited["status"], "warn");
+    assert!(
+        edited["summary"]
+            .as_str()
+            .unwrap()
+            .contains("cannot be confirmed")
+    );
+    fs::write(&extension, installed).unwrap();
+
+    // A collector that refuses the key is a failure even when sign-in works.
+    let mut conn = Connection::load(&home, Agent::Omp).unwrap().unwrap();
+    let other = MockServer::start("another-key", "allow");
+    conn.ingest_endpoint = Some(format!("{}/v1/traces", other.addr));
+    conn.save(&home).unwrap();
+    assert_eq!(run(&["doctor", "--online"]).0, 2);
+    let refused = doctor(&["--online"], "saas");
+    assert_eq!(refused["status"], "error");
+    assert_eq!(
+        refused["fix_command"],
+        format!("gentrail saas login --agent omp --url {}", server.addr)
+    );
+    // Signing in again would not help when nothing answers.
+    let closed = TcpListener::bind("127.0.0.1:0")
+        .unwrap()
+        .local_addr()
+        .unwrap();
+    conn.ingest_endpoint = Some(format!("http://{closed}/v1/traces"));
+    conn.save(&home).unwrap();
+    let silent = doctor(&["--online"], "saas");
+    assert_eq!(silent["status"], "error");
+    assert_eq!(silent["fix_command"], Value::Null);
 }
 
 #[cfg(unix)]

@@ -27,8 +27,9 @@ separate copy, run `GENTRAIL_BIN_DIR="$HOME/.local/gentrail/bin" sh install.sh`.
 Use the full path printed by the installer if
 [another CLI](docs/guide.md#which-gentrail-is-running) has the same name.
 
-To update the standalone copy, run `~/.local/bin/gentrail update`. To uninstall
-it, remove the executable and its `gentrail-local` symlink.
+To update the standalone copy, run `~/.local/bin/gentrail update`, then
+`~/.local/bin/gentrail doctor` to check that your agent hooks are current. To
+uninstall it, remove the executable and its `gentrail-local` symlink.
 
 If an upgrade changes the executable path,
 [check and repair protection hooks](docs/protection.md#after-an-upgrade) before

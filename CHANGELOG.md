@@ -8,6 +8,15 @@ and this project adheres to
 
 ## [Unreleased]
 
+### Fixed
+
+- Aligned setup, sign-in and help on one last step, `gentrail doctor --online`.
+  `gentrail doctor` was missing from `--help` and reported a connected agent
+  without a hook as healthy. It now says for each connected agent whether live
+  reporting and enforcement are on, with the command that turns them on.
+  `--online` also checks that the server accepts live reports. The sign-in
+  commands that `scan` and `doctor` print now run as shown.
+
 ## [0.8.12] - 2026-12-24
 
 ### Added

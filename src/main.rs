@@ -43,6 +43,7 @@ const HELP: &str = "Gentrail local edition. Offline by default. No account or se
 
 Usage:
   gentrail setup --agent claude|claude-code|codex|pi|omp|agy|all [--url HTTPS_URL] [--mode observe|enforce] [--scope repo|dir|user] [--import yes|no] [--strip-args] [--login-timeout SECONDS] [--home DIRECTORY]
+  gentrail doctor [--online] [--scope repo|dir|user] [--json] [--home DIRECTORY]
   gentrail saas login|connect|sync|status|disconnect --agent claude|codex|pi|omp|agy|all [--url HTTPS_URL] [--api-key KEY] [--scope repo|dir|user] [--days N|--all] [--strip-args] [--format json|protobuf] [--concurrency N] [--batch-size N] [--no-resume] [--reset-cursor] [--home DIRECTORY]
   gentrail history-import --agent claude|codex|pi|omp|agy|all|CUSTOM_ID [--connection claude|codex|pi|omp|agy] [--scope repo|dir|user] [--days N|--all] [--dry-run] [--json] [--strip-args] [--format json|protobuf] [--concurrency N] [--batch-size N] [--no-resume] [--reset-cursor] [--home DIRECTORY]
   gentrail replay --expression CEL [--home DIRECTORY]
@@ -89,12 +90,14 @@ Local rules default to observe. Hosted setup installs hooks. It keeps an install
 setup --mode observe reports tool outcomes without enforcing policies.
 setup --import yes uploads the last 30 days of activity for this agent and scope.
 Use --import no to skip history entirely. Omitting the flag previews locally.
-saas login and saas connect save credentials and leave existing hooks unchanged.
+saas login and saas connect save credentials and leave existing hooks unchanged. Live reporting also needs setup.
+doctor checks the installation and says for each connected agent whether live reporting and enforcement are on.
+doctor --online also asks the server to accept the saved credentials. Run it after setup and after an update.
 eval binds a JSON event object to e. Evaluation errors are non-matches.
 Explicit eval --mode enforce exits 1 for a match, 0 for a non-match.
 hook reads one tool event from stdin. Errors fail open.
 Observe hooks never enforce rules. Enforce: BLOCK exits 2, WARN adds agent context with exit 0.
-status reports invocation settings and capabilities without reading transcripts.
+status reports invocation settings and capabilities without reading transcripts. Use doctor for hooks and the account.
 With no arguments, interactive stdin/stdout launch the TUI. Otherwise help is printed.
 TUI: Home 1-4 actions, 5 Settings, 6 Protection activity, Enter activate, Tab views, arrows select, r scan, q quit. Esc returns from actions, Ctrl-C quits anywhere.
 TUI theme defaults to auto: COLORFGBG hint, otherwise dark. Canvas inherits terminal background.
@@ -587,7 +590,7 @@ fn run(arguments: impl Iterator<Item = OsString>) -> Result<ExitCode, String> {
                         .unwrap_or(false);
                     if !any_saas {
                         text.push_str(
-                            "\nOptional: connect to Gentrail SaaS for org dashboards and shared policies with `gentrail saas login`.\n",
+                            "\nOptional: connect to Gentrail SaaS for org dashboards and shared policies with `gentrail setup --agent NAME`.\n",
                         );
                     }
                     write_output(text.as_bytes())?
@@ -727,6 +730,7 @@ fn run(arguments: impl Iterator<Item = OsString>) -> Result<ExitCode, String> {
                 );
             }
             let mut any_pending = false;
+            let mut any_configured = false;
             let mut any_needs_import_answer = false;
             let mut any_partial = false;
             let multi = agents.len() > 1;
@@ -795,6 +799,10 @@ fn run(arguments: impl Iterator<Item = OsString>) -> Result<ExitCode, String> {
                     hooks::reload_step(hook_agent)
                 )?;
                 gentrail_local::saas::refresh_policy(&home, target_agent, &conn);
+                any_configured = true;
+                if !multi {
+                    write_output(check_step(&scope, hook_home).as_bytes())?;
+                }
                 match setup_history(&home, target_agent, &scope, import, strip_args, !multi)? {
                     SetupHistoryOutcome::Complete => {}
                     SetupHistoryOutcome::NeedsImportAnswer => any_needs_import_answer = true,
@@ -802,6 +810,10 @@ fn run(arguments: impl Iterator<Item = OsString>) -> Result<ExitCode, String> {
                 }
             }
             if multi {
+                if any_configured {
+                    let hook_home = explicit_home.then_some(home.as_path());
+                    write_output(check_step(&scope, hook_home).as_bytes())?;
+                }
                 if any_pending {
                     write_output(b"gentrail setup status: approval-pending\n")?;
                     return Ok(ExitCode::from(2));
@@ -978,6 +990,7 @@ fn run(arguments: impl Iterator<Item = OsString>) -> Result<ExitCode, String> {
                 server,
                 home,
             } => {
+                let explicit_home = home.clone();
                 let home = home.or_else(hooks::user_home).ok_or("HOME is not set")?;
                 let conn = gentrail_local::saas::desktop_login(&home, agent, &server, |url| {
                     let _ = writeln!(
@@ -986,9 +999,10 @@ fn run(arguments: impl Iterator<Item = OsString>) -> Result<ExitCode, String> {
                     );
                 })?;
                 let out = format!(
-                    "Saved credentials for {} at {}. Hook settings unchanged.\n",
+                    "Saved credentials for {} at {}. Hook settings unchanged.\n{}",
                     agent.name(),
-                    conn.endpoint
+                    conn.endpoint,
+                    check_step(&Scope::User, explicit_home.as_deref()),
                 );
                 write_output(out.as_bytes())?;
             }
@@ -1000,6 +1014,7 @@ fn run(arguments: impl Iterator<Item = OsString>) -> Result<ExitCode, String> {
                 when_unreachable,
                 home,
             } => {
+                let explicit_home = home.clone();
                 let (home, _) = scan_inputs(home, None)?;
                 let mut conn = gentrail_local::saas::Connection::new(
                     agent,
@@ -1011,10 +1026,11 @@ fn run(arguments: impl Iterator<Item = OsString>) -> Result<ExitCode, String> {
                 gentrail_local::saas::bind_access(&mut conn)?;
                 let path = conn.save(&home)?;
                 write_text!(
-                    "Saved credentials for {} at {} ({}). Hook settings unchanged.\n",
+                    "Saved credentials for {} at {} ({}). Hook settings unchanged.\n{}",
                     agent.name(),
                     conn.endpoint,
-                    path.display()
+                    path.display(),
+                    check_step(&Scope::User, explicit_home.as_deref())
                 )?;
             }
             SaasAction::Sync {
@@ -1547,10 +1563,7 @@ fn parse(arguments: impl Iterator<Item = OsString>) -> Result<Command, String> {
             | "connect"
             | "fix"
     ) {
-        return Err(
-            "expected hook, scan, eval, status, tui, connect, fix, update, --help, or --version"
-                .into(),
-        );
+        return Err("unknown command. Run gentrail --help for the list".into());
     }
     let mut archive = None;
     let mut repair = false;
@@ -2066,7 +2079,9 @@ fn parse_doctor(raw_args: &[OsString]) -> Result<Command, String> {
     let mut args = ArgCursor::new(raw_args);
     while let Some(flag) = args.flag(NON_UTF8)? {
         match flag {
-            "--scope" => scope = Scope::resolve(args.value("--scope requires user or project")?)?,
+            "--scope" => {
+                scope = Scope::resolve(args.value("--scope requires repo, dir, or user")?)?
+            }
             "--home" => home = Some(args.path(HOME_MISSING)?),
             "--online" => online = true,
             "--json" => json = true,
@@ -2354,6 +2369,14 @@ fn parse_feedback(raw_args: &[OsString]) -> Result<Command, String> {
     })
 }
 
+/// The last step of every connection flow, so that nobody has to guess.
+fn check_step(scope: &Scope, home: Option<&Path>) -> String {
+    format!(
+        "Check live reporting and enforcement with: {}\n",
+        gentrail_local::doctor::command(scope, home)
+    )
+}
+
 enum SetupHistoryOutcome {
     Complete,
     NeedsImportAnswer,
@@ -2517,7 +2540,7 @@ fn parse_saas(raw_args: &[OsString]) -> Result<Command, String> {
     const INVALID: &str = "invalid UTF-8 argument";
     let mut args = ArgCursor::utf8(raw_args, INVALID)?;
     let Some(sub) = args.flag(INVALID)? else {
-        return Err("saas requires connect, sync, status, or disconnect".into());
+        return Err("saas requires login, connect, sync, status, or disconnect".into());
     };
     let mut agent: Option<ImportAgent> = None;
     let mut server: Option<String> = None;
@@ -2625,7 +2648,7 @@ fn parse_saas(raw_args: &[OsString]) -> Result<Command, String> {
             agent: single_agent("disconnect")?,
             home,
         })),
-        _ => Err("saas requires connect, sync, status, or disconnect".into()),
+        _ => Err("saas requires login, connect, sync, status, or disconnect".into()),
     }
 }
 
