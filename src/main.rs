@@ -329,6 +329,13 @@ enum RuleInput {
     Expression(String),
 }
 
+/// Writes a formatted message to stdout through `write_output`.
+macro_rules! write_text {
+    ($($format:tt)*) => {
+        write_output(format!($($format)*).as_bytes())
+    };
+}
+
 fn run(arguments: impl Iterator<Item = OsString>) -> Result<ExitCode, String> {
     let mut arguments = arguments.peekable();
     let command = if arguments.peek().is_none() && tui::interactive() {
@@ -440,16 +447,13 @@ fn run(arguments: impl Iterator<Item = OsString>) -> Result<ExitCode, String> {
                             write_coverage(report)?;
                         }
                         if multi.dry_run {
-                            write_output(
-                                format!(
-                                    "Total (all, {}): {} session(s), {} tool call(s), {} model usage record(s) across {} harness(es).\n",
-                                    window_label(multi.window_days),
-                                    multi.sessions_found(),
-                                    multi.tool_calls_found(),
-                                    multi.usage_records_found(),
-                                    multi.reports.iter().filter(|r| r.sessions_found > 0).count(),
-                                )
-                                .as_bytes(),
+                            write_text!(
+                                "Total (all, {}): {} session(s), {} tool call(s), {} model usage record(s) across {} harness(es).\n",
+                                window_label(multi.window_days),
+                                multi.sessions_found(),
+                                multi.tool_calls_found(),
+                                multi.usage_records_found(),
+                                multi.reports.iter().filter(|r| r.sessions_found > 0).count(),
                             )?;
                         }
                         write_unconnected(&multi)?;
@@ -640,7 +644,7 @@ fn run(arguments: impl Iterator<Item = OsString>) -> Result<ExitCode, String> {
                 .map(|home| hooks::upgrades(Path::new(&home), &Scope::User, false))
                 .unwrap_or_default();
             let result = update::run(check_only)?;
-            write_output(format!("{result}\n").as_bytes())?;
+            write_text!("{result}\n")?;
             for upgrade in &upgrades {
                 write_output(upgrade.render_text().as_bytes())?;
             }
@@ -728,15 +732,12 @@ fn run(arguments: impl Iterator<Item = OsString>) -> Result<ExitCode, String> {
                 } else {
                     ""
                 };
-                write_output(
-                    format!(
-                        "SaaS hook configured for {} ({} mode, {} scope).{kept} {}\n",
-                        target_agent.name(),
-                        mode.name(),
-                        scope.name(),
-                        hooks::reload_step(hook_agent)
-                    )
-                    .as_bytes(),
+                write_text!(
+                    "SaaS hook configured for {} ({} mode, {} scope).{kept} {}\n",
+                    target_agent.name(),
+                    mode.name(),
+                    scope.name(),
+                    hooks::reload_step(hook_agent)
                 )?;
                 gentrail_local::saas::refresh_policy(&home, target_agent, &conn);
                 match setup_history(&home, target_agent, &scope, import, strip_args, !multi)? {
@@ -807,23 +808,18 @@ fn run(arguments: impl Iterator<Item = OsString>) -> Result<ExitCode, String> {
                 if json {
                     write_json(&report)?;
                 } else if report.removed.is_empty() {
-                    write_output(
-                        format!(
-                            "No '{}' pack rules found in {}.\n",
-                            report.pack, report.path
-                        )
-                        .as_bytes(),
+                    write_text!(
+                        "No '{}' pack rules found in {}.\n",
+                        report.pack,
+                        report.path
                     )?;
                 } else {
-                    write_output(
-                        format!(
-                            "Removed {} rule(s) from {} ({} remaining): {}\n",
-                            report.removed.len(),
-                            report.path,
-                            report.total_rules,
-                            report.removed.join(", ")
-                        )
-                        .as_bytes(),
+                    write_text!(
+                        "Removed {} rule(s) from {} ({} remaining): {}\n",
+                        report.removed.len(),
+                        report.path,
+                        report.total_rules,
+                        report.removed.join(", ")
                     )?;
                 }
             }
@@ -837,9 +833,7 @@ fn run(arguments: impl Iterator<Item = OsString>) -> Result<ExitCode, String> {
                         "rules": rules,
                     }))?;
                 } else if rules.is_empty() {
-                    write_output(
-                        format!("No local rules configured in {}.\n", path.display()).as_bytes(),
-                    )?;
+                    write_text!("No local rules configured in {}.\n", path.display())?;
                 } else {
                     let mut out = format!("Local rules in {} ({}):\n", path.display(), rules.len());
                     for rule in rules {
@@ -914,15 +908,12 @@ fn run(arguments: impl Iterator<Item = OsString>) -> Result<ExitCode, String> {
                 let exe = std::env::current_exe()
                     .map_err(|e| format!("resolve gentrail binary path: {e}"))?;
                 let target = spec.install_hook(&home, &exe, mode.name())?;
-                write_output(
-                    format!(
-                        "Installed {} ({}) hook for '{}' at {}.\n",
-                        spec.label,
-                        mode.name(),
-                        spec.id,
-                        target.display()
-                    )
-                    .as_bytes(),
+                write_text!(
+                    "Installed {} ({}) hook for '{}' at {}.\n",
+                    spec.label,
+                    mode.name(),
+                    spec.id,
+                    target.display()
                 )?;
             }
         },
@@ -966,14 +957,11 @@ fn run(arguments: impl Iterator<Item = OsString>) -> Result<ExitCode, String> {
                 )?;
                 gentrail_local::saas::bind_access(&mut conn)?;
                 let path = conn.save(&home)?;
-                write_output(
-                    format!(
-                        "Saved credentials for {} at {} ({}). Hook settings unchanged.\n",
-                        agent.name(),
-                        conn.endpoint,
-                        path.display()
-                    )
-                    .as_bytes(),
+                write_text!(
+                    "Saved credentials for {} at {} ({}). Hook settings unchanged.\n",
+                    agent.name(),
+                    conn.endpoint,
+                    path.display()
                 )?;
             }
             SaasAction::Sync {
@@ -1046,17 +1034,14 @@ fn run(arguments: impl Iterator<Item = OsString>) -> Result<ExitCode, String> {
                     let hook_home = explicit_home.then_some(home.as_path());
                     for conn in connections {
                         let hook_agent = hooks::Agent::parse(&conn.client)?;
-                        write_output(
-                            format!(
-                                "{}  {}  (agent: {}, ingest: {}, when_unreachable: {}, SaaS user hook: {})\n",
-                                conn.client,
-                                conn.endpoint,
-                                conn.agent_id,
-                                conn.trace_url(),
-                                conn.when_unreachable.as_str(),
-                                hooks::saas_status(hook_agent, hook_home)
-                            )
-                            .as_bytes(),
+                        write_text!(
+                            "{}  {}  (agent: {}, ingest: {}, when_unreachable: {}, SaaS user hook: {})\n",
+                            conn.client,
+                            conn.endpoint,
+                            conn.agent_id,
+                            conn.trace_url(),
+                            conn.when_unreachable.as_str(),
+                            hooks::saas_status(hook_agent, hook_home)
                         )?;
                         if let Some(upgrade) = hooks::status(hook_agent, &Scope::User, hook_home)
                             .and_then(|row| hooks::upgrade(&row, &home, explicit_home))
@@ -1069,11 +1054,9 @@ fn run(arguments: impl Iterator<Item = OsString>) -> Result<ExitCode, String> {
             SaasAction::Disconnect { agent, home } => {
                 let (home, _) = scan_inputs(home, None)?;
                 if gentrail_local::saas::Connection::remove(&home, agent)? {
-                    write_output(format!("Disconnected {}.\n", agent.name()).as_bytes())?;
+                    write_text!("Disconnected {}.\n", agent.name())?;
                 } else {
-                    write_output(
-                        format!("No SaaS connection found for {}.\n", agent.name()).as_bytes(),
-                    )?;
+                    write_text!("No SaaS connection found for {}.\n", agent.name())?;
                 }
             }
         },
@@ -1479,53 +1462,23 @@ fn parse(arguments: impl Iterator<Item = OsString>) -> Result<Command, String> {
             _ => Err("update accepts only --check or --help".into()),
         };
     }
-    if command == "doctor" {
+    type OptionsParser = fn(&[OsString]) -> Result<Command, String>;
+    let parse_options: Option<OptionsParser> = match command {
+        "doctor" => Some(parse_doctor),
+        "history-import" => Some(parse_history_import),
+        "replay" => Some(parse_replay),
+        "feedback" => Some(parse_feedback),
+        "saas" => Some(parse_saas),
+        "rules" => Some(parse_rules),
+        "harnesses" => Some(parse_harnesses),
+        "setup" => Some(parse_setup),
+        _ => None,
+    };
+    if let Some(parse_options) = parse_options {
         if arguments.iter().any(|a| a == "--help" || a == "-h") {
             return Ok(Command::Help);
         }
-        return parse_doctor(&arguments[1..]);
-    }
-    if command == "history-import" {
-        if arguments.iter().any(|a| a == "--help" || a == "-h") {
-            return Ok(Command::Help);
-        }
-        return parse_history_import(&arguments[1..]);
-    }
-    if command == "replay" {
-        if arguments.iter().any(|a| a == "--help" || a == "-h") {
-            return Ok(Command::Help);
-        }
-        return parse_replay(&arguments[1..]);
-    }
-    if command == "feedback" {
-        if arguments.iter().any(|a| a == "--help" || a == "-h") {
-            return Ok(Command::Help);
-        }
-        return parse_feedback(&arguments[1..]);
-    }
-    if command == "saas" {
-        if arguments.iter().any(|a| a == "--help" || a == "-h") {
-            return Ok(Command::Help);
-        }
-        return parse_saas(&arguments[1..]);
-    }
-    if command == "rules" {
-        if arguments.iter().any(|a| a == "--help" || a == "-h") {
-            return Ok(Command::Help);
-        }
-        return parse_rules(&arguments[1..]);
-    }
-    if command == "harnesses" {
-        if arguments.iter().any(|a| a == "--help" || a == "-h") {
-            return Ok(Command::Help);
-        }
-        return parse_harnesses(&arguments[1..]);
-    }
-    if command == "setup" {
-        if arguments.iter().any(|a| a == "--help" || a == "-h") {
-            return Ok(Command::Help);
-        }
-        return parse_setup(&arguments[1..]);
+        return parse_options(&arguments[1..]);
     }
     if !matches!(
         command,
@@ -1605,81 +1558,70 @@ fn parse(arguments: impl Iterator<Item = OsString>) -> Result<Command, String> {
         let (name, inline) = text
             .split_once('=')
             .map_or((text, None), |(name, value)| (name, Some(value)));
-        if command == "hook" && name == "--agy" && !agy && inline.is_none() {
-            if !ignored {
-                agy = true;
+        match (command, name) {
+            ("hook", "--agy") if !agy && inline.is_none() => {
+                keep(ignored, &mut agy, true);
+                continue;
             }
-            continue;
-        }
-        if command == "hooks" && matches!(name, "--ask" | "--tokenize") && inline.is_none() {
-            if !ignored {
-                if protection_mode.is_some() {
-                    return Err("Choose only one of --ask or --tokenize".into());
+            ("hooks", "--protection") if !protection && inline.is_none() => {
+                keep(ignored, &mut protection, true);
+                continue;
+            }
+            ("scan", "--recommendations") if !recommendations && inline.is_none() => {
+                keep(ignored, &mut recommendations, true);
+                continue;
+            }
+            ("hooks", "--ask" | "--tokenize") if inline.is_none() => {
+                if !ignored {
+                    if protection_mode.is_some() {
+                        return Err("Choose only one of --ask or --tokenize".into());
+                    }
+                    protection_mode = Some(if name == "--ask" {
+                        ProtectionMode::Ask
+                    } else {
+                        ProtectionMode::Tokenize
+                    });
                 }
-                protection_mode = Some(if name == "--ask" {
-                    ProtectionMode::Ask
-                } else {
-                    ProtectionMode::Tokenize
-                });
+                continue;
             }
-            continue;
-        }
-        if command == "hooks" && name == "--protection" && !protection && inline.is_none() {
-            if !ignored {
-                protection = true;
-            }
-            continue;
-        }
-        if command == "scan" && name == "--recommendations" && !recommendations && inline.is_none()
-        {
-            if !ignored {
-                recommendations = true;
-            }
-            continue;
-        }
-        if command == "scan" && matches!(name, "--text" | "--json") {
-            if inline.is_some() || (!ignored && format.is_some()) {
-                return Err("unknown, duplicate, or conflicting option".into());
-            }
-            if !ignored {
-                format = Some(if name == "--text" {
+            ("scan", "--text" | "--json") => {
+                if inline.is_some() || (!ignored && format.is_some()) {
+                    return Err("unknown, duplicate, or conflicting option".into());
+                }
+                let chosen = if name == "--text" {
                     ScanFormat::Text
                 } else {
                     ScanFormat::Json
-                });
+                };
+                keep(ignored, &mut format, Some(chosen));
+                continue;
             }
-            continue;
-        }
-        if (command == "connect" && matches!(name, "--dry-run" | "--yes"))
-            || (command == "fix" && name == "--dry-run")
-        {
-            let flag = if name == "--dry-run" {
-                &mut dry_run
-            } else {
-                &mut yes
-            };
-            if inline.is_some() || *flag {
-                return Err("unknown or duplicate option".into());
+            ("connect", "--dry-run" | "--yes") | ("fix", "--dry-run") => {
+                let flag = if name == "--dry-run" {
+                    &mut dry_run
+                } else {
+                    &mut yes
+                };
+                if inline.is_some() || *flag {
+                    return Err("unknown or duplicate option".into());
+                }
+                *flag = true;
+                continue;
             }
-            *flag = true;
-            continue;
+            _ => {}
         }
         let inline = inline.map(OsString::from);
         let value = inline
             .as_ref()
             .or_else(|| arguments.next())
             .ok_or("option requires a value")?;
+        let text = |err: &str| value.to_str().ok_or_else(|| err.to_owned());
         match (command, name) {
             (
                 "mcp" | "hook" | "hooks" | "scan" | "status" | "tui" | "connect" | "fix",
                 "--scope",
             ) if scope.is_none() => {
-                scope = Some(
-                    value
-                        .to_str()
-                        .ok_or("--scope must be repo, dir, or user")?
-                        .to_owned(),
-                );
+                scope = Some(text("--scope must be repo, dir, or user")?.to_owned());
             }
             (command, "--mode")
                 if !matches!(
@@ -1687,30 +1629,18 @@ fn parse(arguments: impl Iterator<Item = OsString>) -> Result<Command, String> {
                     "activity" | "backup" | "restore" | "mcp" | "verify" | "fix"
                 ) && mode.is_none() =>
             {
-                mode = Some(match value.to_str() {
-                    Some("observe") => Mode::Observe,
-                    Some("enforce") => Mode::Enforce,
-                    _ => return Err("--mode must be observe or enforce".into()),
-                });
+                mode = Some(parse_mode(value.to_str().unwrap_or_default())?);
             }
             ("fix", "--recommendation") if recommendation.is_none() => {
-                recommendation = Some(
-                    value
-                        .to_str()
-                        .ok_or("expected a recommendation ID")?
-                        .to_owned(),
-                );
+                recommendation = Some(text("expected a recommendation ID")?.to_owned());
             }
             ("fix" | "hook", "--agent") if agent.is_none() => {
-                agent = Some(fix::Agent::parse(
-                    value.to_str().ok_or("--agent must be UTF-8")?,
-                )?);
+                agent = Some(fix::Agent::parse(text("--agent must be UTF-8")?)?);
             }
             ("hooks" | "verify" | "scan", "--agent") if selection.is_none() => {
-                selection = Some(match value.to_str() {
-                    Some("all") => hooks::Selection::All,
-                    Some(name) => hooks::Selection::One(hooks::Agent::parse(name)?),
-                    None => return Err("--agent must be UTF-8".into()),
+                selection = Some(match text("--agent must be UTF-8")? {
+                    "all" => hooks::Selection::All,
+                    name => hooks::Selection::One(hooks::Agent::parse(name)?),
                 });
             }
             ("tui", "--theme") if theme.is_none() => {
@@ -1727,35 +1657,28 @@ fn parse(arguments: impl Iterator<Item = OsString>) -> Result<Command, String> {
                 "--home",
             ) if home.is_none() => home = Some(PathBuf::from(value)),
             ("scan" | "tui" | "connect" | "fix", "--as-of") if end.is_none() => {
-                end = Some(value.to_str().ok_or("--as-of must be RFC3339")?.to_owned())
+                end = Some(text("--as-of must be RFC3339")?.to_owned());
             }
             ("connect", "--history-target") if history_target.is_none() => {
-                history_target = Some(
-                    value
-                        .to_str()
-                        .ok_or("history target must be UTF-8")?
-                        .to_owned(),
-                );
+                history_target = Some(text("history target must be UTF-8")?.to_owned());
             }
             ("connect", "--endpoint") if connect_options.endpoint.is_none() => {
-                connect_options.endpoint =
-                    Some(value.to_str().ok_or("endpoint must be UTF-8")?.to_owned());
+                connect_options.endpoint = Some(text("endpoint must be UTF-8")?.to_owned());
             }
             ("connect", "--output") if connect_options.output.is_none() => {
                 connect_options.output = Some(PathBuf::from(value));
             }
             ("eval", "--condition") if rule.is_none() => {
-                rule = Some(RuleInput::Condition(PathBuf::from(value)))
+                rule = Some(RuleInput::Condition(PathBuf::from(value)));
             }
             ("eval", "--expression") if rule.is_none() => {
-                rule = Some(RuleInput::Expression(
-                    value.to_str().ok_or("CEL must be UTF-8")?.to_owned(),
-                ))
+                rule = Some(RuleInput::Expression(text("CEL must be UTF-8")?.to_owned()));
             }
             ("eval", "--event") if event.is_none() => event = Some(PathBuf::from(value)),
             _ => return Err("unknown, duplicate, or conflicting option".into()),
         }
     }
+    let resolve_scope = || Scope::resolve(scope.as_deref().unwrap_or("user"));
     if matches!(command, "backup" | "restore") {
         let path = archive.ok_or("specify a backup file")?;
         return Ok(if command == "backup" {
@@ -1771,7 +1694,7 @@ fn parse(arguments: impl Iterator<Item = OsString>) -> Result<Command, String> {
     if command == "mcp" {
         return Ok(Command::Mcp {
             home,
-            scope: Scope::resolve(scope.as_deref().unwrap_or("user"))?,
+            scope: resolve_scope()?,
         });
     }
     if command == "verify" {
@@ -1816,63 +1739,60 @@ fn parse(arguments: impl Iterator<Item = OsString>) -> Result<Command, String> {
     if matches!(command, "scan" | "connect") && mode == Mode::Enforce {
         return Err("scan is record-only. Enforcement requires eval --mode enforce".into());
     }
-    if command == "fix" {
-        Ok(Command::Fix {
+    match command {
+        "fix" => Ok(Command::Fix {
             home,
             end,
-            scope: Scope::resolve(scope.as_deref().unwrap_or("user"))?,
+            scope: resolve_scope()?,
             agent,
             dry_run,
             recommendation,
-        })
-    } else if let Some(action) = hook_action {
-        Ok(Command::Hooks {
-            action,
+        }),
+        "hooks" => Ok(Command::Hooks {
+            action: hook_action.ok_or("hooks requires install, remove, uninstall, or status")?,
             selection: selection.unwrap_or(hooks::Selection::All),
-            scope: Scope::resolve(scope.as_deref().unwrap_or("user"))?,
+            scope: resolve_scope()?,
             mode,
             home,
-        })
-    } else if command == "connect" {
-        if history_target.is_some()
-            && (connect_options.endpoint.is_some()
-                || yes
-                || scope.as_deref().is_some_and(|s| s != "user"))
-        {
-            return Err("--history-target is a local-only user-scope export. It cannot use --endpoint or --yes".into());
+        }),
+        "connect" => {
+            if history_target.is_some()
+                && (connect_options.endpoint.is_some()
+                    || yes
+                    || scope.as_deref().is_some_and(|s| s != "user"))
+            {
+                return Err("--history-target is a local-only user-scope export. It cannot use --endpoint or --yes".into());
+            }
+            if yes && connect_options.endpoint.is_none() && !dry_run {
+                return Err("--yes requires an explicit --endpoint".into());
+            }
+            connect_options.consent = if dry_run {
+                connect::Consent::DryRun
+            } else if yes {
+                connect::Consent::Yes
+            } else {
+                connect::Consent::Prompt
+            };
+            Ok(Command::Connect {
+                home,
+                end,
+                scope: resolve_scope()?,
+                options: connect_options,
+                history_target,
+            })
         }
-        if yes && connect_options.endpoint.is_none() && !dry_run {
-            return Err("--yes requires an explicit --endpoint".into());
-        }
-        connect_options.consent = if dry_run {
-            connect::Consent::DryRun
-        } else if yes {
-            connect::Consent::Yes
-        } else {
-            connect::Consent::Prompt
-        };
-        Ok(Command::Connect {
-            home,
-            end,
-            scope: Scope::resolve(scope.as_deref().unwrap_or("user"))?,
-            options: connect_options,
-            history_target,
-        })
-    } else if command == "hook" {
-        Ok(Command::Hook {
+        "hook" => Ok(Command::Hook {
             agy,
             agent,
             home,
-            scope: Scope::resolve(scope.as_deref().unwrap_or("user"))?,
+            scope: resolve_scope()?,
             mode,
-        })
-    } else if command == "status" {
-        Ok(Command::Status {
-            scope: Scope::resolve(scope.as_deref().unwrap_or("user"))?,
+        }),
+        "status" => Ok(Command::Status {
+            scope: resolve_scope()?,
             mode,
-        })
-    } else if command == "tui" {
-        Ok(Command::Tui {
+        }),
+        "tui" => Ok(Command::Tui {
             home,
             end,
             scope: match scope {
@@ -1881,22 +1801,20 @@ fn parse(arguments: impl Iterator<Item = OsString>) -> Result<Command, String> {
             },
             mode,
             theme: theme.unwrap_or(tui::Theme::Auto),
-        })
-    } else if command == "scan" {
-        Ok(Command::Scan {
+        }),
+        "scan" => Ok(Command::Scan {
             home,
             end,
-            scope: Scope::resolve(scope.as_deref().unwrap_or("user"))?,
+            scope: resolve_scope()?,
             selection,
             format,
             recommendations,
-        })
-    } else {
-        Ok(Command::Evaluate {
+        }),
+        _ => Ok(Command::Evaluate {
             rule: rule.ok_or("eval requires --condition or --expression")?,
             event: event.ok_or("eval requires --event")?,
             mode,
-        })
+        }),
     }
 }
 
@@ -1961,6 +1879,110 @@ fn write_output(bytes: &[u8]) -> Result<(), String> {
         .map_err(|_| "cannot write result".into())
 }
 
+const NON_UTF8: &str = "non-UTF-8 argument";
+const HOME_MISSING: &str = "--home requires a directory";
+
+/// Walks a subcommand's options. A `--/flag` or `-/flag` prefix comments a
+/// flag out. Parsers that honor it still consume the flag's value but do not
+/// apply it.
+struct ArgCursor<'a> {
+    rest: &'a [OsString],
+}
+
+impl<'a> ArgCursor<'a> {
+    fn new(rest: &'a [OsString]) -> Self {
+        Self { rest }
+    }
+
+    /// Rejects every non-UTF-8 argument before any option is interpreted.
+    fn utf8(rest: &'a [OsString], error: &str) -> Result<Self, String> {
+        if rest.iter().any(|argument| argument.to_str().is_none()) {
+            return Err(error.into());
+        }
+        Ok(Self { rest })
+    }
+
+    fn next_os(&mut self) -> Option<&'a OsString> {
+        let (first, rest) = self.rest.split_first()?;
+        self.rest = rest;
+        Some(first)
+    }
+
+    fn flag(&mut self, non_utf8: &str) -> Result<Option<&'a str>, String> {
+        self.next_os()
+            .map(|argument| argument.to_str().ok_or_else(|| non_utf8.to_owned()))
+            .transpose()
+    }
+
+    /// The next flag without its comment prefix, and whether it was commented out.
+    fn commented_flag(&mut self, non_utf8: &str) -> Result<Option<(bool, String)>, String> {
+        Ok(self.flag(non_utf8)?.map(strip_commented_flag))
+    }
+
+    fn value(&mut self, missing: &str) -> Result<&'a str, String> {
+        self.next_os()
+            .and_then(|value| value.to_str())
+            .ok_or_else(|| missing.to_owned())
+    }
+
+    fn path(&mut self, missing: &str) -> Result<PathBuf, String> {
+        self.next_os()
+            .map(PathBuf::from)
+            .ok_or_else(|| missing.to_owned())
+    }
+
+    /// `--days N`, where 0 means all history.
+    fn days(&mut self) -> Result<Option<u32>, String> {
+        let value = self.value("--days requires a non-negative integer")?;
+        let days = value
+            .parse::<u32>()
+            .map_err(|_| format!("invalid --days value: {value}"))?;
+        Ok((days != 0).then_some(days))
+    }
+
+    fn positive_usize(&mut self, flag: &str) -> Result<usize, String> {
+        let value = self.value(&format!("{flag} requires a positive integer"))?;
+        match value.parse::<usize>() {
+            Ok(0) => Err(format!("{flag} must be at least 1")),
+            Ok(parsed) => Ok(parsed),
+            Err(_) => Err(format!("invalid {flag} value: {value}")),
+        }
+    }
+
+    /// Parses an import/sync option shared by `history-import` and `saas`.
+    fn import_option(
+        &mut self,
+        flag: &str,
+        ignored: bool,
+        options: &mut gentrail_local::saas::ImportOptions,
+    ) -> Result<bool, String> {
+        match flag {
+            "--days" => keep(ignored, &mut options.window_days, self.days()?),
+            "--all" => keep(ignored, &mut options.window_days, None),
+            "--strip-args" => keep(ignored, &mut options.strip_args, true),
+            "--concurrency" => {
+                let parsed = self.positive_usize("--concurrency")?;
+                keep(ignored, &mut options.concurrency, parsed);
+            }
+            "--batch-size" => {
+                let parsed = self.positive_usize("--batch-size")?;
+                keep(ignored, &mut options.batch_spans, parsed);
+            }
+            "--no-resume" => keep(ignored, &mut options.resume, false),
+            "--reset-cursor" => keep(ignored, &mut options.reset_cursor, true),
+            _ => return Ok(false),
+        }
+        Ok(true)
+    }
+}
+
+/// Applies a parsed option unless its flag was commented out.
+fn keep<T>(ignored: bool, slot: &mut T, value: T) {
+    if !ignored {
+        *slot = value;
+    }
+}
+
 fn strip_commented_flag(text: &str) -> (bool, String) {
     if let Some(rest) = text.strip_prefix("--/") {
         (true, format!("--{rest}"))
@@ -1971,37 +1993,31 @@ fn strip_commented_flag(text: &str) -> (bool, String) {
     }
 }
 
+fn parse_mode(value: &str) -> Result<Mode, String> {
+    match value {
+        "observe" => Ok(Mode::Observe),
+        "enforce" => Ok(Mode::Enforce),
+        _ => Err("--mode must be observe or enforce".into()),
+    }
+}
+
 fn parse_doctor(raw_args: &[OsString]) -> Result<Command, String> {
-    let mut scope = None;
+    let mut scope = Scope::User;
     let mut home = None;
     let mut online = false;
     let mut json = false;
-    let mut i = 0;
-    while i < raw_args.len() {
-        let arg = raw_args[i].to_str().ok_or("non-UTF-8 argument")?;
-        match arg {
-            "--scope" => {
-                i += 1;
-                let value = raw_args
-                    .get(i)
-                    .and_then(|s| s.to_str())
-                    .ok_or("--scope requires user or project")?;
-                scope = Some(Scope::resolve(value)?);
-            }
-            "--home" => {
-                i += 1;
-                home = Some(PathBuf::from(
-                    raw_args.get(i).ok_or("--home requires a directory")?,
-                ));
-            }
+    let mut args = ArgCursor::new(raw_args);
+    while let Some(flag) = args.flag(NON_UTF8)? {
+        match flag {
+            "--scope" => scope = Scope::resolve(args.value("--scope requires user or project")?)?,
+            "--home" => home = Some(args.path(HOME_MISSING)?),
             "--online" => online = true,
             "--json" => json = true,
-            _ => return Err(format!("unknown doctor option: {arg}")),
+            _ => return Err(format!("unknown doctor option: {flag}")),
         }
-        i += 1;
     }
     Ok(Command::Doctor {
-        scope: scope.unwrap_or(Scope::User),
+        scope,
         home,
         online,
         json,
@@ -2074,18 +2090,15 @@ fn write_import_hint(
     report: &gentrail_local::saas::HistoryImportReport,
 ) -> Result<(), String> {
     match gentrail_local::saas::empty_import_hint(home, agent, scope, report) {
-        Some(hint) => write_output(format!("{hint}\n").as_bytes()),
+        Some(hint) => write_text!("{hint}\n"),
         None => Ok(()),
     }
 }
 
 fn write_unconnected(multi: &gentrail_local::saas::MultiHistoryImportReport) -> Result<(), String> {
     match multi.unconnected() {
-        Some(agents) => write_output(
-            format!(
-                "Skipped unconnected agents with local sessions: {agents}. Connect them with `gentrail saas login --agent <name>`.\n"
-            )
-            .as_bytes(),
+        Some(agents) => write_text!(
+            "Skipped unconnected agents with local sessions: {agents}. Connect them with `gentrail saas login --agent <name>`.\n"
         ),
         None => Ok(()),
     }
@@ -2182,85 +2195,31 @@ impl TerminalImportProgress {
     }
 }
 
-fn parse_positive_usize(flag: &str, value: &str) -> Result<usize, String> {
-    let parsed = value
-        .parse::<usize>()
-        .map_err(|_| format!("invalid {flag} value: {value}"))?;
-    if parsed == 0 {
-        return Err(format!("{flag} must be at least 1"));
-    }
-    Ok(parsed)
-}
-
 fn parse_history_import(raw_args: &[OsString]) -> Result<Command, String> {
     let mut agent = ImportAgent::One(fix::Agent::Claude);
     let mut options = gentrail_local::saas::ImportOptions::default();
     let mut json = false;
     let mut scope = None;
     let mut home = None;
-    let mut i = 0;
-    while i < raw_args.len() {
-        let arg = raw_args[i].to_str().ok_or("non-UTF-8 argument")?;
-        match arg {
+    let mut args = ArgCursor::new(raw_args);
+    while let Some(flag) = args.flag(NON_UTF8)? {
+        if args.import_option(flag, false, &mut options)? {
+            continue;
+        }
+        match flag {
             "--agent" => {
-                i += 1;
-                let value = raw_args
-                    .get(i)
-                    .and_then(|s| s.to_str())
-                    .ok_or("--agent requires a harness name or all")?;
-                agent = ImportAgent::parse(value)?;
+                agent = ImportAgent::parse(args.value("--agent requires a harness name or all")?)?
             }
             "--scope" if scope.is_none() => {
-                i += 1;
                 scope = Some(Scope::resolve(
-                    raw_args
-                        .get(i)
-                        .and_then(|s| s.to_str())
-                        .ok_or("--scope requires repo, dir, or user")?,
-                )?);
+                    args.value("--scope requires repo, dir, or user")?,
+                )?)
             }
-            "--days" => {
-                i += 1;
-                let value = raw_args
-                    .get(i)
-                    .and_then(|s| s.to_str())
-                    .ok_or("--days requires a non-negative integer")?;
-                let parsed = value
-                    .parse::<u32>()
-                    .map_err(|_| format!("invalid --days value: {value}"))?;
-                options.window_days = if parsed == 0 { None } else { Some(parsed) };
-            }
-            "--all" => options.window_days = None,
             "--dry-run" => options.dry_run = true,
-            "--strip-args" => options.strip_args = true,
-            "--concurrency" => {
-                i += 1;
-                let value = raw_args
-                    .get(i)
-                    .and_then(|s| s.to_str())
-                    .ok_or("--concurrency requires a positive integer")?;
-                options.concurrency = parse_positive_usize("--concurrency", value)?;
-            }
-            "--batch-size" => {
-                i += 1;
-                let value = raw_args
-                    .get(i)
-                    .and_then(|s| s.to_str())
-                    .ok_or("--batch-size requires a positive integer")?;
-                options.batch_spans = parse_positive_usize("--batch-size", value)?;
-            }
-            "--no-resume" => options.resume = false,
-            "--reset-cursor" => options.reset_cursor = true,
             "--json" => json = true,
-            "--home" => {
-                i += 1;
-                home = Some(PathBuf::from(
-                    raw_args.get(i).ok_or("--home requires a directory")?,
-                ));
-            }
-            _ => return Err(format!("unknown history-import option: {arg}")),
+            "--home" => home = Some(args.path(HOME_MISSING)?),
+            _ => return Err(format!("unknown history-import option: {flag}")),
         }
-        i += 1;
     }
     Ok(Command::HistoryImport {
         agent,
@@ -2275,32 +2234,16 @@ fn parse_replay(raw_args: &[OsString]) -> Result<Command, String> {
     let mut expression = None;
     let mut fault_suite = false;
     let mut home = None;
-    let mut i = 0;
-    while i < raw_args.len() {
-        let arg = raw_args[i].to_str().ok_or("non-UTF-8 argument")?;
-        match arg {
+    let mut args = ArgCursor::new(raw_args);
+    while let Some(flag) = args.flag(NON_UTF8)? {
+        match flag {
             "--expression" => {
-                i += 1;
-                expression = Some(
-                    raw_args
-                        .get(i)
-                        .and_then(|s| s.to_str())
-                        .ok_or("--expression requires a CEL string")?
-                        .to_owned(),
-                );
+                expression = Some(args.value("--expression requires a CEL string")?.to_owned())
             }
-            "--fault-suite" => {
-                fault_suite = true;
-            }
-            "--home" => {
-                i += 1;
-                home = Some(PathBuf::from(
-                    raw_args.get(i).ok_or("--home requires a directory")?,
-                ));
-            }
-            _ => return Err(format!("unknown replay option: {arg}")),
+            "--fault-suite" => fault_suite = true,
+            "--home" => home = Some(args.path(HOME_MISSING)?),
+            _ => return Err(format!("unknown replay option: {flag}")),
         }
-        i += 1;
     }
     Ok(Command::Replay {
         expression: expression.ok_or("replay requires --expression CEL")?,
@@ -2315,48 +2258,20 @@ fn parse_feedback(raw_args: &[OsString]) -> Result<Command, String> {
     let mut home = None;
     let mut note = None;
     let mut stdout = false;
-    let mut i = 0;
-    while i < raw_args.len() {
-        let arg = raw_args[i].to_str().ok_or("non-UTF-8 argument")?;
-        match arg {
-            "--output" => {
-                i += 1;
-                output = PathBuf::from(raw_args.get(i).ok_or("--output requires a path")?);
-            }
-            "--scope" => {
-                i += 1;
-                scope = Some(
-                    raw_args
-                        .get(i)
-                        .and_then(|s| s.to_str())
-                        .ok_or("--scope requires repo, dir, or user")?
-                        .to_owned(),
-                );
-            }
-            "--note" => {
-                i += 1;
-                note = Some(
-                    raw_args
-                        .get(i)
-                        .and_then(|s| s.to_str())
-                        .ok_or("--note requires text")?
-                        .to_owned(),
-                );
-            }
+    let mut args = ArgCursor::new(raw_args);
+    while let Some(flag) = args.flag(NON_UTF8)? {
+        match flag {
+            "--output" => output = args.path("--output requires a path")?,
+            "--scope" => scope = Some(args.value("--scope requires repo, dir, or user")?),
+            "--note" => note = Some(args.value("--note requires text")?.to_owned()),
             "--stdout" | "--json" => stdout = true,
-            "--home" => {
-                i += 1;
-                home = Some(PathBuf::from(
-                    raw_args.get(i).ok_or("--home requires a directory")?,
-                ));
-            }
-            _ => return Err(format!("unknown feedback option: {arg}")),
+            "--home" => home = Some(args.path(HOME_MISSING)?),
+            _ => return Err(format!("unknown feedback option: {flag}")),
         }
-        i += 1;
     }
     Ok(Command::Feedback {
         output,
-        scope: Scope::resolve(scope.as_deref().unwrap_or("user"))?,
+        scope: Scope::resolve(scope.unwrap_or("user"))?,
         home,
         note,
         stdout,
@@ -2429,12 +2344,12 @@ fn setup_history(
         result.map_err(|e| format!("SaaS hook configured, history processing failed: {e}"))?;
     if options.dry_run {
         if report.sessions_found > 0 {
-            write_output(format!(
+            write_text!(
                 "Last 30 days ({}) · Sessions found: {} · Tool calls: {}. No history uploaded.\nRun setup again with --import yes to send model usage and tool calls with masked arguments (add --strip-args for metadata-only), or --import no to skip.\n",
                 agent.name(),
                 report.sessions_found,
                 report.tool_calls_found,
-            ).as_bytes())?;
+            )?;
             if emit_status_line {
                 write_output(b"gentrail setup status: needs-import-answer\n")?;
             }
@@ -2442,14 +2357,11 @@ fn setup_history(
         }
         write_output(b"No new sessions found in the last 30 days.\n")?;
     } else {
-        write_output(
-            format!(
-                "History spans ({}): {}. Sessions resumed: {}.\n",
-                agent.name(),
-                report.span_summary(),
-                report.sessions_skipped_resumed,
-            )
-            .as_bytes(),
+        write_text!(
+            "History spans ({}): {}. Sessions resumed: {}.\n",
+            agent.name(),
+            report.span_summary(),
+            report.sessions_skipped_resumed,
         )?;
         if report.spans_rejected > 0 {
             write_output(
@@ -2481,19 +2393,13 @@ fn parse_setup(raw_args: &[OsString]) -> Result<Command, String> {
     let mut import = None;
     let mut strip_args = false;
     let mut login_timeout = None;
-    let mut args = raw_args.iter();
-    while let Some(arg) = args.next() {
-        let (ignored, flag) = strip_commented_flag(arg.to_str().ok_or("argument must be UTF-8")?);
+    let mut args = ArgCursor::new(raw_args);
+    while let Some((ignored, flag)) = args.commented_flag("argument must be UTF-8")? {
         if flag == "--strip-args" {
-            if !ignored {
-                strip_args = true;
-            }
+            keep(ignored, &mut strip_args, true);
             continue;
         }
-        let value = args
-            .next()
-            .and_then(|s| s.to_str())
-            .ok_or_else(|| format!("{flag} requires a value"))?;
+        let value = args.value(&format!("{flag} requires a value"))?;
         if ignored {
             continue;
         }
@@ -2502,13 +2408,7 @@ fn parse_setup(raw_args: &[OsString]) -> Result<Command, String> {
             "--server" | "--url" if server.is_none() => server = Some(value.to_owned()),
             "--home" if home.is_none() => home = Some(PathBuf::from(value)),
             "--scope" if scope.is_none() => scope = Some(Scope::resolve(value)?),
-            "--mode" if mode.is_none() => {
-                mode = Some(match value {
-                    "observe" => Mode::Observe,
-                    "enforce" => Mode::Enforce,
-                    _ => return Err("--mode must be observe or enforce".into()),
-                });
-            }
+            "--mode" if mode.is_none() => mode = Some(parse_mode(value)?),
             "--import" if import.is_none() => {
                 import = Some(match value {
                     "yes" => true,
@@ -2538,15 +2438,9 @@ fn parse_setup(raw_args: &[OsString]) -> Result<Command, String> {
 }
 
 fn parse_saas(raw_args: &[OsString]) -> Result<Command, String> {
-    let args: Vec<String> = raw_args
-        .iter()
-        .map(|a| {
-            a.to_str()
-                .map(str::to_owned)
-                .ok_or_else(|| "invalid UTF-8 argument".to_owned())
-        })
-        .collect::<Result<_, _>>()?;
-    let Some((sub, rest)) = args.split_first() else {
+    const INVALID: &str = "invalid UTF-8 argument";
+    let mut args = ArgCursor::utf8(raw_args, INVALID)?;
+    let Some(sub) = args.flag(INVALID)? else {
         return Err("saas requires connect, sync, status, or disconnect".into());
     };
     let mut agent: Option<ImportAgent> = None;
@@ -2558,130 +2452,56 @@ fn parse_saas(raw_args: &[OsString]) -> Result<Command, String> {
     let mut home: Option<PathBuf> = None;
     let mut end: Option<String> = None;
     let mut sync_options = gentrail_local::saas::ImportOptions::default();
-
-    let mut i = 0;
-    while i < rest.len() {
-        let (ignored, unprefixed) = strip_commented_flag(&rest[i]);
-        match unprefixed.as_str() {
+    while let Some((ignored, flag)) = args.commented_flag(INVALID)? {
+        if args.import_option(flag.as_str(), ignored, &mut sync_options)? {
+            continue;
+        }
+        match flag.as_str() {
             "--help" | "-h" => {
                 if !ignored {
                     return Ok(Command::Help);
                 }
             }
             "--agent" => {
-                i += 1;
-                let value = rest.get(i).ok_or("--agent requires a value")?;
-                let parsed = ImportAgent::parse(value)?;
-                if !ignored {
-                    agent = Some(parsed);
-                }
+                let parsed = ImportAgent::parse(args.value("--agent requires a value")?)?;
+                keep(ignored, &mut agent, Some(parsed));
             }
-            "--server" | "--url" => {
-                i += 1;
-                let value = rest.get(i).ok_or("--server requires a value")?.clone();
-                if !ignored {
-                    server = Some(value);
-                }
-            }
-            "--api-key" => {
-                i += 1;
-                let value = rest.get(i).ok_or("--api-key requires a value")?.clone();
-                if !ignored {
-                    api_key = Some(value);
-                }
-            }
-            "--ingest" => {
-                i += 1;
-                let value = rest.get(i).ok_or("--ingest requires a value")?.clone();
-                if !ignored {
-                    ingest = Some(value);
-                }
-            }
+            "--server" | "--url" => keep(
+                ignored,
+                &mut server,
+                Some(args.value("--server requires a value")?.to_owned()),
+            ),
+            "--api-key" => keep(
+                ignored,
+                &mut api_key,
+                Some(args.value("--api-key requires a value")?.to_owned()),
+            ),
+            "--ingest" => keep(
+                ignored,
+                &mut ingest,
+                Some(args.value("--ingest requires a value")?.to_owned()),
+            ),
             "--when-unreachable" => {
-                i += 1;
-                let value = rest.get(i).ok_or("--when-unreachable requires a value")?;
+                let value = args.value("--when-unreachable requires a value")?;
                 let parsed = gentrail_local::saas::WhenUnreachable::parse(value)?;
-                if !ignored {
-                    when_unreachable = parsed;
-                }
+                keep(ignored, &mut when_unreachable, parsed);
             }
             "--scope" => {
-                i += 1;
-                let value = rest.get(i).ok_or("--scope requires a value")?;
-                let parsed = Scope::resolve(value)?;
-                if !ignored {
-                    scope = parsed;
-                }
+                let parsed = Scope::resolve(args.value("--scope requires a value")?)?;
+                keep(ignored, &mut scope, parsed);
             }
-            "--home" => {
-                i += 1;
-                let value = PathBuf::from(rest.get(i).ok_or("--home requires a value")?);
-                if !ignored {
-                    home = Some(value);
-                }
-            }
-            "--as-of" => {
-                i += 1;
-                let value = rest.get(i).ok_or("--as-of requires a value")?.clone();
-                if !ignored {
-                    end = Some(value);
-                }
-            }
-            "--days" => {
-                i += 1;
-                let value = rest
-                    .get(i)
-                    .ok_or("--days requires a non-negative integer")?;
-                let parsed = value
-                    .parse::<u32>()
-                    .map_err(|_| format!("invalid --days value: {value}"))?;
-                if !ignored {
-                    sync_options.window_days = if parsed == 0 { None } else { Some(parsed) };
-                }
-            }
-            "--all" => {
-                if !ignored {
-                    sync_options.window_days = None;
-                }
-            }
-            "--strip-args" => {
-                if !ignored {
-                    sync_options.strip_args = true;
-                }
-            }
-            "--concurrency" => {
-                i += 1;
-                let value = rest
-                    .get(i)
-                    .ok_or("--concurrency requires a positive integer")?;
-                let parsed = parse_positive_usize("--concurrency", value)?;
-                if !ignored {
-                    sync_options.concurrency = parsed;
-                }
-            }
-            "--batch-size" => {
-                i += 1;
-                let value = rest
-                    .get(i)
-                    .ok_or("--batch-size requires a positive integer")?;
-                let parsed = parse_positive_usize("--batch-size", value)?;
-                if !ignored {
-                    sync_options.batch_spans = parsed;
-                }
-            }
-            "--no-resume" => {
-                if !ignored {
-                    sync_options.resume = false;
-                }
-            }
-            "--reset-cursor" => {
-                if !ignored {
-                    sync_options.reset_cursor = true;
-                }
-            }
+            "--home" => keep(
+                ignored,
+                &mut home,
+                Some(args.path("--home requires a value")?),
+            ),
+            "--as-of" => keep(
+                ignored,
+                &mut end,
+                Some(args.value("--as-of requires a value")?.to_owned()),
+            ),
             other => return Err(format!("unknown saas option: {other}")),
         }
-        i += 1;
     }
 
     let single_agent = |cmd: &str| -> Result<fix::Agent, String> {
@@ -2694,7 +2514,7 @@ fn parse_saas(raw_args: &[OsString]) -> Result<Command, String> {
         }
     };
 
-    match sub.as_str() {
+    match sub {
         "login" => Ok(Command::Saas(SaasAction::Login {
             agent: single_agent("login")?,
             server: server.unwrap_or_else(|| "https://app.gentrail.ai".to_owned()),
@@ -2755,11 +2575,8 @@ enum RulesAction {
 }
 
 fn parse_rules(raw_args: &[OsString]) -> Result<Command, String> {
-    let args: Vec<String> = raw_args
-        .iter()
-        .map(|a| a.to_str().map(str::to_owned).ok_or("non-UTF-8 argument"))
-        .collect::<Result<_, _>>()?;
-    let Some((sub, rest)) = args.split_first() else {
+    let mut args = ArgCursor::utf8(raw_args, NON_UTF8)?;
+    let Some(sub) = args.flag(NON_UTF8)? else {
         return Err("rules requires install-pack, remove-pack, or list".into());
     };
     let mut pack = session_guard::RulePack::Trust;
@@ -2767,51 +2584,31 @@ fn parse_rules(raw_args: &[OsString]) -> Result<Command, String> {
     let mut scope = Scope::User;
     let mut json = false;
     let mut home: Option<PathBuf> = None;
-    let mut i = 0;
-    while i < rest.len() {
-        let (ignored, unprefixed) = strip_commented_flag(&rest[i]);
-        match unprefixed.as_str() {
+    while let Some((ignored, flag)) = args.commented_flag(NON_UTF8)? {
+        match flag.as_str() {
             "--pack" => {
-                i += 1;
-                let value = rest.get(i).ok_or("--pack requires a value")?;
-                let parsed = session_guard::RulePack::parse(value)?;
-                if !ignored {
-                    pack = parsed;
-                }
+                let parsed =
+                    session_guard::RulePack::parse(args.value("--pack requires a value")?)?;
+                keep(ignored, &mut pack, parsed);
             }
             "--action" => {
-                i += 1;
-                let value = rest.get(i).ok_or("--action requires block or warn")?;
-                let parsed = session_guard::PackAction::parse(value)?;
-                if !ignored {
-                    action = Some(parsed);
-                }
+                let value = args.value("--action requires block or warn")?;
+                keep(
+                    ignored,
+                    &mut action,
+                    Some(session_guard::PackAction::parse(value)?),
+                );
             }
             "--scope" => {
-                i += 1;
-                let value = rest.get(i).ok_or("--scope requires repo, dir, or user")?;
-                let parsed = Scope::resolve(value)?;
-                if !ignored {
-                    scope = parsed;
-                }
+                let parsed = Scope::resolve(args.value("--scope requires repo, dir, or user")?)?;
+                keep(ignored, &mut scope, parsed);
             }
-            "--home" => {
-                i += 1;
-                let value = PathBuf::from(rest.get(i).ok_or("--home requires a directory")?);
-                if !ignored {
-                    home = Some(value);
-                }
-            }
-            "--json" => {
-                if !ignored {
-                    json = true;
-                }
-            }
+            "--home" => keep(ignored, &mut home, Some(args.path(HOME_MISSING)?)),
+            "--json" => keep(ignored, &mut json, true),
             other => return Err(format!("unknown rules option: {other}")),
         }
-        i += 1;
     }
-    match sub.as_str() {
+    match sub {
         "install-pack" => Ok(Command::Rules(RulesAction::InstallPack {
             pack,
             action,
@@ -2854,57 +2651,31 @@ enum HarnessesAction {
 }
 
 fn parse_harnesses(raw_args: &[OsString]) -> Result<Command, String> {
-    let args: Vec<String> = raw_args
-        .iter()
-        .map(|a| a.to_str().map(str::to_owned).ok_or("non-UTF-8 argument"))
-        .collect::<Result<_, _>>()?;
-    let Some((sub, rest)) = args.split_first() else {
+    let mut args = ArgCursor::utf8(raw_args, NON_UTF8)?;
+    let Some(sub) = args.flag(NON_UTF8)? else {
         return Err("harnesses requires list, schema, or install-hook".into());
     };
     let mut json = false;
     let mut home: Option<PathBuf> = None;
     let mut id: Option<String> = None;
     let mut mode = Mode::Observe;
-    let mut i = 0;
-    while i < rest.len() {
-        let (ignored, unprefixed) = strip_commented_flag(&rest[i]);
-        match unprefixed.as_str() {
-            "--json" => {
-                if !ignored {
-                    json = true;
-                }
-            }
-            "--home" => {
-                i += 1;
-                let value = PathBuf::from(rest.get(i).ok_or("--home requires a directory")?);
-                if !ignored {
-                    home = Some(value);
-                }
-            }
-            "--id" => {
-                i += 1;
-                let value = rest.get(i).ok_or("--id requires a harness ID")?.clone();
-                if !ignored {
-                    id = Some(value);
-                }
-            }
+    while let Some((ignored, flag)) = args.commented_flag(NON_UTF8)? {
+        match flag.as_str() {
+            "--json" => keep(ignored, &mut json, true),
+            "--home" => keep(ignored, &mut home, Some(args.path(HOME_MISSING)?)),
+            "--id" => keep(
+                ignored,
+                &mut id,
+                Some(args.value("--id requires a harness ID")?.to_owned()),
+            ),
             "--mode" => {
-                i += 1;
-                let value = rest.get(i).ok_or("--mode requires observe or enforce")?;
-                let parsed = match value.as_str() {
-                    "observe" => Mode::Observe,
-                    "enforce" => Mode::Enforce,
-                    _ => return Err("--mode must be observe or enforce".into()),
-                };
-                if !ignored {
-                    mode = parsed;
-                }
+                let parsed = parse_mode(args.value("--mode requires observe or enforce")?)?;
+                keep(ignored, &mut mode, parsed);
             }
             other => return Err(format!("unknown harnesses option: {other}")),
         }
-        i += 1;
     }
-    match sub.as_str() {
+    match sub {
         "list" => {
             if id.is_some() {
                 return Err("harnesses list does not accept --id".into());
@@ -2912,7 +2683,7 @@ fn parse_harnesses(raw_args: &[OsString]) -> Result<Command, String> {
             Ok(Command::Harnesses(HarnessesAction::List { json, home }))
         }
         "schema" => {
-            if !rest.is_empty() {
+            if raw_args.len() > 1 {
                 return Err("harnesses schema does not accept options".into());
             }
             Ok(Command::Harnesses(HarnessesAction::Schema))
