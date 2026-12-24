@@ -43,6 +43,65 @@ pub struct FieldMap {
     pub subagent_tools: Vec<String>,
     #[serde(default)]
     pub subagent_path_segment: Option<String>,
+    #[serde(default)]
+    pub tool_call_id: Option<String>,
+    #[serde(default)]
+    pub tool_input: Option<String>,
+    #[serde(default)]
+    pub timestamp: Option<String>,
+}
+
+/// One JSONL record projected through a custom harness `FieldMap`. Borrowed
+/// from the parsed line, so a projection never copies transcript text.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub(crate) struct FieldRecord<'a> {
+    pub tool_name: Option<&'a str>,
+    pub tool_call_id: Option<&'a str>,
+    pub tool_input: Option<&'a Value>,
+    /// `None` when the record does not say whether a tool failed.
+    pub is_error: Option<bool>,
+    pub tokens_in: u64,
+    pub tokens_out: u64,
+    pub model: Option<&'a str>,
+    pub session_id: Option<&'a str>,
+    pub cwd: Option<&'a str>,
+    pub is_subagent: bool,
+    pub parent_session_id: Option<&'a str>,
+    pub parent_tool_call_id: Option<&'a str>,
+    pub timestamp: Option<&'a Value>,
+}
+
+impl FieldMap {
+    pub(crate) fn project<'a>(&self, val: &'a Value) -> FieldRecord<'a> {
+        let lookup = |expr: &Option<String>| expr.as_deref().and_then(|e| lookup_path(val, e));
+        let text = |expr: &Option<String>| {
+            lookup(expr)
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+        };
+        let count = |expr: &Option<String>| lookup(expr).and_then(Value::as_u64).unwrap_or(0);
+        FieldRecord {
+            tool_name: text(&self.tool_name),
+            tool_call_id: text(&self.tool_call_id),
+            tool_input: lookup(&self.tool_input),
+            is_error: lookup(&self.is_error).and_then(Value::as_bool),
+            tokens_in: count(&self.tokens_in),
+            tokens_out: count(&self.tokens_out),
+            model: text(&self.model),
+            session_id: text(&self.session_id),
+            cwd: text(&self.cwd),
+            is_subagent: lookup(&self.is_subagent).and_then(Value::as_bool) == Some(true),
+            parent_session_id: text(&self.parent_session_id),
+            parent_tool_call_id: text(&self.parent_tool_call_id),
+            timestamp: lookup(&self.timestamp).or_else(|| val.get("timestamp")),
+        }
+    }
+
+    /// Whether `path` lies under the configured subagent directory segment.
+    pub(crate) fn is_subagent_path(&self, path: &Path) -> bool {
+        path_has_subagent_segment(path, self.subagent_path_segment.as_deref())
+    }
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
@@ -309,12 +368,10 @@ impl HarnessSpec {
                 sessions: 1,
                 ..ProjectMetrics::default()
             };
+            let field_map = &self.sessions.field_map;
             let mut project_name = self.id.clone();
             let mut last_model: Option<String> = None;
-            let mut file_is_subagent = path_has_subagent_segment(
-                &path,
-                self.sessions.field_map.subagent_path_segment.as_deref(),
-            );
+            let mut file_is_subagent = field_map.is_subagent_path(&path);
             let mut subagent_spawns: u32 = 0;
 
             for line in std::io::BufRead::lines(std::io::BufReader::new(file)) {
@@ -324,69 +381,34 @@ impl HarnessSpec {
                 let Ok(val) = serde_json::from_str::<Value>(&line) else {
                     continue;
                 };
-                if let Some(path_expr) = &self.sessions.field_map.cwd
-                    && let Some(cwd) = lookup_path(&val, path_expr).and_then(Value::as_str)
-                    && let Some(name) = Path::new(cwd).file_name().and_then(|n| n.to_str())
+                let record = field_map.project(&val);
+                if let Some(name) = record
+                    .cwd
+                    .and_then(|cwd| Path::new(cwd).file_name())
+                    .and_then(|n| n.to_str())
                 {
                     project_name = name.to_owned();
                 }
-                if let Some(path_expr) = &self.sessions.field_map.model
-                    && let Some(model) = lookup_path(&val, path_expr)
-                        .and_then(Value::as_str)
-                        .map(str::trim)
-                        .filter(|s| !s.is_empty())
-                {
+                if let Some(model) = record.model {
                     metrics.models.insert(model.to_owned());
                     last_model = Some(model.to_owned());
                 }
-                if let Some(path_expr) = &self.sessions.field_map.is_subagent
-                    && lookup_path(&val, path_expr).and_then(Value::as_bool) == Some(true)
+                if record.is_subagent
+                    || record.parent_session_id.is_some()
+                    || record.parent_tool_call_id.is_some()
                 {
                     file_is_subagent = true;
                 }
-                if let Some(path_expr) = &self.sessions.field_map.parent_session_id
-                    && lookup_path(&val, path_expr)
-                        .and_then(Value::as_str)
-                        .is_some_and(|s| !s.trim().is_empty())
-                {
-                    file_is_subagent = true;
-                }
-                if let Some(path_expr) = &self.sessions.field_map.parent_tool_call_id
-                    && lookup_path(&val, path_expr)
-                        .and_then(Value::as_str)
-                        .is_some_and(|s| !s.trim().is_empty())
-                {
-                    file_is_subagent = true;
-                }
-                if let Some(path_expr) = &self.sessions.field_map.tool_name
-                    && let Some(tool) = lookup_path(&val, path_expr).and_then(Value::as_str)
-                {
+                if let Some(tool) = record.tool_name {
                     metrics.tool_calls += 1;
-                    if is_subagent_tool_name(tool, &self.sessions.field_map.subagent_tools) {
+                    if is_subagent_tool_name(tool, &field_map.subagent_tools) {
                         subagent_spawns = subagent_spawns.saturating_add(1);
                     }
                 }
-                if let Some(path_expr) = &self.sessions.field_map.is_error
-                    && lookup_path(&val, path_expr).and_then(Value::as_bool) == Some(true)
-                {
+                if record.is_error == Some(true) {
                     metrics.failed_tool_calls += 1;
                 }
-                let line_in = self
-                    .sessions
-                    .field_map
-                    .tokens_in
-                    .as_deref()
-                    .and_then(|expr| lookup_path(&val, expr))
-                    .and_then(Value::as_u64)
-                    .unwrap_or(0);
-                let line_out = self
-                    .sessions
-                    .field_map
-                    .tokens_out
-                    .as_deref()
-                    .and_then(|expr| lookup_path(&val, expr))
-                    .and_then(Value::as_u64)
-                    .unwrap_or(0);
+                let (line_in, line_out) = (record.tokens_in, record.tokens_out);
                 if line_in > 0 || line_out > 0 {
                     metrics.input_tokens = metrics.input_tokens.saturating_add(line_in);
                     metrics.output_tokens = metrics.output_tokens.saturating_add(line_out);
@@ -706,7 +728,10 @@ impl HarnessRegistry {
                         "format": "jsonl",
                         "field_map": {
                             "tool_name": "tool.name",
+                            "tool_call_id": "tool.id",
+                            "tool_input": "tool.input",
                             "is_error": "result.error",
+                            "timestamp": "ts",
                             "tokens_in": "usage.input",
                             "tokens_out": "usage.output",
                             "cwd": "meta.cwd",

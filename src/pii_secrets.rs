@@ -4,7 +4,9 @@ use crate::pii_normalize::NormalizedText;
 use aho_corasick::AhoCorasick;
 use regex::bytes::{Regex, RegexBuilder};
 use serde::Deserialize;
-use std::sync::{LazyLock, OnceLock};
+use std::sync::OnceLock;
+
+include!(concat!(env!("OUT_DIR"), "/gitleaks_keywords.rs"));
 
 #[derive(Deserialize)]
 struct Rules {
@@ -67,38 +69,81 @@ struct Detector {
     owners: Vec<usize>,
 }
 
+static DETECTOR: OnceLock<Detector> = OnceLock::new();
+
 #[expect(
     clippy::expect_used,
     reason = "all embedded rules are validated before release"
 )]
-static DETECTOR: LazyLock<Detector> = LazyLock::new(|| {
-    let data: Rules =
-        serde_json::from_str(include_str!("gitleaks_rules.json")).expect("embedded Gitleaks rules");
-    let mut owners = Vec::new();
-    let mut words = Vec::new();
-    for (index, rule) in data.rules.iter().enumerate() {
-        for word in &rule.keywords {
-            words.push(word);
-            owners.push(index);
+fn detector() -> &'static Detector {
+    DETECTOR.get_or_init(|| {
+        let data: Rules = serde_json::from_str(include_str!("gitleaks_rules.json"))
+            .expect("embedded Gitleaks rules");
+        let mut owners = Vec::new();
+        let mut words = Vec::new();
+        for (index, rule) in data.rules.iter().enumerate() {
+            for word in &rule.keywords {
+                words.push(word);
+                owners.push(index);
+            }
+        }
+        let keywords = AhoCorasick::builder()
+            .ascii_case_insensitive(true)
+            .build(words)
+            .expect("static secret keywords");
+        Detector {
+            data,
+            keywords,
+            owners,
+        }
+    })
+}
+
+/// Zero-allocation prefilter matching the exact Gitleaks keyword set (ASCII
+/// case-insensitive). Lets cold `gentrail hook` invocations skip parsing
+/// `gitleaks_rules.json` and compiling `AhoCorasick` on benign inputs.
+pub(crate) fn has_keyword_hit(bytes: &[u8]) -> bool {
+    if KEYWORDS.is_empty() {
+        return true;
+    }
+    if bytes.len() < 2 {
+        return false;
+    }
+    for i in 0..bytes.len() - 1 {
+        let a = bytes[i].to_ascii_lowercase();
+        let b = bytes[i + 1].to_ascii_lowercase();
+        let idx = (((a & 0x3f) as usize) << 6) | ((b & 0x3f) as usize);
+        if (KEYWORD_BIGRAM_BITS[idx >> 6] & (1u64 << (idx & 63))) == 0 {
+            continue;
+        }
+        let prefix = [a, b];
+        let start = KEYWORDS.partition_point(|kw| &kw[..2] < prefix.as_slice());
+        for &kw in &KEYWORDS[start..] {
+            if kw[..2] != prefix {
+                break;
+            }
+            if bytes.len() - i >= kw.len() && bytes[i..i + kw.len()].eq_ignore_ascii_case(kw) {
+                return true;
+            }
         }
     }
-    let keywords = AhoCorasick::builder()
-        .ascii_case_insensitive(true)
-        .build(words)
-        .expect("static secret keywords");
-    Detector {
-        data,
-        keywords,
-        owners,
-    }
-});
+    false
+}
 
 pub(crate) fn detect(
     normalized: &NormalizedText<'_>,
     findings: &mut Vec<Finding>,
 ) -> Result<(), String> {
     let text = normalized.text.as_ref();
-    let detector = &*DETECTOR;
+    let detector = match DETECTOR.get() {
+        Some(detector) => detector,
+        None => {
+            if !has_keyword_hit(text.as_bytes()) {
+                return Ok(());
+            }
+            detector()
+        }
+    };
     let mut active = vec![false; detector.data.rules.len()];
     for hit in detector.keywords.find_overlapping_iter(text) {
         active[detector.owners[hit.pattern().as_usize()]] = true;
@@ -187,19 +232,34 @@ fn entropy(bytes: &[u8]) -> f64 {
         .sum()
 }
 
-// Exhaustive: Compile every embedded pattern and validate all capture groups.
+// Exhaustive: Compile every embedded pattern, validate capture groups, and verify keyword prefilter parity.
 #[test]
 fn embedded_rules_compile_and_have_valid_groups() {
-    let data = &DETECTOR.data;
+    let data = &detector().data;
     assert_eq!(data.rules.len(), 217);
+    let mut expected_keywords: Vec<Vec<u8>> = Vec::new();
     for rule in &data.rules {
         assert!(!rule.keywords.is_empty());
+        for kw in &rule.keywords {
+            assert!(kw.is_ascii() && kw.len() >= 2, "{}", rule.id);
+            let lower = kw.to_ascii_lowercase();
+            assert!(has_keyword_hit(lower.as_bytes()), "{lower}");
+            assert!(has_keyword_hit(kw.to_ascii_uppercase().as_bytes()), "{kw}");
+            expected_keywords.push(lower.into_bytes());
+        }
         assert!(
             rule.secret_group < rule.regex.regex().captures_len(),
             "{}",
             rule.id
         );
     }
+    expected_keywords.sort();
+    expected_keywords.dedup();
+    let compiled_keywords: Vec<Vec<u8>> = KEYWORDS.iter().map(|kw| kw.to_vec()).collect();
+    assert_eq!(compiled_keywords, expected_keywords);
+    assert!(!has_keyword_hit(
+        br#"{"command":"cargo test --workspace","description":"Run the test suite"}"#
+    ));
     for list in std::iter::once(&data.global_allowlist)
         .chain(data.rules.iter().flat_map(|rule| &rule.allowlists))
     {

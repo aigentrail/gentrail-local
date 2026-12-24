@@ -3,8 +3,8 @@
 use super::{
     CHECKPOINT_FLUSH_EVERY_SESSIONS, CollectContext, CollectedImport, Connection,
     HistoryImportReport, HistoryImportState, ImportOptions, ImportProgress, SessionMeta,
-    ThrottleState, build_otlp_envelope_parts, bulk_http_agent, collect, compress_batch_gzip,
-    epoch_scope_key, receipts, save_import_state, send_batch_with_retry,
+    ThrottleState, batch_encoder, bulk_http_agent, collect, epoch_scope_key, receipts,
+    save_import_state, send_batch_with_retry,
 };
 use std::{
     path::Path,
@@ -262,7 +262,7 @@ impl Upload<'_> {
         checkpoints: HistoryImportState,
         dirty: bool,
     ) -> Result<(HistoryImportReport, CollectedImport), String> {
-        let (prefix, suffix) = build_otlp_envelope_parts(self.conn)?;
+        let encoder = batch_encoder(self.conn, self.options.wire_format)?;
         let trace_url = self.conn.trace_url();
         let auth = format!("Bearer {}", self.conn.api_key);
         let concurrency = self.options.concurrency.clamp(1, 16);
@@ -283,7 +283,7 @@ impl Upload<'_> {
         let writer = Writer {
             sender,
             max_spans: self.options.batch_spans.clamp(1, 1000),
-            max_bytes: max_bytes.saturating_sub(prefix.len() + suffix.len()),
+            max_bytes: max_bytes.saturating_sub(encoder.overhead_bytes()),
             batch: Batch::default(),
             totals: Arc::clone(&totals),
         };
@@ -293,11 +293,12 @@ impl Upload<'_> {
             while !throttle.abort.load(Ordering::Acquire) {
                 let next = receiver.lock().unwrap_or_else(|e| e.into_inner()).recv();
                 let Ok(batch) = next else { break };
-                let body = compress_batch_gzip(&prefix, &suffix, &batch.spans)?;
+                let body = encoder.gzip(&batch.spans)?;
                 let Some(receipt) = send_batch_with_retry(
                     &http,
                     &trace_url,
                     &auth,
+                    encoder.format(),
                     &body,
                     batch.spans.len(),
                     batch.index,

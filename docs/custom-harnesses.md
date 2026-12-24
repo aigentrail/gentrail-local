@@ -51,7 +51,10 @@ in `field_map` is optional and uses dot-separated JSON paths:
       "format": "jsonl",
       "field_map": {
         "tool_name": "tool.name",
+        "tool_call_id": "tool.id",
+        "tool_input": "tool.input",
         "is_error": "result.error",
+        "timestamp": "ts",
         "tokens_in": "usage.input",
         "tokens_out": "usage.output",
         "cwd": "meta.cwd",
@@ -83,6 +86,34 @@ Gentrail automatically includes custom JSONL harnesses in `gentrail scan`,
 `gentrail doctor`, `gentrail replay`, and the TUI. Nested session directories
 (such as date trees or `<parent>/subagents/`) are traversed up to four levels
 deep without following symlinks.
+
+## Exporting custom harness history over OTLP
+
+Custom JSONL harnesses can upload historical tool calls and token usage through
+the same redacted, bounded, resumable OTLP uploader used by built-in harnesses
+(`gentrail_local::saas::import_custom_history_in_scope`):
+
+- **Tool observation spans:** Records with `tool_name` emit paired
+  `invoke_agent` and `TOOL` (`execute_tool`) spans carrying `source = <id>`.
+  Optional `tool_call_id` and `tool_input` paths correlate later result records
+  (`is_error`) and mask tool arguments through the shared PII and secret
+  redactor before upload.
+- **Usage record spans:** Records with token counts (`tokens_in`, `tokens_out`)
+  and a known `model` emit `gentrail.usage.record = "true"` spans with
+  `gentrail.usage.subagent = "true"` on child sessions.
+- **Subagent folding:** Child sessions identified by `is_subagent`,
+  `parent_session_id`, `parent_tool_call_id`, or `subagent_path_segment` fold
+  into the parent `session.id` while retaining `gentrail.subagent`,
+  `gentrail.parent_session_id`, `gentrail.child_session_id`, and
+  `gentrail.parent_tool_call_id`.
+- **Resumable checkpoints:** Imported files checkpoint against the server's
+  attested trace epoch and the harness `sessions` schema so editing `field_map`
+  automatically re-imports affected files.
+- **Wire formats:** `ImportOptions::wire_format` supports both gzipped OTLP/HTTP
+  JSON (`OtlpWireFormat::Json`, `Content-Type: application/json`) and gzipped
+  binary OTLP/HTTP protobuf (`OtlpWireFormat::Protobuf`,
+  `Content-Type: application/x-protobuf`) with identical span attributes, IDs,
+  and timestamps.
 
 ### Installing a custom harness hook
 

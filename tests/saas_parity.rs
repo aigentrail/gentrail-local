@@ -4,8 +4,9 @@ use flate2::read::GzDecoder;
 use gentrail_local::{
     fix::Agent,
     saas::{
-        Connection, DecideRequest, Decision, ImportOptions, WhenUnreachable, decide,
-        import_history_with_options, sync_sessions, verify_access,
+        Connection, DecideRequest, Decision, ImportOptions, OtlpWireFormat, WhenUnreachable,
+        decide, import_custom_history_in_scope, import_history_with_options, sync_sessions,
+        verify_access,
     },
     scope::Scope,
 };
@@ -32,6 +33,7 @@ struct MockServer {
     admissions: Arc<AtomicUsize>,
     policy_fetches: Arc<Mutex<Vec<bool>>>,
     gzipped_batches: Arc<AtomicUsize>,
+    protobuf_batches: Arc<AtomicUsize>,
     trace_responses: Arc<Mutex<VecDeque<ScriptedTraceResponse>>>,
     trace_epoch: Arc<AtomicU64>,
     emit_epoch: Arc<AtomicBool>,
@@ -40,12 +42,188 @@ struct MockServer {
     controls: Arc<Mutex<Option<(String, Value)>>>,
 }
 
+/// An independent decoder for the OTLP/HTTP protobuf wire schema
+/// (`opentelemetry/proto/collector/trace/v1`). Decoded requests are rendered
+/// back into OTLP/JSON so every JSON assertion also covers protobuf uploads.
+mod otlp_wire {
+    use serde_json::{Value, json};
+
+    #[derive(Clone, PartialEq, prost::Message)]
+    pub struct ExportTraceServiceRequest {
+        #[prost(message, repeated, tag = "1")]
+        pub resource_spans: Vec<ResourceSpans>,
+    }
+    #[derive(Clone, PartialEq, prost::Message)]
+    pub struct ResourceSpans {
+        #[prost(message, optional, tag = "1")]
+        pub resource: Option<Resource>,
+        #[prost(message, repeated, tag = "2")]
+        pub scope_spans: Vec<ScopeSpans>,
+        #[prost(string, tag = "3")]
+        pub schema_url: String,
+    }
+    #[derive(Clone, PartialEq, prost::Message)]
+    pub struct Resource {
+        #[prost(message, repeated, tag = "1")]
+        pub attributes: Vec<KeyValue>,
+        #[prost(uint32, tag = "2")]
+        pub dropped_attributes_count: u32,
+    }
+    #[derive(Clone, PartialEq, prost::Message)]
+    pub struct ScopeSpans {
+        #[prost(message, optional, tag = "1")]
+        pub scope: Option<InstrumentationScope>,
+        #[prost(message, repeated, tag = "2")]
+        pub spans: Vec<Span>,
+        #[prost(string, tag = "3")]
+        pub schema_url: String,
+    }
+    #[derive(Clone, PartialEq, prost::Message)]
+    pub struct InstrumentationScope {
+        #[prost(string, tag = "1")]
+        pub name: String,
+        #[prost(string, tag = "2")]
+        pub version: String,
+    }
+    #[derive(Clone, PartialEq, prost::Message)]
+    pub struct Span {
+        #[prost(bytes = "vec", tag = "1")]
+        pub trace_id: Vec<u8>,
+        #[prost(bytes = "vec", tag = "2")]
+        pub span_id: Vec<u8>,
+        #[prost(string, tag = "3")]
+        pub trace_state: String,
+        #[prost(bytes = "vec", tag = "4")]
+        pub parent_span_id: Vec<u8>,
+        #[prost(string, tag = "5")]
+        pub name: String,
+        #[prost(int32, tag = "6")]
+        pub kind: i32,
+        #[prost(fixed64, tag = "7")]
+        pub start_time_unix_nano: u64,
+        #[prost(fixed64, tag = "8")]
+        pub end_time_unix_nano: u64,
+        #[prost(message, repeated, tag = "9")]
+        pub attributes: Vec<KeyValue>,
+        #[prost(message, optional, tag = "15")]
+        pub status: Option<Status>,
+        #[prost(fixed32, tag = "16")]
+        pub flags: u32,
+    }
+    #[derive(Clone, PartialEq, prost::Message)]
+    pub struct Status {
+        #[prost(string, tag = "2")]
+        pub message: String,
+        #[prost(int32, tag = "3")]
+        pub code: i32,
+    }
+    #[derive(Clone, PartialEq, prost::Message)]
+    pub struct KeyValue {
+        #[prost(string, tag = "1")]
+        pub key: String,
+        #[prost(message, optional, tag = "2")]
+        pub value: Option<AnyValue>,
+    }
+    #[derive(Clone, PartialEq, prost::Message)]
+    pub struct AnyValue {
+        #[prost(oneof = "Kind", tags = "1, 2, 3, 4, 5")]
+        pub value: Option<Kind>,
+    }
+    #[derive(Clone, PartialEq, prost::Oneof)]
+    pub enum Kind {
+        #[prost(string, tag = "1")]
+        String(String),
+        #[prost(bool, tag = "2")]
+        Bool(bool),
+        #[prost(int64, tag = "3")]
+        Int(i64),
+        #[prost(double, tag = "4")]
+        Double(f64),
+        #[prost(message, tag = "5")]
+        Array(ArrayValue),
+    }
+    #[derive(Clone, PartialEq, prost::Message)]
+    pub struct ArrayValue {
+        #[prost(message, repeated, tag = "1")]
+        pub values: Vec<AnyValue>,
+    }
+
+    fn hex(bytes: &[u8]) -> String {
+        bytes.iter().map(|b| format!("{b:02x}")).collect()
+    }
+
+    fn any(value: &AnyValue) -> Value {
+        match value.value.as_ref() {
+            Some(Kind::String(s)) => json!({ "stringValue": s }),
+            Some(Kind::Bool(b)) => json!({ "boolValue": b }),
+            Some(Kind::Int(n)) => json!({ "intValue": n.to_string() }),
+            Some(Kind::Double(d)) => json!({ "doubleValue": d }),
+            Some(Kind::Array(a)) => {
+                json!({ "arrayValue": { "values": a.values.iter().map(any).collect::<Vec<_>>() } })
+            }
+            None => json!({}),
+        }
+    }
+
+    fn attributes(list: &[KeyValue]) -> Value {
+        list.iter()
+            .map(|kv| json!({ "key": kv.key, "value": kv.value.as_ref().map(any) }))
+            .collect()
+    }
+
+    fn span(span: &Span) -> Value {
+        let mut out = json!({
+            "traceId": hex(&span.trace_id),
+            "spanId": hex(&span.span_id),
+            "name": span.name,
+            "kind": span.kind,
+            "startTimeUnixNano": span.start_time_unix_nano.to_string(),
+            "endTimeUnixNano": span.end_time_unix_nano.to_string(),
+            "attributes": attributes(&span.attributes),
+        });
+        if !span.parent_span_id.is_empty() {
+            out["parentSpanId"] = json!(hex(&span.parent_span_id));
+        }
+        if let Some(status) = &span.status {
+            out["status"] = json!({ "code": status.code });
+            if !status.message.is_empty() {
+                out["status"]["message"] = json!(status.message);
+            }
+        }
+        out
+    }
+
+    pub fn decode_to_json(bytes: &[u8]) -> Option<String> {
+        let request = <ExportTraceServiceRequest as prost::Message>::decode(bytes).ok()?;
+        let resource_spans: Vec<Value> = request
+            .resource_spans
+            .iter()
+            .map(|rs| {
+                json!({
+                    "resource": { "attributes": attributes(
+                        rs.resource.as_ref().map_or(&[][..], |r| &r.attributes)
+                    ) },
+                    "scopeSpans": rs.scope_spans.iter().map(|ss| json!({
+                        "scope": ss.scope.as_ref().map(|s| json!({
+                            "name": s.name, "version": s.version
+                        })),
+                        "spans": ss.spans.iter().map(span).collect::<Vec<_>>(),
+                    })).collect::<Vec<_>>(),
+                })
+            })
+            .collect();
+        serde_json::to_string(&json!({ "resourceSpans": resource_spans })).ok()
+    }
+}
+
 impl MockServer {
     fn start(expected_key: &'static str, decide_mode: &'static str) -> Self {
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let addr = format!("http://{}", listener.local_addr().unwrap());
         let received_otlp = Arc::new(Mutex::new(Vec::new()));
         let gzipped_batches = Arc::new(AtomicUsize::new(0));
+        let protobuf_batches = Arc::new(AtomicUsize::new(0));
+        let proto_clone = Arc::clone(&protobuf_batches);
         let trace_responses: Arc<Mutex<VecDeque<ScriptedTraceResponse>>> =
             Arc::new(Mutex::new(VecDeque::new()));
         let trace_epoch = Arc::new(AtomicU64::new(0));
@@ -70,6 +248,7 @@ impl MockServer {
                 let mut headers = Vec::new();
                 let mut content_length = 0usize;
                 let mut is_gzip = false;
+                let mut is_protobuf = false;
                 let mut first = String::new();
                 loop {
                     let mut line = String::new();
@@ -86,6 +265,10 @@ impl MockServer {
                             && v.trim().eq_ignore_ascii_case("gzip")
                         {
                             is_gzip = true;
+                        } else if k.eq_ignore_ascii_case("content-type")
+                            && v.trim().eq_ignore_ascii_case("application/x-protobuf")
+                        {
+                            is_protobuf = true;
                         }
                     }
                     let is_end = line == "\r\n" || line == "\n";
@@ -110,7 +293,13 @@ impl MockServer {
                     body_bytes
                 };
                 let raw = headers.concat();
-                let body = String::from_utf8_lossy(&decoded_bytes);
+                let body = if is_protobuf {
+                    std::borrow::Cow::Owned(
+                        otlp_wire::decode_to_json(&decoded_bytes).unwrap_or_default(),
+                    )
+                } else {
+                    String::from_utf8_lossy(&decoded_bytes)
+                };
                 let mut parts = first.split_whitespace();
                 let method = parts.next().unwrap_or_default();
                 let path = parts.next().unwrap_or_default();
@@ -266,6 +455,9 @@ impl MockServer {
                         if is_gzip {
                             gz_clone.fetch_add(1, Ordering::Relaxed);
                         }
+                        if is_protobuf {
+                            proto_clone.fetch_add(1, Ordering::Relaxed);
+                        }
                         let scripted = scripted_clone.lock().unwrap().pop_front();
                         if let Some((st, mut hdrs, resp)) = scripted {
                             if st.starts_with('2')
@@ -341,6 +533,7 @@ impl MockServer {
             admissions,
             policy_fetches,
             gzipped_batches,
+            protobuf_batches,
             trace_responses,
             trace_epoch,
             emit_epoch,
@@ -373,6 +566,10 @@ impl MockServer {
 
     fn gzipped_count(&self) -> usize {
         self.gzipped_batches.load(Ordering::Relaxed)
+    }
+
+    fn protobuf_count(&self) -> usize {
+        self.protobuf_batches.load(Ordering::Relaxed)
     }
 
     fn take_otlp(&self) -> Vec<Value> {
@@ -4671,9 +4868,8 @@ fn span_text<'a>(span: &'a Value, key: &str) -> Option<&'a str> {
         .and_then(|a| a["value"]["stringValue"].as_str())
 }
 
-fn uploaded_spans(server: &MockServer) -> Vec<Value> {
-    server
-        .take_otlp()
+fn otlp_spans(batches: &[Value]) -> Vec<Value> {
+    batches
         .iter()
         .flat_map(|batch| {
             batch["resourceSpans"][0]["scopeSpans"][0]["spans"]
@@ -4682,6 +4878,10 @@ fn uploaded_spans(server: &MockServer) -> Vec<Value> {
                 .unwrap_or_default()
         })
         .collect()
+}
+
+fn uploaded_spans(server: &MockServer) -> Vec<Value> {
+    otlp_spans(&server.take_otlp())
 }
 
 fn connect(server: &MockServer, home: &std::path::Path, agent: Agent, key: &'static str) {
@@ -5439,4 +5639,346 @@ fn one_request_from_a_person_is_one_home_task() {
         }
     }
     assert!(wrong.is_empty(), "{wrong:#?}");
+}
+
+fn string_attribute<'a>(span: &'a Value, key: &str) -> Option<&'a str> {
+    span["attributes"]
+        .as_array()?
+        .iter()
+        .find(|a| a["key"] == key)
+        .and_then(|a| a["value"]["stringValue"].as_str())
+}
+
+/// A custom JSONL harness whose parent session spawns a worker transcript
+/// under `<parent>/workers/`, with secrets in tool arguments.
+fn write_relay_harness(home: &std::path::Path) {
+    fs::create_dir_all(home.join(".config/gentrail")).unwrap();
+    fs::write(
+        home.join(".config/gentrail/harnesses.json"),
+        json!({
+            "relay-agent": {
+                "label": "Relay",
+                "executable": "relay",
+                "sessions": {
+                    "roots": [".relay/sessions"],
+                    "format": "jsonl",
+                    "field_map": {
+                        "tool_name": "call.tool",
+                        "tool_call_id": "call.id",
+                        "tool_input": "call.args",
+                        "is_error": "call.failed",
+                        "tokens_in": "usage.prompt",
+                        "tokens_out": "usage.completion",
+                        "model": "meta.model",
+                        "session_id": "meta.session",
+                        "cwd": "meta.cwd",
+                        "is_subagent": "meta.child",
+                        "parent_session_id": "meta.parent",
+                        "parent_tool_call_id": "meta.parent_call",
+                        "subagent_tools": ["spawn_worker"],
+                        "subagent_path_segment": "workers",
+                        "timestamp": "ts"
+                    }
+                }
+            }
+        })
+        .to_string(),
+    )
+    .unwrap();
+    let sessions = home.join(".relay/sessions");
+    let workers = sessions.join("parent-7/workers");
+    fs::create_dir_all(&workers).unwrap();
+    let parent = [
+        json!({"ts":"2026-01-10T00:00:00Z","meta":{"session":"parent-7","model":"claude-sonnet-4-6","cwd":"/work/app"}}),
+        json!({"ts":"2026-01-10T00:00:01Z","call":{"tool":"bash","id":"p-call-1","args":{
+            "command":"notify alice.smith@example.com --card 4111 1111 1111 1111",
+            "content":"DROPPED_CONTENT_SECRET",
+            "api_key":"sk-live-RELAYSECRET"
+        }}}),
+        json!({"ts":"2026-01-10T00:00:02Z","call":{"id":"p-call-1","failed":true}}),
+        json!({"ts":"2026-01-10T00:00:03Z","call":{"tool":"spawn_worker","id":"p-call-2","args":{"task":"index"}}}),
+        json!({"ts":"2026-01-10T00:00:04Z","usage":{"prompt":1200,"completion":300}}),
+    ];
+    let child = [
+        json!({"ts":"2026-01-10T00:00:05Z","meta":{"session":"child-3","child":true,"parent_call":"p-call-2","model":"claude-haiku-4-5"}}),
+        json!({"ts":"2026-01-10T00:00:06Z","call":{"tool":"read","id":"c-call-1","failed":false,
+            "args":"{\"path\":\"/home/secret-user/notes.txt\"}"}}),
+        json!({"ts":"2026-01-10T00:00:07Z","usage":{"prompt":400,"completion":60}}),
+    ];
+    for (path, lines) in [
+        (sessions.join("parent-7.jsonl"), &parent[..]),
+        (workers.join("child-3.jsonl"), &child[..]),
+    ] {
+        let body: String = lines.iter().map(|line| format!("{line}\n")).collect();
+        fs::write(path, body).unwrap();
+    }
+}
+
+#[test]
+fn custom_harness_imports_redacted_spans_with_subagent_lineage_and_resumes() {
+    let server = MockServer::start("relay-key", "allow");
+    let temp = tempfile::tempdir().unwrap();
+    let home = temp.path();
+    write_relay_harness(home);
+    let end = std::time::SystemTime::now();
+    let import = |options: &ImportOptions, scope: &Scope| {
+        import_custom_history_in_scope(home, "relay-agent", Agent::Omp, options, None, end, scope)
+    };
+    let all_history = ImportOptions {
+        window_days: None,
+        retry_base_ms: 0,
+        ..ImportOptions::default()
+    };
+
+    // Dry runs count without a connection and honor the recorded directory.
+    let preview = ImportOptions {
+        dry_run: true,
+        ..all_history.clone()
+    };
+    let dry = import(&preview, &Scope::User).unwrap();
+    assert_eq!(
+        (
+            dry.agent.as_str(),
+            dry.sessions_found,
+            dry.tool_calls_found,
+            dry.usage_records_found
+        ),
+        ("relay-agent", 2, 3, 2)
+    );
+    let scoped = import(&preview, &Scope::Dir("/work/app".into())).unwrap();
+    assert_eq!((scoped.sessions_found, scoped.tool_calls_found), (1, 2));
+    let elsewhere = import(&preview, &Scope::Dir("/work/other".into())).unwrap();
+    assert_eq!(elsewhere.sessions_found, 0);
+    assert!(
+        import_custom_history_in_scope(
+            home,
+            "claude",
+            Agent::Omp,
+            &preview,
+            None,
+            end,
+            &Scope::User
+        )
+        .is_err(),
+        "built-in harnesses import through their own agent"
+    );
+    assert!(
+        import(&all_history, &Scope::User).is_err(),
+        "live import needs a connection"
+    );
+    assert!(server.take_otlp().is_empty());
+
+    Connection::new(
+        Agent::Omp,
+        &server.addr,
+        "relay-key",
+        None,
+        WhenUnreachable::Allow,
+    )
+    .unwrap()
+    .save(home)
+    .unwrap();
+    let report = import(&all_history, &Scope::User).unwrap();
+    assert_eq!(
+        (
+            report.sessions_found,
+            report.tool_calls_found,
+            report.usage_records_found,
+            report.spans_submitted,
+            report.spans_accepted
+        ),
+        (2, 3, 2, 8, 8)
+    );
+    assert!(server.gzipped_count() > 0);
+    let batches = server.take_otlp();
+    let encoded = serde_json::to_string(&batches).unwrap();
+    for leaked in [
+        "alice.smith",
+        "4111 1111",
+        "secret-user",
+        "DROPPED_CONTENT_SECRET",
+        "RELAYSECRET",
+        "/work/app",
+    ] {
+        assert!(!encoded.contains(leaked), "{leaked} crossed the boundary");
+    }
+    let spans = otlp_spans(&batches);
+    for span in &spans {
+        assert_eq!(string_attribute(span, "session.id"), Some("parent-7"));
+    }
+    let tool = |name: &str| {
+        spans
+            .iter()
+            .find(|s| {
+                string_attribute(s, "openinference.span.kind") == Some("TOOL")
+                    && string_attribute(s, "tool.name") == Some(name)
+            })
+            .unwrap()
+    };
+    let bash = tool("bash");
+    assert_eq!(bash["status"]["code"], 2, "result record marks the failure");
+    let bash_input: Value =
+        serde_json::from_str(string_attribute(bash, "input.value").unwrap()).unwrap();
+    assert_eq!(
+        bash_input,
+        json!({"command": "notify [EMAIL] --card [CREDIT_CARD]"})
+    );
+    assert_eq!(string_attribute(bash, "gentrail.subagent"), None);
+    assert_eq!(tool("spawn_worker")["status"]["code"], 0);
+
+    let read = tool("read");
+    assert_eq!(read["status"]["code"], 1);
+    assert_eq!(
+        string_attribute(read, "input.value"),
+        Some(r#"{"path":"~/…"}"#)
+    );
+    for (key, expected) in [
+        ("gentrail.subagent", "true"),
+        ("gentrail.parent_session_id", "parent-7"),
+        ("gentrail.child_session_id", "child-3"),
+        ("gentrail.parent_tool_call_id", "p-call-2"),
+    ] {
+        assert_eq!(string_attribute(read, key), Some(expected), "{key}");
+    }
+    let roots: Vec<_> = spans
+        .iter()
+        .filter(|s| s["name"] == "Tool observation")
+        .collect();
+    assert_eq!(roots.len(), 3);
+    assert!(
+        roots
+            .iter()
+            .all(|s| string_attribute(s, "source") == Some("relay-agent"))
+    );
+
+    let usage: Vec<_> = spans
+        .iter()
+        .filter(|s| string_attribute(s, "gentrail.usage.record") == Some("true"))
+        .collect();
+    assert_eq!(usage.len(), 2);
+    let child_usage = usage
+        .iter()
+        .find(|s| string_attribute(s, "gen_ai.request.model") == Some("claude-haiku-4-5"))
+        .unwrap();
+    for (key, expected) in [
+        ("gentrail.usage.subagent", "true"),
+        ("gentrail.subagent", "true"),
+        ("gentrail.parent_session_id", "parent-7"),
+        ("gentrail.child_session_id", "child-3"),
+        ("gentrail.parent_tool_call_id", "p-call-2"),
+        ("source", "relay-agent"),
+    ] {
+        assert_eq!(string_attribute(child_usage, key), Some(expected), "{key}");
+    }
+    let parent_usage = usage
+        .iter()
+        .find(|s| string_attribute(s, "gen_ai.request.model") == Some("claude-sonnet-4-6"))
+        .unwrap();
+    assert_eq!(
+        string_attribute(parent_usage, "gentrail.usage.subagent"),
+        Some("false")
+    );
+    let total_tokens = parent_usage["attributes"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|a| a["key"] == "gen_ai.usage.total_tokens")
+        .unwrap();
+    assert_eq!(total_tokens["value"]["intValue"], "1500");
+
+    // Unchanged files resume from the server-attested checkpoint.
+    let resumed = import(&all_history, &Scope::User).unwrap();
+    assert_eq!(
+        (
+            resumed.sessions_found,
+            resumed.sessions_skipped_resumed,
+            resumed.spans_submitted
+        ),
+        (0, 2, 0)
+    );
+    assert!(server.take_otlp().is_empty());
+}
+
+#[test]
+fn protobuf_wire_format_uploads_gzipped_spans_identical_to_json() {
+    let server = MockServer::start("wire-key", "allow");
+    let temp = tempfile::tempdir().unwrap();
+    let home = temp.path();
+    write_relay_harness(home);
+    write_omp_session(
+        &home.join(".omp/agent/sessions"),
+        "wire.jsonl",
+        "wire-1",
+        "echo bob@example.com",
+    );
+    Connection::new(
+        Agent::Omp,
+        &server.addr,
+        "wire-key",
+        None,
+        WhenUnreachable::Allow,
+    )
+    .unwrap()
+    .save(home)
+    .unwrap();
+    let end = std::time::SystemTime::now();
+    let upload = |wire_format: OtlpWireFormat| {
+        let options = ImportOptions {
+            window_days: None,
+            resume: false,
+            retry_base_ms: 0,
+            batch_spans: 3,
+            wire_format,
+            ..ImportOptions::default()
+        };
+        let omp = import_history_with_options(home, Agent::Omp, &options, None).unwrap();
+        let custom = import_custom_history_in_scope(
+            home,
+            "relay-agent",
+            Agent::Omp,
+            &options,
+            None,
+            end,
+            &Scope::User,
+        )
+        .unwrap();
+        assert_eq!(omp.spans_accepted + custom.spans_accepted, 11);
+        let bytes = omp.compressed_bytes_sent + custom.compressed_bytes_sent;
+        let batches = server.take_otlp();
+        let mut spans = otlp_spans(&batches);
+        spans.sort_by_key(|s| (s["traceId"].to_string(), s["spanId"].to_string()));
+        (batches, spans, bytes)
+    };
+
+    let (json_batches, json_spans, json_bytes) = upload(OtlpWireFormat::Json);
+    assert_eq!(server.protobuf_count(), 0);
+    let gzipped_json = server.gzipped_count();
+    let (proto_batches, proto_spans, proto_bytes) = upload(OtlpWireFormat::Protobuf);
+    // Batches of at most 3 spans, never splitting a tool observation pair.
+    assert_eq!(server.protobuf_count(), proto_batches.len());
+    assert!(proto_batches.len() >= 4);
+    assert_eq!(server.gzipped_count() - gzipped_json, proto_batches.len());
+    assert!(
+        proto_bytes < json_bytes,
+        "gzipped protobuf ({proto_bytes} B) should be smaller than gzipped JSON ({json_bytes} B)"
+    );
+
+    assert_eq!(json_spans.len(), 11);
+    assert_eq!(
+        proto_spans, json_spans,
+        "protobuf attributes match JSON exactly"
+    );
+    assert_eq!(
+        proto_batches[0]["resourceSpans"][0]["resource"],
+        json_batches[0]["resourceSpans"][0]["resource"]
+    );
+    assert_eq!(
+        proto_batches[0]["resourceSpans"][0]["scopeSpans"][0]["scope"],
+        json_batches[0]["resourceSpans"][0]["scopeSpans"][0]["scope"]
+    );
+    assert!(
+        !serde_json::to_string(&proto_batches)
+            .unwrap()
+            .contains("bob@example.com")
+    );
 }

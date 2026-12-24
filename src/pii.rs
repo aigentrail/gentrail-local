@@ -120,6 +120,21 @@ pub fn detect(text: &str) -> Result<Vec<Finding>, String> {
 }
 
 fn detect_text(original: &str) -> Result<Vec<Finding>, String> {
+    // Fast path for benign ASCII inputs (most live hook calls): skip
+    // normalization, placeholder/email/numeric regex compilation, and Gitleaks
+    // rule loading when no detector can possibly match.
+    if original.is_ascii() {
+        let raw = original.as_bytes();
+        let has_bracket = memchr::memchr(b'[', raw).is_some();
+        let has_at = memchr::memchr(b'@', raw).is_some();
+        if !has_bracket
+            && !has_at
+            && !has_numeric_candidate(raw)
+            && !crate::pii_secrets::has_keyword_hit(raw)
+        {
+            return Ok(Vec::new());
+        }
+    }
     let normalized = NormalizedText::new(original)?;
     let text = normalized.text.as_ref();
     let bytes = text.as_bytes();
@@ -172,10 +187,14 @@ fn detect_text(original: &str) -> Result<Vec<Finding>, String> {
             }
         }
     }
-    if !bytes.iter().any(u8::is_ascii_digit) {
+    let digit_count = bytes.iter().filter(|b| b.is_ascii_digit()).count();
+    if digit_count < 8 && !has_iban_prefix(bytes) {
         return Ok(merge_findings(findings));
     }
     crate::pii_numbers::detect(&normalized, &mut findings)?;
+    if digit_count < 13 {
+        return Ok(merge_findings(findings));
+    }
     for run in normalized.numeric_matches(&DIGIT_RUN) {
         // Groups are borrowed slices. At most 19 digits are inspected per start.
         let groups: Vec<(usize, &str)> = text[run.clone()]
@@ -311,6 +330,29 @@ pub(crate) fn redact_findings(text: &str, findings: &[Finding]) -> String {
     }
     output.push_str(&text[cursor..]);
     output
+}
+
+fn has_numeric_candidate(bytes: &[u8]) -> bool {
+    let mut digits = 0usize;
+    for &b in bytes {
+        if b.is_ascii_digit() {
+            digits += 1;
+            if digits >= 8 {
+                return true;
+            }
+        }
+    }
+    digits >= 2 && has_iban_prefix(bytes)
+}
+
+fn has_iban_prefix(bytes: &[u8]) -> bool {
+    bytes.len() >= 15
+        && bytes.windows(4).any(|w| {
+            w[0].is_ascii_uppercase()
+                && w[1].is_ascii_uppercase()
+                && w[2].is_ascii_digit()
+                && w[3].is_ascii_digit()
+        })
 }
 
 fn valid_card(digits: &[u8]) -> bool {

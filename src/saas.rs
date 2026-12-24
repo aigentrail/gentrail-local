@@ -9,10 +9,12 @@ mod coverage;
 mod fast_jsonl;
 pub(crate) mod live;
 mod multi;
+mod otlp_proto;
 mod receipts;
 mod upload;
 
 pub use coverage::{HistoryCoverage, RequestTotals, SupportingRequests};
+pub use otlp_proto::OtlpWireFormat;
 pub use multi::{
     ImportAgent, InterruptedImport, MultiHistoryImportReport, discover_local_session_counts,
     empty_import_hint, import_all_history_in_scope, import_all_history_with_options,
@@ -808,6 +810,7 @@ pub struct ImportOptions {
     pub reset_cursor: bool,
     pub max_retries: u32,
     pub retry_base_ms: u64,
+    pub wire_format: OtlpWireFormat,
 }
 
 impl Default for ImportOptions {
@@ -823,6 +826,7 @@ impl Default for ImportOptions {
             reset_cursor: false,
             max_retries: 4,
             retry_base_ms: 200,
+            wire_format: OtlpWireFormat::default(),
         }
     }
 }
@@ -1374,29 +1378,30 @@ pub(crate) fn sanitize_tool_args_from_reader(client: &str, reader: impl std::io:
 }
 
 fn parse_timestamp_ns(val: &Value, msg: Option<&Value>, fallback_ns: u64) -> u64 {
-    let raw = val
-        .get("timestamp")
-        .or_else(|| msg.and_then(|m| m.get("timestamp")));
-    if let Some(v) = raw {
-        if let Some(s) = v.as_str()
-            && let Ok(dt) = chrono::DateTime::parse_from_rfc3339(s)
-            && let Some(ns) = dt.timestamp_nanos_opt()
-            && ns > 0
-        {
-            return ns as u64;
-        }
-        // Session writers use seconds, milliseconds, microseconds or
-        // nanoseconds. A microsecond timestamp mistaken for ns lands in 1970.
-        if let Some(epoch) = v.as_u64().or_else(|| v.as_str()?.parse::<u64>().ok()) {
-            let scale = match epoch {
-                100_000_000_000_000_000.. => 1,
-                100_000_000_000_000.. => 1_000,
-                100_000_000_000.. => 1_000_000,
-                1_000_000_000.. => 1_000_000_000,
-                _ => return fallback_ns,
-            };
-            return epoch.saturating_mul(scale);
-        }
+    val.get("timestamp")
+        .or_else(|| msg.and_then(|m| m.get("timestamp")))
+        .map_or(fallback_ns, |raw| timestamp_value_ns(raw, fallback_ns))
+}
+
+fn timestamp_value_ns(v: &Value, fallback_ns: u64) -> u64 {
+    if let Some(s) = v.as_str()
+        && let Ok(dt) = chrono::DateTime::parse_from_rfc3339(s)
+        && let Some(ns) = dt.timestamp_nanos_opt()
+        && ns > 0
+    {
+        return ns as u64;
+    }
+    // Session writers use seconds, milliseconds, microseconds or
+    // nanoseconds. A microsecond timestamp mistaken for ns lands in 1970.
+    if let Some(epoch) = v.as_u64().or_else(|| v.as_str()?.parse::<u64>().ok()) {
+        let scale = match epoch {
+            100_000_000_000_000_000.. => 1,
+            100_000_000_000_000.. => 1_000,
+            100_000_000_000.. => 1_000_000,
+            1_000_000_000.. => 1_000_000_000,
+            _ => return fallback_ns,
+        };
+        return epoch.saturating_mul(scale);
     }
     fallback_ns
 }
@@ -1772,14 +1777,14 @@ fn fingerprint_matches(stored: &FileFingerprint, current: &FileFingerprint) -> b
 /// local skip checkpoint. Returns `Ok(None)` if the server does not attest an
 /// epoch or the probe could not establish one (callers then fail closed by
 /// disabling local cursor skipping).
-fn probe_trace_epoch(conn: &Connection) -> Result<Option<u64>, String> {
+fn probe_trace_epoch(conn: &Connection, format: OtlpWireFormat) -> Result<Option<u64>, String> {
     let http = bulk_http_agent();
     let auth = format!("Bearer {}", conn.api_key);
     let Ok(mut resp) = http
         .post(&conn.trace_url())
-        .header("Content-Type", "application/json")
+        .header("Content-Type", format.content_type())
         .header("Authorization", &auth)
-        .send(br#"{"resourceSpans":[]}"#.as_slice())
+        .send(format.empty_request())
     else {
         return Ok(None);
     };
@@ -1902,6 +1907,63 @@ pub fn import_history_in_scope(
     end: SystemTime,
     scope: &Scope,
 ) -> Result<HistoryImportReport, String> {
+    import_target_in_scope(
+        home,
+        CollectTarget::Builtin(agent),
+        agent,
+        options,
+        on_progress,
+        end,
+        scope,
+    )
+}
+
+/// Imports a custom JSONL harness from `~/.config/gentrail/harnesses.json`
+/// through its declarative `FieldMap`, with the same redaction, batching,
+/// retries and resumable checkpoints as a built-in harness. Custom harnesses
+/// have no saved account of their own, so spans upload with the saved
+/// `connection` of a built-in agent and carry `source = <harness id>`.
+pub fn import_custom_history_in_scope(
+    home: &Path,
+    harness_id: &str,
+    connection: Agent,
+    options: &ImportOptions,
+    on_progress: Option<&(dyn Fn(ImportProgress) + Sync)>,
+    end: SystemTime,
+    scope: &Scope,
+) -> Result<HistoryImportReport, String> {
+    let registry = crate::harness::HarnessRegistry::load(home)?;
+    let spec = registry
+        .custom()
+        .find(|spec| spec.id == harness_id)
+        .ok_or_else(|| {
+            format!("no custom harness '{harness_id}' in ~/.config/gentrail/harnesses.json")
+        })?;
+    if spec.sessions.format != crate::harness::SessionFormat::Jsonl {
+        return Err(format!(
+            "custom harness '{harness_id}' must use jsonl sessions to import history"
+        ));
+    }
+    import_target_in_scope(
+        home,
+        CollectTarget::Custom(spec),
+        connection,
+        options,
+        on_progress,
+        end,
+        scope,
+    )
+}
+
+fn import_target_in_scope(
+    home: &Path,
+    target: CollectTarget<'_>,
+    agent: Agent,
+    options: &ImportOptions,
+    on_progress: Option<&(dyn Fn(ImportProgress) + Sync)>,
+    end: SystemTime,
+    scope: &Scope,
+) -> Result<HistoryImportReport, String> {
     let started = Instant::now();
     let cutoff = options.window_days.map(|days| {
         end.checked_sub(Duration::from_secs(u64::from(days) * 86_400))
@@ -1916,14 +1978,29 @@ pub fn import_history_in_scope(
                 .ok_or_else(|| format!("no SaaS connection configured for {}", agent.name()))?,
         )
     };
+    let label = target.label();
     let agent_id = conn
         .as_ref()
         .map(|c| c.agent_id.clone())
-        .unwrap_or_else(|| format!("gentrail-{}", agent.name()));
-    let client_name = conn
-        .as_ref()
-        .map(|c| c.client.clone())
-        .unwrap_or_else(|| agent.name().to_owned());
+        .unwrap_or_else(|| format!("gentrail-{label}"));
+    let client_name = match target {
+        CollectTarget::Builtin(_) => conn
+            .as_ref()
+            .map(|c| c.client.clone())
+            .unwrap_or_else(|| label.to_owned()),
+        CollectTarget::Custom(spec) => spec.id.clone(),
+    };
+    let target_identity = match target {
+        CollectTarget::Builtin(_) => label.to_owned(),
+        // A field map edit changes what each record means, so it must not
+        // resume from checkpoints written under the old mapping.
+        CollectTarget::Custom(spec) => format!(
+            "custom\0{}\0{}\0{}",
+            spec.id,
+            agent.name(),
+            serde_json::to_string(&spec.sessions).map_err(|e| format!("encode harness: {e}"))?
+        ),
+    };
     // Bind the checkpoint scope to the compile-time collector hash (rotates
     // automatically on any parser, redactor, or span-emitter change), the
     // credential/target identity, and the server's monotonic trace reset epoch.
@@ -1931,7 +2008,7 @@ pub fn import_history_in_scope(
     let mut hash = Sha256::new();
     for part in [
         COLLECTOR_HASH,
-        agent.name(),
+        &target_identity,
         &agent_id,
         &client_name,
         scope.name(),
@@ -1953,7 +2030,7 @@ pub fn import_history_in_scope(
     let trace_epoch = if !options.dry_run
         && let Some(c) = conn.as_ref()
     {
-        probe_trace_epoch(c)?
+        probe_trace_epoch(c, options.wire_format)?
     } else {
         None
     };
@@ -1993,7 +2070,7 @@ pub fn import_history_in_scope(
     let ctx = CollectContext {
         home,
         project_names,
-        agent,
+        target,
         end,
         scope,
         agent_id: &agent_id,
@@ -2019,7 +2096,7 @@ pub fn import_history_in_scope(
         }
         .run(&ctx, state, dirty)?
     };
-    report.agent = agent.name().to_owned();
+    report.agent = label.to_owned();
     report.dry_run = options.dry_run;
     report.window_days = options.window_days;
     report.sessions_found = collected.sessions_found;
@@ -2028,8 +2105,8 @@ pub fn import_history_in_scope(
     report.sessions_skipped_resumed = collected.sessions_skipped_resumed;
     report.sessions_incomplete = collected.sessions_incomplete;
     report.coverage = collected.coverage;
-    report.supporting_requests =
-        (agent == Agent::Omp).then(|| SupportingRequests::reconcile(&collected.requests));
+    report.supporting_requests = matches!(target, CollectTarget::Builtin(Agent::Omp))
+        .then(|| SupportingRequests::reconcile(&collected.requests));
     report.strip_args = options.strip_args;
     report.project_names = (!options.dry_run).then(|| project_names.as_str());
     report.elapsed_ms = started.elapsed().as_millis() as u64;
@@ -2046,10 +2123,14 @@ fn collect(
         writer,
         ..CollectedImport::default()
     };
-    for spec in registry.all() {
-        if spec.id != ctx.agent.name() {
-            continue;
-        }
+    let specs: Vec<&crate::harness::HarnessSpec> = match ctx.target {
+        CollectTarget::Builtin(agent) => registry
+            .all()
+            .filter(|spec| spec.id == agent.name())
+            .collect(),
+        CollectTarget::Custom(spec) => vec![spec],
+    };
+    for spec in specs {
         // Some installations link their session root to another directory
         // under HOME. Never follow that link outside the selected home.
         let canonical_home = home
@@ -2192,7 +2273,10 @@ fn backoff_delay(base_ms: u64, attempt: u32, salt: usize) -> Duration {
     Duration::from_millis(exp.saturating_add(jitter).min(30_000))
 }
 
-fn build_otlp_envelope_parts(conn: &Connection) -> Result<(Vec<u8>, Vec<u8>), String> {
+fn batch_encoder(
+    conn: &Connection,
+    format: OtlpWireFormat,
+) -> Result<otlp_proto::BatchEncoder, String> {
     let resource = json!({
         "attributes": [
             attr_str("service.name", "gentrail-local"),
@@ -2205,40 +2289,7 @@ fn build_otlp_envelope_parts(conn: &Connection) -> Result<(Vec<u8>, Vec<u8>), St
         "name": "gentrail.guard",
         "version": env!("CARGO_PKG_VERSION"),
     });
-    let resource_bytes =
-        serde_json::to_vec(&resource).map_err(|e| format!("encode OTLP resource: {e}"))?;
-    let scope_bytes = serde_json::to_vec(&scope).map_err(|e| format!("encode OTLP scope: {e}"))?;
-    let mut prefix = Vec::with_capacity(resource_bytes.len() + scope_bytes.len() + 64);
-    prefix.extend_from_slice(br#"{"resourceSpans":[{"resource":"#);
-    prefix.extend_from_slice(&resource_bytes);
-    prefix.extend_from_slice(br#","scopeSpans":[{"scope":"#);
-    prefix.extend_from_slice(&scope_bytes);
-    prefix.extend_from_slice(br#","spans":["#);
-    let suffix = br#"]}]}]}"#.to_vec();
-    Ok((prefix, suffix))
-}
-
-fn compress_batch_gzip(prefix: &[u8], suffix: &[u8], spans: &[Vec<u8>]) -> Result<Vec<u8>, String> {
-    let mut encoder = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::fast());
-    encoder
-        .write_all(prefix)
-        .map_err(|e| format!("gzip OTLP prefix: {e}"))?;
-    for (idx, span_json) in spans.iter().enumerate() {
-        if idx > 0 {
-            encoder
-                .write_all(b",")
-                .map_err(|e| format!("gzip OTLP separator: {e}"))?;
-        }
-        encoder
-            .write_all(span_json)
-            .map_err(|e| format!("gzip OTLP span: {e}"))?;
-    }
-    encoder
-        .write_all(suffix)
-        .map_err(|e| format!("gzip OTLP suffix: {e}"))?;
-    encoder
-        .finish()
-        .map_err(|e| format!("finish gzip OTLP batch: {e}"))
+    otlp_proto::BatchEncoder::new(format, &resource, &scope)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -2246,6 +2297,7 @@ fn send_batch_with_retry(
     http: &ureq::Agent,
     trace_url: &str,
     auth_header: &str,
+    format: OtlpWireFormat,
     gz_body: &[u8],
     span_count: usize,
     batch_idx: usize,
@@ -2259,7 +2311,7 @@ fn send_batch_with_retry(
         }
         let result = http
             .post(trace_url)
-            .header("Content-Type", "application/json")
+            .header("Content-Type", format.content_type())
             .header("Content-Encoding", "gzip")
             .header("Authorization", auth_header)
             .send(gz_body);
@@ -2367,10 +2419,26 @@ impl CollectedImport {
     }
 }
 
+/// Harness whose session files a collection reads.
+#[derive(Clone, Copy)]
+enum CollectTarget<'a> {
+    Builtin(Agent),
+    Custom(&'a crate::harness::HarnessSpec),
+}
+
+impl<'a> CollectTarget<'a> {
+    fn label(self) -> &'a str {
+        match self {
+            Self::Builtin(agent) => agent.name(),
+            Self::Custom(spec) => &spec.id,
+        }
+    }
+}
+
 struct CollectContext<'a> {
     home: &'a Path,
     project_names: ProjectNames,
-    agent: Agent,
+    target: CollectTarget<'a>,
     end: SystemTime,
     scope: &'a Scope,
     agent_id: &'a str,
@@ -2561,13 +2629,6 @@ fn collect_session_records(
 
     let end_ns = timestamp_ns(ctx.end);
     let start_ns = ctx.cutoff.map(timestamp_ns).unwrap_or(0);
-    let source = match ctx.agent {
-        Agent::Codex => crate::report::Source::Codex,
-        Agent::Claude => crate::report::Source::Claude,
-        Agent::Pi => crate::report::Source::Pi,
-        Agent::Omp => crate::report::Source::Omp,
-        Agent::Agy => crate::report::Source::Agy,
-    };
 
     let workers = std::thread::available_parallelism()
         .map(usize::from)
@@ -2591,16 +2652,27 @@ fn collect_session_records(
                     let Some(path) = paths.get(idx) else {
                         return;
                     };
-                    match process_jsonl_file(
-                        dir,
-                        path,
-                        ctx,
-                        source,
-                        start_ns,
-                        end_ns,
-                        &mut line_buf,
-                        &out_lock,
-                    ) {
+                    let window = start_ns..=end_ns;
+                    let processed = match ctx.target {
+                        CollectTarget::Builtin(agent) => process_jsonl_file(
+                            dir,
+                            path,
+                            ctx,
+                            agent,
+                            window,
+                            &mut line_buf,
+                            &out_lock,
+                        ),
+                        CollectTarget::Custom(spec) => process_custom_jsonl_file(
+                            path,
+                            ctx,
+                            &spec.sessions.field_map,
+                            window,
+                            &mut line_buf,
+                            &out_lock,
+                        ),
+                    };
+                    match processed {
                         Ok(outcome) => out_lock
                             .lock()
                             .unwrap_or_else(|e| e.into_inner())
@@ -2624,24 +2696,210 @@ fn collect_session_records(
     Ok(())
 }
 
+/// A session file admitted for parsing after the resume checkpoint check.
+struct SessionFile {
+    reader: std::io::BufReader<fs::File>,
+    path_text: String,
+    path_key: String,
+    /// Taken before reading, so an append during the scan leaves the stored
+    /// checkpoint stale on the next run.
+    fingerprint: Option<FileFingerprint>,
+    /// mtime is only a fallback for undated events: appending one call must
+    /// not import the entire lifetime of a long-running session.
+    fallback_ns: u64,
+    fallback_session: String,
+}
+
+impl SessionFile {
+    fn open(
+        path: &Path,
+        ctx: &CollectContext<'_>,
+        out_lock: &Mutex<&mut CollectedImport>,
+    ) -> Result<Self, Outcome> {
+        let Ok(meta) = fs::metadata(path) else {
+            return Err(Outcome::Failed);
+        };
+        if !meta.is_file() {
+            return Err(Outcome::Excluded);
+        }
+        let path_text = path.display().to_string();
+        let path_key = hex_id(&path_text, 32);
+        let fingerprint = file_fingerprint(path, &meta, 0);
+        if let Some(fp) = &fingerprint
+            && let Some(existing) = ctx.resume_scope.and_then(|scope| scope.get(&path_key))
+            && fingerprint_matches(existing, fp)
+        {
+            if let Ok(mut guard) = out_lock.lock() {
+                guard.sessions_skipped_resumed += 1;
+            }
+            return Err(Outcome::AlreadyImported);
+        }
+        let Ok(file) = fs::File::open(path) else {
+            return Err(Outcome::Failed);
+        };
+        Ok(Self {
+            reader: std::io::BufReader::with_capacity(64 * 1024, file),
+            path_text,
+            path_key,
+            fingerprint,
+            fallback_ns: meta
+                .modified()
+                .ok()
+                .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
+                .map(|d| d.as_nanos() as u64)
+                .unwrap_or(0),
+            fallback_session: path
+                .file_stem()
+                .and_then(|s| s.to_str())
+                .unwrap_or("session")
+                .to_owned(),
+        })
+    }
+
+    /// Read the next non-empty line into `line_buf`. `false` at end of file.
+    fn next_line(&mut self, line_buf: &mut Vec<u8>) -> Result<bool, String> {
+        read_next_line(&mut self.reader, line_buf)
+    }
+}
+
+fn read_next_line(
+    reader: &mut std::io::BufReader<fs::File>,
+    line_buf: &mut Vec<u8>,
+) -> Result<bool, String> {
+    loop {
+        line_buf.clear();
+        let n = std::io::BufRead::read_until(reader, b'\n', line_buf)
+            .map_err(|_| "could not read a session record")?;
+        if n == 0 {
+            return Ok(false);
+        }
+        while matches!(line_buf.last(), Some(b'\n' | b'\r')) {
+            line_buf.pop();
+        }
+        if !line_buf.is_empty() {
+            return Ok(true);
+        }
+    }
+}
+
+/// Everything one custom session file contributes to an import.
+struct ParsedSession {
+    session_id: String,
+    usage_units: Vec<Vec<Vec<u8>>>,
+    usage_count: usize,
+    tool_calls: Vec<ParsedToolCall>,
+    outcomes: BTreeMap<String, ToolOutcome>,
+    contains_future: bool,
+}
+
+impl ParsedSession {
+    fn new(session_id: String) -> Self {
+        Self {
+            session_id,
+            usage_units: Vec::new(),
+            usage_count: 0,
+            tool_calls: Vec::new(),
+            outcomes: BTreeMap::new(),
+            contains_future: false,
+        }
+    }
+
+    /// Emit tool observation pairs and hand the session to the uploader.
+    fn finish(
+        self,
+        file: SessionFile,
+        record_count: usize,
+        lines_not_read: usize,
+        ctx: &CollectContext<'_>,
+        out_lock: &Mutex<&mut CollectedImport>,
+    ) -> Result<Outcome, String> {
+        let tool_count = self.tool_calls.len();
+        let total_spans = self.usage_units.iter().map(Vec::len).sum::<usize>()
+            + if ctx.collect_spans { tool_count * 2 } else { 0 };
+        let mut encoded_units = None;
+        if (self.usage_count > 0 || tool_count > 0) && ctx.collect_spans && total_spans > 0 {
+            let mut all_units = Vec::with_capacity(self.usage_units.len() + tool_count);
+            all_units.extend(self.usage_units);
+            for tc in self.tool_calls {
+                let outcome = self.outcomes.get(&tc.call_id).copied().unwrap_or_default();
+                let pair = build_tool_observation_spans(
+                    ctx.agent_id,
+                    ctx.client_name,
+                    &self.session_id,
+                    &tc.call_id,
+                    &tc.tool_name,
+                    &tc.args,
+                    outcome,
+                    tc.at_ns,
+                    &tc.subagent,
+                );
+                let root_bytes = serde_json::to_vec(&pair[0])
+                    .map_err(|e| format!("serialize history span: {e}"))?;
+                let tool_bytes = serde_json::to_vec(&pair[1])
+                    .map_err(|e| format!("serialize history span: {e}"))?;
+                all_units.push(vec![root_bytes, tool_bytes]);
+            }
+            encoded_units = Some(all_units);
+        }
+
+        let mut guard = out_lock.lock().unwrap_or_else(|e| e.into_inner());
+        guard.usage_records_found += self.usage_count;
+        guard.tool_calls_found += tool_count;
+        guard.coverage.lines_not_read += lines_not_read;
+        if self.usage_count == 0 && tool_count == 0 {
+            return Ok(if record_count == 0 && lines_not_read > 0 {
+                Outcome::Failed
+            } else {
+                Outcome::Excluded
+            });
+        }
+        guard.sessions_found += 1;
+        if let Some(all_units) = encoded_units {
+            guard.add_session_iter(
+                SessionMeta {
+                    path_key: file.path_key,
+                    fingerprint: if self.contains_future {
+                        None
+                    } else {
+                        file.fingerprint.map(|fp| FileFingerprint {
+                            spans_accepted: total_spans,
+                            ..fp
+                        })
+                    },
+                },
+                total_spans,
+                all_units.into_iter().map(Ok),
+            )?;
+        }
+        Ok(Outcome::Imported)
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 fn process_jsonl_file(
     root: &Path,
     path: &Path,
     ctx: &CollectContext<'_>,
-    source: crate::report::Source,
-    start_ns: u64,
-    end_ns: u64,
+    agent: Agent,
+    window: std::ops::RangeInclusive<u64>,
     line_buf: &mut Vec<u8>,
     out_lock: &Mutex<&mut CollectedImport>,
 ) -> Result<Outcome, String> {
     let Ok(meta) = fs::metadata(path) else {
         return Ok(Outcome::Failed);
     };
-    let first_location = coverage::first_location(ctx.agent, path);
+    let first_location = coverage::first_location(agent, path);
     if !meta.is_file() || first_location.as_ref().is_some_and(|first| first.exists()) {
         return Ok(Outcome::Excluded);
     }
+    let (start_ns, end_ns) = (*window.start(), *window.end());
+    let source = match agent {
+        Agent::Codex => crate::report::Source::Codex,
+        Agent::Claude => crate::report::Source::Claude,
+        Agent::Pi => crate::report::Source::Pi,
+        Agent::Omp => crate::report::Source::Omp,
+        Agent::Agy => crate::report::Source::Agy,
+    };
     // mtime is only a fallback for undated events: appending one call
     // must not import the entire lifetime of a long-running session.
     let mtime = meta.modified().ok();
@@ -2666,6 +2924,7 @@ fn process_jsonl_file(
     let Ok(file) = fs::File::open(path) else {
         return Ok(Outcome::Failed);
     };
+    let mut reader = std::io::BufReader::with_capacity(64 * 1024, file);
     let fallback_ns = mtime
         .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
         .map(|d| d.as_nanos() as u64)
@@ -2675,7 +2934,7 @@ fn process_jsonl_file(
         .and_then(|s| s.to_str())
         .unwrap_or("session")
         .to_owned();
-    let lineage = attribution::Lineage::of(ctx.agent, root, path);
+    let lineage = attribution::Lineage::of(agent, root, path);
     let mut file_is_subagent = lineage.is_subagent;
     let mut parent_session_id = lineage.parent.clone();
     let mut forked_from: Option<String> = None;
@@ -2698,24 +2957,10 @@ fn process_jsonl_file(
     let mut requests: Vec<coverage::Request> = Vec::new();
     let mut session_usage_count = 0usize;
 
-    let mut reader = std::io::BufReader::with_capacity(64 * 1024, file);
-    let use_fast = ctx.agent != Agent::Codex;
+    let use_fast = agent != Agent::Codex;
     let parse_args = ctx.collect_spans && !ctx.strip_args;
 
-    loop {
-        line_buf.clear();
-        let n = std::io::BufRead::read_until(&mut reader, b'\n', line_buf)
-            .map_err(|_| "could not read a session record")?;
-        if n == 0 {
-            break;
-        }
-        while matches!(line_buf.last(), Some(b'\n' | b'\r')) {
-            line_buf.pop();
-        }
-        if line_buf.is_empty() {
-            continue;
-        }
-
+    while read_next_line(&mut reader, line_buf)? {
         if use_fast {
             let Ok(rec) = serde_json::from_slice::<fast_jsonl::FastLine<'_>>(line_buf) else {
                 lines_not_read += 1;
@@ -2798,7 +3043,7 @@ fn process_jsonl_file(
                 let tokens = [input, output, cache_read, write_5m, write_1h]
                     .into_iter()
                     .fold(0i64, i64::saturating_add);
-                if ctx.agent == Agent::Omp && tokens > 0 {
+                if agent == Agent::Omp && tokens > 0 {
                     requests.push(coverage::Request {
                         id: match rec.id.as_deref().filter(|id| !id.is_empty()) {
                             Some(id) => id.to_owned(),
@@ -2884,7 +3129,7 @@ fn process_jsonl_file(
                         .into_iter()
                         .try_fold(0i64, i64::checked_add);
                     if !model.is_empty() && total.is_some_and(|n| n > 0) {
-                        if ctx.agent == Agent::Claude
+                        if agent == Agent::Claude
                             && let Some(id) = msg.id.as_deref().filter(|id| !id.is_empty())
                             && !assistant_ids.insert(id.to_owned())
                         {
@@ -3192,6 +3437,191 @@ fn process_jsonl_file(
         )?;
     }
     Ok(Outcome::Imported)
+}
+
+/// Parse one custom harness JSONL session through its declarative `FieldMap`.
+/// Each line is one record, folded into its parent session like the built-in
+/// subagent transcripts, with arguments masked by the shared privacy boundary.
+fn process_custom_jsonl_file(
+    path: &Path,
+    ctx: &CollectContext<'_>,
+    field_map: &crate::harness::FieldMap,
+    window: std::ops::RangeInclusive<u64>,
+    line_buf: &mut Vec<u8>,
+    out_lock: &Mutex<&mut CollectedImport>,
+) -> Result<Outcome, String> {
+    let mut file = match SessionFile::open(path, ctx, out_lock) {
+        Ok(file) => file,
+        Err(outcome) => return Ok(outcome),
+    };
+    let path_is_subagent = field_map.is_subagent_path(path);
+    // `<parent>/<segment>/<child>.jsonl` names the parent session directory.
+    let path_parent_session = path_is_subagent
+        .then(|| path.parent()?.parent()?.file_name()?.to_str())
+        .flatten()
+        .and_then(clean_session_ref);
+    let scope_root = match ctx.scope {
+        Scope::User => None,
+        Scope::Dir(root) | Scope::Repo(root) => Some(root.as_path()),
+    };
+    let parse_args = ctx.collect_spans && !ctx.strip_args;
+
+    let mut admitted = scope_root.is_none();
+    let mut file_is_subagent = path_is_subagent;
+    let mut parent_session_id = path_parent_session.clone();
+    let mut parent_tool_call_id = None;
+    let mut raw_session_id = file.fallback_session.clone();
+    let mut last_model: Option<String> = None;
+    let mut seen_tools = BTreeSet::new();
+    let mut cwd_known = false;
+    let mut project = project_attr(ctx.project_names, ctx.home, None);
+    let mut session =
+        ParsedSession::new(path_parent_session.unwrap_or_else(|| file.fallback_session.clone()));
+    let mut record_count = 0usize;
+    let mut lines_not_read = 0usize;
+
+    while file.next_line(line_buf)? {
+        let Ok(val) = serde_json::from_slice::<Value>(line_buf) else {
+            lines_not_read += 1;
+            continue;
+        };
+        let record_index = record_count;
+        record_count += 1;
+        let record = field_map.project(&val);
+        if let Some(root) = scope_root {
+            match record.cwd.map(|cwd| cwd_in_scope(cwd, root)) {
+                Some(Some(true)) => admitted = true,
+                Some(Some(false) | None) => return Ok(Outcome::Excluded),
+                None if !admitted => continue,
+                None => {}
+            }
+        }
+        if !cwd_known && let Some(cwd) = record.cwd {
+            cwd_known = true;
+            project = project_attr(ctx.project_names, ctx.home, Some(cwd));
+        }
+        if let Some(model) = record.model {
+            last_model = Some(model.to_owned());
+        }
+        if let Some(call) = record.parent_tool_call_id.and_then(clean_session_ref) {
+            file_is_subagent = true;
+            parent_tool_call_id = Some(call);
+        }
+        if let Some(parent) = record.parent_session_id.and_then(clean_session_ref) {
+            file_is_subagent = true;
+            parent_session_id = Some(parent);
+        }
+        file_is_subagent |= record.is_subagent;
+        if let Some(id) = record.session_id.and_then(clean_session_ref) {
+            raw_session_id = id;
+        }
+        session.session_id = parent_session_id
+            .clone()
+            .unwrap_or_else(|| raw_session_id.clone());
+        let subagent = SubagentMeta {
+            is_subagent: file_is_subagent,
+            is_advisor: false,
+            parent_session_id: parent_session_id.clone(),
+            child_session_id: (file_is_subagent && raw_session_id != session.session_id)
+                .then(|| raw_session_id.clone()),
+            parent_tool_call_id: parent_tool_call_id.clone(),
+        };
+
+        let at_ns = record.timestamp.map_or(file.fallback_ns, |value| {
+            timestamp_value_ns(value, file.fallback_ns)
+        });
+        session.contains_future |= at_ns > *window.end();
+        if !window.contains(&at_ns) {
+            continue;
+        }
+
+        match (record.tool_name, record.tool_call_id, record.is_error) {
+            (Some(tool_name), call_id, failed) => {
+                let call_id = call_id
+                    .map(str::to_owned)
+                    .unwrap_or_else(|| format!("call-{record_index}"));
+                if let Some(failed) = failed {
+                    let current = session.outcomes.entry(call_id.clone()).or_default();
+                    *current = (*current).max(ToolOutcome::result(failed));
+                }
+                if seen_tools.insert(call_id.clone()) {
+                    let args = match record.tool_input {
+                        Some(input) if parse_args => match input {
+                            // Some writers store arguments as encoded JSON.
+                            Value::String(encoded) => {
+                                sanitize_tool_args_from_reader(ctx.client_name, encoded.as_bytes())
+                            }
+                            other => sanitize_tool_args(ctx.client_name, other),
+                        },
+                        _ => json!({}),
+                    };
+                    session.tool_calls.push(ParsedToolCall {
+                        call_id,
+                        tool_name: tool_name.to_owned(),
+                        args,
+                        at_ns,
+                        subagent: subagent.clone(),
+                    });
+                }
+            }
+            // A result record names the call it completes.
+            (None, Some(call_id), Some(failed)) => {
+                let current = session.outcomes.entry(call_id.to_owned()).or_default();
+                *current = (*current).max(ToolOutcome::result(failed));
+            }
+            (None, _, _) => {}
+        }
+
+        let tokens = (
+            i64::try_from(record.tokens_in),
+            i64::try_from(record.tokens_out),
+        );
+        let (Ok(input), Ok(output)) = tokens else {
+            continue;
+        };
+        let Some(model) = last_model.as_deref() else {
+            continue;
+        };
+        if input.checked_add(output).is_none_or(|total| total == 0) {
+            continue;
+        }
+        if ctx.collect_spans {
+            let key = format!("import:{}#{record_index}", file.path_text);
+            let turn_id = hex_id(&format!("{}\0{key}", session.session_id), 16);
+            let span = build_usage_record_span(
+                ctx.agent_id,
+                ctx.client_name,
+                &session.session_id,
+                &key,
+                &turn_id,
+                model,
+                input,
+                output,
+                0,
+                0,
+                0,
+                at_ns,
+                &subagent,
+                project.clone(),
+            );
+            let encoded =
+                serde_json::to_vec(&span).map_err(|e| format!("serialize history span: {e}"))?;
+            session.usage_units.push(vec![encoded]);
+        }
+        session.usage_count += 1;
+    }
+    session.finish(file, record_count, lines_not_read, ctx, out_lock)
+}
+
+/// `None` when a recorded directory is ambiguous, which excludes the session.
+fn cwd_in_scope(cwd: &str, root: &Path) -> Option<bool> {
+    let directory = Path::new(cwd);
+    let ambiguous = !directory.is_absolute()
+        || cwd.len() > 4096
+        || directory
+            .components()
+            .any(|part| part == std::path::Component::ParentDir);
+    (!ambiguous).then(|| directory.starts_with(root))
 }
 
 const POLICY_BUNDLE_BYTES_MAX: usize = 256 * 1024;
