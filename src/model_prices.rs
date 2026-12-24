@@ -1,9 +1,11 @@
 //! Model list-price table synced from `https://models.dev/api.json` via
-//! `tools/sync-model-prices.sh`. Uses binary search over a sorted static slice
-//! (zero heap allocation on lookup).
+//! `tools/sync-model-prices.sh` into `model_prices.tsv`. The table is parsed
+//! once into a sorted slice, so lookups are binary searches with no allocation.
 
-#[path = "model_prices_gen.rs"]
-mod table;
+use std::sync::OnceLock;
+
+const SOURCE: &str = include_str!("model_prices.tsv");
+const AS_OF_PREFIX: &str = "# as_of\t";
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct ModelPrice {
@@ -17,8 +19,49 @@ pub struct ModelPrice {
     pub cache_write: f64,
 }
 
+struct PriceTable {
+    as_of: &'static str,
+    prices: Vec<(&'static str, ModelPrice)>,
+}
+
+fn table() -> &'static PriceTable {
+    static TABLE: OnceLock<PriceTable> = OnceLock::new();
+    TABLE.get_or_init(|| parse_table(SOURCE))
+}
+
+/// Lines starting with `#` are comments, except the `# as_of<TAB>date` header.
+/// Every other line is `model<TAB>input<TAB>output<TAB>cache_read<TAB>cache_write`.
+fn parse_table(source: &'static str) -> PriceTable {
+    let mut as_of = "";
+    let mut prices = Vec::new();
+    for line in source.lines() {
+        if let Some(date) = line.strip_prefix(AS_OF_PREFIX) {
+            as_of = date;
+        } else if !line.starts_with('#') {
+            let row = parse_row(line);
+            debug_assert!(row.is_some(), "malformed model price row: {line:?}");
+            prices.extend(row);
+        }
+    }
+    prices.sort_unstable_by_key(|(key, _)| *key);
+    PriceTable { as_of, prices }
+}
+
+fn parse_row(line: &'static str) -> Option<(&'static str, ModelPrice)> {
+    let mut fields = line.split('\t');
+    let key = fields.next().filter(|key| !key.is_empty())?;
+    let mut rate = || fields.next()?.parse::<f64>().ok();
+    let price = ModelPrice {
+        input: rate()?,
+        output: rate()?,
+        cache_read: rate()?,
+        cache_write: rate()?,
+    };
+    fields.next().is_none().then_some((key, price))
+}
+
 pub fn as_of() -> &'static str {
-    table::AS_OF
+    table().as_of
 }
 
 /// Normalize a raw harness model string into a canonical `models.dev` key
@@ -69,10 +112,11 @@ pub fn normalize(raw: &str) -> String {
 }
 
 fn find_exact(key: &str) -> Option<ModelPrice> {
-    table::PRICES
+    let prices = &table().prices;
+    prices
         .binary_search_by_key(&key, |(k, _)| *k)
         .ok()
-        .map(|idx| table::PRICES[idx].1)
+        .map(|idx| prices[idx].1)
 }
 
 /// Look up list pricing for `model`, trying exact normalized key first and then
@@ -142,4 +186,28 @@ pub fn estimate_cost_micros(
         .saturating_add(output.saturating_mul(15))
         .saturating_add(cache_read / 3)
         .saturating_add(cache_write.saturating_mul(4))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    // Exhaustive: every data row in the embedded TSV parses into a unique price entry.
+    #[test]
+    fn every_embedded_row_parses() {
+        let rows = SOURCE.lines().filter(|line| !line.starts_with('#')).count();
+        let table = table();
+        assert_eq!(table.prices.len(), rows);
+        assert!(table.prices.windows(2).all(|pair| pair[0].0 < pair[1].0));
+        assert_eq!(table.as_of.len(), "YYYY-MM-DD".len());
+        assert_eq!(
+            lookup("anthropic/claude-haiku-4.5-20251001"),
+            Some(ModelPrice {
+                input: 1.0,
+                output: 5.0,
+                cache_read: 0.1,
+                cache_write: 1.25,
+            })
+        );
+    }
 }

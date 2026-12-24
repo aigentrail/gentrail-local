@@ -30,6 +30,7 @@
 !/src/*.rs
 !/src/saas/*.rs
 !/src/gitleaks_rules.json
+!/src/model_prices.tsv
 !/src/snapshots/*.snap
 !/tests/*.rs
 !/tests/snapshots/*.snap
