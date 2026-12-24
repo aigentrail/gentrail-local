@@ -2462,6 +2462,15 @@ impl Screen {
                     "Enforce can block tool calls. Restart agents and review trust prompts."
                 }
             }));
+            if self
+                .hook_status
+                .as_ref()
+                .is_ok_and(|rows| rows.iter().any(|row| row.saas))
+            {
+                lines.push(Line::raw(
+                    "Agents with a SaaS hook stay connected and keep reporting to Gentrail.",
+                ));
+            }
         }
         if let Some(Confirmation::Update) = &self.confirmation {
             lines.push(Line::styled(

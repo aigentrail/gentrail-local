@@ -76,7 +76,8 @@ pub enum State {
 }
 
 /// Local installs never upload merely because an account is added.
-/// Only explicit SaaS setup creates a connected hook in the selected scope.
+/// Only explicit SaaS setup creates a connected hook in the selected scope. It
+/// stays connected until that hook is removed.
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Binding {
     Local(Mode),
@@ -92,6 +93,14 @@ impl Binding {
 
     fn is_saas(self) -> bool {
         matches!(self, Self::Saas(_))
+    }
+
+    /// Reinstalling a hook or changing its mode is not a request to disconnect it.
+    fn keeping(self, installed: Option<Self>) -> Self {
+        match installed {
+            Some(Self::Saas(_)) => Self::Saas(self.mode()),
+            _ => self,
+        }
     }
 
     fn timeout_seconds(self) -> u32 {
@@ -402,11 +411,13 @@ fn run_unix(
         for kind in [Binding::Saas(Mode::Enforce), Binding::Saas(Mode::Observe)] {
             known.push((render(kind)?, kind));
         }
-        let desired = known
-            .iter()
-            .find(|(_, kind)| *kind == requested)
-            .map(|(command, _)| command.as_str())
-            .ok_or("unsupported hook configuration")?;
+        let desired = |requested| {
+            known
+                .iter()
+                .find(|(_, kind)| *kind == requested)
+                .map(|(command, _)| command.as_str())
+                .ok_or("unsupported hook configuration")
+        };
         let mut outdated = false;
         let update = if matches!(agent, Agent::Pi | Agent::Omp) {
             let original = before.as_deref();
@@ -431,7 +442,10 @@ fn run_unix(
                 return Err("Pi extension differs from the generated hook. Preserve edits before replacing or removing it".into());
             }
             let after = match action {
-                Action::Install => Some(desired.as_bytes().to_vec()),
+                Action::Install => {
+                    let requested = requested.keeping(installed_mode);
+                    Some(desired(requested)?.as_bytes().to_vec())
+                }
                 Action::Remove => None,
                 Action::Status => before.clone(),
             };
@@ -458,43 +472,33 @@ fn run_unix(
                     known_entries.push((legacy_entry(command, *kind), *kind));
                 }
             }
-            agy_settings(
-                before.as_deref(),
-                action,
-                &marker,
-                &entry(desired, requested),
-                &known_entries,
-            )?
+            let settings = |action, requested| {
+                let entry = entry(desired(requested)?, requested);
+                agy_settings(before.as_deref(), action, &marker, &entry, &known_entries)
+            };
+            let installed = settings(Action::Status, requested)?.mode;
+            settings(action, requested.keeping(installed))?
         } else {
             // An earlier binary at this path left hooks this one cannot run.
             let cleaned = before
                 .as_deref()
                 .filter(|_| action != Action::Status)
                 .and_then(|bytes| crate::legacy::without_hooks(bytes, &executable));
-            let mut plan = rewrite(
-                cleaned.as_deref().or(before.as_deref()),
-                action,
-                desired,
-                requested,
-                &known,
-                &marker,
-                "PreToolUse",
-            )?;
+            let settings = |action, requested, bytes: Option<&[u8]>, event| {
+                let command = desired(requested)?;
+                rewrite(bytes, action, command, requested, &known, &marker, event)
+            };
+            let current = cleaned.as_deref().or(before.as_deref());
+            let installed = settings(Action::Status, requested, current, "PreToolUse")?.mode;
+            let requested = requested.keeping(installed);
+            let mut plan = settings(action, requested, current, "PreToolUse")?;
             let events: &[&str] = if agent == Agent::Claude {
                 &["PostToolUse", "PostToolUseFailure"]
             } else {
                 &["PostToolUse"]
             };
             for event in events {
-                let post = rewrite(
-                    plan.bytes.as_deref(),
-                    action,
-                    desired,
-                    requested,
-                    &known,
-                    &marker,
-                    event,
-                )?;
+                let post = settings(action, requested, plan.bytes.as_deref(), event)?;
                 if action == Action::Status
                     && post.mode != plan.mode
                     && !(post.state == State::Absent && plan.mode.is_some_and(|m| !m.is_saas()))
@@ -528,7 +532,7 @@ fn run_unix(
                 update.mode.map(Binding::mode)
             },
             saas: match action {
-                Action::Install => requested.is_saas(),
+                Action::Install => requested.keeping(update.mode).is_saas(),
                 Action::Remove => false,
                 Action::Status => {
                     update.state == State::Configured && update.mode.is_some_and(Binding::is_saas)

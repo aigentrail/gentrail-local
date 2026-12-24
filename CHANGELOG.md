@@ -43,6 +43,11 @@ and this project adheres to
   hooks by itself.
 - Kept the installed observe or enforce mode when `gentrail setup` runs again
   without `--mode`. It used to switch an observe hook to enforce.
+- Kept connected hooks connected when `gentrail hooks install`, **Agent hooks**
+  in the terminal UI or an approved rule reinstalls them or changes their mode.
+  They used to become local and stop live reporting without a message. Hooks
+  that `gentrail setup` never connected stay local. To make a connected hook
+  local only, remove it and install it again.
 - Subagent attribution for `omp` history follows the session folder layout, so
   subagent and advisor sessions join the session that started them. Rewound,
   forked and cloned `omp` and `pi` sessions no longer count as subagents. Every

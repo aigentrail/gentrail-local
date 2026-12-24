@@ -460,3 +460,56 @@ fn connect_and_hooks_cli_parity_and_streaming_tasks() -> Result<(), Box<dyn std:
     assert!(hooks.footer_hint().contains("←→ mode"));
     Ok(())
 }
+
+// Regression: Applying hooks to every agent disconnected the connected ones.
+#[test]
+fn applying_hooks_to_every_agent_keeps_connected_ones() -> Result<(), Box<dyn std::error::Error>> {
+    let home = crate::test_home()?;
+    let config = Configuration {
+        home: home.path().to_owned(),
+        use_agent_dirs: false,
+        scope: Scope::User,
+        mode: Mode::Observe,
+        theme: Theme::Dark,
+        end: None,
+    };
+    let connected = [hooks::Agent::Codex, hooks::Agent::Omp];
+    for agent in connected {
+        hooks::install_saas(agent, &Scope::User, Mode::Enforce, config.hook_home())?;
+    }
+    let mut screen = Screen::new(Page::Hooks, &config);
+    let mut terminal = Terminal::new(TestBackend::new(100, 30))?;
+    let mut apply = |command, reports| -> Result<Vec<hooks::Status>, Box<dyn std::error::Error>> {
+        screen.activate(command, &config, &ScanState::Idle);
+        terminal.draw(|frame| screen.draw(&Palette::DARK, frame, frame.area(), &config))?;
+        let dialog = terminal.backend().to_string();
+        assert_eq!(
+            dialog.contains("stay connected and keep reporting to Gentrail."),
+            reports,
+            "{dialog}"
+        );
+        screen.activate(Command::Confirm, &config, &ScanState::Idle);
+        // The page shows what was written, not what was requested.
+        let shown = screen.hook_status.as_ref().map_err(Clone::clone)?;
+        let written = hooks::run(
+            hooks::Action::Status,
+            hooks::Selection::All,
+            &Scope::User,
+            Mode::Observe,
+            config.hook_home(),
+        )?;
+        assert_eq!(serde_json::json!(shown), serde_json::json!(written));
+        Ok(written)
+    };
+    for status in apply(Command::Install, true)? {
+        assert!(status.mode == Some(Mode::Observe));
+        assert_eq!(status.saas, connected.contains(&status.agent));
+    }
+    for status in apply(Command::Remove, false)? {
+        assert!(status.state == hooks::State::Absent && !status.saas);
+    }
+    for status in apply(Command::Install, false)? {
+        assert!(status.state == hooks::State::Configured && !status.saas);
+    }
+    Ok(())
+}

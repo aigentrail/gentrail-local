@@ -673,6 +673,38 @@ mod properties {
     use hegel::{TestCase, generators as gs};
     use std::fs;
 
+    // Regression: Enforcing a rule turned a connected hook into a local one.
+    #[test]
+    fn enforcing_a_rule_keeps_the_hook_connected_or_local() {
+        for connected in [true, false] {
+            for tool in [Tool::Pi, Tool::Claude, Tool::Codex] {
+                let root = crate::test_home().unwrap();
+                let home = root.path();
+                let (agent, scope) = (tool.agent(), Scope::User);
+                if connected {
+                    hooks::install_saas(agent, &scope, Mode::Observe, Some(home)).unwrap();
+                } else {
+                    hooks::Activation::Install(Mode::Observe)
+                        .apply(agent, &scope, Some(home), || Ok(()))
+                        .unwrap();
+                }
+                let promote =
+                    hooks::Activation::plan(agent, &scope, Some(home), Mode::Enforce).unwrap();
+                assert!(promote == hooks::Activation::Promote);
+                Policy::load(home, &scope, tool)
+                    .unwrap()
+                    .commit(Stage::Block, || {
+                        promote.apply(agent, &scope, Some(home), || Ok(()))
+                    })
+                    .unwrap();
+                let status = hooks::status(agent, &scope, Some(home)).unwrap();
+                assert!(status.state == hooks::State::Configured);
+                assert!(status.mode == Some(Mode::Enforce));
+                assert_eq!(status.saas, connected, "{}", agent.name());
+            }
+        }
+    }
+
     #[hegel::test]
     fn generated_policy_and_replay_agree_across_transitions(tc: TestCase) {
         let root = crate::test_home().unwrap();

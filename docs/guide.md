@@ -308,6 +308,11 @@ gaps if live reporting failed or identifiers were missing. Separate local data
 protection hooks have their own status. To stop live reporting, run
 `gentrail hooks remove --agent omp --scope repo` and restart the agent.
 
+`gentrail hooks install` and the terminal UI can reinstall a connected hook or
+change its mode without disconnecting it. To keep checking calls on your machine
+without reporting them, remove the hook first, then install it again. An
+installed hook connects only through `gentrail setup`.
+
 Updating Gentrail does not change installed hooks. Hooks from v0.8.7 and earlier
 work only on your machine, even with saved credentials. `gentrail doctor`,
 `gentrail hooks status` and `gentrail saas status` name each connected agent
