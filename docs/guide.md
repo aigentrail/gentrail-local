@@ -428,6 +428,10 @@ If they differ, check for an alias or an older executable earlier on your
 the Go CLI if you manage deployments. If you installed Local from the old tap,
 [switch from Homebrew](../INSTALL.md#switch-from-homebrew).
 
+A nightly build adds the commit it was built from, such as
+`gentrail 0.8.12 (nightly 0123456)`. Include that whole line when you report a
+bug or retest a fix.
+
 The first line of `gentrail --help` identifies the local edition. If you see the
 local edition but a feature is missing, check the
 [release notes](https://github.com/aigentrail/gentrail-local/releases/latest).

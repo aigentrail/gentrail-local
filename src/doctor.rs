@@ -216,12 +216,9 @@ pub fn run(home: &Path, scope: &Scope, online: bool) -> DoctorReport {
             CheckStatus::Warn
         },
         summary: if on_path {
-            format!("gentrail {} at {exe} (on PATH)", env!("CARGO_PKG_VERSION"))
+            format!("gentrail {} at {exe} (on PATH)", crate::VERSION)
         } else {
-            format!(
-                "gentrail {} at {exe} (not on PATH)",
-                env!("CARGO_PKG_VERSION")
-            )
+            format!("gentrail {} at {exe} (not on PATH)", crate::VERSION)
         },
         fix_command: (!on_path).then(|| "export PATH=\"$HOME/.local/bin:$PATH\"".to_owned()),
     });
@@ -334,7 +331,7 @@ pub fn run(home: &Path, scope: &Scope, online: bool) -> DoctorReport {
 
     DoctorReport {
         status,
-        version: env!("CARGO_PKG_VERSION"),
+        version: crate::VERSION,
         checks,
         diagnostics: diag,
     }

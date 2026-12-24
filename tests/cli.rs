@@ -144,10 +144,14 @@ fn help_version_and_argument_errors_do_not_scan_home() -> Result<(), Box<dyn std
             .env("HOME", unavailable)
             .output()?,
     );
-    assert_eq!(
-        version,
-        concat!("gentrail ", env!("CARGO_PKG_VERSION"), "\n").as_bytes()
-    );
+    // A nightly adds its commit after the version.
+    let expected = match option_env!("GENTRAIL_BUILD") {
+        Some(build) if !build.is_empty() => {
+            format!("gentrail {} ({build})\n", env!("CARGO_PKG_VERSION"))
+        }
+        _ => concat!("gentrail ", env!("CARGO_PKG_VERSION"), "\n").to_owned(),
+    };
+    assert_eq!(String::from_utf8(version)?, expected);
     for arguments in [
         vec!["connect", "--yes"],
         vec!["scan", "--text", "--json"],

@@ -22,7 +22,7 @@ pub fn build_bundle(home: &Path, scope: &Scope, note: Option<&str>) -> Result<Va
 
     Ok(json!({
         "schema_version": "1",
-        "gentrail_version": env!("CARGO_PKG_VERSION"),
+        "gentrail_version": crate::VERSION,
         "environment": {
             "os": std::env::consts::OS,
             "arch": std::env::consts::ARCH,

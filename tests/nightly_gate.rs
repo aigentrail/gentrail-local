@@ -21,6 +21,13 @@ fn every_nightly_job_waits_for_the_gate() {
     }
 }
 
+// Regression: two nightlies from different commits both said `gentrail 0.8.12`.
+#[test]
+fn every_nightly_build_names_its_commit() {
+    let env = "      GENTRAIL_BUILD: ${{ needs.gate.outputs.build }}\n";
+    assert_eq!(WORKFLOW.matches(env).count(), 2, "Linux and Darwin builds");
+}
+
 #[test]
 fn only_a_passing_main_ci_run_reaches_the_builds() -> Result<(), Box<dyn std::error::Error>> {
     let (_, step) = WORKFLOW
@@ -61,7 +68,10 @@ fn only_a_passing_main_ci_run_reaches_the_builds() -> Result<(), Box<dyn std::er
 
     assert_eq!(
         gate(&format!("success {URL}"))?,
-        (true, format!("sha={SHA}\nurl={URL}\n"))
+        (
+            true,
+            format!("sha={SHA}\nbuild=nightly 0123456\nurl={URL}\n")
+        )
     );
     // The empty value makes `gh` itself fail.
     for state in [

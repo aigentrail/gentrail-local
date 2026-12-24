@@ -22,11 +22,12 @@ fn run_with_fetch(
 ) -> Result<String, String> {
     let current = Version::parse(env!("CARGO_PKG_VERSION")).map_err(|error| error.to_string())?;
     let Some((tag, version)) = check_release(fetch, &current)? else {
-        return Ok(format!("gentrail {current} is up to date."));
+        return Ok(format!("gentrail {} is up to date.", crate::VERSION));
     };
     if check_only {
         return Ok(format!(
-            "gentrail {version} is available (installed: {current}). Run gentrail update to install."
+            "gentrail {version} is available (installed: {}). Run gentrail update to install.",
+            crate::VERSION
         ));
     }
     let target = target_asset(
@@ -39,7 +40,8 @@ fn run_with_fetch(
     let binary = download(fetch, &tag, target)?;
     replace_binary(&executable, &binary)?;
     Ok(format!(
-        "Updated gentrail from {current} to {version}. Agent hooks were not changed. Run gentrail doctor to check them."
+        "Updated gentrail from {} to {version}. Agent hooks were not changed. Run gentrail doctor to check them.",
+        crate::VERSION
     ))
 }
 

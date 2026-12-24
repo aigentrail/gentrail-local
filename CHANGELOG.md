@@ -30,6 +30,10 @@ and this project adheres to
   freeze, and it kept saying `[retrying]` after a single retry.
 - Import progress no longer fills an 80-column terminal with repeated lines
   after a retry.
+- Nightly builds show the commit they were built from, such as
+  `gentrail 0.8.12 (nightly 0123456)`. Two nightlies used to show the same
+  version. `gentrail doctor`, `gentrail update` and the feedback bundle show it
+  too.
 - Aligned setup, sign-in and help on one last step, `gentrail doctor --online`.
   `gentrail doctor` was missing from `--help` and reported a connected agent
   without a hook as healthy. It now says for each connected agent whether live
