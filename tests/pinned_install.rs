@@ -46,31 +46,58 @@ esac"#,
     );
     let pinned = format!("{:x}", Sha256::digest(manifest.as_bytes()));
     fs::write(root.join("SHA256SUMS"), &manifest)?;
-    let run = |args: &[&str]| -> std::io::Result<bool> {
-        let output = Command::new("sh")
+    let base_path = std::env::var("PATH").unwrap_or_else(|_| "/usr/bin:/bin".to_owned());
+    let run = |args: &[&str]| -> std::io::Result<std::process::Output> {
+        Command::new("sh")
             .env_clear()
-            .env("PATH", format!("{}:/usr/bin:/bin", root.display()))
+            .env("PATH", format!("{}:{base_path}", root.display()))
             .env("HOME", root)
             .arg(concat!(env!("CARGO_MANIFEST_DIR"), "/install.sh"))
             .args(args)
-            .output()?;
-        Ok(output.status.success())
+            .output()
     };
     let args = ["--version", "v1.2.3", "--checksums-sha256", &pinned];
-    assert!(!run(&["--checksums-sha256", &pinned])?);
-    assert!(!run(&["--version", "v1.2.3", "--checksums-sha256", ""])?);
-    assert!(!run(&[
-        "--version",
-        "v1.2.3",
-        "--checksums-sha256",
-        &"0".repeat(64)
-    ])?);
+    assert!(!run(&["--checksums-sha256", &pinned])?.status.success());
+    assert!(
+        !run(&["--version", "v1.2.3", "--checksums-sha256", ""])?
+            .status
+            .success()
+    );
+    assert!(
+        !run(&["--version", "v1.2.3", "--checksums-sha256", &"0".repeat(64)])?
+            .status
+            .success()
+    );
     fs::write(&archive, b"changed archive")?;
-    assert!(!run(&args)?);
+    assert!(!run(&args)?.status.success());
     assert!(!root.join("ran").exists());
+
+    // Pre-existing legacy binary without gentrail-local symlink is preserved on
+    // bad checksum, then atomically replaced once verification succeeds.
+    let bin_dir = root.join(".local/bin");
+    fs::create_dir_all(&bin_dir)?;
+    fs::write(bin_dir.join("gentrail"), b"legacy-binary")?;
+    assert!(!run(&args)?.status.success());
+    assert_eq!(fs::read(bin_dir.join("gentrail"))?, b"legacy-binary");
+
     fs::write(&archive, &bytes)?;
-    assert!(run(&args)?);
+    let installed = run(&args)?;
+    assert!(
+        installed.status.success(),
+        "{}",
+        String::from_utf8_lossy(&installed.stderr)
+    );
+    assert!(String::from_utf8_lossy(&installed.stdout).contains("export PATH="));
     assert!(root.join("ran").exists());
-    assert!(root.join(".local/bin/gentrail-local").is_symlink());
+    assert!(bin_dir.join("gentrail-local").is_symlink());
+
+    // Replacing a symlink at ~/.local/bin/gentrail must never overwrite its target.
+    let outside = root.join("outside-target");
+    fs::write(&outside, b"do-not-modify")?;
+    fs::remove_file(bin_dir.join("gentrail"))?;
+    std::os::unix::fs::symlink(&outside, bin_dir.join("gentrail"))?;
+    assert!(run(&args)?.status.success());
+    assert_eq!(fs::read(&outside)?, b"do-not-modify");
+    assert!(!bin_dir.join("gentrail").is_symlink());
     Ok(())
 }

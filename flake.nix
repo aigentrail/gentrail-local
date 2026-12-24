@@ -164,7 +164,12 @@
                   check-policy
                   cargo fmt --all --check
                   cargo clippy --locked --all-targets -- -D warnings
-                  cargo test --locked --all-targets
+                  # Mirror macOS /var -> /private/var symlinked TMPDIR locally.
+                  real_tmp=$(mktemp -d)
+                  trap 'rm -rf "$real_tmp"' EXIT
+                  mkdir -p "$real_tmp/private/tmp"
+                  ln -s "$real_tmp/private/tmp" "$real_tmp/var-tmp"
+                  TMPDIR="$real_tmp/var-tmp" GENTRAIL_CREDSTORE=file cargo test --locked --all-targets
                   bash tools/smoke-onboarding.sh target/debug/gentrail
                 '';
               }

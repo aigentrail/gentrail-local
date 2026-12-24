@@ -9,6 +9,7 @@ let
       ./LICENSE
       ./Cargo.lock
       ./build.rs
+      ./install.sh
       ./src
       ./tests
     ];
