@@ -67,7 +67,73 @@ impl From<Report> for Analysis {
     }
 }
 
+/// One suggestion with its totals across agents. Every screen reads its counts
+/// here. A session belongs to one agent, so the counts of the agents add up.
+pub(crate) struct Finding<'a> {
+    pub members: Vec<&'a Recommendation>,
+    pub matches: u64,
+    pub sessions: u64,
+}
+
+impl<'a> Finding<'a> {
+    pub(crate) fn of(item: &'a Recommendation) -> Self {
+        Self {
+            matches: item.count,
+            sessions: item.sessions.into(),
+            members: vec![item],
+        }
+    }
+
+    pub(crate) fn evidence(&self) -> impl Iterator<Item = &Evidence> {
+        self.members.iter().flat_map(|item| &item.evidence)
+    }
+
+    /// Set when the evidence lists only some of the matched sessions. A report
+    /// saved by an earlier run keeps the sessions with the most matches.
+    pub(crate) fn sample(&self) -> Option<String> {
+        let listed = self.evidence().count() as u64;
+        debug_assert!(listed <= self.sessions);
+        (listed > 0 && listed < self.sessions).then(|| {
+            let matches = self.evidence().map(|row| row.count).sum();
+            format!(
+                "Sample: {} of {} sessions, {} of {} matches. Press r to rescan and list all.",
+                format_count(listed),
+                format_count(self.sessions),
+                format_count(matches),
+                format_count(self.matches),
+            )
+        })
+    }
+}
+
 impl Analysis {
+    /// Open recommendations that make the same suggestion for different agents.
+    pub(crate) fn same_suggestion(&self, index: usize) -> Vec<usize> {
+        let item = &self.recommendations[index];
+        if !self.actionable(item) {
+            return vec![index];
+        }
+        self.recommendations
+            .iter()
+            .enumerate()
+            .filter(|(_, other)| self.actionable(other) && other.suggestion() == item.suggestion())
+            .map(|(i, _)| i)
+            .collect()
+    }
+
+    pub(crate) fn finding(&self, index: usize) -> Finding<'_> {
+        let members: Vec<_> = self
+            .same_suggestion(index)
+            .into_iter()
+            .map(|i| &self.recommendations[i])
+            .collect();
+        Finding {
+            matches: members.iter().map(|item| item.count).sum(),
+            sessions: members.iter().map(|item| u64::from(item.sessions)).sum(),
+            members,
+        }
+    }
+
     pub(crate) fn actionable(&self, item: &Recommendation) -> bool {
         item.state == State::Open && !self.ranking.applied.contains(&item.id)
     }
@@ -1092,20 +1158,8 @@ impl Observations {
                 date: latest.format("%Y-%m-%d").to_string(),
                 count,
             });
-            item.evidence.sort_by(|a, b| {
-                b.count
-                    .cmp(&a.count)
-                    .then(b.date.cmp(&a.date))
-                    .then(a.session.cmp(&b.session))
-            });
-            item.evidence.truncate(5);
             debug_assert!(item.count >= u64::from(item.sessions));
-            debug_assert_eq!(item.evidence.len(), (item.sessions as usize).min(5));
-            debug_assert!(
-                item.evidence
-                    .windows(2)
-                    .all(|pair| pair[0].count >= pair[1].count)
-            );
+            debug_assert_eq!(item.evidence.len(), item.sessions as usize);
         }
     }
 
@@ -1138,7 +1192,19 @@ impl Observations {
             .filter(|(_, item)| item.sessions >= 2)
             // Counts belong in the evidence. Changing an installed instruction's
             // title or body on each scan would make it look manually edited.
-            .map(|(_, item)| item)
+            .map(|(_, mut item)| {
+                item.evidence.sort_by(|a, b| {
+                    b.count
+                        .cmp(&a.count)
+                        .then(b.date.cmp(&a.date))
+                        .then(a.session.cmp(&b.session))
+                });
+                debug_assert_eq!(
+                    item.evidence.iter().map(|row| row.count).sum::<u64>(),
+                    item.count
+                );
+                item
+            })
             .collect()
     }
 }

@@ -95,6 +95,80 @@ fn press(app: &mut App, code: KeyCode) -> Action {
     app.event(Event::Key(KeyEvent::new(code, KeyModifiers::NONE)))
 }
 
+fn screen(terminal: &Terminal<TestBackend>) -> String {
+    let buffer = terminal.backend().buffer();
+    buffer
+        .content()
+        .chunks(usize::from(buffer.area.width))
+        .map(|row| row.iter().map(|cell| cell.symbol()).collect::<String>() + "\n")
+        .collect()
+}
+
+// Regression: The preview added up a shortened evidence list and showed its sum as the total.
+#[test]
+fn every_page_shows_the_same_finding_totals() -> Result<(), Box<dyn std::error::Error>> {
+    let member = |id: &str, agent: &str, counts: &[u64], sessions: u32| Recommendation {
+        id: id.into(),
+        title: "Check the test environment before retrying".into(),
+        agent: agent.into(),
+        count: counts.iter().sum::<u64>() + u64::from(sessions) - counts.len() as u64,
+        sessions,
+        evidence: counts
+            .iter()
+            .enumerate()
+            .map(|(index, &count)| Evidence {
+                session: format!("session-{index}"),
+                date: "2026-01-08".into(),
+                count,
+            })
+            .collect(),
+        action: "Inspect the first failure, then retry once.".into(),
+        state: State::Open,
+    };
+    let mut app = app(Theme::Dark);
+    let mut terminal = Terminal::new(TestBackend::new(150, 48))?;
+    for (codex_sessions, sample) in [(2, false), (4, true)] {
+        let mut analysis = fixture();
+        analysis.recommendations = vec![
+            member(
+                "claude-recovery-tests",
+                "Claude Code",
+                &[2, 1, 1, 1, 1, 1, 1, 1],
+                8,
+            ),
+            member("codex-recovery-tests", "Codex", &[2, 1], codex_sessions),
+        ];
+        let matches = format!("{} matches", 10 + codex_sessions);
+        let sessions = format!("{} sessions", 8 + codex_sessions);
+        app.scan = ScanState::Ready(Box::new(analysis));
+
+        app.view = View::Home;
+        terminal.draw(|frame| app.draw(frame))?;
+        assert!(screen(&terminal).contains(&format!("{matches} · {sessions}")));
+
+        app.view = View::Recommendations;
+        terminal.draw(|frame| app.draw(frame))?;
+        let preview = screen(&terminal);
+        assert!(preview.contains(&format!("{matches} across {sessions}")));
+        assert!(preview.contains(&format!("Codex  {matches}")));
+        assert!(!preview.contains(" events"));
+        assert!(preview.contains("+ 5 more sessions · press e to list all"));
+
+        press(&mut app, KeyCode::Char('e'));
+        terminal.draw(|frame| app.draw(frame))?;
+        let evidence = screen(&terminal);
+        assert!(evidence.contains(&format!("{matches} across {sessions}")));
+        assert_eq!(evidence.matches("• 2026-01-08").count(), 10);
+        assert!(evidence.contains("1 match "));
+        assert_eq!(
+            evidence.contains("Sample: 10 of 12 sessions, 12 of 14 matches."),
+            sample
+        );
+        press(&mut app, KeyCode::Esc);
+    }
+    Ok(())
+}
+
 #[test]
 fn scan_to_implementation_tracks_only_newly_verified_guidance()
 -> Result<(), Box<dyn std::error::Error>> {

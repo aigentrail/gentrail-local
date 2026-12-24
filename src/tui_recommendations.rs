@@ -1,5 +1,5 @@
 use super::*;
-use crate::analysis::{Analysis, Recommendation, State};
+use crate::analysis::{Analysis, Finding, Recommendation, State};
 use crate::test_rule::{Policy, Stage, Tool};
 use std::collections::BTreeSet;
 use std::path::Path;
@@ -723,21 +723,6 @@ impl Panel {
             .find(|s| s.problem == item.suggestion())
     }
 
-    fn members(&self, analysis: &Analysis, index: usize) -> Vec<usize> {
-        let item = &analysis.recommendations[index];
-        if !analysis.actionable(item) {
-            return vec![index];
-        }
-        analysis
-            .recommendations
-            .iter()
-            .enumerate()
-            .filter_map(|(i, other)| {
-                (analysis.actionable(other) && other.suggestion() == item.suggestion()).then_some(i)
-            })
-            .collect()
-    }
-
     fn indices(&self, analysis: &Analysis) -> Vec<usize> {
         let mut ranked = Self::ranked(analysis, self.filter);
         if self.filter != State::Open {
@@ -820,7 +805,7 @@ impl Panel {
         let rows = self.indices(analysis);
         let pos = rows
             .iter()
-            .position(|&row| row == index || self.members(analysis, row).contains(&index))
+            .position(|&row| row == index || analysis.same_suggestion(row).contains(&index))
             .unwrap_or(0);
         self.list.select(Some(pos));
         self.invalidate();
@@ -841,7 +826,7 @@ impl Panel {
             let count = rows.len();
             self.order = rows
                 .into_iter()
-                .flat_map(|i| self.members(analysis, i))
+                .flat_map(|i| analysis.same_suggestion(i))
                 .collect();
             self.grouped = self.order.len() > count;
             if !self.order.contains(&index) {
@@ -1224,7 +1209,7 @@ impl Panel {
                     .position(|&candidate| candidate == index)
                 {
                     self.list.select(Some(position));
-                    let members = self.members(analysis, index);
+                    let members = analysis.same_suggestion(index);
                     if members.iter().all(|i| self.checked.contains(i)) {
                         self.checked.retain(|i| !members.contains(i));
                     } else {
@@ -1238,7 +1223,7 @@ impl Panel {
                 let indices: Vec<_> = self
                     .indices(analysis)
                     .into_iter()
-                    .flat_map(|i| self.members(analysis, i))
+                    .flat_map(|i| analysis.same_suggestion(i))
                     .collect();
                 if indices.iter().all(|i| self.checked.contains(i)) {
                     self.checked.clear();
@@ -1252,7 +1237,7 @@ impl Panel {
                 let indices: Vec<_> = self
                     .indices(analysis)
                     .into_iter()
-                    .flat_map(|i| self.members(analysis, i))
+                    .flat_map(|i| analysis.same_suggestion(i))
                     .filter(|i| self.checked.contains(i))
                     .collect();
                 if indices.is_empty() {
@@ -1298,7 +1283,7 @@ impl Panel {
                         .is_ok_and(|preview| !preview.installed && preview.owned)
                 {
                     let indices = if self.grouped {
-                        self.members(analysis, index)
+                        analysis.same_suggestion(index)
                     } else {
                         vec![index]
                     };
@@ -1477,7 +1462,7 @@ impl Panel {
         let row = self.selected_index(analysis).and_then(|selected| {
             self.indices(analysis)
                 .into_iter()
-                .position(|index| self.members(analysis, index).contains(&selected))
+                .position(|index| analysis.same_suggestion(index).contains(&selected))
         });
         self.presentation = Presentation::List;
         self.list.select(row.or(Some(0)));
@@ -1757,42 +1742,36 @@ impl Panel {
                 let bold = Style::default()
                     .fg(palette.text)
                     .add_modifier(Modifier::BOLD);
-                let sample_header = if item.evidence.len() < item.count as usize {
-                    format!(
-                        "MATCHED SESSIONS (showing {} of {} matches across {} sessions)",
-                        format_count(item.evidence.len() as u64),
-                        format_count(item.count),
-                        format_count(u64::from(item.sessions)),
-                    )
-                } else {
-                    format!(
-                        "MATCHED SESSIONS ({} matches across {} sessions)",
-                        format_count(item.count),
-                        format_count(u64::from(item.sessions)),
-                    )
-                };
+                let finding = analysis.finding(index);
                 let mut ev_lines = vec![
                     Line::styled(display_text(&item.title), bold),
-                    Line::styled(summary(item), muted),
+                    Line::styled(summary(&finding), muted),
                     Line::raw(""),
                     Line::styled(
-                        sample_header,
+                        "MATCHED SESSIONS",
                         Style::default()
                             .fg(palette.accent)
                             .add_modifier(Modifier::BOLD),
                     ),
                     Line::raw(""),
                 ];
-                for i in self.members(analysis, index) {
-                    let entry = &analysis.recommendations[i];
-                    for ev in &entry.evidence {
-                        ev_lines.push(Line::from(vec![
-                            Span::styled("• ", Style::default().fg(palette.accent)),
-                            Span::styled(display_text(&ev.date), bold),
-                            Span::styled(format!("  {} matches", format_count(ev.count)), muted),
-                        ]));
-                    }
+                if let Some(sample) = finding.sample() {
+                    ev_lines.insert(4, Line::styled(sample, muted));
                 }
+                let heading = Paragraph::new(ev_lines.clone()).wrap(Wrap { trim: true });
+                let rows = usize::from(right.height)
+                    .saturating_sub(4 + heading.line_count(inner_width))
+                    .max(1);
+                ev_lines.extend(evidence_lines(
+                    &finding,
+                    rows,
+                    if finding.members.len() == 1 {
+                        "press ^D to scroll all"
+                    } else {
+                        "press ^D for all, then ←→ for each agent"
+                    },
+                    palette,
+                ));
                 let paragraph = Paragraph::new(ev_lines).wrap(Wrap { trim: true });
                 let card_h = (paragraph.line_count(inner_width) as u16)
                     .saturating_add(4)
@@ -1827,21 +1806,7 @@ impl Panel {
                 let bold = Style::default()
                     .fg(palette.text)
                     .add_modifier(Modifier::BOLD);
-                let members = self.members(analysis, index);
-                let total_events: u64 = members
-                    .iter()
-                    .map(|&i| {
-                        analysis.recommendations[i]
-                            .evidence
-                            .iter()
-                            .map(|e| e.count)
-                            .sum::<u64>()
-                    })
-                    .sum();
-                let total_sessions: usize = members
-                    .iter()
-                    .map(|&i| analysis.recommendations[i].evidence.len())
-                    .sum();
+                let finding = analysis.finding(index);
 
                 let diff_lines: Vec<Line<'static>> = display_text(proposal)
                     .lines()
@@ -1854,12 +1819,8 @@ impl Panel {
                 let diff_h = (diff_para.line_count(diff_w) as u16)
                     .saturating_add(2)
                     .clamp(4, inner.height.saturating_sub(14).clamp(4, 16));
-                let ev_count: u16 = members
-                    .iter()
-                    .map(|&i| analysis.recommendations[i].evidence.len() as u16)
-                    .sum();
                 let ev_h = if show_inline_evidence {
-                    ev_count.saturating_add(2).clamp(3, 8)
+                    (finding.evidence().count() + 2).clamp(3, 8) as u16
                 } else {
                     0
                 };
@@ -1876,7 +1837,7 @@ impl Panel {
                 .areas(inner);
 
                 let (prio_label, prio_color) =
-                    priority_badge(total_events, total_sessions as u32, palette);
+                    priority_badge(finding.matches, finding.sessions, palette);
                 let kind_label = change_kind_label(item);
                 frame.render_widget(
                     Paragraph::new(vec![
@@ -1890,7 +1851,7 @@ impl Panel {
                                 format!(" · {kind_label} · "),
                                 Style::default().fg(palette.accent),
                             ),
-                            Span::styled(summary(item), muted),
+                            Span::styled(summary(&finding), muted),
                         ]),
                         Line::raw(""),
                         Line::raw(display_text(reason)),
@@ -1921,21 +1882,21 @@ impl Panel {
                     ])
                 };
                 frame.render_widget(
-                    metric(format_count(total_events), "events", palette.danger),
+                    metric(format_count(finding.matches), "matches", palette.danger),
                     cols[0],
                 );
                 frame.render_widget(
-                    metric(
-                        format_count(total_sessions as u64),
-                        "sessions",
-                        palette.text,
-                    ),
+                    metric(format_count(finding.sessions), "sessions", palette.text),
                     cols[1],
                 );
                 frame.render_widget(
                     metric(
-                        format_count(members.len() as u64),
-                        "patterns",
+                        format_count(finding.members.len() as u64),
+                        if finding.members.len() == 1 {
+                            "agent"
+                        } else {
+                            "agents"
+                        },
                         palette.accent,
                     ),
                     cols[2],
@@ -1956,20 +1917,8 @@ impl Panel {
                         .border_type(ratatui::widgets::BorderType::Rounded)
                         .border_style(Style::default().fg(palette.border))
                         .padding(COMPACT_PADDING);
-                    let mut ev_lines = Vec::new();
-                    for &i in &members {
-                        let entry = &analysis.recommendations[i];
-                        for ev in &entry.evidence {
-                            ev_lines.push(Line::from(vec![
-                                Span::styled("• ", Style::default().fg(palette.accent)),
-                                Span::styled(display_text(&ev.date), bold),
-                                Span::styled(
-                                    format!("  {} matches", format_count(ev.count)),
-                                    muted,
-                                ),
-                            ]));
-                        }
-                    }
+                    let rows = usize::from(ev_h.saturating_sub(2));
+                    let ev_lines = evidence_lines(&finding, rows, "press e to list all", palette);
                     frame.render_widget(
                         Paragraph::new(ev_lines)
                             .wrap(Wrap { trim: true })
@@ -2045,7 +1994,7 @@ impl Panel {
                     let mark = if open {
                         self.targets
                             .push((Rect::new(content.x + 2, y, 3, 1), Command::Toggle(index)));
-                        let members = self.members(analysis, index);
+                        let members = analysis.same_suggestion(index);
                         Some(if members.iter().all(|i| self.checked.contains(i)) {
                             ListMark::Checkbox(true)
                         } else if members.iter().any(|i| self.checked.contains(i)) {
@@ -2062,8 +2011,8 @@ impl Panel {
                     let selected_count = commands
                         .iter()
                         .filter(|cmd| match cmd {
-                            Command::Open(index) => self
-                                .members(analysis, *index)
+                            Command::Open(index) => analysis
+                                .same_suggestion(*index)
                                 .iter()
                                 .any(|i| self.checked.contains(i)),
                             _ => false,
@@ -2111,16 +2060,7 @@ impl Panel {
                 && stride >= 2
             {
                 let item = &analysis.recommendations[index];
-                let members = self.members(analysis, index);
-                let mut agents = Vec::new();
-                let mut matches = 0u64;
-                for &i in &members {
-                    let entry = &analysis.recommendations[i];
-                    matches = matches.saturating_add(entry.count);
-                    if !agents.contains(&entry.agent.as_str()) {
-                        agents.push(entry.agent.as_str());
-                    }
-                }
+                let finding = analysis.finding(index);
                 let indent = if open { "     " } else { " " };
                 let sub_line = |text: String| -> Line<'static> {
                     if focused {
@@ -2146,23 +2086,25 @@ impl Panel {
                     lines.push(sub_line(reason.to_owned()));
                 }
                 let tracked = if !open
-                    && members.iter().all(|&i| {
-                        analysis
-                            .ranking
-                            .applied
-                            .contains(&analysis.recommendations[i].id)
-                    }) {
+                    && finding
+                        .members
+                        .iter()
+                        .all(|item| analysis.ranking.applied.contains(&item.id))
+                {
                     " · Tracked"
                 } else {
                     ""
                 };
-                let (prio_label, prio_color) = priority_badge(matches, item.sessions, palette);
+                let (prio_label, prio_color) =
+                    priority_badge(finding.matches, finding.sessions, palette);
                 let kind_label = change_kind_label(item);
                 let prio_cell = format!("{prio_label:<6}");
                 let kind_cell = format!("  {kind_label:<13}");
-                let agent_cell = format!("{:<10}", display_text(&agents.join(",")));
-                let rest_cell =
-                    format!("  {agent_cell}  {} matches{tracked}", format_count(matches));
+                let agent_cell = format!("{:<10}", agent_names(&finding, ","));
+                let rest_cell = format!(
+                    "  {agent_cell}  {} matches{tracked}",
+                    format_count(finding.matches)
+                );
                 let meta_line = if focused {
                     let bg = palette.surface_bg();
                     Line::from(vec![
@@ -2282,7 +2224,10 @@ impl Panel {
                             .fg(palette.text)
                             .add_modifier(Modifier::BOLD),
                     ),
-                    Line::styled(summary(item), Style::default().fg(palette.muted)),
+                    Line::styled(
+                        summary(&Finding::of(item)),
+                        Style::default().fg(palette.muted),
+                    ),
                 ];
                 if let Some(Err(error)) = &review.rule {
                     lines.push(Line::styled(
@@ -2425,6 +2370,10 @@ impl Panel {
                             Style::default().fg(palette.warning),
                         ));
                     }
+                    if let Some(sample) = Finding::of(item).sample() {
+                        lines.push(Line::styled(sample, Style::default().fg(palette.muted)));
+                        lines.push(Line::raw(""));
+                    }
                     let rows: Vec<_> = item
                         .evidence
                         .iter()
@@ -2484,7 +2433,11 @@ fn change_kind_label(item: &Recommendation) -> &'static str {
     }
 }
 
-fn priority_badge(matches: u64, sessions: u32, palette: &Palette) -> (&'static str, Color) {
+pub(super) fn priority_badge(
+    matches: u64,
+    sessions: u64,
+    palette: &Palette,
+) -> (&'static str, Color) {
     if matches >= 20 || sessions >= 5 {
         ("HIGH", palette.danger)
     } else if matches >= 5 || sessions >= 3 {
@@ -2494,13 +2447,66 @@ fn priority_badge(matches: u64, sessions: u32, palette: &Palette) -> (&'static s
     }
 }
 
-fn summary(item: &Recommendation) -> String {
+fn agent_names(finding: &Finding, separator: &str) -> String {
+    let names: Vec<_> = finding
+        .members
+        .iter()
+        .map(|item| item.agent.as_str())
+        .collect();
+    display_text(&names.join(separator))
+}
+
+fn summary(finding: &Finding) -> String {
     format!(
         "{} matches across {} sessions    {}",
-        format_count(item.count),
-        format_count(u64::from(item.sessions)),
-        display_text(&item.agent)
+        format_count(finding.matches),
+        format_count(finding.sessions),
+        agent_names(finding, ", ")
     )
+}
+
+/// One line per matched session. The last line counts the sessions that don't fit.
+fn evidence_lines(
+    finding: &Finding,
+    rows: usize,
+    route: &str,
+    palette: &Palette,
+) -> Vec<Line<'static>> {
+    let muted = Style::default().fg(palette.muted);
+    let listed = finding.evidence().count();
+    let shown = if listed > rows {
+        rows.saturating_sub(1)
+    } else {
+        listed
+    };
+    let mut lines: Vec<_> = finding
+        .evidence()
+        .take(shown)
+        .map(|row| {
+            Line::from(vec![
+                Span::styled("• ", Style::default().fg(palette.accent)),
+                Span::styled(
+                    display_text(&row.date),
+                    Style::default()
+                        .fg(palette.text)
+                        .add_modifier(Modifier::BOLD),
+                ),
+                Span::styled(
+                    format!(
+                        "  {} {}",
+                        format_count(row.count),
+                        if row.count == 1 { "match" } else { "matches" }
+                    ),
+                    muted,
+                ),
+            ])
+        })
+        .collect();
+    if shown < listed {
+        let sessions = navigation::widgets::plural((listed - shown) as u64, "more session");
+        lines.push(Line::styled(format!("+ {sessions} · {route}"), muted));
+    }
+    lines
 }
 
 fn state_label(state: State) -> &'static str {

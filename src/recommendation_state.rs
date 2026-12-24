@@ -9,6 +9,7 @@ use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, BTreeSet};
 
 const ITEMS_MAX: usize = 256;
+// The store keeps the sessions with the most matches. A fresh scan lists all.
 const EVIDENCE_MAX: usize = 64;
 const ERROR: &str = "cannot read or update local recommendation state";
 
@@ -365,7 +366,6 @@ fn check_item(item: &Recommendation) -> Result<(), String> {
         || [&item.title, &item.agent, &item.action]
             .iter()
             .any(|label| label.chars().any(char::is_control))
-        || item.evidence.len() > EVIDENCE_MAX
     {
         return Err("invalid generated recommendation summary".into());
     }
@@ -398,7 +398,8 @@ fn save(connection: &Connection, scope: &str, item: &Recommendation) -> Result<(
     let evidence = if item.state == State::Resolved {
         "[]".into()
     } else {
-        serde_json::to_string(&item.evidence).map_err(|_| ERROR)?
+        let kept = item.evidence.len().min(EVIDENCE_MAX);
+        serde_json::to_string(&item.evidence[..kept]).map_err(|_| ERROR)?
     };
     connection.execute("INSERT INTO recommendation_state VALUES(?,?,?,?,?,?,?,?,?) ON CONFLICT(scope,id) DO UPDATE SET title=excluded.title,agent=excluded.agent,count=excluded.count,sessions=excluded.sessions,evidence=excluded.evidence,action=excluded.action,state=excluded.state",
         params![scope,item.id,item.title,item.agent,item.count as i64,item.sessions,evidence,item.action,rank(item.state)])
@@ -448,6 +449,9 @@ fn load(connection: &Connection, scope: &str) -> Result<BTreeMap<String, Recomme
             return Err(ERROR.into());
         }
         let evidence: Vec<StoredEvidence> = serde_json::from_str(&evidence).map_err(|_| ERROR)?;
+        if evidence.len() > EVIDENCE_MAX {
+            return Err(ERROR.into());
+        }
         item.evidence = evidence
             .into_iter()
             .map(|e| Evidence {

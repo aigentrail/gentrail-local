@@ -2702,11 +2702,10 @@ fn draw_overview_dashboard(
     let mut cats: Vec<_> = total.failure_categories.iter().collect();
     cats.sort_by(|a, b| b.1.cmp(a.1));
 
-    let top_findings: Vec<&crate::analysis::Recommendation> =
-        recommendations::Panel::highlights(analysis)
-            .into_iter()
-            .filter_map(|i| analysis.recommendations.get(i))
-            .collect();
+    let top_findings: Vec<_> = recommendations::Panel::highlights(analysis)
+        .into_iter()
+        .map(|i| (&analysis.recommendations[i], analysis.finding(i)))
+        .collect();
     let mut top_projects: Vec<_> = analysis
         .report
         .projects
@@ -2846,7 +2845,7 @@ fn draw_overview_dashboard(
             .max(24);
         let natural_title_w = top_findings
             .iter()
-            .map(|item| {
+            .map(|(item, _)| {
                 format!("{} — {}", item.suggestion(), item.reason())
                     .chars()
                     .count()
@@ -2857,14 +2856,15 @@ fn draw_overview_dashboard(
         let gap = " ".repeat(TABLE_COL_GAP);
         let bg = palette.surface_bg();
         let mut f_lines = Vec::new();
-        for (idx, item) in top_findings.iter().enumerate() {
+        for (idx, (item, finding)) in top_findings.iter().enumerate() {
             let focused = idx == selected_idx;
-            let (prio, prio_style) = if item.count >= 20 || item.sessions >= 5 {
-                ("HIGH  ", danger)
-            } else if item.count >= 5 || item.sessions >= 3 {
-                ("MEDIUM", warning)
+            let (label, color) =
+                recommendations::priority_badge(finding.matches, finding.sessions, palette);
+            let prio = format!("{label:<6}");
+            let prio_style = if color == palette.muted {
+                muted
             } else {
-                ("LOW   ", muted)
+                Style::default().fg(color).add_modifier(Modifier::BOLD)
             };
             let dest = if item.skill().is_some() {
                 "Skill        "
@@ -2881,8 +2881,8 @@ fn draw_overview_dashboard(
             let title_text = format!("{:<title_w$}{gap}", truncate_chars(&full_title, title_w));
             let stats_text = format!(
                 "{} matches · {} sessions",
-                format_count(item.count),
-                format_count(u64::from(item.sessions))
+                format_count(finding.matches),
+                format_count(finding.sessions)
             );
             if focused {
                 f_lines.push(Line::from(vec![

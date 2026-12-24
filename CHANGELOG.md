@@ -22,6 +22,11 @@ and this project adheres to
 
 ### Fixed
 
+- Suggestions show the same matches and sessions on every page. The preview used
+  to add up only the five busiest sessions, so 9 matches across 8 sessions read
+  as 6 events across 5 sessions. Suggestions now list every matched session, in
+  `scan --json --recommendations` too. When a list is cut to fit, it says how
+  many sessions are left and which key shows them.
 - Import progress shows files from an earlier run while the import runs. They
   used to appear only at the end, and the total was unknown until the last
   uploads.
