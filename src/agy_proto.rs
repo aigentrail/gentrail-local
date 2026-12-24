@@ -39,6 +39,7 @@ pub(super) struct Metadata {
     pub modified_tool_call: Option<ToolCall>,
 }
 
+#[cfg(test)]
 #[derive(Clone, PartialEq, prost::Message)]
 pub(super) struct GenMetadataRow {
     #[prost(message, optional, tag = "1")]
@@ -47,6 +48,7 @@ pub(super) struct GenMetadataRow {
     pub generation_id: String,
 }
 
+#[cfg(test)]
 #[derive(Clone, PartialEq, prost::Message)]
 pub(super) struct GenModelResponse {
     #[prost(message, optional, tag = "4")]
@@ -55,6 +57,7 @@ pub(super) struct GenModelResponse {
     pub model: String,
 }
 
+#[cfg(test)]
 #[derive(Clone, PartialEq, prost::Message)]
 pub(super) struct GenModelUsage {
     #[prost(int64, tag = "2")]

@@ -14,7 +14,6 @@ use std::path::{Component, Path};
 use std::time::SystemTime;
 
 pub(crate) const RECORD_BYTES_MAX: usize = 16 << 20;
-pub(crate) const FILE_BYTES_MAX: u64 = 512 << 20;
 const DEPTH_MAX: u32 = 32;
 
 /// A fixed end remains reproducible. Live rescans advance the exclusive window.
@@ -458,7 +457,7 @@ struct PendingTranscript {
     disk_path: std::path::PathBuf,
     format: TranscriptFormat,
     transcript: cap_std::fs::File,
-    wal: Option<cap_std::fs::File>,
+    has_wal: bool,
     opened_len: u64,
     key: String,
     fingerprint: String,
@@ -533,43 +532,13 @@ fn process_pending_transcript(
             }
         }
         TranscriptFormat::Sqlite => {
-            if item.wal.is_none() || item.opened_len > FILE_BYTES_MAX {
-                if crate::agy_database::scan_path(
-                    &item.disk_path,
-                    &mut file_report,
-                    &mut events,
-                    None,
-                )
+            if item.has_wal {
+                file_report.coverage.files += 1;
+            }
+            if crate::agy_database::scan_path(&item.disk_path, &mut file_report, &mut events, None)
                 .is_err()
-                {
-                    file_report.coverage.bound().skipped_files += 1;
-                }
-            } else {
-                let Some(data) = read_blob(&mut item.transcript, &mut bytes)? else {
-                    file_report.coverage.bound().skipped_files += 1;
-                    return Ok((item, file_report, events, bytes));
-                };
-                let wal = if let Some(mut wal_file) = item.wal.take() {
-                    file_report.coverage.files += 1;
-                    let Some(wal_bytes) = read_blob(&mut wal_file, &mut bytes)? else {
-                        file_report.coverage.bound().skipped_files += 1;
-                        return Ok((item, file_report, events, bytes));
-                    };
-                    Some(wal_bytes)
-                } else {
-                    None
-                };
-                if crate::agy_database::scan(
-                    data,
-                    wal.as_deref(),
-                    &mut file_report,
-                    &mut events,
-                    None,
-                )
-                .is_err()
-                {
-                    file_report.coverage.bound().skipped_files += 1;
-                }
+            {
+                file_report.coverage.bound().skipped_files += 1;
             }
         }
     }
@@ -704,7 +673,7 @@ fn scan_directory(
                 continue;
             }
             if cache.presidio.is_none() {
-                let wal = if matches!(format, TranscriptFormat::Sqlite) {
+                let has_wal = if matches!(format, TranscriptFormat::Sqlite) {
                     let mut journal_name = name.clone();
                     journal_name.push("-journal");
                     match directory.symlink_metadata(&journal_name) {
@@ -730,20 +699,20 @@ fn scan_directory(
                             if !opened.is_file() {
                                 return Err("invalid conversation journal file".into());
                             }
-                            Some(file)
+                            true
                         }
-                        Err(error) if error.kind() == io::ErrorKind::NotFound => None,
+                        Err(error) if error.kind() == io::ErrorKind::NotFound => false,
                         Err(_) => return Err("cannot inspect conversation journal".into()),
                     }
                 } else {
-                    None
+                    false
                 };
                 pending.push(PendingTranscript {
                     disk_path: dir_path.join(&name),
                     name,
                     format,
                     transcript,
-                    wal,
+                    has_wal,
                     opened_len: opened.len(),
                     key,
                     fingerprint,
@@ -808,58 +777,32 @@ fn scan_directory(
                         Err(error) if error.kind() == io::ErrorKind::NotFound => {}
                         Err(_) => return Err("cannot inspect conversation journal".into()),
                     }
-                    let disk_path = dir_path.join(&name);
-                    if opened.len() > FILE_BYTES_MAX {
-                        if crate::agy_database::scan_path(&disk_path, target, &mut events, detector)
-                            .is_err()
-                        {
-                            report.coverage.bound().skipped_files += 1;
-                            continue;
-                        }
-                    } else {
-                        let Some(data) = read_blob(&mut transcript, &mut budget.bytes)? else {
-                            report.coverage.bound().skipped_files += 1;
-                            continue;
-                        };
-                        let mut wal_name = name.clone();
-                        wal_name.push("-wal");
-                        let wal = match directory.symlink_metadata(&wal_name) {
-                            Ok(metadata) => {
-                                if !metadata.is_file() || metadata.file_type().is_symlink() {
-                                    return Err(
-                                        "conversation journal must be a regular file".into()
-                                    );
-                                }
-                                let mut file = open_transcript(directory, &wal_name)
-                                    .map_err(|_| "cannot open conversation journal")?;
-                                let opened = file
-                                    .metadata()
-                                    .map_err(|_| "cannot inspect conversation journal")?;
-                                if !opened.is_file() {
-                                    return Err("invalid conversation journal file".into());
-                                }
-                                target.coverage.files += 1;
-                                let Some(wal) = read_blob(&mut file, &mut budget.bytes)? else {
-                                    report.coverage.bound().skipped_files += 1;
-                                    continue;
-                                };
-                                Some(wal)
+                    let mut wal_name = name.clone();
+                    wal_name.push("-wal");
+                    match directory.symlink_metadata(&wal_name) {
+                        Ok(metadata) => {
+                            if !metadata.is_file() || metadata.file_type().is_symlink() {
+                                return Err("conversation journal must be a regular file".into());
                             }
-                            Err(error) if error.kind() == io::ErrorKind::NotFound => None,
-                            Err(_) => return Err("cannot inspect conversation journal".into()),
-                        };
-                        if crate::agy_database::scan(
-                            data,
-                            wal.as_deref(),
-                            target,
-                            &mut events,
-                            detector,
-                        )
-                        .is_err()
-                        {
-                            report.coverage.bound().skipped_files += 1;
-                            continue;
+                            let file = open_transcript(directory, &wal_name)
+                                .map_err(|_| "cannot open conversation journal")?;
+                            let opened_wal = file
+                                .metadata()
+                                .map_err(|_| "cannot inspect conversation journal")?;
+                            if !opened_wal.is_file() {
+                                return Err("invalid conversation journal file".into());
+                            }
+                            target.coverage.files += 1;
                         }
+                        Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+                        Err(_) => return Err("cannot inspect conversation journal".into()),
+                    }
+                    let disk_path = dir_path.join(&name);
+                    if crate::agy_database::scan_path(&disk_path, target, &mut events, detector)
+                        .is_err()
+                    {
+                        report.coverage.bound().skipped_files += 1;
+                        continue;
                     }
                 }
             }
@@ -1147,15 +1090,6 @@ fn excluded_entry(name: &OsString) -> bool {
                     | "oauth"
             )
         )
-}
-
-fn read_blob(reader: &mut impl Read, total_bytes: &mut u64) -> Result<Option<Vec<u8>>, String> {
-    let mut data = Vec::new();
-    reader
-        .read_to_end(&mut data)
-        .map_err(|_| "local scan database read failed")?;
-    *total_bytes += data.len() as u64;
-    Ok(Some(data))
 }
 
 #[cfg(unix)]

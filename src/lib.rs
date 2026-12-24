@@ -2,6 +2,7 @@ pub mod activity;
 mod agy;
 mod agy_database;
 mod agy_proto;
+mod agy_proto_stream;
 pub mod analysis;
 mod artifact;
 pub mod backup;

@@ -2,16 +2,24 @@
 use crate::agy_proto as proto;
 
 use chrono::{DateTime, Utc};
+#[cfg(test)]
 use prost::Message;
 use serde::Deserialize;
 use serde_json::Value;
 
+use crate::agy_proto_stream::{
+    BlobSliceReader, BlobSource, ByteRange, StreamCommandOutput, StreamImportBody,
+    StreamImportStep, StreamScanBody, StreamScanStep, StreamTimestamp, StreamToolCall,
+    read_range_exact_bytes, read_range_prefix_utf8,
+};
 use crate::records::{CallPhase, RecordState};
 use crate::report::{Counts, Report};
 use proto::{Body, Step};
+use std::io::Read as _;
 
 use crate::scan::RECORD_BYTES_MAX;
 
+#[cfg(test)]
 pub(crate) fn record_proto(
     raw: &[u8],
     state: &mut RecordState,
@@ -59,6 +67,268 @@ fn record(step: Step, state: &mut RecordState, report: &mut Report) -> Result<()
     let before = report.totals();
     record_inner(step, state, report)?;
     state.capture(&before, &report.totals())
+}
+
+/// Process a streamed protobuf `Step` directly from a `BlobSource` without
+/// allocating large outputs, prompts, or unknown fields in RAM.
+pub(crate) fn record_stream_step<S: BlobSource + ?Sized>(
+    source: &S,
+    step: StreamScanStep,
+    state: &mut RecordState,
+    report: &mut Report,
+) -> Result<(), String> {
+    let before = report.totals();
+    record_stream_inner(source, step, state, report)?;
+    state.capture(&before, &report.totals())
+}
+
+fn stream_timestamp(ts: &StreamTimestamp) -> Option<DateTime<Utc>> {
+    let nanos = u32::try_from(ts.nanos)
+        .ok()
+        .filter(|nanos| *nanos < 1_000_000_000)?;
+    DateTime::<Utc>::from_timestamp(ts.seconds, nanos)
+}
+
+fn stream_command_output(output: Option<&StreamCommandOutput>) -> Option<ByteRange> {
+    output.and_then(|output| {
+        if !output.full.is_empty() {
+            Some(output.full)
+        } else if !output.truncated.is_empty() {
+            Some(output.truncated)
+        } else {
+            None
+        }
+    })
+}
+
+fn count_stream_range<S: BlobSource + ?Sized>(
+    source: &S,
+    range: ByteRange,
+    state: &RecordState,
+    counts: &mut Counts,
+) -> Result<(), String> {
+    let presidio_preview = if state.detector.is_some() && !range.is_empty() {
+        read_range_prefix_utf8(source, range, crate::pii::TEXT_BYTES_MAX).ok()
+    } else {
+        None
+    };
+    let mut reader = BlobSliceReader::new(source, range);
+    state.count_output_reader(&mut reader, presidio_preview.as_deref(), counts)
+}
+
+fn record_stream_call<S: BlobSource + ?Sized>(
+    source: &S,
+    call: &StreamToolCall,
+    state: &mut RecordState,
+    counts: &mut Counts,
+    phase: CallPhase,
+) -> Result<(), String> {
+    if call.id.is_empty() || call.name.is_empty() {
+        return Err("Antigravity tool call lacks identity".into());
+    }
+    if call.has_invalid_json {
+        return Err("invalid Antigravity tool arguments".into());
+    }
+    let input = if call.arguments_range.is_empty() {
+        None
+    } else if call.arguments_range.len() <= RECORD_BYTES_MAX as u64 {
+        let bytes = read_range_exact_bytes(source, call.arguments_range)
+            .map_err(|_| "invalid Antigravity tool arguments".to_owned())?;
+        let text = std::str::from_utf8(&bytes)
+            .map_err(|_| "invalid Antigravity tool arguments".to_owned())?;
+        Some(
+            serde_json::from_str::<Value>(text)
+                .map_err(|_| "invalid Antigravity tool arguments".to_owned())?,
+        )
+    } else {
+        // Stream-parse massive tool argument JSON (> 16 MiB) skipping content keys.
+        Some(crate::saas::sanitize_tool_args_from_reader(
+            "agy",
+            BlobSliceReader::new(source, call.arguments_range),
+        ))
+    };
+    state.call(&call.id, &call.name, input.as_ref(), phase, counts)
+}
+
+fn record_stream_inner<S: BlobSource + ?Sized>(
+    source: &S,
+    step: StreamScanStep,
+    state: &mut RecordState,
+    report: &mut Report,
+) -> Result<(), String> {
+    let Some(created) = step
+        .metadata
+        .as_ref()
+        .and_then(|metadata| metadata.created_at.as_ref())
+    else {
+        report.coverage.undated_records += 1;
+        return Ok(());
+    };
+    let Some(timestamp) = stream_timestamp(created) else {
+        report.coverage.invalid_records += 1;
+        return Ok(());
+    };
+    state.set_timestamp(timestamp);
+    if timestamp < report.window_start || timestamp >= report.window_end_exclusive {
+        return Ok(());
+    }
+    let metadata_call = step.metadata.as_ref().and_then(|metadata| {
+        metadata
+            .modified_tool_call
+            .as_ref()
+            .or(metadata.tool_call.as_ref())
+    });
+    let counts = &mut report.agy;
+    match (step.kind, step.body) {
+        (14, StreamScanBody::UserInput(body)) => {
+            if !body.query.is_empty()
+                || !body.user_response.is_empty()
+                || !body.text_items.is_empty()
+            {
+                counts.tasks += 1;
+                // Prompt signatures keep at most 140 chars after redaction; 16 KiB is ample.
+                const PROMPT_PREVIEW_MAX: usize = 16 * 1024;
+                let text = if !body.query.is_empty() {
+                    read_range_prefix_utf8(source, body.query, PROMPT_PREVIEW_MAX)
+                        .unwrap_or_default()
+                } else if !body.user_response.is_empty() {
+                    read_range_prefix_utf8(source, body.user_response, PROMPT_PREVIEW_MAX)
+                        .unwrap_or_default()
+                } else {
+                    let mut joined = String::new();
+                    for item in body.text_items {
+                        if joined.len() >= PROMPT_PREVIEW_MAX {
+                            break;
+                        }
+                        if !joined.is_empty() {
+                            joined.push('\n');
+                        }
+                        let rem = PROMPT_PREVIEW_MAX.saturating_sub(joined.len());
+                        if let Ok(chunk) = read_range_prefix_utf8(source, item, rem) {
+                            joined.push_str(&chunk);
+                        }
+                    }
+                    joined
+                };
+                state.user_prompt(&text, timestamp, counts);
+            }
+        }
+        (15, StreamScanBody::PlannerResponse(body)) => {
+            let text_range = if body.modified_response.is_empty() {
+                body.response
+            } else {
+                body.modified_response
+            };
+            if text_range.is_empty() && body.has_steps {
+                report.coverage.unsupported_records += 1;
+            }
+            count_stream_range(source, text_range, state, counts)?;
+            for call in &body.tool_calls {
+                record_stream_call(source, call, state, counts, CallPhase::Requested)?;
+            }
+        }
+        (kind, body) => {
+            let nested_call = match &body {
+                StreamScanBody::McpTool(body) => body.tool_call.as_ref(),
+                _ => None,
+            };
+            let call = metadata_call.or(nested_call);
+            if let Some(call) = call {
+                record_stream_call(source, call, state, counts, CallPhase::Executed)?;
+            }
+            let mut failed = step.status == 7;
+            let mut rejected = false;
+            let mut failure_range = ByteRange::EMPTY;
+            let supported = match (kind, &body) {
+                (21, StreamScanBody::RunCommand(body)) => {
+                    rejected = body.user_rejected;
+                    failed |= body.exit_code.is_some_and(|code| code != 0) || body.timed_out;
+                    let combined = stream_command_output(body.combined_output.as_ref())
+                        .or_else(|| stream_command_output(body.combined_output_snapshot.as_ref()));
+                    if let Some(range) = combined {
+                        failure_range = range;
+                        count_stream_range(source, range, state, counts)?;
+                    } else {
+                        let stdout = stream_command_output(body.stdout_output.as_ref())
+                            .unwrap_or(body.stdout);
+                        let stderr = stream_command_output(body.stderr_output.as_ref())
+                            .unwrap_or(body.stderr);
+                        failure_range = stderr;
+                        let presidio_preview = if state.detector.is_some()
+                            && (!stdout.is_empty() || !stderr.is_empty())
+                        {
+                            let a = read_range_prefix_utf8(
+                                source,
+                                stdout,
+                                crate::pii::TEXT_BYTES_MAX / 2,
+                            )
+                            .unwrap_or_default();
+                            let b = read_range_prefix_utf8(
+                                source,
+                                stderr,
+                                crate::pii::TEXT_BYTES_MAX / 2,
+                            )
+                            .unwrap_or_default();
+                            Some(format!("{a}\n{b}"))
+                        } else {
+                            None
+                        };
+                        let mut chained = BlobSliceReader::new(source, stdout)
+                            .chain(b"\n".as_slice())
+                            .chain(BlobSliceReader::new(source, stderr));
+                        state.count_output_reader(
+                            &mut chained,
+                            presidio_preview.as_deref(),
+                            counts,
+                        )?;
+                    }
+                    true
+                }
+                (38, StreamScanBody::McpTool(body)) => {
+                    rejected = body.user_rejected;
+                    if let Some(range) = body.result_string {
+                        count_stream_range(source, range, state, counts)?;
+                        true
+                    } else {
+                        false
+                    }
+                }
+                (132, StreamScanBody::Generic(body)) => {
+                    if let Some(range) = body.result.filter(|r| !r.is_empty()) {
+                        count_stream_range(source, range, state, counts)?;
+                        true
+                    } else {
+                        false
+                    }
+                }
+                _ => false,
+            };
+            if !supported || call.is_none() {
+                report.coverage.unsupported_records += 1;
+            }
+            if let Some(call) = call {
+                let outcome = match step.status {
+                    3 | 7 if !rejected => Some(failed),
+                    3..=7 | 12 => None,
+                    _ => return Ok(()),
+                };
+                let failure_output = if outcome == Some(true) && !failure_range.is_empty() {
+                    // Error signatures pick the first non-noise line (<= 240 chars).
+                    read_range_prefix_utf8(source, failure_range, 64 * 1024).unwrap_or_default()
+                } else {
+                    String::new()
+                };
+                state.result(
+                    &call.id,
+                    outcome,
+                    &failure_output,
+                    counts,
+                    &mut report.coverage,
+                );
+            }
+        }
+    }
+    Ok(())
 }
 
 fn record_inner(step: Step, state: &mut RecordState, report: &mut Report) -> Result<(), String> {
@@ -357,7 +627,7 @@ fn enum_number(value: &Value, status: bool) -> Result<i32, ()> {
         .ok_or(())
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct AgyModelUsage {
     pub model: String,
     pub input_tokens: i64,
@@ -369,7 +639,9 @@ pub(crate) struct AgyModelUsage {
 pub(crate) struct AgyImportToolCall {
     pub call_id: String,
     pub tool_name: String,
-    pub raw_args: Value,
+    /// Already sanitized (or `{}` when `--strip-args` / dry-run) so large
+    /// unsanitized tool contents are never retained in memory across a session.
+    pub args: Value,
     /// `None` until a step reports a terminal result. Planned, running and
     /// rejected calls must not look like successful executions.
     pub failed: Option<bool>,
@@ -397,27 +669,15 @@ pub(crate) struct AgyExtractedSession {
     pub incomplete: bool,
 }
 
-pub(crate) fn decode_step_proto(raw: &[u8]) -> Option<Step> {
-    if raw.len() > RECORD_BYTES_MAX {
-        return None;
-    }
-    Step::decode(raw).ok()
-}
-
 pub(crate) fn decode_step_json(raw: &[u8]) -> Option<Step> {
-    if raw.len() > RECORD_BYTES_MAX {
-        return None;
-    }
     std::str::from_utf8(raw)
         .ok()
         .and_then(|text| serde_json::from_str::<JsonStep>(text).ok())
         .and_then(|step| step.into_proto().ok())
 }
 
+#[cfg(test)]
 pub(crate) fn decode_gen_metadata_row(raw: &[u8]) -> Option<(String, AgyModelUsage)> {
-    if raw.len() > RECORD_BYTES_MAX {
-        return None;
-    }
     let row = proto::GenMetadataRow::decode(raw).ok()?;
     let resp = row.response?;
     let model = resp.model.trim().to_owned();
@@ -442,23 +702,27 @@ pub(crate) fn decode_gen_metadata_row(raw: &[u8]) -> Option<(String, AgyModelUsa
     ))
 }
 
+fn timestamp_parts_ns(seconds: i64, nanos: i32, fallback_ns: u64) -> u64 {
+    u32::try_from(nanos)
+        .ok()
+        .filter(|n| *n < 1_000_000_000)
+        .and_then(|n| DateTime::<Utc>::from_timestamp(seconds, n))
+        .and_then(|dt| dt.timestamp_nanos_opt())
+        .filter(|&n| n > 0)
+        .map(|n| n as u64)
+        .unwrap_or(fallback_ns)
+}
+
 fn step_timestamp_ns(step: &Step, fallback_ns: u64) -> u64 {
     step.metadata
         .as_ref()
         .and_then(|m| m.created_at.as_ref())
-        .and_then(|ts| {
-            let nanos = u32::try_from(ts.nanos)
-                .ok()
-                .filter(|n| *n < 1_000_000_000)?;
-            let dt = DateTime::<Utc>::from_timestamp(ts.seconds, nanos)?;
-            dt.timestamp_nanos_opt()
-                .filter(|&n| n > 0)
-                .map(|n| n as u64)
+        .map_or(fallback_ns, |ts| {
+            timestamp_parts_ns(ts.seconds, ts.nanos, fallback_ns)
         })
-        .unwrap_or(fallback_ns)
 }
 
-fn parse_agy_tool_args(call: &proto::ToolCall, parse_args: bool) -> Value {
+fn sanitize_json_tool_args(call: &proto::ToolCall, parse_args: bool, client_name: &str) -> Value {
     if !parse_args
         || call.arguments_json.is_empty()
         || !call.invalid_json_str.is_empty()
@@ -466,35 +730,167 @@ fn parse_agy_tool_args(call: &proto::ToolCall, parse_args: bool) -> Value {
     {
         return serde_json::json!({});
     }
-    serde_json::from_str::<Value>(&call.arguments_json).unwrap_or_else(|_| serde_json::json!({}))
+    crate::saas::sanitize_tool_args_from_reader(client_name, call.arguments_json.as_bytes())
 }
 
-pub(crate) fn extract_steps_for_import(
-    steps: impl IntoIterator<Item = Step>,
-    fallback_ns: u64,
-    gen_rows: &[(usize, String, AgyModelUsage)],
+fn sanitize_stream_tool_args<S: BlobSource + ?Sized>(
+    source: &S,
+    call: &StreamToolCall,
     parse_args: bool,
-) -> (Vec<AgyImportToolCall>, Vec<AgyImportUsage>) {
-    use std::collections::BTreeMap;
+    client_name: &str,
+) -> Value {
+    if !parse_args || call.arguments_range.is_empty() || call.has_invalid_json {
+        return serde_json::json!({});
+    }
+    crate::saas::sanitize_tool_args_from_reader(
+        client_name,
+        BlobSliceReader::new(source, call.arguments_range),
+    )
+}
 
-    let mut call_order: Vec<String> = Vec::new();
-    let mut calls_by_id: BTreeMap<String, AgyImportToolCall> = BTreeMap::new();
-    let mut generations: BTreeMap<String, (u64, Option<usize>)> = BTreeMap::new();
-    let mut prompt = None;
+/// Streaming per-session extractor for Antigravity history import. Processes
+/// one `Step` at a time without buffering `Vec<Step>` or raw tool arguments.
+pub(crate) struct AgyImportAccumulator {
+    fallback_ns: u64,
+    parse_args: bool,
+    client_name: &'static str,
+    call_order: Vec<String>,
+    calls_by_id: std::collections::BTreeMap<String, AgyImportToolCall>,
+    generations: std::collections::BTreeMap<String, (u64, Option<usize>)>,
+    prompt: Option<usize>,
+    step_index: usize,
+}
 
-    for (index, step) in steps.into_iter().enumerate() {
-        let at_ns = step_timestamp_ns(&step, fallback_ns);
+impl AgyImportAccumulator {
+    pub(crate) fn new(fallback_ns: u64, parse_args: bool, client_name: &'static str) -> Self {
+        Self {
+            fallback_ns,
+            parse_args,
+            client_name,
+            call_order: Vec::new(),
+            calls_by_id: std::collections::BTreeMap::new(),
+            generations: std::collections::BTreeMap::new(),
+            prompt: None,
+            step_index: 0,
+        }
+    }
+
+    fn record_generation(&mut self, generation_id: &str, at_ns: u64) {
+        if !generation_id.is_empty() {
+            self.generations
+                .entry(generation_id.to_owned())
+                .or_insert((at_ns, self.prompt));
+        }
+    }
+
+    fn upsert_executed_call(&mut self, entry: AgyImportToolCall) {
+        if let Some(existing) = self.calls_by_id.get_mut(&entry.call_id) {
+            // The executed step has the actual arguments. Keep the first
+            // timestamp, so a later import of the same call matches, and
+            // never let a repeated step erase a recorded failure.
+            *existing = AgyImportToolCall {
+                at_ns: existing.at_ns,
+                failed: existing.failed.max(entry.failed),
+                ..entry
+            };
+        } else {
+            self.call_order.push(entry.call_id.clone());
+            self.calls_by_id.insert(entry.call_id.clone(), entry);
+        }
+    }
+
+    pub(crate) fn push_stream_step<S: BlobSource + ?Sized>(
+        &mut self,
+        source: &S,
+        step: StreamImportStep,
+    ) {
+        let index = self.step_index;
+        self.step_index += 1;
+        let at_ns = step
+            .metadata
+            .as_ref()
+            .and_then(|m| m.created_at.as_ref())
+            .map_or(self.fallback_ns, |ts| {
+                timestamp_parts_ns(ts.seconds, ts.nanos, self.fallback_ns)
+            });
+        if step.kind == 14 && matches!(step.body, StreamImportBody::UserInput) {
+            self.prompt = Some(index);
+        }
+        if let Some(md) = &step.metadata {
+            self.record_generation(&md.generation_id, at_ns);
+        }
+        let metadata_call = step
+            .metadata
+            .as_ref()
+            .and_then(|m| m.modified_tool_call.as_ref().or(m.tool_call.as_ref()));
+
+        match (step.kind, &step.body) {
+            (15, StreamImportBody::PlannerResponse(calls)) => {
+                for call in calls {
+                    if call.id.is_empty()
+                        || call.name.is_empty()
+                        || self.calls_by_id.contains_key(&call.id)
+                    {
+                        continue;
+                    }
+                    let args =
+                        sanitize_stream_tool_args(source, call, self.parse_args, self.client_name);
+                    self.call_order.push(call.id.clone());
+                    self.calls_by_id.insert(
+                        call.id.clone(),
+                        AgyImportToolCall {
+                            call_id: call.id.clone(),
+                            tool_name: call.name.clone(),
+                            args,
+                            failed: None,
+                            at_ns,
+                        },
+                    );
+                }
+            }
+            (_, body) => {
+                let nested_call = match body {
+                    StreamImportBody::McpTool(mcp) => mcp.tool_call.as_ref(),
+                    _ => None,
+                };
+                let Some(call) = metadata_call.or(nested_call) else {
+                    return;
+                };
+                if call.id.is_empty() || call.name.is_empty() {
+                    return;
+                }
+                let mut failed = step.status == 7;
+                let mut rejected = false;
+                if let StreamImportBody::RunCommand(cmd) = body {
+                    rejected = cmd.user_rejected;
+                    failed |= cmd.exit_code.is_some_and(|code| code != 0) || cmd.timed_out;
+                } else if let StreamImportBody::McpTool(mcp) = body {
+                    rejected = mcp.user_rejected;
+                }
+                let outcome = (!rejected && matches!(step.status, 3 | 7)).then_some(failed);
+                let args =
+                    sanitize_stream_tool_args(source, call, self.parse_args, self.client_name);
+                self.upsert_executed_call(AgyImportToolCall {
+                    call_id: call.id.clone(),
+                    tool_name: call.name.clone(),
+                    args,
+                    failed: outcome,
+                    at_ns,
+                });
+            }
+        }
+    }
+
+    pub(crate) fn push_json_step(&mut self, step: Step) {
+        let index = self.step_index;
+        self.step_index += 1;
+        let at_ns = step_timestamp_ns(&step, self.fallback_ns);
         if step.kind == 14 && matches!(step.body, Some(Body::UserInput(_))) {
-            prompt = Some(index);
+            self.prompt = Some(index);
         }
-        if let Some(md) = &step.metadata
-            && !md.generation_id.is_empty()
-        {
-            generations
-                .entry(md.generation_id.clone())
-                .or_insert((at_ns, prompt));
+        if let Some(md) = &step.metadata {
+            self.record_generation(&md.generation_id, at_ns);
         }
-
         let metadata_call = step
             .metadata
             .as_ref()
@@ -503,19 +899,20 @@ pub(crate) fn extract_steps_for_import(
         match (step.kind, &step.body) {
             (15, Some(Body::PlannerResponse(body))) => {
                 for call in &body.tool_calls {
-                    if call.id.is_empty() || call.name.is_empty() {
+                    if call.id.is_empty()
+                        || call.name.is_empty()
+                        || self.calls_by_id.contains_key(&call.id)
+                    {
                         continue;
                     }
-                    if calls_by_id.contains_key(&call.id) {
-                        continue;
-                    }
-                    call_order.push(call.id.clone());
-                    calls_by_id.insert(
+                    let args = sanitize_json_tool_args(call, self.parse_args, self.client_name);
+                    self.call_order.push(call.id.clone());
+                    self.calls_by_id.insert(
                         call.id.clone(),
                         AgyImportToolCall {
                             call_id: call.id.clone(),
                             tool_name: call.name.clone(),
-                            raw_args: parse_agy_tool_args(call, parse_args),
+                            args,
                             failed: None,
                             at_ns,
                         },
@@ -528,10 +925,10 @@ pub(crate) fn extract_steps_for_import(
                     _ => None,
                 };
                 let Some(call) = metadata_call.or(nested_call) else {
-                    continue;
+                    return;
                 };
                 if call.id.is_empty() || call.name.is_empty() {
-                    continue;
+                    return;
                 }
                 let mut failed = step.status == 7;
                 let mut rejected = false;
@@ -542,60 +939,52 @@ pub(crate) fn extract_steps_for_import(
                     rejected = mcp.user_rejected;
                 }
                 let outcome = (!rejected && matches!(step.status, 3 | 7)).then_some(failed);
-                let entry = AgyImportToolCall {
+                let args = sanitize_json_tool_args(call, self.parse_args, self.client_name);
+                self.upsert_executed_call(AgyImportToolCall {
                     call_id: call.id.clone(),
                     tool_name: call.name.clone(),
-                    raw_args: parse_agy_tool_args(call, parse_args),
+                    args,
                     failed: outcome,
                     at_ns,
-                };
-                if let Some(existing) = calls_by_id.get_mut(&call.id) {
-                    // The executed step has the actual arguments. Keep the first
-                    // timestamp, so a later import of the same call matches, and
-                    // never let a repeated step erase a recorded failure.
-                    *existing = AgyImportToolCall {
-                        at_ns: existing.at_ns,
-                        failed: existing.failed.max(outcome),
-                        ..entry
-                    };
-                } else {
-                    call_order.push(call.id.clone());
-                    calls_by_id.insert(call.id.clone(), entry);
-                }
+                });
             }
         }
     }
 
-    let mut tool_calls = Vec::with_capacity(call_order.len());
-    for id in call_order {
-        if let Some(tc) = calls_by_id.remove(&id) {
-            tool_calls.push(tc);
+    pub(crate) fn finish(
+        mut self,
+        gen_rows: Vec<(usize, String, AgyModelUsage)>,
+    ) -> (Vec<AgyImportToolCall>, Vec<AgyImportUsage>) {
+        let mut tool_calls = Vec::with_capacity(self.call_order.len());
+        for id in self.call_order {
+            if let Some(tc) = self.calls_by_id.remove(&id) {
+                tool_calls.push(tc);
+            }
         }
+        let mut usage_records = Vec::with_capacity(gen_rows.len());
+        for (row_idx, gen_id, usage) in gen_rows {
+            let (at_ns, prompt) = self
+                .generations
+                .get(&gen_id)
+                .copied()
+                .unwrap_or((self.fallback_ns, None));
+            let record_key = if !gen_id.is_empty() {
+                format!("gen:{gen_id}#{row_idx}")
+            } else {
+                format!("gen#{row_idx}")
+            };
+            usage_records.push(AgyImportUsage {
+                record_key,
+                model: usage.model,
+                input_tokens: usage.input_tokens,
+                output_tokens: usage.output_tokens,
+                cache_read_tokens: usage.cache_read_tokens,
+                at_ns,
+                prompt,
+            });
+        }
+        (tool_calls, usage_records)
     }
-
-    let mut usage_records = Vec::with_capacity(gen_rows.len());
-    for (row_idx, gen_id, usage) in gen_rows {
-        let (at_ns, prompt) = generations
-            .get(gen_id)
-            .copied()
-            .unwrap_or((fallback_ns, None));
-        let record_key = if !gen_id.is_empty() {
-            format!("gen:{gen_id}#{row_idx}")
-        } else {
-            format!("gen#{row_idx}")
-        };
-        usage_records.push(AgyImportUsage {
-            record_key,
-            model: usage.model.clone(),
-            input_tokens: usage.input_tokens,
-            output_tokens: usage.output_tokens,
-            cache_read_tokens: usage.cache_read_tokens,
-            at_ns,
-            prompt,
-        });
-    }
-
-    (tool_calls, usage_records)
 }
 
 #[cfg(test)]

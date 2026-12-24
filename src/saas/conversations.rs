@@ -3,28 +3,37 @@
 use super::{
     CollectContext, CollectedImport, FileFingerprint, SessionMeta, ToolOutcome,
     build_tool_observation_spans, build_usage_record_span, fingerprint_matches,
-    hash_file_head_tail, hex_id, sanitize_tool_args, timestamp_ns,
+    hash_file_head_tail, hex_id, timestamp_ns,
 };
 use crate::{
-    agy::{self, AgyExtractedSession},
+    agy::{self, AgyExtractedSession, AgyImportAccumulator},
     agy_database,
     scope::Scope,
 };
-use serde_json::json;
 use std::{
+    ffi::OsString,
     fs,
     io::{BufRead, BufReader},
     path::{Path, PathBuf},
     time::{SystemTime, UNIX_EPOCH},
 };
 
+fn wal_path(path: &Path) -> Option<PathBuf> {
+    if !matches!(
+        path.extension().and_then(|e| e.to_str()),
+        Some("db" | "sqlite" | "sqlite3")
+    ) {
+        return None;
+    }
+    let mut os = OsString::from(path.as_os_str());
+    os.push("-wal");
+    Some(PathBuf::from(os))
+}
+
 /// A live database keeps recent rows in its write-ahead log, so a change to
 /// either file must invalidate the checkpoint.
 fn wal(path: &Path) -> Option<fs::Metadata> {
-    if path.extension().and_then(|e| e.to_str()) != Some("db") {
-        return None;
-    }
-    fs::metadata(path.with_extension("db-wal")).ok()
+    fs::metadata(wal_path(path)?).ok()
 }
 
 pub(super) fn modified(path: &Path) -> Option<SystemTime> {
@@ -35,13 +44,12 @@ pub(super) fn modified(path: &Path) -> Option<SystemTime> {
 fn fingerprint(path: &Path) -> Option<FileFingerprint> {
     let mtime = modified(path)?.duration_since(UNIX_EPOCH).ok()?;
     let len = fs::metadata(path).ok()?.len();
-    let wal_path = (path.extension().and_then(|e| e.to_str()) == Some("db"))
-        .then(|| path.with_extension("db-wal"));
+    let wp = wal_path(path);
     let wal_len = wal(path).map_or(0, |m| m.len());
     let mut hasher = sha2::Sha256::new();
     use sha2::Digest as _;
     hasher.update(hash_file_head_tail(path, len)?.as_bytes());
-    if let Some(ref wp) = wal_path
+    if let Some(ref wp) = wp
         && wal_len > 0
     {
         hasher.update(b":wal:");
@@ -64,21 +72,25 @@ fn fingerprint(path: &Path) -> Option<FileFingerprint> {
 }
 
 fn read(path: &Path, fallback_ns: u64, parse_args: bool) -> Result<AgyExtractedSession, String> {
-    if path.extension().and_then(|e| e.to_str()) == Some("db") {
-        return agy_database::extract_session_from_db(path, fallback_ns, parse_args);
+    if matches!(
+        path.extension().and_then(|e| e.to_str()),
+        Some("db" | "sqlite" | "sqlite3")
+    ) {
+        return agy_database::extract_session_from_db(path, fallback_ns, parse_args, "agy");
     }
     let file = fs::File::open(path).map_err(|_| "cannot open a conversation")?;
     let mut incomplete = false;
-    let steps: Vec<_> = BufReader::new(file)
-        .split(b'\n')
-        .map_while(|line| {
-            incomplete |= line.is_err();
-            line.ok()
-        })
-        .filter_map(|line| agy::decode_step_json(&line))
-        .collect();
-    let (tool_calls, usage_records) =
-        agy::extract_steps_for_import(steps, fallback_ns, &[], parse_args);
+    let mut acc = AgyImportAccumulator::new(fallback_ns, parse_args, "agy");
+    for line in BufReader::new(file).split(b'\n') {
+        let Ok(raw) = line else {
+            incomplete = true;
+            break;
+        };
+        if let Some(step) = agy::decode_step_json(&raw) {
+            acc.push_json_step(step);
+        }
+    }
+    let (tool_calls, usage_records) = acc.finish(Vec::new());
     Ok(AgyExtractedSession {
         session_id: path
             .file_stem()
@@ -115,7 +127,7 @@ pub(super) fn collect(
     for path in paths {
         if !matches!(
             path.extension().and_then(|e| e.to_str()),
-            Some("db" | "jsonl")
+            Some("db" | "sqlite" | "sqlite3" | "jsonl")
         ) || !fs::symlink_metadata(&path).is_ok_and(|m| m.is_file())
         {
             continue;
@@ -142,66 +154,19 @@ pub(super) fn collect(
         out.sessions_incomplete += usize::from(session.incomplete);
 
         let mut contains_future = false;
-        let mut units = Vec::new();
-        let mut usage_count = 0;
-        let mut tool_count = 0;
+        let mut usage_count = 0_usize;
+        let mut tool_count = 0_usize;
         for usage in &session.usage_records {
             contains_future |= usage.at_ns > end_ns;
-            if !selected(usage.at_ns) {
-                continue;
+            if selected(usage.at_ns) {
+                usage_count += 1;
             }
-            usage_count += 1;
-            if !ctx.collect_spans {
-                continue;
-            }
-            let key = format!("import:{path_text}#{}", usage.record_key);
-            let group = usage
-                .prompt
-                .map_or_else(|| key.clone(), |index| format!("prompt:{index}"));
-            let span = build_usage_record_span(
-                ctx.agent_id,
-                ctx.client_name,
-                &session.session_id,
-                &key,
-                &hex_id(&format!("{}\0{group}", session.session_id), 16),
-                &usage.model,
-                usage.input_tokens,
-                usage.output_tokens,
-                usage.cache_read_tokens,
-                0,
-                0,
-                usage.at_ns,
-                false,
-            );
-            units.push(vec![encode(&span)?]);
         }
         for call in &session.tool_calls {
             contains_future |= call.at_ns > end_ns;
-            if !selected(call.at_ns) {
-                continue;
+            if selected(call.at_ns) {
+                tool_count += 1;
             }
-            tool_count += 1;
-            if !ctx.collect_spans {
-                continue;
-            }
-            let args = if ctx.strip_args {
-                json!({})
-            } else {
-                sanitize_tool_args(ctx.client_name, &call.raw_args)
-            };
-            let [root, tool] = build_tool_observation_spans(
-                ctx.agent_id,
-                ctx.client_name,
-                &session.session_id,
-                &call.call_id,
-                &call.tool_name,
-                &args,
-                call.failed
-                    .map_or(ToolOutcome::Unknown, ToolOutcome::result),
-                call.at_ns,
-                &[],
-            );
-            units.push(vec![encode(&root)?, encode(&tool)?]);
         }
         out.usage_records_found += usage_count;
         out.tool_calls_found += tool_count;
@@ -209,19 +174,66 @@ pub(super) fn collect(
             continue;
         }
         out.sessions_found += 1;
-        if !units.is_empty() {
-            let spans_accepted = units.iter().map(Vec::len).sum();
-            out.add_session(
+        if ctx.collect_spans {
+            let total_spans = usage_count + tool_count * 2;
+            let session_id = &session.session_id;
+            let usage_iter = session
+                .usage_records
+                .iter()
+                .filter(|usage| selected(usage.at_ns))
+                .map(|usage| {
+                    let key = format!("import:{path_text}#{}", usage.record_key);
+                    let group = usage
+                        .prompt
+                        .map_or_else(|| key.clone(), |index| format!("prompt:{index}"));
+                    let span = build_usage_record_span(
+                        ctx.agent_id,
+                        ctx.client_name,
+                        session_id,
+                        &key,
+                        &hex_id(&format!("{session_id}\0{group}"), 16),
+                        &usage.model,
+                        usage.input_tokens,
+                        usage.output_tokens,
+                        usage.cache_read_tokens,
+                        0,
+                        0,
+                        usage.at_ns,
+                        false,
+                    );
+                    Ok(vec![encode(&span)?])
+                });
+            let tool_iter = session
+                .tool_calls
+                .iter()
+                .filter(|call| selected(call.at_ns))
+                .map(|call| {
+                    let [root, tool] = build_tool_observation_spans(
+                        ctx.agent_id,
+                        ctx.client_name,
+                        session_id,
+                        &call.call_id,
+                        &call.tool_name,
+                        &call.args,
+                        call.failed
+                            .map_or(ToolOutcome::Unknown, ToolOutcome::result),
+                        call.at_ns,
+                        &[],
+                    );
+                    Ok(vec![encode(&root)?, encode(&tool)?])
+                });
+            out.add_session_iter(
                 SessionMeta {
                     path_key,
                     fingerprint: current
                         .filter(|_| !contains_future && !session.incomplete)
                         .map(|fp| FileFingerprint {
-                            spans_accepted,
+                            spans_accepted: total_spans,
                             ..fp
                         }),
                 },
-                units,
+                total_spans,
+                usage_iter.chain(tool_iter),
             )?;
         }
     }

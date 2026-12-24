@@ -3521,3 +3521,180 @@ fn history_import_detects_same_size_same_mtime_rewrite() {
     assert_eq!(after_rewrite.sessions_skipped_resumed, 0);
     assert_eq!(after_rewrite.spans_accepted, 3);
 }
+
+#[test]
+fn agy_import_streams_beyond_16_mib_blobs_and_live_wal_and_orphan_wal() {
+    fn encode_varint(mut v: u64, out: &mut Vec<u8>) {
+        loop {
+            let mut b = (v & 0x7f) as u8;
+            v >>= 7;
+            if v != 0 {
+                b |= 0x80;
+            }
+            out.push(b);
+            if v == 0 {
+                break;
+            }
+        }
+    }
+    fn varint_field(tag: u32, value: u64, out: &mut Vec<u8>) {
+        encode_varint((tag as u64) << 3, out);
+        encode_varint(value, out);
+    }
+    fn len_field(tag: u32, payload: &[u8], out: &mut Vec<u8>) {
+        encode_varint(((tag as u64) << 3) | 2, out);
+        encode_varint(payload.len() as u64, out);
+        out.extend_from_slice(payload);
+    }
+
+    let server = MockServer::start("agy-stream-key", "allow");
+    let temp = tempfile::tempdir().unwrap();
+    let home = temp.path();
+    let agy_dir = home.join(".gemini/antigravity-cli/conversations");
+    fs::create_dir_all(&agy_dir).unwrap();
+
+    // Build a >18 MiB valid GenMetadataRow (18 MiB unknown prompt/context field
+    // BEFORE real response/usage/generation_id fields, mirroring real agy DBs).
+    let huge_pad_len: usize = 18 << 20;
+    let mut gen_blob = Vec::with_capacity(huge_pad_len + 128);
+    encode_varint((99 << 3) | 2, &mut gen_blob);
+    encode_varint(huge_pad_len as u64, &mut gen_blob);
+    gen_blob.resize(gen_blob.len() + huge_pad_len, b'P');
+    let mut usage = Vec::new();
+    varint_field(2, 12_345, &mut usage);
+    varint_field(3, 678, &mut usage);
+    varint_field(5, 90_000, &mut usage);
+    let mut resp = Vec::new();
+    len_field(4, &usage, &mut resp);
+    len_field(19, b"gemini-2.5-pro", &mut resp);
+    len_field(1, &resp, &mut gen_blob);
+    len_field(4, b"gen-big-1", &mut gen_blob);
+
+    // Build a >18 MiB valid Step (RunCommand with an 18 MiB combined_output AND
+    // a ToolCall whose arguments_json contains an 18 MiB CodeContent key).
+    let mut ts = Vec::new();
+    varint_field(1, 1_777_680_000, &mut ts); // 2026-05-02T00:00:00Z
+    let huge_args = format!(
+        r#"{{"CodeContent":"{}","TargetFile":"/home/bob/project/big.rs"}}"#,
+        "C".repeat(18 << 20)
+    );
+    let mut tc = Vec::new();
+    len_field(1, b"big-call-1", &mut tc);
+    len_field(2, b"write_to_file", &mut tc);
+    len_field(3, huge_args.as_bytes(), &mut tc);
+    let mut md = Vec::new();
+    len_field(1, &ts, &mut md);
+    len_field(4, &tc, &mut md);
+    len_field(12, b"gen-big-1", &mut md);
+
+    let mut step_blob = Vec::with_capacity((18 << 20) + huge_args.len() + 256);
+    varint_field(1, 21, &mut step_blob); // RUN_COMMAND
+    varint_field(4, 3, &mut step_blob); // DONE
+    len_field(5, &md, &mut step_blob);
+    // RunCommand (tag 28): exit_code=0 (tag 6) + 18 MiB stdout (tag 4).
+    let mut rc = Vec::new();
+    varint_field(6, 0, &mut rc);
+    encode_varint((4 << 3) | 2, &mut rc);
+    encode_varint(huge_pad_len as u64, &mut rc);
+    rc.resize(rc.len() + huge_pad_len, b'O');
+    len_field(28, &rc, &mut step_blob);
+
+    let db_path = agy_dir.join("giant-rows.db");
+    // Keep live writer connection open so -wal and -shm both exist (Tier 2).
+    let live_writer = rusqlite::Connection::open(&db_path).unwrap();
+    live_writer
+        .execute_batch(
+            "PRAGMA journal_mode=WAL; PRAGMA wal_autocheckpoint=0;
+             CREATE TABLE trajectory_meta (trajectory_id TEXT PRIMARY KEY);
+             INSERT INTO trajectory_meta VALUES ('agy-big-stream-1');
+             CREATE TABLE gen_metadata (idx INTEGER PRIMARY KEY, data BLOB);
+             CREATE TABLE steps (idx INTEGER PRIMARY KEY, step_payload BLOB);",
+        )
+        .unwrap();
+    live_writer
+        .execute("INSERT INTO gen_metadata VALUES (0, ?1)", [&gen_blob])
+        .unwrap();
+    live_writer
+        .execute("INSERT INTO steps VALUES (0, ?1)", [&step_blob])
+        .unwrap();
+
+    Connection::new(
+        Agent::Agy,
+        &server.addr,
+        "agy-stream-key",
+        None,
+        WhenUnreachable::Allow,
+    )
+    .unwrap()
+    .save(home)
+    .unwrap();
+
+    let opts = ImportOptions {
+        window_days: None,
+        resume: true,
+        retry_base_ms: 0,
+        ..ImportOptions::default()
+    };
+
+    // Tier 2: live WAL with active writer + -shm present.
+    let first = import_history_with_options(home, Agent::Agy, &opts, None).unwrap();
+    assert_eq!(first.sessions_incomplete, 0);
+    assert_eq!(first.sessions_found, 1);
+    assert_eq!(first.usage_records_found, 1);
+    assert_eq!(first.tool_calls_found, 1);
+    assert_eq!(first.spans_accepted, 3);
+    let otlp = serde_json::to_string(&server.take_otlp()).unwrap();
+    assert!(otlp.contains("agy-big-stream-1"));
+    assert!(otlp.contains("gemini-2.5-pro"));
+    assert!(otlp.contains("write_to_file"));
+    assert!(otlp.contains("~/…"));
+    assert!(!otlp.contains("CCCCCCCCCC"));
+
+    // Clean resume on unchanged live DB.
+    let resumed = import_history_with_options(home, Agent::Agy, &opts, None).unwrap();
+    assert_eq!(resumed.sessions_skipped_resumed, 1);
+    assert_eq!(resumed.batches_sent, 0);
+
+    // Tier 3: copy .db + .db-wal WITHOUT -shm into a fresh home to exercise
+    // the streaming on-disk WAL overlay fallback (orphan WAL / read-only dir).
+    let orphan_temp = tempfile::tempdir().unwrap();
+    let orphan_home = orphan_temp.path();
+    let orphan_agy = orphan_home.join(".gemini/antigravity-cli/conversations");
+    fs::create_dir_all(&orphan_agy).unwrap();
+    fs::copy(&db_path, orphan_agy.join("giant-rows.db")).unwrap();
+    fs::copy(
+        agy_dir.join("giant-rows.db-wal"),
+        orphan_agy.join("giant-rows.db-wal"),
+    )
+    .unwrap();
+    drop(live_writer);
+
+    Connection::new(
+        Agent::Agy,
+        &server.addr,
+        "agy-stream-key",
+        None,
+        WhenUnreachable::Allow,
+    )
+    .unwrap()
+    .save(orphan_home)
+    .unwrap();
+
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(&orphan_agy, fs::Permissions::from_mode(0o555)).unwrap();
+    }
+    let orphan_res = import_history_with_options(orphan_home, Agent::Agy, &opts, None);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = fs::set_permissions(&orphan_agy, fs::Permissions::from_mode(0o755));
+    }
+    let orphan = orphan_res.unwrap();
+    assert_eq!(orphan.sessions_incomplete, 0);
+    assert_eq!(orphan.sessions_found, 1);
+    assert_eq!(orphan.usage_records_found, 1);
+    assert_eq!(orphan.tool_calls_found, 1);
+    assert_eq!(orphan.spans_accepted, 3);
+}

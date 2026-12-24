@@ -58,6 +58,60 @@ pub(crate) fn contains_pii(text: &str) -> Result<bool, String> {
     Ok(!detect_text(text)?.is_empty())
 }
 
+/// Stream-scan arbitrarily large UTF-8 text for PII in fixed overlapping
+/// windows without loading the full payload into RAM.
+pub(crate) fn contains_pii_reader(reader: &mut impl std::io::Read) -> Result<bool, String> {
+    const WINDOW_BYTES: usize = 65_536;
+    const OVERLAP_BYTES: usize = 4_096;
+
+    let mut buf = Vec::with_capacity(WINDOW_BYTES);
+    let mut scratch = [0_u8; 8192];
+    loop {
+        let mut eof = false;
+        while buf.len() < WINDOW_BYTES {
+            let want = (WINDOW_BYTES - buf.len()).min(scratch.len());
+            let n = match reader.read(&mut scratch[..want]) {
+                Ok(n) => n,
+                Err(err) if err.kind() == std::io::ErrorKind::Interrupted => continue,
+                Err(_) => return Err("local PII stream read failed".into()),
+            };
+            if n == 0 {
+                eof = true;
+                break;
+            }
+            buf.extend_from_slice(&scratch[..n]);
+        }
+        if buf.is_empty() {
+            return Ok(false);
+        }
+        let valid_len = match std::str::from_utf8(&buf) {
+            Ok(s) => s.len(),
+            Err(err) if err.error_len().is_none() && !eof => err.valid_up_to(),
+            Err(_) => return Err("invalid UTF-8 in local PII stream".into()),
+        };
+        if valid_len > 0 {
+            let text = std::str::from_utf8(&buf[..valid_len])
+                .map_err(|_| "invalid UTF-8 in local PII stream".to_owned())?;
+            match detect_text(text) {
+                Ok(findings) if !findings.is_empty() => return Ok(true),
+                Ok(_) => {}
+                Err(_) => return Ok(true),
+            }
+        }
+        if eof {
+            return Ok(false);
+        }
+        let mut keep_from = valid_len.saturating_sub(OVERLAP_BYTES);
+        while keep_from < valid_len && (buf[keep_from] & 0xc0) == 0x80 {
+            keep_from += 1;
+        }
+        if keep_from == 0 {
+            return Err("invalid UTF-8 in local PII stream".into());
+        }
+        buf.drain(..keep_from);
+    }
+}
+
 pub fn detect(text: &str) -> Result<Vec<Finding>, String> {
     if text.len() > TEXT_BYTES_MAX {
         return Err("local PII analysis limit exceeded".into());
@@ -289,4 +343,24 @@ fn transcript_detection_respects_finding_limits(tc: hegel::TestCase) {
     } else {
         assert_eq!(result, Ok(true));
     }
+}
+
+#[cfg(test)]
+#[hegel::test]
+#[allow(clippy::unwrap_used)]
+fn streaming_pii_reader_handles_window_and_utf8_boundaries(tc: hegel::TestCase) {
+    use hegel::generators as gs;
+    let prefix_len = tc.draw(gs::integers::<usize>().min_value(65_520).max_value(65_550));
+    let has_pii = tc.draw(gs::booleans());
+    let multibyte = tc.draw(gs::sampled_from(vec!["a", "é", "日", "🚀"]));
+    let mut payload = "x".repeat(prefix_len);
+    payload.push_str(multibyte);
+    if has_pii {
+        payload.push_str(" boundary.user@example.com ");
+    } else {
+        payload.push_str(" clean output tail ");
+    }
+    payload.push_str(&"y".repeat(4096));
+    let mut cursor = std::io::Cursor::new(payload.as_bytes());
+    assert_eq!(contains_pii_reader(&mut cursor).unwrap(), has_pii);
 }

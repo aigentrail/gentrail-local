@@ -46,22 +46,31 @@ pub(super) struct Writer {
 }
 
 impl Writer {
-    pub(super) fn add_session(
+    pub(super) fn add_session_iter<I>(
         &mut self,
         meta: SessionMeta,
-        units: Vec<Vec<Vec<u8>>>,
-    ) -> Result<(), String> {
-        let count = units.iter().map(Vec::len).sum();
+        total_spans: usize,
+        units: I,
+    ) -> Result<(), String>
+    where
+        I: IntoIterator<Item = Result<Vec<Vec<u8>>, String>>,
+    {
+        if total_spans == 0 {
+            return Ok(());
+        }
         let session = Arc::new(Session {
             meta,
-            remaining: AtomicUsize::new(count),
+            remaining: AtomicUsize::new(total_spans),
         });
         self.totals.sessions.fetch_add(1, Ordering::Relaxed);
-        self.totals.spans.fetch_add(count, Ordering::Relaxed);
+        self.totals.spans.fetch_add(total_spans, Ordering::Relaxed);
+        let mut emitted = 0_usize;
         for unit in units {
+            let unit = unit?;
             if unit.is_empty() {
                 continue;
             }
+            emitted += unit.len();
             // Never split an observation root from its tool span.
             let bytes: usize = unit.iter().map(|s| s.len() + 1).sum();
             if !self.batch.spans.is_empty()
@@ -80,6 +89,7 @@ impl Writer {
             self.batch.span_bytes += bytes;
             self.batch.spans.extend(unit);
         }
+        debug_assert_eq!(emitted, total_spans);
         Ok(())
     }
 

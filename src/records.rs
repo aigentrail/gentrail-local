@@ -211,6 +211,37 @@ impl RecordState {
         Ok(())
     }
 
+    /// Stream-scan an arbitrarily large output payload for PII in fixed windows
+    /// without allocating the full text in RAM.
+    pub(crate) fn count_output_reader(
+        &self,
+        reader: &mut impl std::io::Read,
+        presidio_preview: Option<&str>,
+        counts: &mut Counts,
+    ) -> Result<(), String> {
+        let mut detected = crate::pii::contains_pii_reader(reader)?;
+        if !detected
+            && let Some(detector) = &self.detector
+            && let Some(text) = presidio_preview
+            && !text.trim().is_empty()
+        {
+            if !self
+                .timestamp
+                .is_some_and(|time| detector.window.contains(&time))
+            {
+                detector.partial.set(true);
+                return Ok(());
+            }
+            detected = !detector
+                .client
+                .detect(text)
+                .map_err(|error| format!("Presidio scan incomplete: {error}"))?
+                .is_empty();
+        }
+        counts.potential_pii_outputs += u64::from(detected);
+        Ok(())
+    }
+
     pub(crate) fn finish(mut self, report: &mut Report) {
         report.coverage.unresolved_tool_calls += self.unresolved_calls();
         report.diagnostics.merge(self.diagnostics);

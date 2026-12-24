@@ -8,6 +8,7 @@ use std::path::Path;
 const COLLECTOR_FILES: &[&str] = &[
     "src/agy.rs",
     "src/agy_database.rs",
+    "src/agy_proto_stream.rs",
     "src/gitleaks_rules.json",
     "src/harness.rs",
     "src/pii.rs",
@@ -20,6 +21,7 @@ const COLLECTOR_FILES: &[&str] = &[
     "src/saas/receipts.rs",
     "src/saas/upload.rs",
     "src/saas_rollout.rs",
+    "src/sqlite_snapshot.rs",
 ];
 
 fn main() {
