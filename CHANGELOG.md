@@ -8,6 +8,21 @@ and this project adheres to
 
 ## [Unreleased]
 
+## [0.8.9] - 2026-12-23
+
+### Added
+
+- Automatic history-import cursor invalidation across server org resets
+  (`Gentrail-Trace-Epoch`), parser or emitter upgrades (compile-time collector
+  source hash), and in-place file rewrites (bounded head and tail content
+  hashes, including Antigravity `.db-wal` files).
+
+### Fixed
+
+- Disabled local skip caching whenever an ingest endpoint omits
+  `Gentrail-Trace-Epoch`, and aborted immediately with clear retry guidance when
+  an org reset happens mid-import.
+
 ## [0.8.8] - 2026-12-23
 
 ### Added
