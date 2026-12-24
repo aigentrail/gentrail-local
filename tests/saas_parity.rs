@@ -5101,3 +5101,127 @@ fn an_agent_with_only_unsupported_history_is_still_reported() {
         [("codex", Some(1), Some(1)), ("agy", Some(1), Some(1))]
     );
 }
+
+#[test]
+fn supporting_requests_are_matched_by_id_and_never_added_to_usage() {
+    let server = MockServer::start("supporting-key", "allow");
+    let temp = tempfile::tempdir().unwrap();
+    let home = temp.path();
+    let omp = home.join(".omp/agent/sessions/-demo-");
+    fs::create_dir_all(&omp).unwrap();
+    let at = |second: u8| format!("2026-12-24T00:00:{second:02}Z");
+    let usage = |input: u64, cost: Option<f64>| {
+        let mut usage = json!({"input": input, "output": 10, "cacheRead": 0, "cacheWrite": 0});
+        if let Some(total) = cost {
+            usage["cost"] = json!({"total": total});
+        }
+        usage
+    };
+    let chat = |id: &str, second, input| {
+        json!({"type": "message", "id": id, "timestamp": at(second), "message": {
+            "role": "assistant", "model": "chat-model", "usage": usage(input, Some(0.5)), "content": []}})
+    };
+    let support = |id: &str, second, input, cost| {
+        json!({"type": "model_usage", "id": id, "timestamp": at(second), "purpose": "title",
+            "provider": "demo", "model": "small-model", "usage": usage(input, cost)})
+    };
+    let write = |name: &str, header: Value, entries: &[Value]| {
+        let text: String = std::iter::once(&header)
+            .chain(entries)
+            .map(|entry| format!("{entry}\n"))
+            .collect();
+        fs::write(omp.join(name), text).unwrap();
+    };
+    write(
+        "main.jsonl",
+        json!({"type": "session", "id": "main"}),
+        &[
+            support("title", 1, 90, Some(0.001)),
+            chat("answer", 2, 990),
+            support("search", 3, 190, Some(0.0025)),
+            // The request behind an answer that is already in the usage.
+            support("answer", 2, 990, Some(0.5)),
+            // Runs on this computer, so there are no tokens to count.
+            json!({"type": "model_usage", "id": "local", "timestamp": at(4),
+                "model": "tiny", "usage": {"input": 0, "output": 0}}),
+            // Only IDs that also agree on the time are the same request.
+            support("title", 9, 40, Some(0.0005)),
+        ],
+    );
+    // A fork copies earlier entries with the same IDs.
+    write(
+        "fork.jsonl",
+        json!({"type": "session", "id": "fork", "parentSession": "main", "forkTrigger": "fork"}),
+        &[
+            support("title", 1, 90, Some(0.001)),
+            chat("answer", 2, 990),
+            chat("next", 5, 490),
+        ],
+    );
+    connect(&server, home, Agent::Omp, "supporting-key");
+    let report = import_history_with_options(home, Agent::Omp, &whole_history(), None).unwrap();
+    assert_eq!(
+        serde_json::to_value(&report).unwrap()["supporting_requests"],
+        json!({
+            "included": {"requests": 2, "tokens": 1500, "recorded_cost_usd": 1.0},
+            "included_copies": {"requests": 1, "tokens": 1000, "recorded_cost_usd": 0.5},
+            "overlapping": {"requests": 2, "tokens": 1100, "recorded_cost_usd": 0.501},
+            "excluded": {"requests": 3, "tokens": 350, "recorded_cost_usd": 0.004},
+        })
+    );
+    let spans = uploaded_spans(&server);
+    assert!(
+        !serde_json::to_string(&spans)
+            .unwrap()
+            .contains("small-model")
+    );
+    assert_eq!(report.usage_records_found, 3);
+
+    let run = |extra: &[&str]| {
+        let output = isolated_command(env!("CARGO_BIN_EXE_gentrail"), home)
+            .args(["history-import", "--agent", "omp", "--all"])
+            .args(extra)
+            .output()
+            .unwrap();
+        String::from_utf8(output.stdout).unwrap()
+    };
+    let text = run(&["--dry-run"]);
+    assert!(
+        text.contains("Supporting requests (omp): 3 not included (350 tokens, under $0.01 recorded by omp), 2 already counted (1100 tokens, $0.50 recorded by omp). These are calls such as titles, search and compaction. They aren't confirmed extra charges.\n"),
+        "{text}"
+    );
+    assert!(
+        text.contains("Repeated requests (omp): 1 model usage record(s) also appear in another session file, as after a fork (1000 tokens, $0.50 recorded by omp). They are sent once per file.\n"),
+        "{text}"
+    );
+
+    // A missing price is unknown, not free.
+    write(
+        "unpriced.jsonl",
+        json!({"type": "session", "id": "unpriced"}),
+        &[support("recap", 7, 20, None)],
+    );
+    let text = run(&["--dry-run"]);
+    assert!(
+        text.contains("4 not included (380 tokens, cost not recorded for all)"),
+        "{text}"
+    );
+
+    // Other agents don't record these calls. Report nothing rather than zero.
+    let claude = import_history_with_options(
+        home,
+        Agent::Claude,
+        &ImportOptions {
+            dry_run: true,
+            ..whole_history()
+        },
+        None,
+    )
+    .unwrap();
+    assert!(
+        serde_json::to_value(&claude)
+            .unwrap()
+            .get("supporting_requests")
+            .is_none()
+    );
+}

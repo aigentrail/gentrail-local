@@ -1,7 +1,10 @@
-//! What an import did with every history file it found.
+//! What an import did with every history file and model request it found.
 use crate::fix::Agent;
-use serde::Serialize;
-use std::path::{Path, PathBuf};
+use serde::{Serialize, Serializer};
+use std::{
+    collections::HashSet,
+    path::{Path, PathBuf},
+};
 
 /// Each file counts once: `found` is the sum of the five outcomes after it.
 #[derive(Clone, Debug, Default, Serialize, PartialEq, Eq)]
@@ -105,4 +108,117 @@ pub(super) fn first_location(agent: Agent, path: &Path) -> Option<PathBuf> {
     }
     let sessions = folder.parent()?.join("sessions");
     Some(sessions.join(year).join(month).join(day).join(name))
+}
+
+/// One model request in an omp transcript. Its ID and time stay the same in
+/// every copy of the session.
+pub(super) struct Request {
+    pub id: String,
+    pub at_ns: u64,
+    pub supporting: bool,
+    pub tokens: i64,
+    pub cost_usd: Option<f64>,
+}
+
+#[derive(Clone, Debug, Serialize, PartialEq, Eq)]
+pub struct RequestTotals {
+    pub requests: usize,
+    pub tokens: u64,
+    /// The agent's own API price estimate. None when any request lacks one.
+    #[serde(rename = "recorded_cost_usd", serialize_with = "usd")]
+    pub recorded_cost_micros: Option<u64>,
+}
+
+fn usd<S: Serializer>(micros: &Option<u64>, serializer: S) -> Result<S::Ok, S::Error> {
+    micros
+        .map(|micros| micros as f64 / 1e6)
+        .serialize(serializer)
+}
+
+impl Default for RequestTotals {
+    fn default() -> Self {
+        Self {
+            requests: 0,
+            tokens: 0,
+            recorded_cost_micros: Some(0),
+        }
+    }
+}
+
+impl RequestTotals {
+    fn add(&mut self, request: &Request) {
+        self.requests += 1;
+        self.tokens = self.tokens.saturating_add(request.tokens.max(0) as u64);
+        self.recorded_cost_micros = self
+            .recorded_cost_micros
+            .zip(request.cost_usd)
+            .map(|(sum, usd)| sum.saturating_add((usd * 1e6).round() as u64));
+    }
+
+    fn amount(&self, agent: &str) -> String {
+        let cost = match self.recorded_cost_micros {
+            None => "cost not recorded for all".to_owned(),
+            Some(1..10_000) => format!("under $0.01 recorded by {agent}"),
+            Some(micros) => format!("${:.2} recorded by {agent}", micros as f64 / 1e6),
+        };
+        format!("{} tokens, {cost}", self.tokens)
+    }
+}
+
+/// Requests an agent made outside the conversation, compared with the usage
+/// in the same import. Nothing here is added to that usage.
+#[derive(Clone, Debug, Default, Serialize, PartialEq, Eq)]
+pub struct SupportingRequests {
+    /// Conversation requests in the import, each counted once.
+    pub included: RequestTotals,
+    /// Conversation requests that another session file repeats, as a fork
+    /// does. Every file sends its own copy.
+    pub included_copies: RequestTotals,
+    /// Supporting requests already counted under the same ID.
+    pub overlapping: RequestTotals,
+    /// Supporting requests that no upload contains.
+    pub excluded: RequestTotals,
+}
+
+impl SupportingRequests {
+    pub(super) fn reconcile(requests: &[Request]) -> Self {
+        let mut totals = Self::default();
+        let mut seen = HashSet::new();
+        // Conversation usage claims an ID first, whatever the file order.
+        for supporting in [false, true] {
+            for request in requests.iter().filter(|r| r.supporting == supporting) {
+                let first = seen.insert((request.id.as_str(), request.at_ns));
+                match (supporting, first) {
+                    (false, true) => &mut totals.included,
+                    (false, false) => &mut totals.included_copies,
+                    (true, false) => &mut totals.overlapping,
+                    (true, true) => &mut totals.excluded,
+                }
+                .add(request);
+            }
+        }
+        totals
+    }
+
+    /// Lines for people. Empty when there is nothing to reconcile.
+    pub fn summary(&self, agent: &str) -> String {
+        let mut text = String::new();
+        if self.excluded.requests + self.overlapping.requests > 0 {
+            text.push_str(&format!(
+                "Supporting requests ({agent}): {} not included ({}), {} already counted ({}). These are calls such as titles, search and compaction. They aren't confirmed extra charges.\n",
+                self.excluded.requests,
+                self.excluded.amount(agent),
+                self.overlapping.requests,
+                self.overlapping.amount(agent),
+            ));
+        }
+        if self.included_copies.requests > 0 {
+            text.push_str(&format!(
+                "Repeated requests ({agent}): {} model usage record(s) also appear in another session file, as after a fork ({}). They are sent once per file.\n",
+                self.included_copies.requests,
+                self.included_copies.amount(agent),
+            ));
+        }
+        text
+    }
 }

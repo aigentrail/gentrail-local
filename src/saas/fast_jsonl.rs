@@ -65,6 +65,10 @@ pub(super) struct FastLine<'a> {
         deserialize_with = "de_opt_str"
     )]
     pub fork_trigger: Option<Cow<'a, str>>,
+    /// Only on omp's `model_usage` records. Kept raw so that another agent's
+    /// field with the same name can't make a line unreadable.
+    #[serde(default, borrow)]
+    pub usage: Option<&'a RawValue>,
     #[serde(
         rename = "parentToolCallId",
         default,
@@ -139,6 +143,15 @@ impl<'a> FastLine<'a> {
             _ => self.session_id.as_deref(),
         }
         .filter(|s| !s.is_empty())
+    }
+
+    /// Tokens of a call that omp made outside the conversation, such as a
+    /// session title, a web search or a compaction.
+    pub fn supporting_usage(&self) -> Option<FastUsage> {
+        if self.kind.as_deref() != Some("model_usage") {
+            return None;
+        }
+        serde_json::from_str(self.usage?.get()).ok()
     }
 
     pub fn timestamp_ns(&self, fallback_ns: u64) -> u64 {
@@ -283,6 +296,14 @@ pub(super) struct FastUsage {
     pub cache_creation_input_tokens: Option<i64>,
     #[serde(default)]
     pub cache_creation: Option<FastCacheCreation>,
+    /// What the agent itself recorded for the call, in USD.
+    #[serde(default, deserialize_with = "de_recorded_cost")]
+    pub cost: Option<f64>,
+}
+
+fn de_recorded_cost<'de, D: Deserializer<'de>>(deserializer: D) -> Result<Option<f64>, D::Error> {
+    let cost = serde_json::Value::deserialize(deserializer)?;
+    Ok(cost["total"].as_f64().filter(|usd| *usd >= 0.0))
 }
 
 impl FastUsage {

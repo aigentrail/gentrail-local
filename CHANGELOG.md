@@ -18,6 +18,12 @@ and this project adheres to
 - Codex sessions in `~/.codex/archived_sessions` are included in history
   imports, replay and AI review. Archiving a session after it was imported
   doesn't count its usage again.
+- `omp` imports report the model requests made outside the conversation, such as
+  titles, web search and compaction. They are matched by request ID and time
+  against the usage in the same import, then shown as already counted or not
+  included, with tokens and the cost that `omp` recorded. They are not added to
+  the uploaded usage. The report also counts requests that a forked session
+  repeats.
 
 ### Fixed
 

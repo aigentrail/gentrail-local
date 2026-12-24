@@ -2052,10 +2052,19 @@ fn sync_text(report: &gentrail_local::saas::HistoryImportReport) -> String {
 }
 
 fn write_coverage(report: &gentrail_local::saas::HistoryImportReport) -> Result<(), String> {
-    match report.coverage.summary(&report.agent, report.dry_run) {
-        Some(line) => write_output(format!("{line}\n").as_bytes()),
-        None => Ok(()),
+    if let Some(line) = report.coverage.summary(&report.agent, report.dry_run) {
+        write_output(format!("{line}\n").as_bytes())?;
     }
+    if let Some(requests) = &report.supporting_requests {
+        let summary = requests.summary(&report.agent);
+        write_output(summary.as_bytes())?;
+        if !summary.is_empty() && report.coverage.already_imported > 0 {
+            write_output(
+                b"Files already imported were not compared. Use --dry-run to compare all files.\n",
+            )?;
+        }
+    }
+    Ok(())
 }
 
 fn write_import_hint(

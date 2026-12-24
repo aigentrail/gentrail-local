@@ -261,6 +261,14 @@ opened or parsed. Compressed Codex sessions are found but can’t be read yet. R
 without uploading. On upload, the span line shows how many records were new and
 how many the server already had.
 
+For `omp`, the report also compares supporting requests with the usage in the
+import. These are model calls outside the conversation, such as session titles,
+web search and compaction. A request that shares its ID and time with an
+included one counts as already counted. The rest are listed as not included.
+They are never uploaded as usage, and their recorded cost isn’t a confirmed
+extra charge. Other agents don’t record these calls. The JSON report has the
+same totals under `supporting_requests`.
+
 Each uploaded usage record names the session's project when your organization
 allows it. The name is the last part of the working folder, such as `acme-api`.
 The path is never sent. A folder name that contains masked data or unusual

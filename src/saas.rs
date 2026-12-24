@@ -12,7 +12,7 @@ mod multi;
 mod receipts;
 mod upload;
 
-pub use coverage::HistoryCoverage;
+pub use coverage::{HistoryCoverage, RequestTotals, SupportingRequests};
 pub use multi::{
     ImportAgent, InterruptedImport, MultiHistoryImportReport, discover_local_session_counts,
     empty_import_hint, import_all_history_in_scope, import_all_history_with_options,
@@ -942,6 +942,9 @@ pub struct HistoryImportReport {
     #[serde(skip_serializing_if = "is_zero")]
     pub sessions_incomplete: usize,
     pub coverage: HistoryCoverage,
+    /// Covers the files read by this run. Only omp records these requests.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub supporting_requests: Option<SupportingRequests>,
     pub retries: usize,
     pub compressed_bytes_sent: usize,
     pub elapsed_ms: u64,
@@ -2025,6 +2028,8 @@ pub fn import_history_in_scope(
     report.sessions_skipped_resumed = collected.sessions_skipped_resumed;
     report.sessions_incomplete = collected.sessions_incomplete;
     report.coverage = collected.coverage;
+    report.supporting_requests =
+        (agent == Agent::Omp).then(|| SupportingRequests::reconcile(&collected.requests));
     report.strip_args = options.strip_args;
     report.project_names = (!options.dry_run).then(|| project_names.as_str());
     report.elapsed_ms = started.elapsed().as_millis() as u64;
@@ -2341,6 +2346,7 @@ struct CollectedImport {
     tool_calls_found: usize,
     usage_records_found: usize,
     coverage: HistoryCoverage,
+    requests: Vec<coverage::Request>,
     writer: Option<upload::Writer>,
 }
 
@@ -2689,6 +2695,7 @@ fn process_jsonl_file(
     let mut session_units: Vec<Vec<Vec<u8>>> = Vec::new();
     let mut turn_idx = 0usize;
     let mut lines_not_read = 0usize;
+    let mut requests: Vec<coverage::Request> = Vec::new();
     let mut session_usage_count = 0usize;
 
     let mut reader = std::io::BufReader::with_capacity(64 * 1024, file);
@@ -2777,6 +2784,29 @@ fn process_jsonl_file(
             contains_future |= at_ns > end_ns;
             if !selected {
                 continue;
+            }
+            // One request keeps its ID in every copy of a session. Without an
+            // ID it can only match itself.
+            let mut note_request = |usage: &fast_jsonl::FastUsage, supporting: bool| {
+                let (input, output, cache_read, write_5m, write_1h) = usage.counts();
+                let tokens = [input, output, cache_read, write_5m, write_1h]
+                    .into_iter()
+                    .fold(0i64, i64::saturating_add);
+                if ctx.agent == Agent::Omp && tokens > 0 {
+                    requests.push(coverage::Request {
+                        id: match rec.id.as_deref().filter(|id| !id.is_empty()) {
+                            Some(id) => id.to_owned(),
+                            None => format!("{path_text}#{record_idx}"),
+                        },
+                        at_ns,
+                        supporting,
+                        tokens,
+                        cost_usd: usage.cost,
+                    });
+                }
+            };
+            if let Some(usage) = rec.supporting_usage() {
+                note_request(&usage, true);
             }
             if let Some(msg) = rec.message.as_ref() {
                 if msg.role.as_deref() == Some("toolResult")
@@ -2878,6 +2908,7 @@ fn process_jsonl_file(
                                 session_units.push(vec![encoded]);
                             }
                         }
+                        note_request(u, false);
                         session_usage_count += 1;
                     }
                 }
@@ -3128,6 +3159,7 @@ fn process_jsonl_file(
     guard.usage_records_found += session_usage_count;
     guard.tool_calls_found += session_tool_count;
     guard.coverage.lines_not_read += lines_not_read;
+    guard.requests.append(&mut requests);
     if session_usage_count + session_tool_count == 0 {
         return Ok(if turn_idx == 0 && lines_not_read > 0 {
             Outcome::Failed
