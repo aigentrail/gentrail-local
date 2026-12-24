@@ -309,9 +309,7 @@ pub fn import_all_history_in_scope(
     if options.dry_run {
         for agent in Agent::ALL {
             let report = import_history_in_scope(home, agent, options, None, end, scope)?;
-            if report.sessions_found + report.sessions_skipped_resumed + report.sessions_incomplete
-                > 0
-            {
+            if report.coverage.found + report.coverage.folders_not_read > 0 {
                 multi.reports.push(report);
             }
         }

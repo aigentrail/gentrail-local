@@ -3,13 +3,16 @@
 //! export (`POST /v1/traces`) across all five harnesses (including OMP).
 
 mod admission;
+mod attribution;
 mod conversations;
+mod coverage;
 mod fast_jsonl;
 pub(crate) mod live;
 mod multi;
 mod receipts;
 mod upload;
 
+pub use coverage::{HistoryCoverage, RequestTotals, SupportingRequests};
 pub use multi::{
     ImportAgent, InterruptedImport, MultiHistoryImportReport, discover_local_session_counts,
     empty_import_hint, import_all_history_in_scope, import_all_history_with_options,
@@ -17,7 +20,9 @@ pub use multi::{
 };
 
 use crate::{fix::Agent, report::Report, scope::Scope};
+use attribution::{ProjectNames, project_attr};
 use chrono::{DateTime, Utc};
+use coverage::Outcome;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
@@ -165,6 +170,16 @@ impl Connection {
             .unwrap_or(&self.endpoint)
             .trim_end_matches('/');
         format!("{base}/api/v1/access")
+    }
+
+    /// Hook settings an administrator chose for the organization.
+    fn controls_url(&self) -> String {
+        let base = self
+            .endpoint
+            .strip_suffix("/api/v1/decide")
+            .unwrap_or(&self.endpoint)
+            .trim_end_matches('/');
+        format!("{base}/api/v1/guard/controls")
     }
 
     pub fn policy_bundle_url(&self) -> String {
@@ -918,10 +933,18 @@ pub struct HistoryImportReport {
     pub spans_replayed: Option<usize>,
     pub batches_sent: usize,
     pub strip_args: bool,
+    /// `sent`, `hidden` by the organization, or `unsupported` by the server.
+    /// Absent from a dry run, which doesn't contact the server.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub project_names: Option<&'static str>,
     pub sessions_skipped_resumed: usize,
     /// Session files that could not be read in full. Never checkpointed.
     #[serde(skip_serializing_if = "is_zero")]
     pub sessions_incomplete: usize,
+    pub coverage: HistoryCoverage,
+    /// Covers the files read by this run. Only omp records these requests.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub supporting_requests: Option<SupportingRequests>,
     pub retries: usize,
     pub compressed_bytes_sent: usize,
     pub elapsed_ms: u64,
@@ -1447,6 +1470,8 @@ fn tool_observation_trace_id(
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub(crate) struct SubagentMeta {
     pub is_subagent: bool,
+    /// Reviews a session on its own. Nobody delegated work to it.
+    pub is_advisor: bool,
     pub parent_session_id: Option<String>,
     pub child_session_id: Option<String>,
     pub parent_tool_call_id: Option<String>,
@@ -1457,6 +1482,9 @@ impl SubagentMeta {
         let mut attrs = Vec::new();
         if self.is_subagent {
             attrs.push(attr_str("gentrail.subagent", "true"));
+        }
+        if self.is_advisor {
+            attrs.push(attr_str("gentrail.advisor", "true"));
         }
         if let Some(parent) = self
             .parent_session_id
@@ -1481,6 +1509,13 @@ impl SubagentMeta {
         }
         attrs
     }
+
+    /// Trace IDs always use the session that wrote the record. The server
+    /// keeps one row per ID, so an ID that followed the parent would count a
+    /// call twice once a release learns who that parent is.
+    fn writer<'a>(&'a self, session_id: &'a str) -> &'a str {
+        self.child_session_id.as_deref().unwrap_or(session_id)
+    }
 }
 
 /// Build the parent `invoke_agent` + child `execute_tool` / `TOOL` OTLP span
@@ -1496,9 +1531,11 @@ fn build_tool_observation_spans(
     sanitized_args: &Value,
     outcome: ToolOutcome,
     at_ns: u64,
-    extra_attrs: &[Value],
+    subagent: &SubagentMeta,
 ) -> [Value; 2] {
-    let trace_id = tool_observation_trace_id(agent_id, client_name, session_id, call_id);
+    let writer = subagent.writer(session_id);
+    let trace_id = tool_observation_trace_id(agent_id, client_name, writer, call_id);
+    let extra_attrs = subagent.extra_attrs();
     let root_span_id = hex_id(&format!("{trace_id}:Tool observation"), 8);
     let tool_span_id = hex_id(&format!("{trace_id}\0tool"), 8);
     let (status_str, status_code, output_text) = outcome.status();
@@ -1534,7 +1571,7 @@ fn build_tool_observation_spans(
         attr_str("input.value", &args_json),
         attr_str("output.value", output_text),
     ];
-    tool_attrs.extend(extra_attrs.iter().cloned());
+    tool_attrs.extend(extra_attrs);
 
     let root = json!({
         "traceId": trace_id,
@@ -1577,10 +1614,12 @@ fn build_usage_record_span(
     cache_write_1h: i64,
     at_ns: u64,
     subagent: &SubagentMeta,
+    project: Option<Value>,
 ) -> Value {
     let total = input + output + cache_read + cache_write_5m + cache_write_1h;
+    let writer = subagent.writer(session_id);
     let trace_key = format!(
-        "usage\0{client_name}\0history-import\0{agent_id}\0{session_id}\0{record_key}\0{model}"
+        "usage\0{client_name}\0history-import\0{agent_id}\0{writer}\0{record_key}\0{model}"
     );
     let trace_id = hex_id(&trace_key, 16);
     let span_id = hex_id(&format!("{trace_id}:Model usage"), 8);
@@ -1612,11 +1651,19 @@ fn build_usage_record_span(
         attr_int("gentrail.usage.cache_write_5m_tokens", cache_write_5m),
         attr_int("gentrail.usage.cache_write_1h_tokens", cache_write_1h),
         attr_int("gen_ai.usage.total_tokens", total),
+        // Always answer. A missing value means that an older client didn't
+        // look, and must not read as "no subagents".
+        attr_str(
+            "gentrail.usage.subagent",
+            if subagent.is_subagent {
+                "true"
+            } else {
+                "false"
+            },
+        ),
     ];
-    if subagent.is_subagent {
-        attrs.push(attr_str("gentrail.usage.subagent", "true"));
-    }
     attrs.extend(subagent.extra_attrs());
+    attrs.extend(project);
     json!({
         "traceId": trace_id,
         "spanId": span_id,
@@ -1910,6 +1957,10 @@ pub fn import_history_in_scope(
     } else {
         None
     };
+    let project_names = match conn.as_ref().filter(|_| !options.dry_run) {
+        Some(c) => ProjectNames::fetch(c, options.max_retries, options.retry_base_ms)?,
+        None => ProjectNames::Unsupported,
+    };
     let window_start = cutoff.map(|t| t.duration_since(UNIX_EPOCH).unwrap_or_default());
     let mut state = if options.resume || options.reset_cursor {
         load_import_state(home)?
@@ -1940,6 +1991,8 @@ pub fn import_history_in_scope(
         None
     };
     let ctx = CollectContext {
+        home,
+        project_names,
         agent,
         end,
         scope,
@@ -1974,7 +2027,11 @@ pub fn import_history_in_scope(
     report.usage_records_found = collected.usage_records_found;
     report.sessions_skipped_resumed = collected.sessions_skipped_resumed;
     report.sessions_incomplete = collected.sessions_incomplete;
+    report.coverage = collected.coverage;
+    report.supporting_requests =
+        (agent == Agent::Omp).then(|| SupportingRequests::reconcile(&collected.requests));
     report.strip_args = options.strip_args;
+    report.project_names = (!options.dry_run).then(|| project_names.as_str());
     report.elapsed_ms = started.elapsed().as_millis() as u64;
     Ok(report)
 }
@@ -2004,6 +2061,7 @@ fn collect(
                 continue;
             };
             if !resolved.starts_with(&canonical_home) || resolved == canonical_home {
+                collected.coverage.folders_not_read += 1;
                 continue;
             }
             match spec.sessions.format {
@@ -2287,6 +2345,8 @@ struct CollectedImport {
     sessions_incomplete: usize,
     tool_calls_found: usize,
     usage_records_found: usize,
+    coverage: HistoryCoverage,
+    requests: Vec<coverage::Request>,
     writer: Option<upload::Writer>,
 }
 
@@ -2308,6 +2368,8 @@ impl CollectedImport {
 }
 
 struct CollectContext<'a> {
+    home: &'a Path,
+    project_names: ProjectNames,
     agent: Agent,
     end: SystemTime,
     scope: &'a Scope,
@@ -2450,23 +2512,37 @@ fn observe_turn(record: &Value, index: usize, turn: &mut Option<String>) {
     }
 }
 
-fn collect_jsonl_paths(dir: &Path, depth: u8, out: &mut Vec<PathBuf>) {
-    if depth > 4 {
-        return;
-    }
-    let Ok(entries) = fs::read_dir(dir) else {
+fn collect_jsonl_paths(
+    dir: &Path,
+    depth: u8,
+    out: &mut Vec<PathBuf>,
+    coverage: &mut HistoryCoverage,
+) {
+    let Some(entries) = (depth <= 4).then(|| fs::read_dir(dir).ok()).flatten() else {
+        coverage.folders_not_read += 1;
         return;
     };
     let mut paths: Vec<PathBuf> = entries.flatten().map(|entry| entry.path()).collect();
     paths.sort();
     for path in paths {
+        let name = path.file_name().and_then(|n| n.to_str()).unwrap_or("");
+        let compressed = [".zst", ".gz"]
+            .iter()
+            .find_map(|ext| name.strip_suffix(ext))
+            .filter(|plain| plain.ends_with(".jsonl"));
         if path.is_symlink() {
-            continue;
-        }
-        if path.is_dir() {
-            collect_jsonl_paths(&path, depth + 1, out);
-        } else if path.extension().and_then(|e| e.to_str()) == Some("jsonl") {
+            if name.ends_with(".jsonl") {
+                coverage.add(Outcome::Excluded);
+            }
+        } else if path.is_dir() {
+            collect_jsonl_paths(&path, depth + 1, out, coverage);
+        } else if name.ends_with(".jsonl") {
             out.push(path);
+        } else if let Some(plain) = compressed
+            // Both exist for a moment while an agent compresses a session.
+            && !path.with_file_name(plain).exists()
+        {
+            coverage.add(Outcome::Unsupported);
         }
     }
 }
@@ -2478,7 +2554,7 @@ fn collect_session_records(
     depth: u8,
 ) -> Result<(), String> {
     let mut paths = Vec::new();
-    collect_jsonl_paths(dir, depth, &mut paths);
+    collect_jsonl_paths(dir, depth, &mut paths, &mut out.coverage);
     if paths.is_empty() {
         return Ok(());
     }
@@ -2515,7 +2591,8 @@ fn collect_session_records(
                     let Some(path) = paths.get(idx) else {
                         return;
                     };
-                    if let Err(err) = process_jsonl_file(
+                    match process_jsonl_file(
+                        dir,
                         path,
                         ctx,
                         source,
@@ -2524,11 +2601,18 @@ fn collect_session_records(
                         &mut line_buf,
                         &out_lock,
                     ) {
-                        if let Ok(mut slot) = first_err.lock() {
-                            slot.get_or_insert(err);
+                        Ok(outcome) => out_lock
+                            .lock()
+                            .unwrap_or_else(|e| e.into_inner())
+                            .coverage
+                            .add(outcome),
+                        Err(err) => {
+                            if let Ok(mut slot) = first_err.lock() {
+                                slot.get_or_insert(err);
+                            }
+                            aborted.store(true, Ordering::Release);
+                            return;
                         }
-                        aborted.store(true, Ordering::Release);
-                        return;
                     }
                 }
             });
@@ -2540,7 +2624,9 @@ fn collect_session_records(
     Ok(())
 }
 
+#[allow(clippy::too_many_arguments)]
 fn process_jsonl_file(
+    root: &Path,
     path: &Path,
     ctx: &CollectContext<'_>,
     source: crate::report::Source,
@@ -2548,18 +2634,23 @@ fn process_jsonl_file(
     end_ns: u64,
     line_buf: &mut Vec<u8>,
     out_lock: &Mutex<&mut CollectedImport>,
-) -> Result<(), String> {
+) -> Result<Outcome, String> {
     let Ok(meta) = fs::metadata(path) else {
-        return Ok(());
+        return Ok(Outcome::Failed);
     };
-    if !meta.is_file() {
-        return Ok(());
+    let first_location = coverage::first_location(ctx.agent, path);
+    if !meta.is_file() || first_location.as_ref().is_some_and(|first| first.exists()) {
+        return Ok(Outcome::Excluded);
     }
     // mtime is only a fallback for undated events: appending one call
     // must not import the entire lifetime of a long-running session.
     let mtime = meta.modified().ok();
-    let path_text = path.display().to_string();
-    let path_key = hex_id(&path_text, 32);
+    let path_key = hex_id(&path.display().to_string(), 32);
+    let path_text = first_location
+        .as_deref()
+        .unwrap_or(path)
+        .display()
+        .to_string();
     // Compute the file fingerprint before reading so any append during the
     // scan leaves the stored checkpoint stale on the next run.
     let current_fp = file_fingerprint(path, &meta, 0);
@@ -2570,10 +2661,10 @@ fn process_jsonl_file(
         if let Ok(mut guard) = out_lock.lock() {
             guard.sessions_skipped_resumed += 1;
         }
-        return Ok(());
+        return Ok(Outcome::AlreadyImported);
     }
     let Ok(file) = fs::File::open(path) else {
-        return Ok(());
+        return Ok(Outcome::Failed);
     };
     let fallback_ns = mtime
         .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
@@ -2584,23 +2675,15 @@ fn process_jsonl_file(
         .and_then(|s| s.to_str())
         .unwrap_or("session")
         .to_owned();
-    let path_is_subagent = path
-        .components()
-        .any(|c| c.as_os_str().to_str() == Some("subagents"));
-    let path_parent_session = if path_is_subagent {
-        path.parent()
-            .and_then(Path::parent)
-            .and_then(Path::file_name)
-            .and_then(|s| s.to_str())
-            .and_then(clean_session_ref)
-    } else {
-        None
-    };
-
-    let mut file_is_subagent = path_is_subagent;
-    let mut parent_session_id = path_parent_session.clone();
+    let lineage = attribution::Lineage::of(ctx.agent, root, path);
+    let mut file_is_subagent = lineage.is_subagent;
+    let mut parent_session_id = lineage.parent.clone();
+    let mut forked_from: Option<String> = None;
+    // Keep the first folder. Later records can name another one after a `cd`.
+    let mut cwd_known = lineage.cwd.is_some();
+    let mut project = project_attr(ctx.project_names, ctx.home, lineage.cwd.as_deref());
     let mut raw_session_id = fallback_session.clone();
-    let mut session_id = path_parent_session.unwrap_or(fallback_session);
+    let mut session_id = lineage.parent.clone().unwrap_or(fallback_session);
     let mut admitted = matches!(ctx.scope, Scope::User);
     let mut contains_future = false;
     let mut codex = rollout::Rollout::default();
@@ -2611,6 +2694,8 @@ fn process_jsonl_file(
     let mut outcomes: BTreeMap<String, ToolOutcome> = BTreeMap::new();
     let mut session_units: Vec<Vec<Vec<u8>>> = Vec::new();
     let mut turn_idx = 0usize;
+    let mut lines_not_read = 0usize;
+    let mut requests: Vec<coverage::Request> = Vec::new();
     let mut session_usage_count = 0usize;
 
     let mut reader = std::io::BufReader::with_capacity(64 * 1024, file);
@@ -2633,6 +2718,7 @@ fn process_jsonl_file(
 
         if use_fast {
             let Ok(rec) = serde_json::from_slice::<fast_jsonl::FastLine<'_>>(line_buf) else {
+                lines_not_read += 1;
                 continue;
             };
             let record_idx = turn_idx;
@@ -2640,21 +2726,36 @@ fn process_jsonl_file(
             if !matches!(ctx.scope, Scope::User) {
                 match ctx.scope.includes_session(line_buf, source) {
                     Ok(Some(true)) => admitted = true,
-                    Ok(Some(false)) | Err(_) => return Ok(()),
+                    Ok(Some(false)) | Err(_) => return Ok(Outcome::Excluded),
                     Ok(None) if !admitted => continue,
                     Ok(None) => {}
                 }
             }
+            if !cwd_known && let Some(cwd) = rec.cwd.as_deref() {
+                cwd_known = true;
+                project = project_attr(ctx.project_names, ctx.home, Some(cwd));
+            }
             let rec_parent = rec.parent_session().and_then(clean_session_ref);
             let rec_parent_call = rec.parent_tool_call_id().and_then(clean_session_ref);
-            let rec_subagent =
-                rec.subagent_flags() || rec_parent.is_some() || rec_parent_call.is_some();
-            if rec.sidechain_or_session_header() {
+            // Forks, rewinds and clones also name a parent session. Only a
+            // task hands work to a subagent.
+            let delegated = rec_parent.is_some()
+                && rec
+                    .fork_trigger
+                    .as_deref()
+                    .map_or(lineage.is_subagent, |trigger| trigger == "task");
+            let rec_subagent = !lineage.is_advisor
+                && (rec.subagent_flags() || delegated || rec_parent_call.is_some());
+            // Other flags cover one record. A person's session can hold a
+            // subagent's records between those of the main agent.
+            if rec.is_session_header() {
                 file_is_subagent |= rec_subagent;
             }
-            if let Some(pid) = rec_parent {
-                file_is_subagent = true;
-                parent_session_id = Some(pid);
+            if rec_subagent && parent_session_id.is_none() {
+                parent_session_id = rec_parent.clone().or_else(|| forked_from.clone());
+            }
+            if rec_parent.is_some() {
+                forked_from = rec_parent;
             }
             if let Some(id) = rec.record_session_id() {
                 raw_session_id = id.to_owned();
@@ -2665,21 +2766,22 @@ fn process_jsonl_file(
             if let Some(ref pid) = parent_session_id {
                 session_id = pid.clone();
             }
-            let child_session_id = if file_is_subagent && raw_session_id != session_id {
-                Some(raw_session_id.clone())
-            } else {
-                None
-            };
+            let child_session_id = (raw_session_id != session_id).then(|| raw_session_id.clone());
             let record_subagent_meta = SubagentMeta {
                 is_subagent: file_is_subagent || rec_subagent,
+                is_advisor: lineage.is_advisor,
                 parent_session_id: parent_session_id.clone(),
                 child_session_id: child_session_id.clone(),
                 parent_tool_call_id: rec_parent_call.clone(),
             };
-            if rec
-                .message
-                .as_ref()
-                .is_some_and(fast_jsonl::FastMessage::has_user_prompt)
+            // Only a person starts a task. Messages that the app adds, or that
+            // the main agent sends to a subagent, belong to the current one.
+            if !rec.is_meta
+                && (file_is_subagent || !rec_subagent)
+                && rec
+                    .message
+                    .as_ref()
+                    .is_some_and(fast_jsonl::FastMessage::has_user_prompt)
             {
                 turn = Some(format!("prompt:{record_idx}"));
             }
@@ -2688,6 +2790,29 @@ fn process_jsonl_file(
             contains_future |= at_ns > end_ns;
             if !selected {
                 continue;
+            }
+            // One request keeps its ID in every copy of a session. Without an
+            // ID it can only match itself.
+            let mut note_request = |usage: &fast_jsonl::FastUsage, supporting: bool| {
+                let (input, output, cache_read, write_5m, write_1h) = usage.counts();
+                let tokens = [input, output, cache_read, write_5m, write_1h]
+                    .into_iter()
+                    .fold(0i64, i64::saturating_add);
+                if ctx.agent == Agent::Omp && tokens > 0 {
+                    requests.push(coverage::Request {
+                        id: match rec.id.as_deref().filter(|id| !id.is_empty()) {
+                            Some(id) => id.to_owned(),
+                            None => format!("{path_text}#{record_idx}"),
+                        },
+                        at_ns,
+                        supporting,
+                        tokens,
+                        cost_usd: usage.cost,
+                    });
+                }
+            };
+            if let Some(usage) = rec.supporting_usage() {
+                note_request(&usage, true);
             }
             if let Some(msg) = rec.message.as_ref() {
                 if msg.role.as_deref() == Some("toolResult")
@@ -2726,7 +2851,8 @@ fn process_jsonl_file(
                                 .or_else(|| record_subagent_meta.parent_tool_call_id.clone());
                             let tool_subagent = SubagentMeta {
                                 is_subagent: record_subagent_meta.is_subagent
-                                    || block_parent_call.is_some(),
+                                    || (!lineage.is_advisor && block_parent_call.is_some()),
+                                is_advisor: lineage.is_advisor,
                                 parent_session_id: record_subagent_meta.parent_session_id.clone(),
                                 child_session_id: record_subagent_meta.child_session_id.clone(),
                                 parent_tool_call_id: block_parent_call,
@@ -2767,7 +2893,7 @@ fn process_jsonl_file(
                         if ctx.collect_spans {
                             let key = format!("import:{path_text}#{record_idx}");
                             let group = turn.as_deref().unwrap_or(&key);
-                            let turn_id = hex_id(&format!("{session_id}\0{group}"), 16);
+                            let turn_id = hex_id(&format!("{raw_session_id}\0{group}"), 16);
                             let span = build_usage_record_span(
                                 ctx.agent_id,
                                 ctx.client_name,
@@ -2782,11 +2908,13 @@ fn process_jsonl_file(
                                 cache_write_1h,
                                 at_ns,
                                 &record_subagent_meta,
+                                project.clone(),
                             );
                             if let Ok(encoded) = serde_json::to_vec(&span) {
                                 session_units.push(vec![encoded]);
                             }
                         }
+                        note_request(u, false);
                         session_usage_count += 1;
                     }
                 }
@@ -2796,6 +2924,7 @@ fn process_jsonl_file(
 
         // Codex rollout JSONL path (also parallelized across worker threads).
         let Ok(val) = serde_json::from_slice::<Value>(line_buf) else {
+            lines_not_read += 1;
             continue;
         };
         let record_idx = turn_idx;
@@ -2803,10 +2932,14 @@ fn process_jsonl_file(
         if !matches!(ctx.scope, Scope::User) {
             match ctx.scope.includes_session(line_buf, source) {
                 Ok(Some(true)) => admitted = true,
-                Ok(Some(false)) | Err(_) => return Ok(()),
+                Ok(Some(false)) | Err(_) => return Ok(Outcome::Excluded),
                 Ok(None) if !admitted => continue,
                 Ok(None) => {}
             }
+        }
+        if !cwd_known && let Some(cwd) = val["payload"]["cwd"].as_str() {
+            cwd_known = true;
+            project = project_attr(ctx.project_names, ctx.home, Some(cwd));
         }
         let (rec_subagent, rec_parent, rec_parent_call) = detect_record_subagent(&val);
         if matches!(val["type"].as_str(), Some("session" | "session_meta"))
@@ -2833,13 +2966,10 @@ fn process_jsonl_file(
         if let Some(ref pid) = parent_session_id {
             session_id = pid.clone();
         }
-        let child_session_id = if file_is_subagent && raw_session_id != session_id {
-            Some(raw_session_id.clone())
-        } else {
-            None
-        };
+        let child_session_id = (raw_session_id != session_id).then(|| raw_session_id.clone());
         let record_subagent_meta = SubagentMeta {
             is_subagent: file_is_subagent || rec_subagent,
+            is_advisor: false,
             parent_session_id: parent_session_id.clone(),
             child_session_id: child_session_id.clone(),
             parent_tool_call_id: rec_parent_call.clone(),
@@ -2896,6 +3026,7 @@ fn process_jsonl_file(
                         let tool_subagent = SubagentMeta {
                             is_subagent: record_subagent_meta.is_subagent
                                 || block_parent_call.is_some(),
+                            is_advisor: false,
                             parent_session_id: record_subagent_meta.parent_session_id.clone(),
                             child_session_id: record_subagent_meta.child_session_id.clone(),
                             parent_tool_call_id: block_parent_call,
@@ -2968,7 +3099,7 @@ fn process_jsonl_file(
                     if ctx.collect_spans {
                         let key = format!("import:{path_text}#{record_idx}");
                         let group = turn.as_deref().unwrap_or(&key);
-                        let turn_id = hex_id(&format!("{session_id}\0{group}"), 16);
+                        let turn_id = hex_id(&format!("{raw_session_id}\0{group}"), 16);
                         let span = build_usage_record_span(
                             ctx.agent_id,
                             ctx.client_name,
@@ -2983,6 +3114,7 @@ fn process_jsonl_file(
                             cache_write_1h,
                             at_ns,
                             &record_subagent_meta,
+                            project.clone(),
                         );
                         if let Ok(encoded) = serde_json::to_vec(&span) {
                             session_units.push(vec![encoded]);
@@ -3005,9 +3137,10 @@ fn process_jsonl_file(
     if (session_usage_count > 0 || session_tool_count > 0) && ctx.collect_spans && total_spans > 0 {
         let mut all_units = Vec::with_capacity(session_units.len() + session_tool_count);
         all_units.extend(session_units);
-        for tc in tool_calls {
+        let child_session_id = (raw_session_id != session_id).then_some(raw_session_id);
+        for mut tc in tool_calls {
             let outcome = outcomes.get(&tc.call_id).copied().unwrap_or_default();
-            let extra = tc.subagent.extra_attrs();
+            tc.subagent.child_session_id = child_session_id.clone();
             let pair = build_tool_observation_spans(
                 ctx.agent_id,
                 ctx.client_name,
@@ -3017,7 +3150,7 @@ fn process_jsonl_file(
                 &tc.args,
                 outcome,
                 tc.at_ns,
-                &extra,
+                &tc.subagent,
             );
             let root_bytes =
                 serde_json::to_vec(&pair[0]).map_err(|e| format!("serialize history span: {e}"))?;
@@ -3031,27 +3164,34 @@ fn process_jsonl_file(
     let mut guard = out_lock.lock().unwrap_or_else(|e| e.into_inner());
     guard.usage_records_found += session_usage_count;
     guard.tool_calls_found += session_tool_count;
-    if session_usage_count > 0 || session_tool_count > 0 {
-        guard.sessions_found += 1;
-        if let Some(all_units) = encoded_units {
-            guard.add_session_iter(
-                SessionMeta {
-                    path_key,
-                    fingerprint: if contains_future {
-                        None
-                    } else {
-                        current_fp.map(|fp| FileFingerprint {
-                            spans_accepted: total_spans,
-                            ..fp
-                        })
-                    },
-                },
-                total_spans,
-                all_units.into_iter().map(Ok),
-            )?;
-        }
+    guard.coverage.lines_not_read += lines_not_read;
+    guard.requests.append(&mut requests);
+    if session_usage_count + session_tool_count == 0 {
+        return Ok(if turn_idx == 0 && lines_not_read > 0 {
+            Outcome::Failed
+        } else {
+            Outcome::Excluded
+        });
     }
-    Ok(())
+    guard.sessions_found += 1;
+    if let Some(all_units) = encoded_units {
+        guard.add_session_iter(
+            SessionMeta {
+                path_key,
+                fingerprint: if contains_future {
+                    None
+                } else {
+                    current_fp.map(|fp| FileFingerprint {
+                        spans_accepted: total_spans,
+                        ..fp
+                    })
+                },
+            },
+            total_spans,
+            all_units.into_iter().map(Ok),
+        )?;
+    }
+    Ok(Outcome::Imported)
 }
 
 const POLICY_BUNDLE_BYTES_MAX: usize = 256 * 1024;

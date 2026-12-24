@@ -17,6 +17,9 @@ pub(super) struct FastLine<'a> {
     pub id: Option<Cow<'a, str>>,
     #[serde(rename = "sessionId", default, borrow, deserialize_with = "de_opt_str")]
     pub session_id: Option<Cow<'a, str>>,
+    /// Claude Code marks user messages that it added itself.
+    #[serde(rename = "isMeta", default, deserialize_with = "de_lossy_bool")]
+    pub is_meta: bool,
     #[serde(rename = "isSidechain", default, deserialize_with = "de_lossy_bool")]
     pub is_sidechain: bool,
     #[serde(rename = "is_sidechain", default, deserialize_with = "de_lossy_bool")]
@@ -55,6 +58,20 @@ pub(super) struct FastLine<'a> {
         deserialize_with = "de_opt_str"
     )]
     pub parent_session_id_snake: Option<Cow<'a, str>>,
+    #[serde(default, borrow, deserialize_with = "de_opt_str")]
+    pub cwd: Option<Cow<'a, str>>,
+    /// Why omp created this session from its parent. Absent in older files.
+    #[serde(
+        rename = "forkTrigger",
+        default,
+        borrow,
+        deserialize_with = "de_opt_str"
+    )]
+    pub fork_trigger: Option<Cow<'a, str>>,
+    /// Only on omp's `model_usage` records. Kept raw so that another agent's
+    /// field with the same name can't make a line unreadable.
+    #[serde(default, borrow)]
+    pub usage: Option<&'a RawValue>,
     #[serde(
         rename = "parentToolCallId",
         default,
@@ -86,10 +103,8 @@ impl<'a> FastLine<'a> {
             || self.subagent
     }
 
-    pub fn sidechain_or_session_header(&self) -> bool {
+    pub fn is_session_header(&self) -> bool {
         matches!(self.kind.as_deref(), Some("session" | "session_meta"))
-            || self.is_sidechain
-            || self.is_sidechain_snake
     }
 
     pub fn parent_session(&self) -> Option<&str> {
@@ -129,6 +144,15 @@ impl<'a> FastLine<'a> {
             _ => self.session_id.as_deref(),
         }
         .filter(|s| !s.is_empty())
+    }
+
+    /// Tokens of a call that omp made outside the conversation, such as a
+    /// session title, a web search or a compaction.
+    pub fn supporting_usage(&self) -> Option<FastUsage> {
+        if self.kind.as_deref() != Some("model_usage") {
+            return None;
+        }
+        serde_json::from_str(self.usage?.get()).ok()
     }
 
     pub fn timestamp_ns(&self, fallback_ns: u64) -> u64 {
@@ -273,6 +297,14 @@ pub(super) struct FastUsage {
     pub cache_creation_input_tokens: Option<i64>,
     #[serde(default)]
     pub cache_creation: Option<FastCacheCreation>,
+    /// What the agent itself recorded for the call, in USD.
+    #[serde(default, deserialize_with = "de_recorded_cost")]
+    pub cost: Option<f64>,
+}
+
+fn de_recorded_cost<'de, D: Deserializer<'de>>(deserializer: D) -> Result<Option<f64>, D::Error> {
+    let cost = serde_json::Value::deserialize(deserializer)?;
+    Ok(cost["total"].as_f64().filter(|usd| *usd >= 0.0))
 }
 
 impl FastUsage {

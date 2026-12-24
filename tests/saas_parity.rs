@@ -11,7 +11,7 @@ use gentrail_local::{
 };
 use serde_json::{Value, json};
 use std::{
-    collections::VecDeque,
+    collections::{BTreeMap, BTreeSet, VecDeque},
     fs,
     io::{Read, Write},
     net::TcpListener,
@@ -35,6 +35,9 @@ struct MockServer {
     trace_responses: Arc<Mutex<VecDeque<ScriptedTraceResponse>>>,
     trace_epoch: Arc<AtomicU64>,
     emit_epoch: Arc<AtomicBool>,
+    // Status and body for the organization's hook settings. None is a server
+    // without that endpoint.
+    controls: Arc<Mutex<Option<(String, Value)>>>,
 }
 
 impl MockServer {
@@ -58,6 +61,8 @@ impl MockServer {
         let scripted_clone = Arc::clone(&trace_responses);
         let epoch_clone = Arc::clone(&trace_epoch);
         let emit_epoch_clone = Arc::clone(&emit_epoch);
+        let controls: Arc<Mutex<Option<(String, Value)>>> = Arc::new(Mutex::new(None));
+        let controls_clone = Arc::clone(&controls);
         thread::spawn(move || {
             for stream in listener.incoming().flatten() {
                 let mut stream = stream;
@@ -134,6 +139,11 @@ impl MockServer {
                         Vec::new(),
                         r#"{"error":"unauthorized"}"#.to_owned(),
                     )
+                } else if method == "GET"
+                    && path == "/api/v1/guard/controls"
+                    && let Some((status, settings)) = controls_clone.lock().unwrap().clone()
+                {
+                    (status, Vec::new(), settings.to_string())
                 } else if method == "GET" && path == "/api/v1/access" {
                     let access = match decide_mode {
                         "native" => {
@@ -334,7 +344,12 @@ impl MockServer {
             trace_responses,
             trace_epoch,
             emit_epoch,
+            controls,
         }
+    }
+
+    fn set_controls(&self, status: &str, settings: Value) {
+        *self.controls.lock().unwrap() = Some((status.to_owned(), settings));
     }
 
     fn bump_epoch(&self) -> u64 {
@@ -3404,8 +3419,12 @@ fn one_interrupted_agent_neither_hides_nor_blocks_the_others() {
         &Scope::Dir("/tmp/demo".into()),
     )
     .unwrap();
-    assert_eq!(preview.reports.len(), 1);
-    assert_eq!(preview.reports[0].agent, "omp");
+    let rows: Vec<_> = preview
+        .reports
+        .iter()
+        .map(|r| (r.agent.as_str(), r.sessions_found, r.coverage.excluded))
+        .collect();
+    assert_eq!(rows, [("codex", 0, 1), ("omp", 1, 0)]);
 
     let run = |command: &[&str]| {
         isolated_command(env!("CARGO_BIN_EXE_gentrail"), &home)
@@ -4391,6 +4410,7 @@ fn subagent_attribution_covers_codex_omp_claude_and_agy_usage_and_tools() {
     .unwrap()
     .save(home)
     .unwrap();
+    server.set_controls("200 OK", json!({"controls": {}, "session_project": "on"}));
     let agy_rep = import_history_with_options(home, Agent::Agy, &opts, None).unwrap();
     assert_eq!(agy_rep.sessions_found, 3);
     assert_eq!(agy_rep.usage_records_found, 3);
@@ -4422,10 +4442,15 @@ fn subagent_attribution_covers_codex_omp_claude_and_agy_usage_and_tools() {
         .iter()
         .find(|s| {
             span_attr(s, "gentrail.usage.record") == Some("true")
-                && span_attr(s, "gentrail.usage.subagent").is_none()
+                && span_attr(s, "gentrail.usage.subagent") == Some("false")
         })
         .unwrap();
     assert_eq!(span_attr(parent_usage, "session.id"), Some("traj-parent-1"));
+    // Antigravity records no folder, which differs from a hidden one.
+    assert_eq!(
+        span_attr(parent_usage, "gentrail.session.project_state"),
+        Some("none")
+    );
     let sub_tools: Vec<_> = agy_spans
         .iter()
         .filter(|s| {
@@ -4548,4 +4573,782 @@ fn subagent_attribution_covers_codex_omp_claude_and_agy_usage_and_tools() {
         schema_json["live_hook_contract"]["stdin_event"]["parent_session_id"],
         "optional-parent-session-id-for-subagents"
     );
+}
+
+fn span_text<'a>(span: &'a Value, key: &str) -> Option<&'a str> {
+    span["attributes"]
+        .as_array()?
+        .iter()
+        .find(|a| a["key"].as_str() == Some(key))
+        .and_then(|a| a["value"]["stringValue"].as_str())
+}
+
+fn uploaded_spans(server: &MockServer) -> Vec<Value> {
+    server
+        .take_otlp()
+        .iter()
+        .flat_map(|batch| {
+            batch["resourceSpans"][0]["scopeSpans"][0]["spans"]
+                .as_array()
+                .cloned()
+                .unwrap_or_default()
+        })
+        .collect()
+}
+
+fn connect(server: &MockServer, home: &std::path::Path, agent: Agent, key: &'static str) {
+    Connection::new(agent, &server.addr, key, None, WhenUnreachable::Allow)
+        .unwrap()
+        .save(home)
+        .unwrap();
+}
+
+fn whole_history() -> ImportOptions {
+    ImportOptions {
+        window_days: None,
+        resume: false,
+        retry_base_ms: 0,
+        ..ImportOptions::default()
+    }
+}
+
+// One session file whose model name identifies its usage record.
+fn write_transcript(path: &std::path::Path, header: &Value, model: &str) {
+    fs::create_dir_all(path.parent().unwrap()).unwrap();
+    let call = json!({
+        "type": "message", "id": format!("entry-{model}"),
+        "timestamp": "2026-12-24T00:00:01Z",
+        "message": {
+            "role": "assistant", "model": model,
+            "usage": {"input": 100, "output": 20, "cacheRead": 0, "cacheWrite": 0},
+            "content": [{"type": "toolCall", "id": format!("call-{model}"),
+                "name": "bash", "arguments": {"command": "echo ok"}}]
+        }
+    });
+    fs::write(path, format!("{header}\n{call}\n")).unwrap();
+}
+
+#[test]
+fn omp_layout_and_fork_reason_decide_who_made_each_model_call() {
+    let server = MockServer::start("lineage-key", "allow");
+    let temp = tempfile::tempdir().unwrap();
+    let home = temp.path();
+    let project = home.join(".omp/agent/sessions/-demo-");
+    let header = |id: &str| json!({"type": "session", "id": id, "cwd": "/work/demo"});
+    let main = project.join("2026-12-24_main-1.jsonl");
+    write_transcript(&main, &header("main-1"), "main-model");
+    // A title slot comes before the header in newer files.
+    let body = fs::read_to_string(&main).unwrap();
+    fs::write(
+        &main,
+        format!("{}\n{body}", json!({"type": "title", "title": "x"})),
+    )
+    .unwrap();
+
+    let nested = project.join("2026-12-24_main-1");
+    write_transcript(&nested.join("Scout.jsonl"), &header("scout"), "scout-model");
+    write_transcript(
+        &nested.join("Scout/Deep.jsonl"),
+        &header("deep"),
+        "deep-model",
+    );
+    write_transcript(
+        &nested.join("__advisor.jsonl"),
+        &header("adv"),
+        "advisor-model",
+    );
+    write_transcript(
+        &nested.join("Scout/__advisor.review.jsonl"),
+        &header("adv-2"),
+        "advisor-two-model",
+    );
+    // Rewinds, forks and older branches also name a parent session.
+    for (id, trigger) in [("rewound", Some("rewind")), ("branched", None)] {
+        let mut fork = header(id);
+        fork["parentSession"] = json!("main-1");
+        if let Some(trigger) = trigger {
+            fork["forkTrigger"] = json!(trigger);
+        }
+        write_transcript(
+            &project.join(format!("{id}.jsonl")),
+            &fork,
+            &format!("{id}-model"),
+        );
+    }
+    connect(&server, home, Agent::Omp, "lineage-key");
+    let report = import_history_with_options(home, Agent::Omp, &whole_history(), None).unwrap();
+    assert_eq!(report.usage_records_found, 7);
+
+    let spans = uploaded_spans(&server);
+    let rows: BTreeMap<_, _> = spans
+        .iter()
+        .filter(|s| span_text(s, "gentrail.usage.record") == Some("true"))
+        .map(|s| {
+            (
+                span_text(s, "gen_ai.request.model").unwrap(),
+                [
+                    "session.id",
+                    "gentrail.usage.subagent",
+                    "gentrail.advisor",
+                    "gentrail.parent_session_id",
+                    "gentrail.child_session_id",
+                ]
+                .map(|key| span_text(s, key)),
+            )
+        })
+        .collect();
+    let main = Some("main-1");
+    let (yes, no) = (Some("true"), Some("false"));
+    let expected = BTreeMap::from([
+        ("main-model", [main, no, None, None, None]),
+        ("scout-model", [main, yes, None, main, Some("scout")]),
+        ("deep-model", [main, yes, None, main, Some("deep")]),
+        ("advisor-model", [main, no, yes, main, Some("adv")]),
+        ("advisor-two-model", [main, no, yes, main, Some("adv-2")]),
+        ("rewound-model", [Some("rewound"), no, None, None, None]),
+        ("branched-model", [Some("branched"), no, None, None, None]),
+    ]);
+    assert_eq!(rows, expected);
+}
+
+// Releases before subagent attribution keyed every record on the session that
+// wrote it. The server keeps one row per trace ID, so a different key would
+// count the same model call twice after an upgrade.
+#[test]
+fn attributing_a_subagent_keeps_the_trace_ids_of_earlier_imports() {
+    let server = MockServer::start("stable-key", "allow");
+    let temp = tempfile::tempdir().unwrap();
+    let home = temp.path();
+    let omp = home.join(".omp/agent/sessions/-demo-/main-1/Scout.jsonl");
+    write_transcript(
+        &home.join(".omp/agent/sessions/-demo-/main-1.jsonl"),
+        &json!({"type": "session", "id": "main-1"}),
+        "main-model",
+    );
+    write_transcript(
+        &omp,
+        &json!({"type": "session", "id": "scout", "parentSession": "main-1", "forkTrigger": "task"}),
+        "scout-model",
+    );
+    let codex = home.join(".codex/sessions/2026/12/24/rollout-child.jsonl");
+    fs::create_dir_all(codex.parent().unwrap()).unwrap();
+    fs::write(
+        &codex,
+        concat!(
+            r#"{"timestamp":"2026-12-24T00:00:00Z","type":"session_meta","payload":{"id":"child","source":{"subagent":{"thread_spawn":{"parent_thread_id":"parent"}}}}}"#, "\n",
+            r#"{"timestamp":"2026-12-24T00:00:01Z","type":"turn_context","payload":{"model":"gpt-5.4","turn_id":"t1"}}"#, "\n",
+            r#"{"timestamp":"2026-12-24T00:00:02Z","type":"response_item","payload":{"type":"function_call","name":"exec_command","call_id":"call-codex","arguments":"{}"}}"#, "\n",
+            r#"{"timestamp":"2026-12-24T00:00:04Z","type":"event_msg","payload":{"type":"token_count","info":{"last_token_usage":{"input_tokens":500,"output_tokens":80},"total_token_usage":{"input_tokens":500,"output_tokens":80,"total_tokens":580}}}}"#, "\n",
+        ),
+    )
+    .unwrap();
+    let id = |seed: String| {
+        use sha2::Digest as _;
+        sha2::Sha256::digest(seed.as_bytes())[..16]
+            .iter()
+            .map(|b| format!("{b:02x}"))
+            .collect::<String>()
+    };
+    for (agent, name, path, session, model, call, record) in [
+        (
+            Agent::Omp,
+            "omp",
+            &omp,
+            "scout",
+            "scout-model",
+            "call-scout-model",
+            1,
+        ),
+        (
+            Agent::Codex,
+            "codex",
+            &codex,
+            "child",
+            "gpt-5.4",
+            "call-codex",
+            3,
+        ),
+    ] {
+        connect(&server, home, agent, "stable-key");
+        import_history_with_options(home, agent, &whole_history(), None).unwrap();
+        let spans = uploaded_spans(&server);
+        let usage = spans
+            .iter()
+            .find(|s| {
+                span_text(s, "gentrail.usage.record") == Some("true")
+                    && span_text(s, "gen_ai.request.model") == Some(model)
+            })
+            .unwrap();
+        assert_eq!(span_text(usage, "gentrail.usage.subagent"), Some("true"));
+        assert_eq!(
+            usage["traceId"].as_str().unwrap(),
+            id(format!(
+                "usage\0{name}\0history-import\0gentrail-{name}\0{session}\0import:{}#{record}\0{model}",
+                path.display()
+            ))
+        );
+        let tool = spans
+            .iter()
+            .find(|s| {
+                span_text(s, "openinference.span.kind") == Some("TOOL")
+                    && span_text(s, "gen_ai.tool.call.id") == Some(call)
+            })
+            .unwrap();
+        assert_eq!(
+            tool["traceId"].as_str().unwrap(),
+            id(format!(
+                "execution\0{name}\0history-import\0gentrail-{name}\0{session}\0{call}"
+            ))
+        );
+    }
+}
+
+fn projects_by_model(spans: &[Value]) -> BTreeMap<&str, (Option<&str>, Option<&str>)> {
+    spans
+        .iter()
+        .filter(|s| span_text(s, "gentrail.usage.record") == Some("true"))
+        .map(|s| {
+            (
+                span_text(s, "gen_ai.request.model").unwrap(),
+                (
+                    span_text(s, "gentrail.session.project"),
+                    span_text(s, "gentrail.session.project_state"),
+                ),
+            )
+        })
+        .collect()
+}
+
+#[test]
+fn imports_send_a_folder_name_only_when_the_organization_allows_it() {
+    let server = MockServer::start("project-key", "allow");
+    let temp = tempfile::tempdir().unwrap();
+    let home = temp.path();
+    let omp = home.join(".omp/agent/sessions/-demo-");
+    let folder = |id: &str, cwd: Value| json!({"type": "session", "id": id, "cwd": cwd});
+    write_transcript(
+        &omp.join("main-1.jsonl"),
+        &folder("main-1", json!("/work/client/acme-api")),
+        "main-model",
+    );
+    // A subagent can run in a scratch copy. It still works for the project.
+    write_transcript(
+        &omp.join("main-1/Scout.jsonl"),
+        &folder("scout", json!("/work/scratch/copy-7")),
+        "scout-model",
+    );
+    write_transcript(
+        &omp.join("home.jsonl"),
+        &folder("home", json!(home)),
+        "home-model",
+    );
+    write_transcript(
+        &omp.join("missing.jsonl"),
+        &folder("missing", Value::Null),
+        "missing-model",
+    );
+    write_transcript(
+        &omp.join("private.jsonl"),
+        &folder("private", json!("/work/client/jane.doe@example.com")),
+        "private-model",
+    );
+    connect(&server, home, Agent::Omp, "project-key");
+    let import = || import_history_with_options(home, Agent::Omp, &whole_history(), None);
+
+    server.set_controls("200 OK", json!({"controls": {}, "session_project": "on"}));
+    assert_eq!(import().unwrap().project_names, Some("sent"));
+    let spans = uploaded_spans(&server);
+    let payload = serde_json::to_string(&spans).unwrap();
+    for private in ["/work", "client", "copy-7", "jane.doe"] {
+        assert!(!payload.contains(private), "{private} left the machine");
+    }
+    assert_eq!(
+        projects_by_model(&spans),
+        BTreeMap::from([
+            ("main-model", (Some("acme-api"), None)),
+            ("scout-model", (Some("acme-api"), None)),
+            ("home-model", (None, Some("none"))),
+            ("missing-model", (None, Some("none"))),
+            ("private-model", (None, Some("withheld"))),
+        ])
+    );
+
+    // The setting is off. Say so instead of leaving an unexplained gap.
+    server.set_controls("200 OK", json!({"controls": {}}));
+    assert_eq!(import().unwrap().project_names, Some("hidden"));
+    let spans = uploaded_spans(&server);
+    assert!(!serde_json::to_string(&spans).unwrap().contains("acme-api"));
+    assert!(
+        projects_by_model(&spans)
+            .values()
+            .all(|row| *row == (None, Some("hidden")))
+    );
+
+    // The server keeps the first copy of a record, so names missing from this
+    // upload could never be added. Stop before sending anything.
+    server.set_controls("503 Service Unavailable", json!({}));
+    let error = import().unwrap_err();
+    assert!(error.contains("folder names"), "{error}");
+    assert!(uploaded_spans(&server).is_empty());
+
+    // A server without the setting gets neither a name nor a reason.
+    server.controls.lock().unwrap().take();
+    assert_eq!(import().unwrap().project_names, Some("unsupported"));
+    assert!(
+        projects_by_model(&uploaded_spans(&server))
+            .values()
+            .all(|row| *row == (None, None))
+    );
+}
+
+#[test]
+fn claude_and_codex_imports_name_the_first_recorded_folder() {
+    let server = MockServer::start("projects-key", "allow");
+    server.set_controls("200 OK", json!({"controls": {}, "session_project": "on"}));
+    let temp = tempfile::tempdir().unwrap();
+    let home = temp.path();
+    let write = |rel: &str, lines: &[Value]| {
+        let path = home.join(rel);
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        let text: String = lines.iter().map(|line| format!("{line}\n")).collect();
+        fs::write(path, text).unwrap();
+    };
+    write(
+        ".claude/projects/-work-site/s1.jsonl",
+        &[json!({
+            "type": "assistant", "sessionId": "s1", "cwd": "/work/site",
+            "timestamp": "2026-12-24T00:00:01Z",
+            "message": {"id": "m1", "role": "assistant", "model": "claude-model",
+                "usage": {"input_tokens": 10, "output_tokens": 5}}
+        })],
+    );
+    write(
+        ".codex/sessions/2026/12/24/rollout-1.jsonl",
+        &[
+            json!({"timestamp": "2026-12-24T00:00:00Z", "type": "session_meta",
+                "payload": {"id": "c1", "cwd": "/work/Billing Tool"}}),
+            json!({"timestamp": "2026-12-24T00:00:01Z", "type": "turn_context",
+                "payload": {"model": "codex-model", "cwd": "/work/other"}}),
+            json!({"timestamp": "2026-12-24T00:00:04Z", "type": "event_msg",
+                "payload": {"type": "token_count", "info": {
+                    "last_token_usage": {"input_tokens": 50, "output_tokens": 8},
+                    "total_token_usage": {"input_tokens": 50, "output_tokens": 8, "total_tokens": 58}}}}),
+        ],
+    );
+    let mut rows = Vec::new();
+    for agent in [Agent::Claude, Agent::Codex] {
+        connect(&server, home, agent, "projects-key");
+        import_history_with_options(home, agent, &whole_history(), None).unwrap();
+        for span in uploaded_spans(&server) {
+            if span_text(&span, "gentrail.usage.record") == Some("true") {
+                rows.push((
+                    agent.name(),
+                    span_text(&span, "gentrail.session.project").map(str::to_owned),
+                ));
+            }
+        }
+    }
+    assert_eq!(
+        rows,
+        [
+            ("claude", Some("site".to_owned())),
+            ("codex", Some("Billing Tool".to_owned())),
+        ]
+    );
+}
+
+fn write_rollout(path: &std::path::Path, session: &str) {
+    fs::create_dir_all(path.parent().unwrap()).unwrap();
+    let lines = [
+        json!({"timestamp": "2026-12-20T00:00:00Z", "type": "session_meta",
+            "payload": {"id": session, "cwd": "/work/demo"}}),
+        json!({"timestamp": "2026-12-20T00:00:01Z", "type": "turn_context",
+            "payload": {"model": format!("{session}-model")}}),
+        json!({"timestamp": "2026-12-20T00:00:04Z", "type": "event_msg",
+            "payload": {"type": "token_count", "info": {
+                "last_token_usage": {"input_tokens": 50, "output_tokens": 8},
+                "total_token_usage": {"input_tokens": 50, "output_tokens": 8, "total_tokens": 58}}}}),
+    ];
+    let text: String = lines.iter().map(|line| format!("{line}\n")).collect();
+    fs::write(path, text).unwrap();
+}
+
+fn usage_trace_ids(server: &MockServer) -> BTreeMap<String, String> {
+    uploaded_spans(server)
+        .iter()
+        .filter(|s| span_text(s, "gentrail.usage.record") == Some("true"))
+        .map(|s| {
+            (
+                span_text(s, "gen_ai.request.model").unwrap().to_owned(),
+                s["traceId"].as_str().unwrap().to_owned(),
+            )
+        })
+        .collect()
+}
+
+#[test]
+fn import_coverage_accounts_for_every_history_file_once() {
+    let server = MockServer::start("coverage-key", "allow");
+    let temp = tempfile::tempdir().unwrap();
+    let home = temp.path();
+    let active = home.join(".codex/sessions/2026/12/20");
+    let archived = home.join(".codex/archived_sessions");
+    let kept = "rollout-2026-12-20T01-00-00-kept.jsonl";
+    let moved = "rollout-2026-12-20T02-00-00-moved.jsonl";
+    write_rollout(&active.join(kept), "kept");
+    write_rollout(&active.join(moved), "moved");
+    // Codex compresses old sessions. A twin of a readable file isn't another
+    // session, and neither is a second copy in the archive.
+    fs::write(
+        active.join("rollout-2026-12-20T03-00-00-old.jsonl.zst"),
+        b"zstd",
+    )
+    .unwrap();
+    fs::write(active.join(format!("{kept}.zst")), b"zstd").unwrap();
+    write_rollout(&archived.join(kept), "kept");
+    // A session that never called a model, and one that can't be parsed.
+    fs::write(
+        active.join("rollout-2026-12-20T04-00-00-idle.jsonl"),
+        "{\"type\":\"session_meta\",\"payload\":{\"id\":\"idle\"}}\nnot json\n",
+    )
+    .unwrap();
+    fs::write(
+        active.join("rollout-2026-12-20T05-00-00-bad.jsonl"),
+        "not json\n",
+    )
+    .unwrap();
+    connect(&server, home, Agent::Codex, "coverage-key");
+
+    let options = ImportOptions {
+        window_days: None,
+        retry_base_ms: 0,
+        ..ImportOptions::default()
+    };
+    let import = |options: &ImportOptions| {
+        serde_json::to_value(
+            import_history_with_options(home, Agent::Codex, options, None).unwrap(),
+        )
+        .unwrap()
+    };
+    let first = import(&options);
+    assert_eq!(
+        first["coverage"],
+        json!({"found": 6, "imported": 2, "already_imported": 0, "excluded": 2,
+            "unsupported": 1, "failed": 1, "lines_not_read": 2, "folders_not_read": 0})
+    );
+    let before = usage_trace_ids(&server);
+    assert_eq!(before.len(), 2);
+
+    // Codex moves a session here when it is archived. It stays one session.
+    fs::rename(active.join(moved), archived.join(moved)).unwrap();
+    let second = import(&options);
+    assert_eq!(second["coverage"]["found"], 6);
+    assert_eq!(second["coverage"]["already_imported"], 1);
+    assert_eq!(second["coverage"]["imported"], 1);
+    let after = usage_trace_ids(&server);
+    assert_eq!(after.get("moved-model"), before.get("moved-model"));
+
+    let output = isolated_command(env!("CARGO_BIN_EXE_gentrail"), home)
+        .args(["history-import", "--agent", "codex", "--all", "--dry-run"])
+        .output()
+        .unwrap();
+    let text = String::from_utf8(output.stdout).unwrap();
+    assert!(
+        text.contains(
+            "History files (codex): 6 found, 2 ready to import, 2 excluded (no model usage or tool calls in this window and scope, or a duplicate), 1 unsupported (compressed or unknown format), 1 failed. 2 line(s) could not be read.\n"
+        ),
+        "{text}"
+    );
+}
+
+#[test]
+fn an_agent_with_only_unsupported_history_is_still_reported() {
+    let temp = tempfile::tempdir().unwrap();
+    let home = temp.path();
+    let codex = home.join(".codex/sessions/2026/12/20");
+    let agy = home.join(".gemini/antigravity-cli/conversations");
+    fs::create_dir_all(&codex).unwrap();
+    fs::create_dir_all(&agy).unwrap();
+    fs::write(codex.join("rollout-1.jsonl.zst"), b"zstd").unwrap();
+    fs::write(agy.join("one.other"), b"unknown").unwrap();
+    fs::write(agy.join("two.db-wal"), b"log").unwrap();
+    let output = isolated_command(env!("CARGO_BIN_EXE_gentrail"), home)
+        .args([
+            "history-import",
+            "--agent",
+            "all",
+            "--all",
+            "--dry-run",
+            "--json",
+        ])
+        .output()
+        .unwrap();
+    let report: Value = serde_json::from_slice(&output.stdout).unwrap();
+    let rows: Vec<_> = report["reports"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|r| {
+            (
+                r["agent"].as_str().unwrap(),
+                r["coverage"]["found"].as_u64(),
+                r["coverage"]["unsupported"].as_u64(),
+            )
+        })
+        .collect();
+    assert_eq!(
+        rows,
+        [("codex", Some(1), Some(1)), ("agy", Some(1), Some(1))]
+    );
+}
+
+#[test]
+fn supporting_requests_are_matched_by_id_and_never_added_to_usage() {
+    let server = MockServer::start("supporting-key", "allow");
+    let temp = tempfile::tempdir().unwrap();
+    let home = temp.path();
+    let omp = home.join(".omp/agent/sessions/-demo-");
+    fs::create_dir_all(&omp).unwrap();
+    let at = |second: u8| format!("2026-12-24T00:00:{second:02}Z");
+    let usage = |input: u64, cost: Option<f64>| {
+        let mut usage = json!({"input": input, "output": 10, "cacheRead": 0, "cacheWrite": 0});
+        if let Some(total) = cost {
+            usage["cost"] = json!({"total": total});
+        }
+        usage
+    };
+    let chat = |id: &str, second, input| {
+        json!({"type": "message", "id": id, "timestamp": at(second), "message": {
+            "role": "assistant", "model": "chat-model", "usage": usage(input, Some(0.5)), "content": []}})
+    };
+    let support = |id: &str, second, input, cost| {
+        json!({"type": "model_usage", "id": id, "timestamp": at(second), "purpose": "title",
+            "provider": "demo", "model": "small-model", "usage": usage(input, cost)})
+    };
+    let write = |name: &str, header: Value, entries: &[Value]| {
+        let text: String = std::iter::once(&header)
+            .chain(entries)
+            .map(|entry| format!("{entry}\n"))
+            .collect();
+        fs::write(omp.join(name), text).unwrap();
+    };
+    write(
+        "main.jsonl",
+        json!({"type": "session", "id": "main"}),
+        &[
+            support("title", 1, 90, Some(0.001)),
+            chat("answer", 2, 990),
+            support("search", 3, 190, Some(0.0025)),
+            // The request behind an answer that is already in the usage.
+            support("answer", 2, 990, Some(0.5)),
+            // Runs on this computer, so there are no tokens to count.
+            json!({"type": "model_usage", "id": "local", "timestamp": at(4),
+                "model": "tiny", "usage": {"input": 0, "output": 0}}),
+            // Only IDs that also agree on the time are the same request.
+            support("title", 9, 40, Some(0.0005)),
+        ],
+    );
+    // A fork copies earlier entries with the same IDs.
+    write(
+        "fork.jsonl",
+        json!({"type": "session", "id": "fork", "parentSession": "main", "forkTrigger": "fork"}),
+        &[
+            support("title", 1, 90, Some(0.001)),
+            chat("answer", 2, 990),
+            chat("next", 5, 490),
+        ],
+    );
+    connect(&server, home, Agent::Omp, "supporting-key");
+    let report = import_history_with_options(home, Agent::Omp, &whole_history(), None).unwrap();
+    assert_eq!(
+        serde_json::to_value(&report).unwrap()["supporting_requests"],
+        json!({
+            "included": {"requests": 2, "tokens": 1500, "recorded_cost_usd": 1.0},
+            "included_copies": {"requests": 1, "tokens": 1000, "recorded_cost_usd": 0.5},
+            "overlapping": {"requests": 2, "tokens": 1100, "recorded_cost_usd": 0.501},
+            "excluded": {"requests": 3, "tokens": 350, "recorded_cost_usd": 0.004},
+        })
+    );
+    let spans = uploaded_spans(&server);
+    assert!(
+        !serde_json::to_string(&spans)
+            .unwrap()
+            .contains("small-model")
+    );
+    assert_eq!(report.usage_records_found, 3);
+
+    let run = |extra: &[&str]| {
+        let output = isolated_command(env!("CARGO_BIN_EXE_gentrail"), home)
+            .args(["history-import", "--agent", "omp", "--all"])
+            .args(extra)
+            .output()
+            .unwrap();
+        String::from_utf8(output.stdout).unwrap()
+    };
+    let text = run(&["--dry-run"]);
+    assert!(
+        text.contains("Supporting requests (omp): 3 not included (350 tokens, under $0.01 recorded by omp), 2 already counted (1100 tokens, $0.50 recorded by omp). These are calls such as titles, search and compaction. They aren't confirmed extra charges.\n"),
+        "{text}"
+    );
+    assert!(
+        text.contains("Repeated requests (omp): 1 model usage record(s) also appear in another session file, as after a fork (1000 tokens, $0.50 recorded by omp). They are sent once per file.\n"),
+        "{text}"
+    );
+
+    // A missing price is unknown, not free.
+    write(
+        "unpriced.jsonl",
+        json!({"type": "session", "id": "unpriced"}),
+        &[support("recap", 7, 20, None)],
+    );
+    let text = run(&["--dry-run"]);
+    assert!(
+        text.contains("4 not included (380 tokens, cost not recorded for all)"),
+        "{text}"
+    );
+
+    // Other agents don't record these calls. Report nothing rather than zero.
+    let claude = import_history_with_options(
+        home,
+        Agent::Claude,
+        &ImportOptions {
+            dry_run: true,
+            ..whole_history()
+        },
+        None,
+    )
+    .unwrap();
+    assert!(
+        serde_json::to_value(&claude)
+            .unwrap()
+            .get("supporting_requests")
+            .is_none()
+    );
+}
+
+/// Home opens one task for each turn that the main agent's usage names.
+fn main_turns_and_subagent_calls(spans: &[Value]) -> (usize, usize) {
+    let of = |span: &Value, key: &str| {
+        span["attributes"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|a| a["key"] == key)
+            .and_then(|a| a["value"]["stringValue"].as_str().map(str::to_owned))
+    };
+    let usage: Vec<_> = spans
+        .iter()
+        .filter(|span| of(span, "gentrail.usage.record").is_some())
+        .collect();
+    let by_subagent =
+        |span: &&&Value| of(span, "gentrail.usage.subagent").as_deref() == Some("true");
+    let turns: BTreeSet<_> = usage
+        .iter()
+        .filter(|span| !by_subagent(span))
+        .map(|span| of(span, "gentrail.usage.turn_id"))
+        .collect();
+    (turns.len(), usage.iter().filter(by_subagent).count())
+}
+
+#[test]
+fn one_request_from_a_person_is_one_home_task() {
+    let said = |text: &str, extra: Value| {
+        let mut line =
+            json!({"type": "user", "sessionId": "s", "message": {"role": "user", "content": text}});
+        line.as_object_mut()
+            .unwrap()
+            .extend(extra.as_object().unwrap().clone());
+        line
+    };
+    let called = |id: &str, sidechain: bool| {
+        json!({"type": "assistant", "sessionId": "s", "isSidechain": sidechain, "message": {
+            "id": id, "role": "assistant", "model": "demo", "usage": {"input_tokens": 9, "output_tokens": 1}, "content": []}})
+    };
+    let meta = json!({"isMeta": true});
+    let sidechain = json!({"isSidechain": true});
+    let omp = |header: Value| {
+        vec![
+            header,
+            json!({"type": "message", "id": "u", "message": {"role": "user", "content": [{"type": "text", "text": "go"}]}}),
+            json!({"type": "message", "id": "a", "message": {"role": "assistant", "model": "demo", "usage": {"input": 9, "output": 1}, "content": []}}),
+        ]
+    };
+    let mut wrong = Vec::new();
+    for (name, agent, lines, expected) in [
+        (
+            "a message the app adds stays in the request",
+            Agent::Claude,
+            vec![
+                said("go", json!({})),
+                called("m1", false),
+                said("added by the app", meta.clone()),
+                called("m2", false),
+            ],
+            (1, 0),
+        ),
+        (
+            "a subagent in the same file ends with its own records",
+            Agent::Claude,
+            vec![
+                said("go", json!({})),
+                called("m1", false),
+                said("look into it", sidechain),
+                called("m2", true),
+                called("m3", false),
+            ],
+            (1, 1),
+        ),
+        (
+            "two requests stay two tasks",
+            Agent::Claude,
+            vec![
+                said("go", json!({})),
+                said("added by the app", meta),
+                called("m1", false),
+                said("more", json!({})),
+                called("m2", false),
+            ],
+            (2, 0),
+        ),
+        (
+            "an edited omp session keeps its request",
+            Agent::Omp,
+            omp(json!({"type": "session", "id": "s", "parentSession": "before-edit"})),
+            (1, 0),
+        ),
+        (
+            "a forked omp session keeps its request",
+            Agent::Omp,
+            omp(
+                json!({"type": "session", "id": "s", "parentSession": "before-fork", "forkTrigger": "fork"}),
+            ),
+            (1, 0),
+        ),
+    ] {
+        let server = MockServer::start("task-key", "allow");
+        let temp = tempfile::tempdir().unwrap();
+        let home = temp.path();
+        let dir = home.join(match agent {
+            Agent::Omp => ".omp/agent/sessions/-demo-",
+            _ => ".claude/projects/-demo-",
+        });
+        fs::create_dir_all(&dir).unwrap();
+        let text: String = lines
+            .iter()
+            .enumerate()
+            .map(|(i, line)| {
+                let mut line = line.clone();
+                line["timestamp"] = json!(format!("2026-12-24T00:00:{i:02}Z"));
+                format!("{line}\n")
+            })
+            .collect();
+        fs::write(dir.join("s.jsonl"), text).unwrap();
+        connect(&server, home, agent, "task-key");
+        import_history_with_options(home, agent, &whole_history(), None).unwrap();
+        let got = main_turns_and_subagent_calls(&uploaded_spans(&server));
+        if got != expected {
+            wrong.push(format!("{name}: {got:?}, want {expected:?}"));
+        }
+    }
+    assert!(wrong.is_empty(), "{wrong:#?}");
 }
