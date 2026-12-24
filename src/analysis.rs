@@ -67,7 +67,73 @@ impl From<Report> for Analysis {
     }
 }
 
+/// One suggestion with its totals across agents. Every screen reads its counts
+/// here. A session belongs to one agent, so the counts of the agents add up.
+pub(crate) struct Finding<'a> {
+    pub members: Vec<&'a Recommendation>,
+    pub matches: u64,
+    pub sessions: u64,
+}
+
+impl<'a> Finding<'a> {
+    pub(crate) fn of(item: &'a Recommendation) -> Self {
+        Self {
+            matches: item.count,
+            sessions: item.sessions.into(),
+            members: vec![item],
+        }
+    }
+
+    pub(crate) fn evidence(&self) -> impl Iterator<Item = &Evidence> {
+        self.members.iter().flat_map(|item| &item.evidence)
+    }
+
+    /// Set when the evidence lists only some of the matched sessions. A report
+    /// saved by an earlier run keeps the sessions with the most matches.
+    pub(crate) fn sample(&self) -> Option<String> {
+        let listed = self.evidence().count() as u64;
+        debug_assert!(listed <= self.sessions);
+        (listed > 0 && listed < self.sessions).then(|| {
+            let matches = self.evidence().map(|row| row.count).sum();
+            format!(
+                "Sample: {} of {} sessions, {} of {} matches. Press r to rescan and list all.",
+                format_count(listed),
+                format_count(self.sessions),
+                format_count(matches),
+                format_count(self.matches),
+            )
+        })
+    }
+}
+
 impl Analysis {
+    /// Open recommendations that make the same suggestion for different agents.
+    pub(crate) fn same_suggestion(&self, index: usize) -> Vec<usize> {
+        let item = &self.recommendations[index];
+        if !self.actionable(item) {
+            return vec![index];
+        }
+        self.recommendations
+            .iter()
+            .enumerate()
+            .filter(|(_, other)| self.actionable(other) && other.suggestion() == item.suggestion())
+            .map(|(i, _)| i)
+            .collect()
+    }
+
+    pub(crate) fn finding(&self, index: usize) -> Finding<'_> {
+        let members: Vec<_> = self
+            .same_suggestion(index)
+            .into_iter()
+            .map(|i| &self.recommendations[i])
+            .collect();
+        Finding {
+            matches: members.iter().map(|item| item.count).sum(),
+            sessions: members.iter().map(|item| u64::from(item.sessions)).sum(),
+            members,
+        }
+    }
+
     pub(crate) fn actionable(&self, item: &Recommendation) -> bool {
         item.state == State::Open && !self.ranking.applied.contains(&item.id)
     }
@@ -80,14 +146,7 @@ impl Analysis {
             .copied()
             .map(u64::from)
             .sum();
-        let (mut tokens, mut cost_micros) = (0_u64, 0_u64);
-        for m in self.report.projects.values() {
-            tokens = tokens
-                .saturating_add(m.input_tokens)
-                .saturating_add(m.output_tokens)
-                .saturating_add(m.cache_read_tokens);
-            cost_micros = cost_micros.saturating_add(m.estimated_cost_micros);
-        }
+        let usage = self.report.usage();
         let unknown = self.report.coverage.unknown_tool_outcomes;
         let classified = total.tool_calls.saturating_sub(unknown);
         let skipped = self
@@ -110,8 +169,8 @@ impl Analysis {
             "failed_tool_calls": total.failed_tool_calls,
             "outcomes_classified": classified,
             "outcomes_unknown": unknown,
-            "tokens": tokens,
-            "estimated_cost_usd": (cost_micros as f64) / 1_000_000.0,
+            "tokens": usage.tokens.map(|tokens| tokens.total()),
+            "estimated_cost_usd": usage.cost_micros.map(|micros| micros as f64 / 1_000_000.0),
             "risky_commands": total.potentially_risky_actions,
             "pii_matches": total.potential_pii_outputs,
             "security_status": if total.potentially_risky_actions == 0 && total.potential_pii_outputs == 0 {
@@ -1092,20 +1151,8 @@ impl Observations {
                 date: latest.format("%Y-%m-%d").to_string(),
                 count,
             });
-            item.evidence.sort_by(|a, b| {
-                b.count
-                    .cmp(&a.count)
-                    .then(b.date.cmp(&a.date))
-                    .then(a.session.cmp(&b.session))
-            });
-            item.evidence.truncate(5);
             debug_assert!(item.count >= u64::from(item.sessions));
-            debug_assert_eq!(item.evidence.len(), (item.sessions as usize).min(5));
-            debug_assert!(
-                item.evidence
-                    .windows(2)
-                    .all(|pair| pair[0].count >= pair[1].count)
-            );
+            debug_assert_eq!(item.evidence.len(), item.sessions as usize);
         }
     }
 
@@ -1138,7 +1185,19 @@ impl Observations {
             .filter(|(_, item)| item.sessions >= 2)
             // Counts belong in the evidence. Changing an installed instruction's
             // title or body on each scan would make it look manually edited.
-            .map(|(_, item)| item)
+            .map(|(_, mut item)| {
+                item.evidence.sort_by(|a, b| {
+                    b.count
+                        .cmp(&a.count)
+                        .then(b.date.cmp(&a.date))
+                        .then(a.session.cmp(&b.session))
+                });
+                debug_assert_eq!(
+                    item.evidence.iter().map(|row| row.count).sum::<u64>(),
+                    item.count
+                );
+                item
+            })
             .collect()
     }
 }

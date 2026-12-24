@@ -50,6 +50,18 @@ pub struct ProjectMetrics {
     #[serde(default)]
     pub cache_write_tokens: u64,
     pub estimated_cost_micros: u64,
+    /// Tokens of responses without a recorded cost or a list price. The estimated
+    /// cost leaves them out.
+    #[serde(default)]
+    pub unpriced_tokens: u64,
+    #[serde(default)]
+    pub unpriced_models: std::collections::BTreeSet<String>,
+    /// Sessions that miss the token counts of at least one response.
+    #[serde(default)]
+    pub sessions_without_usage: u32,
+    /// What cache writes cost beyond reading the same tokens from the cache.
+    #[serde(default)]
+    pub cache_write_premium_micros: u64,
     #[serde(default)]
     pub frontier_routine_turns: u64,
     #[serde(default)]
@@ -57,7 +69,12 @@ pub struct ProjectMetrics {
     pub duration_ms: u64,
     pub sub_agents: u32,
     pub models: std::collections::BTreeSet<String>,
+    /// Times of the first and last record that these totals include.
+    #[serde(default)]
+    pub span: Option<(DateTime<Utc>, DateTime<Utc>)>,
 }
+
+pub(crate) type Projects = std::collections::BTreeMap<String, ProjectMetrics>;
 
 #[derive(Clone, Copy, Default, Debug, PartialEq, Eq)]
 pub struct CostSavingsSummary {
@@ -87,6 +104,15 @@ impl ProjectMetrics {
         self.estimated_cost_micros = self
             .estimated_cost_micros
             .saturating_add(other.estimated_cost_micros);
+        self.unpriced_tokens = self.unpriced_tokens.saturating_add(other.unpriced_tokens);
+        self.unpriced_models
+            .extend(other.unpriced_models.iter().cloned());
+        self.sessions_without_usage = self
+            .sessions_without_usage
+            .saturating_add(other.sessions_without_usage);
+        self.cache_write_premium_micros = self
+            .cache_write_premium_micros
+            .saturating_add(other.cache_write_premium_micros);
         self.frontier_routine_turns = self
             .frontier_routine_turns
             .saturating_add(other.frontier_routine_turns);
@@ -96,17 +122,25 @@ impl ProjectMetrics {
         self.duration_ms = self.duration_ms.saturating_add(other.duration_ms);
         self.sub_agents = self.sub_agents.saturating_add(other.sub_agents);
         self.models.extend(other.models.iter().cloned());
+        self.span = match (self.span, other.span) {
+            (Some(a), Some(b)) => Some((a.0.min(b.0), a.1.max(b.1))),
+            (a, b) => a.or(b),
+        };
     }
 
     /// Estimates recoverable savings from prompt cache writes that are not amortized
     /// by cache reads (when `cache_write_tokens > cache_read_tokens / 2`) and from
     /// routing routine read/search turns off frontier models (~70% cheaper on mid-tier).
     pub fn cost_savings(&self) -> CostSavingsSummary {
-        // Unamortized cache writes: ~$3.75/1M write premium vs ~$0.30/1M read.
         let excess_writes = self
             .cache_write_tokens
             .saturating_sub(self.cache_read_tokens / 2);
-        let cache_write_waste_micros = excess_writes.saturating_mul(3);
+        let cache_write_waste_micros = if self.cache_write_tokens == 0 {
+            0
+        } else {
+            let share = excess_writes as f64 / self.cache_write_tokens as f64;
+            (self.cache_write_premium_micros as f64 * share).round() as u64
+        };
         let overprovisioned_savings_micros = self.frontier_routine_cost_micros * 7 / 10;
         let retry_waste_micros = self
             .estimated_cost_micros
@@ -283,7 +317,7 @@ pub struct Report {
     #[serde(skip)]
     pub diagnostics: crate::fix::Diagnostics,
     #[serde(skip)]
-    pub projects: std::collections::BTreeMap<String, ProjectMetrics>,
+    pub projects: Projects,
 }
 
 impl PartialEq for Report {
@@ -369,13 +403,6 @@ fn trim_top_u32<K: Ord>(map: &mut std::collections::BTreeMap<K, u32>, limit: usi
 }
 
 impl Report {
-    pub fn cost_savings_summary(&self) -> CostSavingsSummary {
-        let mut agg = ProjectMetrics::default();
-        for metrics in self.projects.values() {
-            agg.merge(metrics);
-        }
-        agg.cost_savings()
-    }
     pub(crate) fn merge(&mut self, other: &Self) {
         self.claude.merge(&other.claude);
         self.codex.merge(&other.codex);
@@ -384,7 +411,11 @@ impl Report {
         self.agy.merge(&other.agy);
         crate::history::merge_coverage(&mut self.coverage, &other.coverage);
         self.diagnostics.merge(other.diagnostics.clone());
-        for (project, metrics) in &other.projects {
+        self.merge_projects(&other.projects);
+    }
+
+    pub(crate) fn merge_projects(&mut self, projects: &Projects) {
+        for (project, metrics) in projects {
             self.projects
                 .entry(project.clone())
                 .or_default()
@@ -484,26 +515,24 @@ impl Report {
                 output.push('\n');
             }
         }
-        let (mut input_tok, mut output_tok, mut cache_read_tok, mut cost_micros) =
-            (0_u64, 0_u64, 0_u64, 0_u64);
-        for m in self.projects.values() {
-            input_tok = input_tok.saturating_add(m.input_tokens);
-            output_tok = output_tok.saturating_add(m.output_tokens);
-            cache_read_tok = cache_read_tok.saturating_add(m.cache_read_tokens);
-            cost_micros = cost_micros.saturating_add(m.estimated_cost_micros);
-        }
-        let all_tok = input_tok
-            .saturating_add(output_tok)
-            .saturating_add(cache_read_tok);
-        if all_tok > 0 || cost_micros > 0 {
-            output.push_str(&format!(
-                "\nTokens & spend: {} tokens ({} in · {} out · {} cache read) · ${:.2}\n",
-                all_tok,
-                input_tok,
-                output_tok,
-                cache_read_tok,
-                cost_micros as f64 / 1_000_000.0,
-            ));
+        if !self.projects.is_empty() {
+            let usage = self.usage();
+            output.push_str("\nTokens & spend: ");
+            match usage.tokens {
+                None => output.push_str("unknown\n"),
+                Some(tokens) => output.push_str(&format!(
+                    "{} tokens ({} in · {} out · {} cache read · {} cache write) · spend {}\n",
+                    usage.tokens_text(),
+                    format_count(tokens.input),
+                    format_count(tokens.output),
+                    format_count(tokens.cache_read),
+                    format_count(tokens.cache_write),
+                    usage.cost_text(),
+                )),
+            }
+            for note in &usage.notes {
+                output.push_str(&format!("  {note}\n"));
+            }
         }
 
         if total.potentially_risky_actions == 0 && total.potential_pii_outputs == 0 {
@@ -609,6 +638,7 @@ mod tests {
             failed_tool_calls: tc.draw(gs::integers::<u64>().max_value(100_000)),
             cache_read_tokens: tc.draw(gs::integers::<u64>().max_value(10_000_000)),
             cache_write_tokens: tc.draw(gs::integers::<u64>().max_value(10_000_000)),
+            cache_write_premium_micros: tc.draw(gs::integers::<u64>().max_value(1_000_000_000)),
             estimated_cost_micros: tc.draw(gs::integers::<u64>().max_value(1_000_000_000)),
             frontier_routine_cost_micros: tc.draw(gs::integers::<u64>().max_value(1_000_000_000)),
             ..ProjectMetrics::default()

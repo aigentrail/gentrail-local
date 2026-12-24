@@ -24,9 +24,10 @@ hides while you edit settings, confirm changes or review a fix.
    discovery checks for accessible directories, not session contents.
 3. Press Enter to scan locally. Gentrail opens logs in the selected folders to
    check dates and project metadata. Those logs can include conversations and
-   tool activity from other projects. It saves summaries, not transcript text.
-   Esc requests cancellation between files. No hooks are installed. If no source
-   is selected, Enter shows a sample instead and saves no results.
+   tool activity from other projects. It saves summaries with the project folder
+   name, not transcript text or full paths. Esc requests cancellation between
+   files. No hooks are installed. If no source is selected, Enter shows a sample
+   instead and saves no results.
 
 **Read the evidence.** Use ↑ and ↓ to browse suggestions. When there's room, the
 pane on the right shows what happened, the proposed change and how often the
@@ -52,6 +53,13 @@ unmatched if there’s no corresponding pending call. An unresolved call has no
 matching result. Coverage checks include whole files, while activity counts use
 the scan window. Don’t add these categories together or divide unknown outcomes
 by calls.
+
+**Spend is an estimate.** Gentrail reads token counts from the agent logs. It
+uses the cost that the agent recorded, or else the list price of the model.
+Discounts and subscriptions aren’t included. `unknown` means that the logs have
+no token counts or that the model has no list price. A `+` after a total marks a
+minimum, and a note says what is missing. Potential savings add up avoidable
+cache writes, simple reads on expensive models and failed tool calls.
 
 | Choice                                     | What happens                                                                                                                                                      |
 | ------------------------------------------ | ----------------------------------------------------------------------------------------------------------------------------------------------------------------- |

@@ -615,6 +615,7 @@ fn run(arguments: impl Iterator<Item = OsString>) -> Result<ExitCode, String> {
                         .map_err(|e| format!("serialize scan analysis: {e}"))?;
                     if let Some(obj) = val.as_object_mut() {
                         obj.insert("summary".to_owned(), summary);
+                        obj.insert("usage".to_owned(), result.report.usage_json());
                         obj.insert(
                             "diagnostics".to_owned(),
                             serde_json::to_value(
@@ -626,7 +627,8 @@ fn run(arguments: impl Iterator<Item = OsString>) -> Result<ExitCode, String> {
                     write_json(&val)?
                 }
                 ScanFormat::Json => {
-                    write_json(&scan::scan_cached_sources(&home, end, &scope, sources)?)?
+                    let report = scan::scan_cached_sources(&home, end, &scope, sources)?;
+                    write_json(&report.with_usage())?
                 }
             }
         }

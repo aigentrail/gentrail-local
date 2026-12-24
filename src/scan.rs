@@ -3,7 +3,7 @@
 mod tests;
 
 use crate::analysis::{Analysis, Observations};
-use crate::report::{Counts, Coverage, Report, Source};
+use crate::report::{Counts, Coverage, Projects, Report, Source};
 use crate::scope::Scope;
 use cap_fs_ext::DirExt;
 use cap_std::fs::Dir;
@@ -14,7 +14,7 @@ use std::path::Path;
 use std::time::SystemTime;
 
 pub(crate) const RECORD_BYTES_MAX: usize = 16 << 20;
-const ANALYSIS_VERSION: &str = "analysis-v14";
+const ANALYSIS_VERSION: &str = "analysis-v16";
 const PREFIX_HASH_WINDOW: usize = 4096;
 const LINE_READER_CAPACITY: usize = 64 * 1024;
 const DEPTH_MAX: u32 = 32;
@@ -466,6 +466,66 @@ struct PendingTranscript {
     resume: Option<PendingResume>,
 }
 
+/// The part of a session file that this scan reads.
+struct SessionFile<'a> {
+    path: &'a Path,
+    format: TranscriptFormat,
+    transcript: &'a mut cap_std::fs::File,
+    len: u64,
+}
+
+impl PendingTranscript {
+    fn file(&mut self) -> SessionFile<'_> {
+        SessionFile {
+            path: &self.disk_path,
+            format: self.format,
+            transcript: &mut self.transcript,
+            len: self.opened_len,
+        }
+    }
+}
+
+impl SessionFile<'_> {
+    /// Adds the totals of this file that aren't events. `counts` and `projects`
+    /// cover all dates, so a session that crosses the edge of the report window
+    /// is read once more.
+    fn merge_totals(
+        self,
+        report: &mut Report,
+        counts: &Counts,
+        projects: &Projects,
+        source: Source,
+        scope: &Scope,
+    ) -> Result<(), String> {
+        let window = report.window_start..report.window_end_exclusive;
+        let spans = || projects.values().filter_map(|metrics| metrics.span);
+        if spans().all(|(first, last)| window.contains(&first) && window.contains(&last)) {
+            source_counts_mut(report, source).merge_enrichments(counts);
+            report.merge_projects(projects);
+            return Ok(());
+        }
+        if spans().all(|(first, last)| last < window.start || first >= window.end) {
+            return Ok(());
+        }
+        let mut selected = empty_file_report(report, false);
+        match self.format {
+            TranscriptFormat::JsonLines => {
+                self.transcript
+                    .seek(SeekFrom::Start(0))
+                    .map_err(|_| "local scan transcript read failed")?;
+                let mut reader = self.transcript.take(self.len);
+                scan_file(&mut reader, source, &mut selected, &mut 0, scope, None)?;
+            }
+            TranscriptFormat::Sqlite => {
+                crate::agy_database::scan_path(self.path, &mut selected, &mut None, None)?;
+            }
+        }
+        source_counts_mut(report, source).merge_enrichments(source_counts(&selected, source));
+        report.merge_projects(&selected.projects);
+        Ok(())
+    }
+}
+
 struct ScannedPayload {
     item: PendingTranscript,
     file_report: Report,
@@ -782,13 +842,26 @@ fn scan_directory(
             }
             if let Some(history) = cache.history.as_ref() {
                 if cache.observations.is_none() {
-                    if history.apply_cached_summary(
+                    if let Some(enriched) = history.apply_cached_summary(
                         &key,
                         &cache_key,
                         window_key.as_deref(),
                         source,
                         report,
                     )? {
+                        SessionFile {
+                            path: &dir_path.join(&name),
+                            format,
+                            transcript: &mut transcript,
+                            len: opened.len(),
+                        }
+                        .merge_totals(
+                            report,
+                            &enriched.counts,
+                            &enriched.projects,
+                            source,
+                            scope,
+                        )?;
                         continue;
                     }
                 } else if let Some((coverage, events, enriched)) = history.load_with_enrichments(
@@ -801,7 +874,19 @@ fn scan_directory(
                         cache.outside_window += 1;
                     }
                     cache.apply(report, source, &key, &coverage, &events);
-                    source_counts_mut(report, source).merge_enrichments(&enriched);
+                    SessionFile {
+                        path: &dir_path.join(&name),
+                        format,
+                        transcript: &mut transcript,
+                        len: opened.len(),
+                    }
+                    .merge_totals(
+                        report,
+                        &enriched.counts,
+                        &enriched.projects,
+                        source,
+                        scope,
+                    )?;
                     continue;
                 }
             }
@@ -866,18 +951,11 @@ fn scan_directory(
                 });
                 continue;
             }
-            let mut file_report = report.clone();
-            if cache.history.is_some() {
-                file_report.claude = Counts::default();
-                file_report.codex = Counts::default();
-                file_report.pi = Counts::default();
-                file_report.omp = Counts::default();
-                file_report.agy = Counts::default();
-                file_report.coverage = Coverage::default();
-                file_report.diagnostics = Default::default();
-                file_report.window_start = DateTime::<Utc>::MIN_UTC;
-                file_report.window_end_exclusive = DateTime::<Utc>::MAX_UTC;
-            }
+            let mut file_report = if cache.history.is_some() {
+                empty_file_report(report, true)
+            } else {
+                report.clone()
+            };
             let mut events = cache.history.as_ref().map(|_| Vec::new());
             let partial = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
             let detector = cache
@@ -978,6 +1056,19 @@ fn scan_directory(
                             &file_report.coverage,
                             events.as_deref().unwrap_or_default(),
                         );
+                        SessionFile {
+                            path: &dir_path.join(&name),
+                            format,
+                            transcript: &mut transcript,
+                            len: opened.len(),
+                        }
+                        .merge_totals(
+                            report,
+                            source_counts(&file_report, source),
+                            &file_report.projects,
+                            source,
+                            scope,
+                        )?;
                     } else {
                         report.coverage.bound().skipped_files += 1;
                     }
@@ -991,6 +1082,21 @@ fn scan_directory(
                         file_report.coverage.bound().skipped_files += 1;
                     }
                     cache.apply(report, source, &key, &file_report.coverage, &events);
+                    if matches!(scope, Scope::User) {
+                        SessionFile {
+                            path: &dir_path.join(&name),
+                            format,
+                            transcript: &mut transcript,
+                            len: opened.len(),
+                        }
+                        .merge_totals(
+                            report,
+                            source_counts(&file_report, source),
+                            &file_report.projects,
+                            source,
+                            scope,
+                        )?;
+                    }
                     continue;
                 }
                 if partial.load(std::sync::atomic::Ordering::Relaxed)
@@ -1006,14 +1112,11 @@ fn scan_directory(
                     matches!(scope, Scope::User),
                     events.as_deref().unwrap_or_default(),
                 )?;
-                let source_counts = match source {
-                    Source::Claude => &file_report.claude,
-                    Source::Codex => &file_report.codex,
-                    Source::Pi => &file_report.pi,
-                    Source::Omp => &file_report.omp,
-                    Source::Agy => &file_report.agy,
-                };
-                history.save_enrichments(&key, source_counts)?;
+                history.save_enrichments(
+                    &key,
+                    source_counts(&file_report, source),
+                    &file_report.projects,
+                )?;
                 cache.apply(
                     report,
                     source,
@@ -1021,6 +1124,19 @@ fn scan_directory(
                     &file_report.coverage,
                     events.as_deref().unwrap_or_default(),
                 );
+                SessionFile {
+                    path: &dir_path.join(&name),
+                    format,
+                    transcript: &mut transcript,
+                    len: opened.len(),
+                }
+                .merge_totals(
+                    report,
+                    source_counts(&file_report, source),
+                    &file_report.projects,
+                    source,
+                    scope,
+                )?;
             } else {
                 *report = file_report;
             }
@@ -1084,7 +1200,7 @@ fn scan_directory(
         };
         for result in results {
             let ScannedPayload {
-                item,
+                mut item,
                 mut file_report,
                 events,
                 bytes,
@@ -1119,6 +1235,13 @@ fn scan_directory(
                             &file_report.coverage,
                             events.as_deref().unwrap_or_default(),
                         );
+                        item.file().merge_totals(
+                            report,
+                            source_counts(&file_report, source),
+                            &file_report.projects,
+                            source,
+                            scope,
+                        )?;
                     } else {
                         report.coverage.bound().skipped_files += 1;
                     }
@@ -1131,6 +1254,15 @@ fn scan_directory(
                         file_report.coverage.bound().skipped_files += 1;
                     }
                     cache.apply(report, source, &item.key, &file_report.coverage, &events);
+                    if matches!(scope, Scope::User) {
+                        item.file().merge_totals(
+                            report,
+                            source_counts(&file_report, source),
+                            &file_report.projects,
+                            source,
+                            scope,
+                        )?;
+                    }
                     continue;
                 }
                 let slice = events.as_deref().unwrap_or_default();
@@ -1155,18 +1287,24 @@ fn scan_directory(
                         slice,
                     )?;
                 }
-                history.save_enrichments(&item.key, source_counts(&file_report, source))?;
+                history.save_enrichments(
+                    &item.key,
+                    source_counts(&file_report, source),
+                    &file_report.projects,
+                )?;
                 if let Some(cursor) = &next_cursor {
                     history.save_tail_cursor(&item.key, cursor)?;
                 } else {
                     history.clear_tail_cursor(&item.key)?;
                 }
                 cache.apply(report, source, &item.key, &file_report.coverage, slice);
-                report.claude.merge_enrichments(&file_report.claude);
-                report.codex.merge_enrichments(&file_report.codex);
-                report.pi.merge_enrichments(&file_report.pi);
-                report.omp.merge_enrichments(&file_report.omp);
-                report.agy.merge_enrichments(&file_report.agy);
+                item.file().merge_totals(
+                    report,
+                    source_counts(&file_report, source),
+                    &file_report.projects,
+                    source,
+                    scope,
+                )?;
             } else {
                 report.merge(&file_report);
             }
@@ -1330,7 +1468,7 @@ fn prepare_resume(
                 let _ = transcript.seek(SeekFrom::Start(0));
                 return None;
             }
-            let Some(prior_enrichments) = history.load_enrichments(key) else {
+            let Some(prior_enrichments) = history.load_enrichments(key).map(|e| e.counts) else {
                 let _ = transcript.seek(SeekFrom::Start(0));
                 return None;
             };
@@ -1363,7 +1501,7 @@ fn prepare_resume(
             if dev != cdev || ino != cino || last_idx < 0 {
                 return None;
             }
-            let prior_enrichments = history.load_enrichments(key)?;
+            let prior_enrichments = history.load_enrichments(key)?.counts;
             let prior_events = history.all_events(key).ok()?;
             Some(PendingResume::Sqlite(crate::agy_database::SqliteResume {
                 last_idx,

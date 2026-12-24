@@ -51,6 +51,7 @@ pub mod structures;
 mod test_rule;
 pub mod tui;
 pub mod update;
+pub mod usage;
 
 /// Version for people, with the exact build unless this is a release, such as
 /// `0.8.12 (nightly 0123456)`. Servers and update checks get the plain version.

@@ -44,7 +44,13 @@ fn scan_matches_go_fixture_and_never_exposes_transcript_data()
     let first = succeeded(invoke()?);
     let second = succeeded(invoke()?);
     assert_eq!(first, second);
-    let actual: Value = serde_json::from_slice(&first)?;
+    let mut actual: Value = serde_json::from_slice(&first)?;
+    // These fixtures have no token counts, so the totals are unknown, not zero.
+    let usage = actual["usage"].take();
+    for total in ["tokens", "estimated_cost_usd", "potential_savings_usd"] {
+        assert_eq!(usage[total], Value::Null, "{total}");
+    }
+    assert!(usage["notes"][0].as_str().is_some());
     let mut go_reference: Value =
         serde_json::from_str(include_str!("fixtures/scan_extended.json"))?;
     // Preserve every Go field, with the additive Rust counters expected explicitly.
@@ -54,6 +60,7 @@ fn scan_matches_go_fixture_and_never_exposes_transcript_data()
             "tool_failure_streaks":u64::from(agent == "claude")
         });
     }
+    go_reference["usage"] = Value::Null;
     assert_eq!(actual, go_reference);
     let json = succeeded(
         gentrail()

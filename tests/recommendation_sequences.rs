@@ -32,7 +32,9 @@ fn observed(result: &analysis::Analysis) -> BTreeMap<String, u32> {
         .iter()
         .map(|item| {
             assert!(item.reason().len() <= 64);
-            assert!(item.evidence.len() <= 5);
+            assert_eq!(item.evidence.len(), item.sessions as usize);
+            let listed: u64 = item.evidence.iter().map(|row| row.count).sum();
+            assert_eq!(listed, item.count);
             assert!(item.sessions >= 2);
             (item.id.clone(), item.sessions)
         })
@@ -100,7 +102,7 @@ fn nix_recovery_counts_only_matching_repeated_failures_and_survives_cache(tc: Te
         .unwrap();
     assert_eq!(item.count, u64::from(sessions) * episodes);
     assert_eq!(item.sessions, sessions);
-    assert_eq!(item.evidence.len(), (sessions as usize).min(5));
+    assert_eq!(item.evidence.len(), sessions as usize);
     assert!(
         item.evidence
             .iter()

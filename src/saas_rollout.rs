@@ -1,15 +1,16 @@
 //! Convert native Codex rollout events into the same tool/usage records as
 //! message-based harnesses. Never forward prompts, tool output or patch text.
+use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
-#[derive(Default)]
-pub(super) struct Rollout {
+#[derive(Clone, Default, Serialize, Deserialize)]
+pub(crate) struct Rollout {
     model: String,
     total: i64,
     previous: Option<Tokens>,
 }
 
-#[derive(Clone, Copy, Default)]
+#[derive(Clone, Copy, Default, Serialize, Deserialize)]
 struct Tokens {
     input: i64,
     cached: i64,
@@ -66,7 +67,7 @@ fn args(payload: &Value) -> Value {
 impl Rollout {
     /// Always observe metadata and cumulative counters, including pre-window
     /// events. Repeated token_count notifications do not represent new calls.
-    pub(super) fn message(
+    pub(crate) fn message(
         &mut self,
         record: &Value,
         selected: bool,

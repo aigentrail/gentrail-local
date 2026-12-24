@@ -30,6 +30,10 @@ fn dry_run_and_decline_keep_exact_redacted_summary_local() -> Result<(), Box<dyn
     };
     let scan = invoke("scan").output()?;
     assert!(scan.status.success());
+    // The upload has the counts of the scan, without the token and spend totals.
+    let mut counts: serde_json::Value = serde_json::from_slice(&scan.stdout)?;
+    let usage = counts.as_object_mut().and_then(|scan| scan.remove("usage"));
+    assert!(usage.is_some());
     for (index, flags, answer) in [
         (0, vec!["--dry-run", "--yes"], "yes\n"),
         (1, vec![], "no\n"),
@@ -60,9 +64,9 @@ fn dry_run_and_decline_keep_exact_redacted_summary_local() -> Result<(), Box<dyn
             "{}",
             String::from_utf8_lossy(&result.stderr)
         );
-        assert_eq!(result.stdout, scan.stdout);
         assert_eq!(fs::read(summary)?, result.stdout);
         let json: serde_json::Value = serde_json::from_slice(&result.stdout)?;
+        assert_eq!(json, counts);
         assert_eq!(json["schema_version"], 1);
         let preview = String::from_utf8(result.stdout)?;
         for secret in [

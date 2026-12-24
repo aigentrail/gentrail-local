@@ -3,6 +3,7 @@
 //! harnesses loaded from `~/.config/gentrail/harnesses.json`.
 
 use crate::report::{ProjectMetrics, Report};
+use crate::usage::{Response, Tokens};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::collections::BTreeMap;
@@ -408,20 +409,23 @@ impl HarnessSpec {
                 if record.is_error == Some(true) {
                     metrics.failed_tool_calls += 1;
                 }
-                let (line_in, line_out) = (record.tokens_in, record.tokens_out);
-                if line_in > 0 || line_out > 0 {
-                    metrics.input_tokens = metrics.input_tokens.saturating_add(line_in);
-                    metrics.output_tokens = metrics.output_tokens.saturating_add(line_out);
-                    metrics.estimated_cost_micros = metrics.estimated_cost_micros.saturating_add(
-                        crate::model_prices::estimate_cost_micros(
-                            last_model.as_deref(),
-                            line_in,
-                            line_out,
-                            0,
-                            0,
-                        ),
-                    );
+                let tokens = Tokens {
+                    input: record.tokens_in,
+                    output: record.tokens_out,
+                    ..Tokens::default()
+                };
+                // Many records, such as tool results, have no counts of their own.
+                if tokens.total() > 0 {
+                    let response = Response {
+                        model: last_model.clone(),
+                        tokens,
+                        ..Response::default()
+                    };
+                    response.add_to(&mut metrics);
                 }
+            }
+            if metrics.usage().tokens.is_none() {
+                metrics.sessions_without_usage = 1;
             }
             metrics.sub_agents = subagent_spawns.max(u32::from(file_is_subagent));
             report
@@ -940,7 +944,8 @@ mod tests {
         assert_eq!(proj.sub_agents, 2);
         assert!(proj.models.contains("claude-sonnet-4-6"));
         assert!(proj.models.contains("claude-haiku-4-5"));
-        assert!(proj.estimated_cost_micros > 0);
+        // 300 in and 75 out at $3 and $15, 400 in and 60 out at $1 and $5 per 1M.
+        assert_eq!(proj.estimated_cost_micros, 2_725);
 
         let schema = HarnessRegistry::schema_document();
         assert_eq!(
