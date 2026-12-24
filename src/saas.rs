@@ -243,6 +243,13 @@ impl Connection {
         Ok(path)
     }
 
+    /// Whether an account is saved, without reading its key from the keychain.
+    pub fn saved(home: &Path, client: &str) -> bool {
+        connections_dir(home)
+            .join(format!("{client}.json"))
+            .is_file()
+    }
+
     pub fn load(home: &Path, agent: Agent) -> Result<Option<Self>, String> {
         let path = connections_dir(home).join(format!("{}.json", agent.name()));
         if !path.exists() {

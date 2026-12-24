@@ -156,6 +156,17 @@ pub fn run(home: &Path, scope: &Scope, online: bool) -> DoctorReport {
         });
     }
 
+    // Agent-specific directories apply only to the person's own home.
+    let native = std::env::var_os("HOME").as_deref() == Some(home.as_os_str());
+    for upgrade in crate::hooks::upgrades(home, scope, !native) {
+        checks.push(DoctorCheck {
+            id: "live_reporting",
+            status: CheckStatus::Warn,
+            summary: upgrade.warning,
+            fix_command: Some(upgrade.fix_command),
+        });
+    }
+
     // 4. Instruction files check.
     let instr_count = diag.instruction_files.len();
     checks.push(DoctorCheck {

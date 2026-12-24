@@ -21,6 +21,7 @@ macOS and Linux. See the [installation guide](INSTALL.md) or
 [switch from Homebrew](INSTALL.md#switch-from-homebrew).
 
 Already installed with this script? Run `~/.local/bin/gentrail update`, then
+`~/.local/bin/gentrail doctor` to check that your agent hooks are current, and
 launch `~/.local/bin/gentrail` from your project. The installer will not
 overwrite a different binary.
 

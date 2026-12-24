@@ -25,6 +25,13 @@ command -v gentrail && gentrail --version
   ```sh
   gentrail --version
   ```
+- After an upgrade, check the agent hooks. Replacing the executable leaves them
+  unchanged, so a hook from an older release can miss live reporting. If
+  `gentrail doctor` lists `live_reporting`, show the user its fix command. Run
+  it only with their approval, then ask them to restart that agent:
+  ```sh
+  gentrail doctor
+  ```
 
 ## 2. Run a local 30-day scan (offline, source logs read-only)
 
@@ -81,7 +88,8 @@ gentrail hooks status --agent omp --scope repo
 - `--scope user` is the default. Use `--scope dir` for the current directory or
   `--scope repo` for its Git repository. Scope also limits the history import.
   Check project configuration before sharing it.
-- Setup defaults to `--mode enforce`, which can block tool calls.
+- Without `--mode`, setup keeps the mode of a hook already installed in that
+  scope. A new hook defaults to `--mode enforce`, which can block tool calls.
   `--mode observe` reports identifiable results and skips online decisions.
   Reports can include masked tool arguments, such as commands and paths.
 - `--import no` skips reading history. Omitting this flag previews the last 30

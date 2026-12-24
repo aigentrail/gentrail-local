@@ -272,12 +272,20 @@ User-level hook setup and status honor `CLAUDE_CONFIG_DIR`, `CODEX_HOME` and
 `PI_CODING_AGENT_DIR`. An explicit `--home` takes priority. These hook locations
 do not change which session directories are eligible for history imports.
 
-Restart the agent and review its trust prompt. Setup defaults to enforcement and
-can block calls. Observe mode skips online decisions and reports results when
-the harness supplies session and call IDs. History import can fill gaps if live
-reporting failed or identifiers were missing. Separate local data protection
-hooks have their own status. To stop live reporting, run
+Restart the agent and review its trust prompt. Without `--mode`, setup keeps the
+mode of a hook already installed in that scope. A new hook defaults to
+enforcement and can block calls. Observe mode skips online decisions and reports
+results when the harness supplies session and call IDs. History import can fill
+gaps if live reporting failed or identifiers were missing. Separate local data
+protection hooks have their own status. To stop live reporting, run
 `gentrail hooks remove --agent omp --scope repo` and restart the agent.
+
+Updating Gentrail does not change installed hooks. Hooks from v0.8.7 and earlier
+work only on your machine, even with saved credentials. `gentrail doctor`,
+`gentrail hooks status` and `gentrail saas status` name each connected agent
+with such a hook and print the command that updates it in its current mode.
+Restart the agent afterwards. An omp or pi session that is already open keeps
+the old extension.
 
 In enforce mode, the hook uses current rules for the selected agent and
 workspace. Empty, expired or unreadable rules trigger a remote check, as do

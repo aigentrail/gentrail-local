@@ -85,7 +85,7 @@ fix --recommendation ID reviews one open suggestion. --dry-run prints the exact 
 PII counters cover normalized email, SSNs, cards, IBANs, phones and typed placeholders.
 --as-of fixes the exclusive window end for deterministic comparisons.
 The TUI defaults to the nearest Git worktree or current directory. Other commands default to user.
-Local rules default to observe. Hosted setup defaults to enforce and installs hooks.
+Local rules default to observe. Hosted setup installs hooks. It keeps an installed hook's mode, otherwise it enforces.
 setup --mode observe reports tool outcomes without enforcing policies.
 setup --import yes uploads the last 30 days of activity for this agent and scope.
 Use --import no to skip history entirely. Omitting the flag previews locally.
@@ -263,7 +263,7 @@ enum Command {
     Harnesses(HarnessesAction),
     Setup {
         agent: ImportAgent,
-        mode: Mode,
+        mode: Option<Mode>,
         scope: Scope,
         import: Option<bool>,
         strip_args: bool,
@@ -314,6 +314,14 @@ enum PiiAction {
 enum ScanFormat {
     Text,
     Json,
+}
+
+#[derive(Serialize)]
+struct HookRow {
+    #[serde(flatten)]
+    status: hooks::Status,
+    #[serde(flatten)]
+    upgrade: Option<hooks::Upgrade>,
 }
 
 enum RuleInput {
@@ -625,8 +633,15 @@ fn run(arguments: impl Iterator<Item = OsString>) -> Result<ExitCode, String> {
             }
         }
         Command::Update { check_only } => {
+            // A replaced executable can no longer inspect hooks on Linux.
+            let upgrades = std::env::var_os("HOME")
+                .map(|home| hooks::upgrades(Path::new(&home), &Scope::User, false))
+                .unwrap_or_default();
             let result = update::run(check_only)?;
             write_output(format!("{result}\n").as_bytes())?;
+            for upgrade in &upgrades {
+                write_output(upgrade.render_text().as_bytes())?;
+            }
         }
         Command::Setup {
             agent,
@@ -697,23 +712,27 @@ fn run(arguments: impl Iterator<Item = OsString>) -> Result<ExitCode, String> {
                     },
                 };
                 gentrail_local::saas::verify_setup_access(&home, &mut conn)?;
-                hooks::install_saas(
-                    hooks::Agent::parse(target_agent.name())?,
-                    &scope,
-                    mode,
-                    explicit_home.then_some(home.as_path()),
-                )?;
-                let next_step = if target_agent == fix::Agent::Codex {
-                    "In Codex, type /hooks, select the Gentrail hooks, choose Trust, and restart Codex."
+                let hook_agent = hooks::Agent::parse(target_agent.name())?;
+                let hook_home = explicit_home.then_some(home.as_path());
+                // Reconnecting an installed hook must not start blocking calls.
+                let kept = match mode {
+                    None => hooks::status(hook_agent, &scope, hook_home).and_then(|row| row.mode),
+                    Some(_) => None,
+                };
+                let mode = mode.or(kept).unwrap_or(Mode::Enforce);
+                hooks::install_saas(hook_agent, &scope, mode, hook_home)?;
+                let kept = if kept == Some(Mode::Observe) {
+                    " Kept the installed observe mode. Add --mode enforce to change it."
                 } else {
-                    "Restart the agent and review any trust prompt."
+                    ""
                 };
                 write_output(
                     format!(
-                        "SaaS hook configured for {} ({} mode, {} scope). {next_step}\n",
+                        "SaaS hook configured for {} ({} mode, {} scope).{kept} {}\n",
                         target_agent.name(),
                         mode.name(),
-                        scope.name()
+                        scope.name(),
+                        hooks::reload_step(hook_agent)
                     )
                     .as_bytes(),
                 )?;
@@ -1020,7 +1039,9 @@ fn run(arguments: impl Iterator<Item = OsString>) -> Result<ExitCode, String> {
                 if connections.is_empty() {
                     write_output(b"No SaaS connections configured.\n")?;
                 } else {
+                    let hook_home = explicit_home.then_some(home.as_path());
                     for conn in connections {
+                        let hook_agent = hooks::Agent::parse(&conn.client)?;
                         write_output(
                             format!(
                                 "{}  {}  (agent: {}, ingest: {}, when_unreachable: {}, SaaS user hook: {})\n",
@@ -1029,10 +1050,15 @@ fn run(arguments: impl Iterator<Item = OsString>) -> Result<ExitCode, String> {
                                 conn.agent_id,
                                 conn.trace_url(),
                                 conn.when_unreachable.as_str(),
-                                hooks::saas_status(hooks::Agent::parse(&conn.client)?, explicit_home.then_some(home.as_path()))
+                                hooks::saas_status(hook_agent, hook_home)
                             )
                             .as_bytes(),
                         )?;
+                        if let Some(upgrade) = hooks::status(hook_agent, &Scope::User, hook_home)
+                            .and_then(|row| hooks::upgrade(&row, &home, explicit_home))
+                        {
+                            write_output(upgrade.render_text().as_bytes())?;
+                        }
                     }
                 }
             }
@@ -1143,13 +1169,20 @@ fn run(arguments: impl Iterator<Item = OsString>) -> Result<ExitCode, String> {
             mode,
             home,
         } => {
-            write_json(&hooks::run(
-                action,
-                selection,
-                &scope,
-                mode,
-                home.as_deref(),
-            )?)?;
+            let rows = hooks::run(action, selection, &scope, mode, home.as_deref())?;
+            let account_home = home
+                .clone()
+                .or_else(|| std::env::var_os("HOME").map(PathBuf::from));
+            let rows: Vec<_> = rows
+                .into_iter()
+                .map(|status| HookRow {
+                    upgrade: account_home
+                        .as_deref()
+                        .and_then(|path| hooks::upgrade(&status, path, home.is_some())),
+                    status,
+                })
+                .collect();
+            write_json(&rows)?;
         }
         Command::Pii {
             action,
@@ -2476,7 +2509,7 @@ fn parse_setup(raw_args: &[OsString]) -> Result<Command, String> {
         agent: agent.ok_or("setup requires --agent")?,
         server,
         home,
-        mode: mode.unwrap_or(Mode::Enforce),
+        mode,
         scope: scope.unwrap_or(Scope::User),
         import,
         strip_args,

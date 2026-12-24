@@ -38,7 +38,9 @@ fn run_with_fetch(
     validate_destination(&executable)?;
     let binary = download(fetch, &tag, target)?;
     replace_binary(&executable, &binary)?;
-    Ok(format!("Updated gentrail from {current} to {version}."))
+    Ok(format!(
+        "Updated gentrail from {current} to {version}. Agent hooks were not changed. Run gentrail doctor to check them."
+    ))
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
