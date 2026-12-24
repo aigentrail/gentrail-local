@@ -109,6 +109,7 @@ struct State {
     unsaved: usize,
     sessions_completed: usize,
     active_epoch: Option<u64>,
+    epoch_reset: bool,
     error: Option<String>,
 }
 
@@ -175,20 +176,16 @@ impl Upload<'_> {
                 if state.checkpoints.remove(&stale_key).is_some() {
                     state.dirty = true;
                 }
-                return Err(
-                    "Server trace history was reset during import (re-run to import cleanly)"
-                        .into(),
-                );
+                state.epoch_reset = true;
+                return Err("Server trace history was reset during import".into());
             }
             (Some(expected), None) => {
                 let stale_key = epoch_scope_key(self.scope_base, expected);
                 if state.checkpoints.remove(&stale_key).is_some() {
                     state.dirty = true;
                 }
-                return Err(
-                    "Server trace epoch disappeared during import (re-run to import cleanly)"
-                        .into(),
-                );
+                state.epoch_reset = true;
+                return Err("Server trace epoch disappeared during import".into());
             }
             (None, Some(got)) => {
                 state.active_epoch = Some(got);
@@ -334,6 +331,11 @@ impl Upload<'_> {
                 // All workers have now finished. A lost response is ambiguous,
                 // so the final snapshot only includes confirmed server counts.
                 self.progress(&state, &totals, &throttle, false);
+                if state.epoch_reset {
+                    return Err(format!(
+                        "{error}. Import interrupted. Re-run to import cleanly."
+                    ));
+                }
                 let retry = if self.options.resume && !self.options.reset_cursor {
                     "Retry with the same options to resume."
                 } else {
