@@ -223,150 +223,229 @@ pub(super) fn collect(
     };
     // Conversations are immediate children. Subdirectories hold attachments and
     // backups, whose copied usage records would be counted twice.
-    let mut paths: Vec<PathBuf> = entries.flatten().map(|entry| entry.path()).collect();
-    paths.sort();
+    let paths: Vec<PathBuf> = {
+        let mut raw: Vec<PathBuf> = entries
+            .flatten()
+            .map(|entry| entry.path())
+            .filter(|path| {
+                matches!(
+                    path.extension().and_then(|e| e.to_str()),
+                    Some("db" | "sqlite" | "sqlite3" | "jsonl")
+                ) && fs::symlink_metadata(path).is_ok_and(|m| m.is_file())
+            })
+            .collect();
+        raw.sort();
+        raw
+    };
+    if paths.is_empty() {
+        return Ok(());
+    }
 
     let subagent_parents = load_agy_subagent_parents(dir);
-    let mut parent_session_cache = BTreeMap::new();
+    let parent_session_cache = std::sync::Mutex::new(BTreeMap::new());
     let end_ns = timestamp_ns(ctx.end);
     let start_ns = ctx.cutoff.map_or(0, timestamp_ns);
     let selected = |at_ns: u64| at_ns >= start_ns && at_ns <= end_ns;
-    for path in paths {
-        if !matches!(
-            path.extension().and_then(|e| e.to_str()),
-            Some("db" | "sqlite" | "sqlite3" | "jsonl")
-        ) || !fs::symlink_metadata(&path).is_ok_and(|m| m.is_file())
-        {
-            continue;
-        }
-        let path_text = path.display().to_string();
-        let path_key = hex_id(&path_text, 32);
-        // Read the fingerprint first: rows appended during the scan then leave
-        // the checkpoint stale and are picked up by the next import.
-        let current = fingerprint(&path);
-        if let Some(fp) = &current
-            && let Some(saved) = ctx.resume_scope.and_then(|scope| scope.get(&path_key))
-            && fingerprint_matches(saved, fp)
-        {
-            out.sessions_skipped_resumed += 1;
-            continue;
-        }
-        let fallback_ns = modified(&path).map_or(0, timestamp_ns);
-        // One damaged conversation must not block every other one, but it must
-        // not disappear from the report either.
-        let Ok(session) = read(&path, fallback_ns, ctx.collect_spans && !ctx.strip_args) else {
-            out.sessions_incomplete += 1;
-            continue;
-        };
-        out.sessions_incomplete += usize::from(session.incomplete);
 
-        let mut contains_future = false;
-        let mut usage_count = 0_usize;
-        let mut tool_count = 0_usize;
-        for usage in &session.usage_records {
-            contains_future |= usage.at_ns > end_ns;
-            if selected(usage.at_ns) {
-                usage_count += 1;
-            }
+    let workers = std::thread::available_parallelism()
+        .map(usize::from)
+        .unwrap_or(4)
+        .clamp(1, 16)
+        .min(paths.len());
+    let next_idx = std::sync::atomic::AtomicUsize::new(0);
+    let out_lock = std::sync::Mutex::new(&mut *out);
+    let first_err: std::sync::Mutex<Option<String>> = std::sync::Mutex::new(None);
+    let aborted = std::sync::atomic::AtomicBool::new(false);
+
+    std::thread::scope(|scope| {
+        for _ in 0..workers {
+            scope.spawn(|| {
+                loop {
+                    if aborted.load(std::sync::atomic::Ordering::Acquire) {
+                        return;
+                    }
+                    let idx = next_idx.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                    let Some(path) = paths.get(idx) else {
+                        return;
+                    };
+                    let path_text = path.display().to_string();
+                    let path_key = hex_id(&path_text, 32);
+                    // Read the fingerprint first: rows appended during the scan then leave
+                    // the checkpoint stale and are picked up by the next import.
+                    let current = fingerprint(path);
+                    if let Some(fp) = &current
+                        && let Some(saved) = ctx.resume_scope.and_then(|scope| scope.get(&path_key))
+                        && fingerprint_matches(saved, fp)
+                    {
+                        if let Ok(mut guard) = out_lock.lock() {
+                            guard.sessions_skipped_resumed += 1;
+                        }
+                        continue;
+                    }
+                    let fallback_ns = modified(path).map_or(0, timestamp_ns);
+                    let Ok(session) = read(path, fallback_ns, ctx.collect_spans && !ctx.strip_args)
+                    else {
+                        if let Ok(mut guard) = out_lock.lock() {
+                            guard.sessions_incomplete += 1;
+                        }
+                        continue;
+                    };
+
+                    let mut contains_future = false;
+                    let mut usage_count = 0_usize;
+                    let mut tool_count = 0_usize;
+                    for usage in &session.usage_records {
+                        contains_future |= usage.at_ns > end_ns;
+                        if selected(usage.at_ns) {
+                            usage_count += 1;
+                        }
+                    }
+                    for call in &session.tool_calls {
+                        contains_future |= call.at_ns > end_ns;
+                        if selected(call.at_ns) {
+                            tool_count += 1;
+                        }
+                    }
+
+                    let mut units_opt = None;
+                    let total_spans = usage_count + tool_count * 2;
+                    if usage_count + tool_count > 0 && ctx.collect_spans {
+                        let file_stem = path.file_stem().and_then(|s| s.to_str());
+                        let parent_conv_id = session
+                            .cascade_id
+                            .as_deref()
+                            .and_then(|cid| subagent_parents.get(cid))
+                            .or_else(|| file_stem.and_then(|stem| subagent_parents.get(stem)))
+                            .or_else(|| subagent_parents.get(&session.session_id))
+                            .cloned();
+                        let resolved_parent = parent_conv_id.as_deref().map(|pid| {
+                            let mut cache = parent_session_cache
+                                .lock()
+                                .unwrap_or_else(|e| e.into_inner());
+                            resolve_parent_session_id(dir, pid, &mut cache)
+                        });
+                        let is_subagent = resolved_parent.is_some() || session.has_parent_refs;
+                        let effective_session_id =
+                            resolved_parent.as_deref().unwrap_or(&session.session_id);
+                        let child_session_id =
+                            if is_subagent && effective_session_id != session.session_id {
+                                Some(session.session_id.clone())
+                            } else {
+                                None
+                            };
+                        let subagent_meta = SubagentMeta {
+                            is_subagent,
+                            parent_session_id: resolved_parent.clone(),
+                            child_session_id,
+                            parent_tool_call_id: None,
+                        };
+                        let tool_extra = subagent_meta.extra_attrs();
+                        let mut encoded_units = Vec::with_capacity(usage_count + tool_count);
+                        let mut encode_err = None;
+                        for usage in session
+                            .usage_records
+                            .iter()
+                            .filter(|usage| selected(usage.at_ns))
+                        {
+                            let key = format!("import:{path_text}#{}", usage.record_key);
+                            let group = usage
+                                .prompt
+                                .map_or_else(|| key.clone(), |index| format!("prompt:{index}"));
+                            let span = build_usage_record_span(
+                                ctx.agent_id,
+                                ctx.client_name,
+                                effective_session_id,
+                                &key,
+                                &hex_id(&format!("{effective_session_id}\0{group}"), 16),
+                                &usage.model,
+                                usage.input_tokens,
+                                usage.output_tokens,
+                                usage.cache_read_tokens,
+                                0,
+                                0,
+                                usage.at_ns,
+                                &subagent_meta,
+                            );
+                            match encode(&span) {
+                                Ok(bytes) => encoded_units.push(vec![bytes]),
+                                Err(err) => {
+                                    encode_err = Some(err);
+                                    break;
+                                }
+                            }
+                        }
+                        if encode_err.is_none() {
+                            for call in session
+                                .tool_calls
+                                .iter()
+                                .filter(|call| selected(call.at_ns))
+                            {
+                                let [root, tool] = build_tool_observation_spans(
+                                    ctx.agent_id,
+                                    ctx.client_name,
+                                    effective_session_id,
+                                    &call.call_id,
+                                    &call.tool_name,
+                                    &call.args,
+                                    call.failed
+                                        .map_or(ToolOutcome::Unknown, ToolOutcome::result),
+                                    call.at_ns,
+                                    &tool_extra,
+                                );
+                                match (encode(&root), encode(&tool)) {
+                                    (Ok(r), Ok(t)) => encoded_units.push(vec![r, t]),
+                                    (Err(err), _) | (_, Err(err)) => {
+                                        encode_err = Some(err);
+                                        break;
+                                    }
+                                }
+                            }
+                        }
+                        if let Some(err) = encode_err {
+                            if let Ok(mut slot) = first_err.lock() {
+                                slot.get_or_insert(err);
+                            }
+                            aborted.store(true, std::sync::atomic::Ordering::Release);
+                            return;
+                        }
+                        units_opt = Some(encoded_units);
+                    }
+
+                    let mut guard = out_lock.lock().unwrap_or_else(|e| e.into_inner());
+                    guard.sessions_incomplete += usize::from(session.incomplete);
+                    guard.usage_records_found += usage_count;
+                    guard.tool_calls_found += tool_count;
+                    if usage_count + tool_count == 0 {
+                        continue;
+                    }
+                    guard.sessions_found += 1;
+                    if let Some(encoded_units) = units_opt
+                        && let Err(err) = guard.add_session_iter(
+                            SessionMeta {
+                                path_key,
+                                fingerprint: current
+                                    .filter(|_| !contains_future && !session.incomplete)
+                                    .map(|fp| FileFingerprint {
+                                        spans_accepted: total_spans,
+                                        ..fp
+                                    }),
+                            },
+                            total_spans,
+                            encoded_units.into_iter().map(Ok),
+                        )
+                    {
+                        if let Ok(mut slot) = first_err.lock() {
+                            slot.get_or_insert(err);
+                        }
+                        aborted.store(true, std::sync::atomic::Ordering::Release);
+                        return;
+                    }
+                }
+            });
         }
-        for call in &session.tool_calls {
-            contains_future |= call.at_ns > end_ns;
-            if selected(call.at_ns) {
-                tool_count += 1;
-            }
-        }
-        out.usage_records_found += usage_count;
-        out.tool_calls_found += tool_count;
-        if usage_count + tool_count == 0 {
-            continue;
-        }
-        out.sessions_found += 1;
-        if ctx.collect_spans {
-            let total_spans = usage_count + tool_count * 2;
-            let file_stem = path.file_stem().and_then(|s| s.to_str());
-            let parent_conv_id = session
-                .cascade_id
-                .as_deref()
-                .and_then(|cid| subagent_parents.get(cid))
-                .or_else(|| file_stem.and_then(|stem| subagent_parents.get(stem)))
-                .or_else(|| subagent_parents.get(&session.session_id))
-                .cloned();
-            let resolved_parent = parent_conv_id
-                .as_deref()
-                .map(|pid| resolve_parent_session_id(dir, pid, &mut parent_session_cache));
-            let is_subagent = resolved_parent.is_some() || session.has_parent_refs;
-            let effective_session_id = resolved_parent.as_deref().unwrap_or(&session.session_id);
-            let child_session_id = if is_subagent && effective_session_id != session.session_id {
-                Some(session.session_id.clone())
-            } else {
-                None
-            };
-            let subagent_meta = SubagentMeta {
-                is_subagent,
-                parent_session_id: resolved_parent.clone(),
-                child_session_id,
-                parent_tool_call_id: None,
-            };
-            let tool_extra = subagent_meta.extra_attrs();
-            let usage_iter = session
-                .usage_records
-                .iter()
-                .filter(|usage| selected(usage.at_ns))
-                .map(|usage| {
-                    let key = format!("import:{path_text}#{}", usage.record_key);
-                    let group = usage
-                        .prompt
-                        .map_or_else(|| key.clone(), |index| format!("prompt:{index}"));
-                    let span = build_usage_record_span(
-                        ctx.agent_id,
-                        ctx.client_name,
-                        effective_session_id,
-                        &key,
-                        &hex_id(&format!("{effective_session_id}\0{group}"), 16),
-                        &usage.model,
-                        usage.input_tokens,
-                        usage.output_tokens,
-                        usage.cache_read_tokens,
-                        0,
-                        0,
-                        usage.at_ns,
-                        &subagent_meta,
-                    );
-                    Ok(vec![encode(&span)?])
-                });
-            let tool_iter = session
-                .tool_calls
-                .iter()
-                .filter(|call| selected(call.at_ns))
-                .map(|call| {
-                    let [root, tool] = build_tool_observation_spans(
-                        ctx.agent_id,
-                        ctx.client_name,
-                        effective_session_id,
-                        &call.call_id,
-                        &call.tool_name,
-                        &call.args,
-                        call.failed
-                            .map_or(ToolOutcome::Unknown, ToolOutcome::result),
-                        call.at_ns,
-                        &tool_extra,
-                    );
-                    Ok(vec![encode(&root)?, encode(&tool)?])
-                });
-            out.add_session_iter(
-                SessionMeta {
-                    path_key,
-                    fingerprint: current
-                        .filter(|_| !contains_future && !session.incomplete)
-                        .map(|fp| FileFingerprint {
-                            spans_accepted: total_spans,
-                            ..fp
-                        }),
-                },
-                total_spans,
-                usage_iter.chain(tool_iter),
-            )?;
-        }
+    });
+    if let Some(err) = first_err.into_inner().unwrap_or_else(|e| e.into_inner()) {
+        return Err(err);
     }
     Ok(())
 }

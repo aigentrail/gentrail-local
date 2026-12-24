@@ -4,6 +4,7 @@
 
 mod admission;
 mod conversations;
+mod fast_jsonl;
 pub(crate) mod live;
 mod multi;
 mod receipts;
@@ -2442,20 +2443,38 @@ fn observe_turn(record: &Value, index: usize, turn: &mut Option<String>) {
     }
 }
 
+fn collect_jsonl_paths(dir: &Path, depth: u8, out: &mut Vec<PathBuf>) {
+    if depth > 4 {
+        return;
+    }
+    let Ok(entries) = fs::read_dir(dir) else {
+        return;
+    };
+    let mut paths: Vec<PathBuf> = entries.flatten().map(|entry| entry.path()).collect();
+    paths.sort();
+    for path in paths {
+        if path.is_symlink() {
+            continue;
+        }
+        if path.is_dir() {
+            collect_jsonl_paths(&path, depth + 1, out);
+        } else if path.extension().and_then(|e| e.to_str()) == Some("jsonl") {
+            out.push(path);
+        }
+    }
+}
+
 fn collect_session_records(
     dir: &Path,
     ctx: &CollectContext<'_>,
     out: &mut CollectedImport,
     depth: u8,
 ) -> Result<(), String> {
-    if depth > 4 {
+    let mut paths = Vec::new();
+    collect_jsonl_paths(dir, depth, &mut paths);
+    if paths.is_empty() {
         return Ok(());
     }
-    let Ok(entries) = fs::read_dir(dir) else {
-        return Ok(());
-    };
-    let mut paths: Vec<PathBuf> = entries.flatten().map(|entry| entry.path()).collect();
-    paths.sort();
 
     let end_ns = timestamp_ns(ctx.end);
     let start_ns = ctx.cutoff.map(timestamp_ns).unwrap_or(0);
@@ -2467,114 +2486,170 @@ fn collect_session_records(
         Agent::Agy => crate::report::Source::Agy,
     };
 
-    'files: for path in paths {
-        if path.is_symlink() {
-            continue;
+    let workers = std::thread::available_parallelism()
+        .map(usize::from)
+        .unwrap_or(4)
+        .clamp(1, 16)
+        .min(paths.len());
+    let next_idx = AtomicUsize::new(0);
+    let out_lock = Mutex::new(&mut *out);
+    let first_err: Mutex<Option<String>> = Mutex::new(None);
+    let aborted = AtomicBool::new(false);
+
+    std::thread::scope(|scope| {
+        for _ in 0..workers {
+            scope.spawn(|| {
+                let mut line_buf = Vec::with_capacity(64 * 1024);
+                loop {
+                    if aborted.load(Ordering::Acquire) {
+                        return;
+                    }
+                    let idx = next_idx.fetch_add(1, Ordering::Relaxed);
+                    let Some(path) = paths.get(idx) else {
+                        return;
+                    };
+                    if let Err(err) = process_jsonl_file(
+                        path,
+                        ctx,
+                        source,
+                        start_ns,
+                        end_ns,
+                        &mut line_buf,
+                        &out_lock,
+                    ) {
+                        if let Ok(mut slot) = first_err.lock() {
+                            slot.get_or_insert(err);
+                        }
+                        aborted.store(true, Ordering::Release);
+                        return;
+                    }
+                }
+            });
         }
-        if path.is_dir() {
-            collect_session_records(&path, ctx, out, depth + 1)?;
-            continue;
+    });
+    if let Some(err) = first_err.into_inner().unwrap_or_else(|e| e.into_inner()) {
+        return Err(err);
+    }
+    Ok(())
+}
+
+fn process_jsonl_file(
+    path: &Path,
+    ctx: &CollectContext<'_>,
+    source: crate::report::Source,
+    start_ns: u64,
+    end_ns: u64,
+    line_buf: &mut Vec<u8>,
+    out_lock: &Mutex<&mut CollectedImport>,
+) -> Result<(), String> {
+    let Ok(meta) = fs::metadata(path) else {
+        return Ok(());
+    };
+    if !meta.is_file() {
+        return Ok(());
+    }
+    // mtime is only a fallback for undated events: appending one call
+    // must not import the entire lifetime of a long-running session.
+    let mtime = meta.modified().ok();
+    let path_text = path.display().to_string();
+    let path_key = hex_id(&path_text, 32);
+    // Compute the file fingerprint before reading so any append during the
+    // scan leaves the stored checkpoint stale on the next run.
+    let current_fp = file_fingerprint(path, &meta, 0);
+    if let Some(fp) = &current_fp
+        && let Some(existing) = ctx.resume_scope.and_then(|scope| scope.get(&path_key))
+        && fingerprint_matches(existing, fp)
+    {
+        if let Ok(mut guard) = out_lock.lock() {
+            guard.sessions_skipped_resumed += 1;
         }
-        if path.extension().and_then(|e| e.to_str()) != Some("jsonl") {
-            continue;
-        }
-        let Ok(meta) = fs::metadata(&path) else {
-            continue;
-        };
-        if !meta.is_file() {
-            continue;
-        }
-        // mtime is only a fallback for undated events: appending one call
-        // must not import the entire lifetime of a long-running session.
-        let mtime = meta.modified().ok();
-        let path_text = path.display().to_string();
-        let path_key = hex_id(&path_text, 32);
-        // Compute the file fingerprint before reading so any append during the
-        // scan leaves the stored checkpoint stale on the next run.
-        let current_fp = file_fingerprint(&path, &meta, 0);
-        if let Some(fp) = &current_fp
-            && let Some(existing) = ctx.resume_scope.and_then(|scope| scope.get(&path_key))
-            && fingerprint_matches(existing, fp)
-        {
-            out.sessions_skipped_resumed += 1;
-            continue;
-        }
-        let Ok(file) = fs::File::open(&path) else {
-            continue;
-        };
-        let fallback_ns = mtime
-            .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
-            .map(|d| d.as_nanos() as u64)
-            .unwrap_or(0);
-        let fallback_session = path
-            .file_stem()
+        return Ok(());
+    }
+    let Ok(file) = fs::File::open(path) else {
+        return Ok(());
+    };
+    let fallback_ns = mtime
+        .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
+        .map(|d| d.as_nanos() as u64)
+        .unwrap_or(0);
+    let fallback_session = path
+        .file_stem()
+        .and_then(|s| s.to_str())
+        .unwrap_or("session")
+        .to_owned();
+    let path_is_subagent = path
+        .components()
+        .any(|c| c.as_os_str().to_str() == Some("subagents"));
+    let path_parent_session = if path_is_subagent {
+        path.parent()
+            .and_then(Path::parent)
+            .and_then(Path::file_name)
             .and_then(|s| s.to_str())
-            .unwrap_or("session")
-            .to_owned();
-        let path_is_subagent = path
-            .components()
-            .any(|c| c.as_os_str().to_str() == Some("subagents"));
-        let path_parent_session = if path_is_subagent {
-            path.parent()
-                .and_then(Path::parent)
-                .and_then(Path::file_name)
-                .and_then(|s| s.to_str())
-                .and_then(clean_session_ref)
-        } else {
-            None
-        };
+            .and_then(clean_session_ref)
+    } else {
+        None
+    };
 
-        let mut file_is_subagent = path_is_subagent;
-        let mut parent_session_id = path_parent_session.clone();
-        let mut raw_session_id = fallback_session.clone();
-        let mut session_id = path_parent_session.unwrap_or(fallback_session);
-        let mut admitted = matches!(ctx.scope, Scope::User);
-        let mut contains_future = false;
-        let mut codex = rollout::Rollout::default();
-        let mut turn = None;
-        let mut assistant_ids = BTreeSet::new();
-        let mut seen_tools = BTreeSet::new();
-        let mut tool_calls: Vec<ParsedToolCall> = Vec::new();
-        let mut outcomes = BTreeMap::new();
-        let mut session_units: Vec<Vec<Vec<u8>>> = Vec::new();
-        let mut turn_idx = 0usize;
-        let mut session_usage_count = 0usize;
+    let mut file_is_subagent = path_is_subagent;
+    let mut parent_session_id = path_parent_session.clone();
+    let mut raw_session_id = fallback_session.clone();
+    let mut session_id = path_parent_session.unwrap_or(fallback_session);
+    let mut admitted = matches!(ctx.scope, Scope::User);
+    let mut contains_future = false;
+    let mut codex = rollout::Rollout::default();
+    let mut turn = None;
+    let mut assistant_ids = BTreeSet::new();
+    let mut seen_tools = BTreeSet::new();
+    let mut tool_calls: Vec<ParsedToolCall> = Vec::new();
+    let mut outcomes: BTreeMap<String, ToolOutcome> = BTreeMap::new();
+    let mut session_units: Vec<Vec<Vec<u8>>> = Vec::new();
+    let mut turn_idx = 0usize;
+    let mut session_usage_count = 0usize;
 
-        for line in std::io::BufRead::lines(std::io::BufReader::new(file)) {
-            let line = line.map_err(|_| "could not read a session record")?;
-            let Ok(val) = serde_json::from_str::<Value>(&line) else {
+    let mut reader = std::io::BufReader::with_capacity(64 * 1024, file);
+    let use_fast = ctx.agent != Agent::Codex;
+    let parse_args = ctx.collect_spans && !ctx.strip_args;
+
+    loop {
+        line_buf.clear();
+        let n = std::io::BufRead::read_until(&mut reader, b'\n', line_buf)
+            .map_err(|_| "could not read a session record")?;
+        if n == 0 {
+            break;
+        }
+        while matches!(line_buf.last(), Some(b'\n' | b'\r')) {
+            line_buf.pop();
+        }
+        if line_buf.is_empty() {
+            continue;
+        }
+
+        if use_fast {
+            let Ok(rec) = serde_json::from_slice::<fast_jsonl::FastLine<'_>>(line_buf) else {
                 continue;
             };
-            // Count every well-formed line, including out-of-window records,
-            // so reimporting a larger window preserves usage trace IDs.
             let record_idx = turn_idx;
             turn_idx += 1;
             if !matches!(ctx.scope, Scope::User) {
-                match ctx.scope.includes_session(line.as_bytes(), source) {
+                match ctx.scope.includes_session(line_buf, source) {
                     Ok(Some(true)) => admitted = true,
-                    // Do not upload a mixed or ambiguously attributed file.
-                    Ok(Some(false)) | Err(_) => continue 'files,
+                    Ok(Some(false)) | Err(_) => return Ok(()),
                     Ok(None) if !admitted => continue,
                     Ok(None) => {}
                 }
             }
-            let (rec_subagent, rec_parent, rec_parent_call) = detect_record_subagent(&val);
-            if matches!(val["type"].as_str(), Some("session" | "session_meta"))
-                || val["isSidechain"] == true
-                || val["is_sidechain"] == true
-            {
+            let rec_parent = rec.parent_session().and_then(clean_session_ref);
+            let rec_parent_call = rec.parent_tool_call_id().and_then(clean_session_ref);
+            let rec_subagent =
+                rec.subagent_flags() || rec_parent.is_some() || rec_parent_call.is_some();
+            if rec.sidechain_or_session_header() {
                 file_is_subagent |= rec_subagent;
             }
             if let Some(pid) = rec_parent {
                 file_is_subagent = true;
                 parent_session_id = Some(pid);
             }
-            let id = match val["type"].as_str() {
-                Some("session") => val["id"].as_str(),
-                Some("session_meta") => val["payload"]["id"].as_str(),
-                _ => val["sessionId"].as_str(),
-            };
-            if let Some(id) = id.filter(|id| !id.is_empty()) {
+            if let Some(id) = rec.record_session_id() {
                 raw_session_id = id.to_owned();
                 if parent_session_id.is_none() {
                     session_id = id.to_owned();
@@ -2594,60 +2669,52 @@ fn collect_session_records(
                 child_session_id: child_session_id.clone(),
                 parent_tool_call_id: rec_parent_call.clone(),
             };
-            observe_turn(&val, record_idx, &mut turn);
-            let at_ns = parse_timestamp_ns(&val, val.get("message"), fallback_ns);
+            if rec
+                .message
+                .as_ref()
+                .is_some_and(fast_jsonl::FastMessage::has_user_prompt)
+            {
+                turn = Some(format!("prompt:{record_idx}"));
+            }
+            let at_ns = rec.timestamp_ns(fallback_ns);
             let selected = at_ns >= start_ns && at_ns <= end_ns;
             contains_future |= at_ns > end_ns;
-            let native = if ctx.agent == Agent::Codex {
-                codex.message(&val, selected, !ctx.strip_args && ctx.collect_spans)
-            } else {
-                None
-            };
             if !selected {
                 continue;
             }
-            if let Some(msg) = native.as_ref().or_else(|| val.get("message")) {
-                // 1. OMP toolResult line (`role: "toolResult"`, `toolCallId`, `isError`)
-                if msg.get("role").and_then(Value::as_str) == Some("toolResult")
-                    && let Some(cid) = msg
-                        .get("toolCallId")
-                        .or_else(|| msg.get("tool_use_id"))
-                        .or_else(|| msg.get("tool_call_id"))
-                        .and_then(Value::as_str)
+            if let Some(msg) = rec.message.as_ref() {
+                if msg.role.as_deref() == Some("toolResult")
+                    && let Some(cid) = msg.result_call_id()
                 {
-                    ToolOutcome::record(&mut outcomes, cid, msg);
+                    let current = outcomes.entry(cid.to_owned()).or_default();
+                    *current = (*current).max(ToolOutcome::result(msg.failed()));
                 }
-
-                // 2. Content blocks: tool_use / toolCall and Claude tool_result
-                if let Some(blocks) = msg.get("content").and_then(Value::as_array) {
-                    for (bidx, b) in blocks.iter().enumerate() {
-                        let k = b.get("type").and_then(Value::as_str).unwrap_or("");
+                if let Some(fast_jsonl::FastContent::Blocks { blocks, .. }) = &msg.content {
+                    for (bidx, b) in blocks {
+                        let k = b.kind.as_deref().unwrap_or("");
                         if matches!(k, "tool_use" | "toolCall")
-                            && let Some(name) = b.get("name").and_then(Value::as_str)
+                            && let Some(name) = b.name.as_deref()
                         {
-                            let cid = b
-                                .get("id")
-                                .and_then(Value::as_str)
-                                .filter(|s| !s.is_empty())
-                                .map(str::to_owned)
-                                .unwrap_or_else(|| format!("call-{record_idx}-{bidx}"));
+                            let cid =
+                                b.id.as_deref()
+                                    .filter(|s| !s.is_empty())
+                                    .map(str::to_owned)
+                                    .unwrap_or_else(|| format!("call-{record_idx}-{bidx}"));
                             if !seen_tools.insert(cid.clone()) {
                                 continue;
                             }
-                            let args = if ctx.strip_args || !ctx.collect_spans {
+                            let args = if !parse_args {
                                 json!({})
+                            } else if let Some(raw) = b.arguments.or(b.input) {
+                                sanitize_tool_args_from_reader(
+                                    ctx.client_name,
+                                    raw.get().as_bytes(),
+                                )
                             } else {
-                                let raw_args = b
-                                    .get("arguments")
-                                    .or_else(|| b.get("input"))
-                                    .cloned()
-                                    .unwrap_or_else(|| json!({}));
-                                sanitize_tool_args(ctx.client_name, &raw_args)
+                                json!({})
                             };
                             let block_parent_call = b
-                                .get("parentToolCallId")
-                                .or_else(|| b.get("parent_tool_call_id"))
-                                .and_then(Value::as_str)
+                                .parent_tool_call_id()
                                 .and_then(clean_session_ref)
                                 .or_else(|| record_subagent_meta.parent_tool_call_id.clone());
                             let tool_subagent = SubagentMeta {
@@ -2665,69 +2732,27 @@ fn collect_session_records(
                                 subagent: tool_subagent,
                             });
                         } else if k == "tool_result"
-                            && let Some(cid) = b.get("tool_use_id").and_then(Value::as_str)
+                            && let Some(cid) = b.tool_use_id.as_deref()
                         {
-                            ToolOutcome::record(&mut outcomes, cid, b);
+                            let current = outcomes.entry(cid.to_owned()).or_default();
+                            *current = (*current).max(ToolOutcome::result(b.failed()));
                         }
                     }
                 }
-
-                // 3. Per-turn model usage record (OMP + Claude fields, including cache tokens)
-                if let Some(u) = msg.get("usage") {
+                if let Some(u) = &msg.usage {
                     let model = msg
-                        .get("model")
-                        .or_else(|| val.get("model"))
-                        .and_then(Value::as_str)
+                        .model
+                        .as_deref()
+                        .or(rec.model.as_deref())
                         .unwrap_or("")
                         .trim();
-                    let input = u
-                        .get("input")
-                        .or_else(|| u.get("input_tokens"))
-                        .and_then(Value::as_i64)
-                        .unwrap_or(0)
-                        .max(0);
-                    let output = u
-                        .get("output")
-                        .or_else(|| u.get("output_tokens"))
-                        .and_then(Value::as_i64)
-                        .unwrap_or(0)
-                        .max(0);
-                    let cache_read = u
-                        .get("cacheRead")
-                        .or_else(|| u.get("cache_read_input_tokens"))
-                        .and_then(Value::as_i64)
-                        .unwrap_or(0)
-                        .max(0);
-                    let (cache_write_5m, cache_write_1h) =
-                        if let Some(cc) = u.get("cache_creation").and_then(Value::as_object) {
-                            let w5 = cc
-                                .get("ephemeral_5m_input_tokens")
-                                .and_then(Value::as_i64)
-                                .unwrap_or(0)
-                                .max(0);
-                            let w1 = cc
-                                .get("ephemeral_1h_input_tokens")
-                                .and_then(Value::as_i64)
-                                .unwrap_or(0)
-                                .max(0);
-                            (w5, w1)
-                        } else {
-                            let w = u
-                                .get("cacheWrite")
-                                .or_else(|| u.get("cache_creation_input_tokens"))
-                                .and_then(Value::as_i64)
-                                .unwrap_or(0)
-                                .max(0);
-                            (w, 0)
-                        };
+                    let (input, output, cache_read, cache_write_5m, cache_write_1h) = u.counts();
                     let total = [input, output, cache_read, cache_write_5m, cache_write_1h]
                         .into_iter()
                         .try_fold(0i64, i64::checked_add);
                     if !model.is_empty() && total.is_some_and(|n| n > 0) {
-                        // Claude can repeat usage on several content blocks
-                        // belonging to the same assistant message.
                         if ctx.agent == Agent::Claude
-                            && let Some(id) = msg["id"].as_str().filter(|id| !id.is_empty())
+                            && let Some(id) = msg.id.as_deref().filter(|id| !id.is_empty())
                             && !assistant_ids.insert(id.to_owned())
                         {
                             continue;
@@ -2759,58 +2784,264 @@ fn collect_session_records(
                     }
                 }
             }
+            continue;
         }
 
-        let session_tool_count = tool_calls.len();
-        out.usage_records_found += session_usage_count;
-        out.tool_calls_found += session_tool_count;
-
-        if session_usage_count > 0 || session_tool_count > 0 {
-            out.sessions_found += 1;
-            let total_spans = session_units.iter().map(Vec::len).sum::<usize>()
-                + if ctx.collect_spans {
-                    session_tool_count * 2
-                } else {
-                    0
-                };
-            if ctx.collect_spans && total_spans > 0 {
-                let usage_iter = session_units.into_iter().map(Ok);
-                let tool_iter = tool_calls.into_iter().map(|tc| {
-                    let outcome = outcomes.get(&tc.call_id).copied().unwrap_or_default();
-                    let extra = tc.subagent.extra_attrs();
-                    let pair = build_tool_observation_spans(
-                        ctx.agent_id,
-                        ctx.client_name,
-                        &session_id,
-                        &tc.call_id,
-                        &tc.tool_name,
-                        &tc.args,
-                        outcome,
-                        tc.at_ns,
-                        &extra,
-                    );
-                    let root_bytes = serde_json::to_vec(&pair[0])
-                        .map_err(|e| format!("serialize history span: {e}"))?;
-                    let tool_bytes = serde_json::to_vec(&pair[1])
-                        .map_err(|e| format!("serialize history span: {e}"))?;
-                    Ok(vec![root_bytes, tool_bytes])
-                });
-                out.add_session_iter(
-                    SessionMeta {
-                        path_key,
-                        fingerprint: if contains_future {
-                            None
-                        } else {
-                            current_fp.map(|fp| FileFingerprint {
-                                spans_accepted: total_spans,
-                                ..fp
-                            })
-                        },
-                    },
-                    total_spans,
-                    usage_iter.chain(tool_iter),
-                )?;
+        // Codex rollout JSONL path (also parallelized across worker threads).
+        let Ok(val) = serde_json::from_slice::<Value>(line_buf) else {
+            continue;
+        };
+        let record_idx = turn_idx;
+        turn_idx += 1;
+        if !matches!(ctx.scope, Scope::User) {
+            match ctx.scope.includes_session(line_buf, source) {
+                Ok(Some(true)) => admitted = true,
+                Ok(Some(false)) | Err(_) => return Ok(()),
+                Ok(None) if !admitted => continue,
+                Ok(None) => {}
             }
+        }
+        let (rec_subagent, rec_parent, rec_parent_call) = detect_record_subagent(&val);
+        if matches!(val["type"].as_str(), Some("session" | "session_meta"))
+            || val["isSidechain"] == true
+            || val["is_sidechain"] == true
+        {
+            file_is_subagent |= rec_subagent;
+        }
+        if let Some(pid) = rec_parent {
+            file_is_subagent = true;
+            parent_session_id = Some(pid);
+        }
+        let id = match val["type"].as_str() {
+            Some("session") => val["id"].as_str(),
+            Some("session_meta") => val["payload"]["id"].as_str(),
+            _ => val["sessionId"].as_str(),
+        };
+        if let Some(id) = id.filter(|id| !id.is_empty()) {
+            raw_session_id = id.to_owned();
+            if parent_session_id.is_none() {
+                session_id = id.to_owned();
+            }
+        }
+        if let Some(ref pid) = parent_session_id {
+            session_id = pid.clone();
+        }
+        let child_session_id = if file_is_subagent && raw_session_id != session_id {
+            Some(raw_session_id.clone())
+        } else {
+            None
+        };
+        let record_subagent_meta = SubagentMeta {
+            is_subagent: file_is_subagent || rec_subagent,
+            parent_session_id: parent_session_id.clone(),
+            child_session_id: child_session_id.clone(),
+            parent_tool_call_id: rec_parent_call.clone(),
+        };
+        observe_turn(&val, record_idx, &mut turn);
+        let at_ns = parse_timestamp_ns(&val, val.get("message"), fallback_ns);
+        let selected = at_ns >= start_ns && at_ns <= end_ns;
+        contains_future |= at_ns > end_ns;
+        let native = codex.message(&val, selected, parse_args);
+        if !selected {
+            continue;
+        }
+        if let Some(msg) = native.as_ref().or_else(|| val.get("message")) {
+            if msg.get("role").and_then(Value::as_str) == Some("toolResult")
+                && let Some(cid) = msg
+                    .get("toolCallId")
+                    .or_else(|| msg.get("tool_use_id"))
+                    .or_else(|| msg.get("tool_call_id"))
+                    .and_then(Value::as_str)
+            {
+                ToolOutcome::record(&mut outcomes, cid, msg);
+            }
+            if let Some(blocks) = msg.get("content").and_then(Value::as_array) {
+                for (bidx, b) in blocks.iter().enumerate() {
+                    let k = b.get("type").and_then(Value::as_str).unwrap_or("");
+                    if matches!(k, "tool_use" | "toolCall")
+                        && let Some(name) = b.get("name").and_then(Value::as_str)
+                    {
+                        let cid = b
+                            .get("id")
+                            .and_then(Value::as_str)
+                            .filter(|s| !s.is_empty())
+                            .map(str::to_owned)
+                            .unwrap_or_else(|| format!("call-{record_idx}-{bidx}"));
+                        if !seen_tools.insert(cid.clone()) {
+                            continue;
+                        }
+                        let args = if !parse_args {
+                            json!({})
+                        } else {
+                            let raw_args = b
+                                .get("arguments")
+                                .or_else(|| b.get("input"))
+                                .cloned()
+                                .unwrap_or_else(|| json!({}));
+                            sanitize_tool_args(ctx.client_name, &raw_args)
+                        };
+                        let block_parent_call = b
+                            .get("parentToolCallId")
+                            .or_else(|| b.get("parent_tool_call_id"))
+                            .and_then(Value::as_str)
+                            .and_then(clean_session_ref)
+                            .or_else(|| record_subagent_meta.parent_tool_call_id.clone());
+                        let tool_subagent = SubagentMeta {
+                            is_subagent: record_subagent_meta.is_subagent
+                                || block_parent_call.is_some(),
+                            parent_session_id: record_subagent_meta.parent_session_id.clone(),
+                            child_session_id: record_subagent_meta.child_session_id.clone(),
+                            parent_tool_call_id: block_parent_call,
+                        };
+                        tool_calls.push(ParsedToolCall {
+                            call_id: cid,
+                            tool_name: name.to_owned(),
+                            args,
+                            at_ns,
+                            subagent: tool_subagent,
+                        });
+                    } else if k == "tool_result"
+                        && let Some(cid) = b.get("tool_use_id").and_then(Value::as_str)
+                    {
+                        ToolOutcome::record(&mut outcomes, cid, b);
+                    }
+                }
+            }
+            if let Some(u) = msg.get("usage") {
+                let model = msg
+                    .get("model")
+                    .or_else(|| val.get("model"))
+                    .and_then(Value::as_str)
+                    .unwrap_or("")
+                    .trim();
+                let input = u
+                    .get("input")
+                    .or_else(|| u.get("input_tokens"))
+                    .and_then(Value::as_i64)
+                    .unwrap_or(0)
+                    .max(0);
+                let output = u
+                    .get("output")
+                    .or_else(|| u.get("output_tokens"))
+                    .and_then(Value::as_i64)
+                    .unwrap_or(0)
+                    .max(0);
+                let cache_read = u
+                    .get("cacheRead")
+                    .or_else(|| u.get("cache_read_input_tokens"))
+                    .and_then(Value::as_i64)
+                    .unwrap_or(0)
+                    .max(0);
+                let (cache_write_5m, cache_write_1h) =
+                    if let Some(cc) = u.get("cache_creation").and_then(Value::as_object) {
+                        let w5 = cc
+                            .get("ephemeral_5m_input_tokens")
+                            .and_then(Value::as_i64)
+                            .unwrap_or(0)
+                            .max(0);
+                        let w1 = cc
+                            .get("ephemeral_1h_input_tokens")
+                            .and_then(Value::as_i64)
+                            .unwrap_or(0)
+                            .max(0);
+                        (w5, w1)
+                    } else {
+                        let w = u
+                            .get("cacheWrite")
+                            .or_else(|| u.get("cache_creation_input_tokens"))
+                            .and_then(Value::as_i64)
+                            .unwrap_or(0)
+                            .max(0);
+                        (w, 0)
+                    };
+                let total = [input, output, cache_read, cache_write_5m, cache_write_1h]
+                    .into_iter()
+                    .try_fold(0i64, i64::checked_add);
+                if !model.is_empty() && total.is_some_and(|n| n > 0) {
+                    if ctx.collect_spans {
+                        let key = format!("import:{path_text}#{record_idx}");
+                        let group = turn.as_deref().unwrap_or(&key);
+                        let turn_id = hex_id(&format!("{session_id}\0{group}"), 16);
+                        let span = build_usage_record_span(
+                            ctx.agent_id,
+                            ctx.client_name,
+                            &session_id,
+                            &key,
+                            &turn_id,
+                            model,
+                            input,
+                            output,
+                            cache_read,
+                            cache_write_5m,
+                            cache_write_1h,
+                            at_ns,
+                            &record_subagent_meta,
+                        );
+                        if let Ok(encoded) = serde_json::to_vec(&span) {
+                            session_units.push(vec![encoded]);
+                        }
+                    }
+                    session_usage_count += 1;
+                }
+            }
+        }
+    }
+
+    let session_tool_count = tool_calls.len();
+    let total_spans = session_units.iter().map(Vec::len).sum::<usize>()
+        + if ctx.collect_spans {
+            session_tool_count * 2
+        } else {
+            0
+        };
+    let mut encoded_units = None;
+    if (session_usage_count > 0 || session_tool_count > 0) && ctx.collect_spans && total_spans > 0 {
+        let mut all_units = Vec::with_capacity(session_units.len() + session_tool_count);
+        all_units.extend(session_units);
+        for tc in tool_calls {
+            let outcome = outcomes.get(&tc.call_id).copied().unwrap_or_default();
+            let extra = tc.subagent.extra_attrs();
+            let pair = build_tool_observation_spans(
+                ctx.agent_id,
+                ctx.client_name,
+                &session_id,
+                &tc.call_id,
+                &tc.tool_name,
+                &tc.args,
+                outcome,
+                tc.at_ns,
+                &extra,
+            );
+            let root_bytes =
+                serde_json::to_vec(&pair[0]).map_err(|e| format!("serialize history span: {e}"))?;
+            let tool_bytes =
+                serde_json::to_vec(&pair[1]).map_err(|e| format!("serialize history span: {e}"))?;
+            all_units.push(vec![root_bytes, tool_bytes]);
+        }
+        encoded_units = Some(all_units);
+    }
+
+    let mut guard = out_lock.lock().unwrap_or_else(|e| e.into_inner());
+    guard.usage_records_found += session_usage_count;
+    guard.tool_calls_found += session_tool_count;
+    if session_usage_count > 0 || session_tool_count > 0 {
+        guard.sessions_found += 1;
+        if let Some(all_units) = encoded_units {
+            guard.add_session_iter(
+                SessionMeta {
+                    path_key,
+                    fingerprint: if contains_future {
+                        None
+                    } else {
+                        current_fp.map(|fp| FileFingerprint {
+                            spans_accepted: total_spans,
+                            ..fp
+                        })
+                    },
+                },
+                total_spans,
+                all_units.into_iter().map(Ok),
+            )?;
         }
     }
     Ok(())

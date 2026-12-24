@@ -1,0 +1,740 @@
+//! Zero-DOM streaming JSONL deserializer for Claude, pi, and OMP transcripts.
+//!
+//! Borrows strings and raw tool-argument slices directly from the caller's
+//! reusable line buffer and skips prose, thinking blocks, and tool outputs via
+//! `serde::de::IgnoredAny` without allocating heap DOM trees.
+use serde::Deserialize;
+use serde::de::{Deserializer, IgnoredAny, MapAccess, SeqAccess, Visitor};
+use serde_json::value::RawValue;
+use std::borrow::Cow;
+use std::fmt;
+
+#[derive(Default, Deserialize)]
+pub(super) struct FastLine<'a> {
+    #[serde(rename = "type", default, borrow, deserialize_with = "de_opt_str")]
+    pub kind: Option<Cow<'a, str>>,
+    #[serde(default, borrow, deserialize_with = "de_opt_str")]
+    pub id: Option<Cow<'a, str>>,
+    #[serde(rename = "sessionId", default, borrow, deserialize_with = "de_opt_str")]
+    pub session_id: Option<Cow<'a, str>>,
+    #[serde(rename = "isSidechain", default, deserialize_with = "de_lossy_bool")]
+    pub is_sidechain: bool,
+    #[serde(rename = "is_sidechain", default, deserialize_with = "de_lossy_bool")]
+    pub is_sidechain_snake: bool,
+    #[serde(rename = "isSubagent", default, deserialize_with = "de_lossy_bool")]
+    pub is_subagent_camel: bool,
+    #[serde(rename = "is_subagent", default, deserialize_with = "de_lossy_bool")]
+    pub is_subagent_snake: bool,
+    #[serde(default, deserialize_with = "de_lossy_bool")]
+    pub subagent: bool,
+    #[serde(
+        rename = "parentSession",
+        default,
+        borrow,
+        deserialize_with = "de_opt_str"
+    )]
+    pub parent_session_camel: Option<Cow<'a, str>>,
+    #[serde(
+        rename = "parent_session",
+        default,
+        borrow,
+        deserialize_with = "de_opt_str"
+    )]
+    pub parent_session_snake: Option<Cow<'a, str>>,
+    #[serde(
+        rename = "parentSessionId",
+        default,
+        borrow,
+        deserialize_with = "de_opt_str"
+    )]
+    pub parent_session_id_camel: Option<Cow<'a, str>>,
+    #[serde(
+        rename = "parent_session_id",
+        default,
+        borrow,
+        deserialize_with = "de_opt_str"
+    )]
+    pub parent_session_id_snake: Option<Cow<'a, str>>,
+    #[serde(
+        rename = "parentToolCallId",
+        default,
+        borrow,
+        deserialize_with = "de_opt_str"
+    )]
+    pub parent_tool_call_id_camel: Option<Cow<'a, str>>,
+    #[serde(
+        rename = "parent_tool_call_id",
+        default,
+        borrow,
+        deserialize_with = "de_opt_str"
+    )]
+    pub parent_tool_call_id_snake: Option<Cow<'a, str>>,
+    #[serde(default, borrow, deserialize_with = "de_opt_str")]
+    pub model: Option<Cow<'a, str>>,
+    #[serde(default, borrow)]
+    pub timestamp: Option<FastTimestamp<'a>>,
+    #[serde(default, borrow)]
+    pub message: Option<FastMessage<'a>>,
+}
+
+impl<'a> FastLine<'a> {
+    pub fn subagent_flags(&self) -> bool {
+        self.is_sidechain
+            || self.is_sidechain_snake
+            || self.is_subagent_camel
+            || self.is_subagent_snake
+            || self.subagent
+    }
+
+    pub fn sidechain_or_session_header(&self) -> bool {
+        matches!(self.kind.as_deref(), Some("session" | "session_meta"))
+            || self.is_sidechain
+            || self.is_sidechain_snake
+    }
+
+    pub fn parent_session(&self) -> Option<&str> {
+        if self.kind.as_deref() != Some("session") {
+            return None;
+        }
+        [
+            self.parent_session_camel.as_deref(),
+            self.parent_session_snake.as_deref(),
+            self.parent_session_id_camel.as_deref(),
+            self.parent_session_id_snake.as_deref(),
+        ]
+        .into_iter()
+        .flatten()
+        .find(|s| !s.trim().is_empty())
+    }
+
+    pub fn parent_tool_call_id(&self) -> Option<&str> {
+        [
+            self.parent_tool_call_id_camel.as_deref(),
+            self.parent_tool_call_id_snake.as_deref(),
+            self.message
+                .as_ref()
+                .and_then(|m| m.parent_tool_call_id_camel.as_deref()),
+            self.message
+                .as_ref()
+                .and_then(|m| m.parent_tool_call_id_snake.as_deref()),
+        ]
+        .into_iter()
+        .flatten()
+        .find(|s| !s.trim().is_empty())
+    }
+
+    pub fn record_session_id(&self) -> Option<&str> {
+        match self.kind.as_deref() {
+            Some("session") => self.id.as_deref(),
+            _ => self.session_id.as_deref(),
+        }
+        .filter(|s| !s.is_empty())
+    }
+
+    pub fn timestamp_ns(&self, fallback_ns: u64) -> u64 {
+        self.timestamp
+            .as_ref()
+            .or_else(|| self.message.as_ref().and_then(|m| m.timestamp.as_ref()))
+            .and_then(FastTimestamp::to_ns)
+            .unwrap_or(fallback_ns)
+    }
+}
+
+#[derive(Default, Deserialize)]
+pub(super) struct FastMessage<'a> {
+    #[serde(default, borrow, deserialize_with = "de_opt_str")]
+    pub id: Option<Cow<'a, str>>,
+    #[serde(default, borrow, deserialize_with = "de_opt_str")]
+    pub role: Option<Cow<'a, str>>,
+    #[serde(default, borrow, deserialize_with = "de_opt_str")]
+    pub model: Option<Cow<'a, str>>,
+    #[serde(default, borrow)]
+    pub timestamp: Option<FastTimestamp<'a>>,
+    #[serde(
+        rename = "parentToolCallId",
+        default,
+        borrow,
+        deserialize_with = "de_opt_str"
+    )]
+    pub parent_tool_call_id_camel: Option<Cow<'a, str>>,
+    #[serde(
+        rename = "parent_tool_call_id",
+        default,
+        borrow,
+        deserialize_with = "de_opt_str"
+    )]
+    pub parent_tool_call_id_snake: Option<Cow<'a, str>>,
+    #[serde(
+        rename = "toolCallId",
+        default,
+        borrow,
+        deserialize_with = "de_opt_str"
+    )]
+    pub tool_call_id_camel: Option<Cow<'a, str>>,
+    #[serde(
+        rename = "tool_use_id",
+        default,
+        borrow,
+        deserialize_with = "de_opt_str"
+    )]
+    pub tool_use_id: Option<Cow<'a, str>>,
+    #[serde(
+        rename = "tool_call_id",
+        default,
+        borrow,
+        deserialize_with = "de_opt_str"
+    )]
+    pub tool_call_id_snake: Option<Cow<'a, str>>,
+    #[serde(rename = "isError", default, deserialize_with = "de_lossy_bool")]
+    pub is_error_camel: bool,
+    #[serde(rename = "is_error", default, deserialize_with = "de_lossy_bool")]
+    pub is_error_snake: bool,
+    #[serde(default, deserialize_with = "de_opt_bool")]
+    pub success: Option<bool>,
+    #[serde(default, borrow, deserialize_with = "de_opt_str")]
+    pub status: Option<Cow<'a, str>>,
+    #[serde(default, deserialize_with = "de_opt_i64")]
+    pub exit_code: Option<i64>,
+    #[serde(rename = "exitCode", default, deserialize_with = "de_opt_i64")]
+    pub exit_code_camel: Option<i64>,
+    #[serde(default)]
+    pub metadata: Option<FastOutcomeMeta>,
+    #[serde(default)]
+    pub error: FastErrorPresent,
+    #[serde(default)]
+    pub usage: Option<FastUsage>,
+    #[serde(default, borrow)]
+    pub content: Option<FastContent<'a>>,
+}
+
+impl<'a> FastMessage<'a> {
+    pub fn result_call_id(&self) -> Option<&str> {
+        self.tool_call_id_camel
+            .as_deref()
+            .or(self.tool_use_id.as_deref())
+            .or(self.tool_call_id_snake.as_deref())
+    }
+
+    pub fn has_user_prompt(&self) -> bool {
+        self.role.as_deref() == Some("user")
+            && matches!(
+                self.content,
+                Some(FastContent::Text) | Some(FastContent::Blocks { has_text: true, .. })
+            )
+    }
+
+    pub fn failed(&self) -> bool {
+        outcome_failed(
+            self.is_error_camel,
+            self.is_error_snake,
+            self.success,
+            self.status.as_deref(),
+            self.exit_code,
+            self.exit_code_camel,
+            self.metadata.as_ref(),
+            self.error.0,
+        )
+    }
+}
+
+#[derive(Default, Deserialize)]
+pub(super) struct FastOutcomeMeta {
+    #[serde(default, deserialize_with = "de_opt_i64")]
+    pub exit_code: Option<i64>,
+    #[serde(rename = "exitCode", default, deserialize_with = "de_opt_i64")]
+    pub exit_code_camel: Option<i64>,
+}
+
+#[derive(Default, Deserialize)]
+pub(super) struct FastCacheCreation {
+    #[serde(default, deserialize_with = "de_lossy_i64")]
+    pub ephemeral_5m_input_tokens: i64,
+    #[serde(default, deserialize_with = "de_lossy_i64")]
+    pub ephemeral_1h_input_tokens: i64,
+}
+
+#[derive(Default, Deserialize)]
+pub(super) struct FastUsage {
+    #[serde(default, deserialize_with = "de_opt_i64")]
+    pub input: Option<i64>,
+    #[serde(default, deserialize_with = "de_opt_i64")]
+    pub input_tokens: Option<i64>,
+    #[serde(default, deserialize_with = "de_opt_i64")]
+    pub output: Option<i64>,
+    #[serde(default, deserialize_with = "de_opt_i64")]
+    pub output_tokens: Option<i64>,
+    #[serde(rename = "cacheRead", default, deserialize_with = "de_opt_i64")]
+    pub cache_read: Option<i64>,
+    #[serde(default, deserialize_with = "de_opt_i64")]
+    pub cache_read_input_tokens: Option<i64>,
+    #[serde(rename = "cacheWrite", default, deserialize_with = "de_opt_i64")]
+    pub cache_write: Option<i64>,
+    #[serde(default, deserialize_with = "de_opt_i64")]
+    pub cache_creation_input_tokens: Option<i64>,
+    #[serde(default)]
+    pub cache_creation: Option<FastCacheCreation>,
+}
+
+impl FastUsage {
+    pub fn counts(&self) -> (i64, i64, i64, i64, i64) {
+        let input = self.input.or(self.input_tokens).unwrap_or(0).max(0);
+        let output = self.output.or(self.output_tokens).unwrap_or(0).max(0);
+        let cache_read = self
+            .cache_read
+            .or(self.cache_read_input_tokens)
+            .unwrap_or(0)
+            .max(0);
+        let (cw5, cw1) = if let Some(cc) = &self.cache_creation {
+            (
+                cc.ephemeral_5m_input_tokens.max(0),
+                cc.ephemeral_1h_input_tokens.max(0),
+            )
+        } else {
+            (
+                self.cache_write
+                    .or(self.cache_creation_input_tokens)
+                    .unwrap_or(0)
+                    .max(0),
+                0,
+            )
+        };
+        (input, output, cache_read, cw5, cw1)
+    }
+}
+
+#[derive(Default, Deserialize)]
+pub(super) struct FastBlock<'a> {
+    #[serde(rename = "type", default, borrow, deserialize_with = "de_opt_str")]
+    pub kind: Option<Cow<'a, str>>,
+    #[serde(default, borrow, deserialize_with = "de_opt_str")]
+    pub id: Option<Cow<'a, str>>,
+    #[serde(default, borrow, deserialize_with = "de_opt_str")]
+    pub name: Option<Cow<'a, str>>,
+    #[serde(
+        rename = "tool_use_id",
+        default,
+        borrow,
+        deserialize_with = "de_opt_str"
+    )]
+    pub tool_use_id: Option<Cow<'a, str>>,
+    #[serde(
+        rename = "parentToolCallId",
+        default,
+        borrow,
+        deserialize_with = "de_opt_str"
+    )]
+    pub parent_tool_call_id_camel: Option<Cow<'a, str>>,
+    #[serde(
+        rename = "parent_tool_call_id",
+        default,
+        borrow,
+        deserialize_with = "de_opt_str"
+    )]
+    pub parent_tool_call_id_snake: Option<Cow<'a, str>>,
+    #[serde(default, borrow)]
+    pub arguments: Option<&'a RawValue>,
+    #[serde(default, borrow)]
+    pub input: Option<&'a RawValue>,
+    #[serde(rename = "isError", default, deserialize_with = "de_lossy_bool")]
+    pub is_error_camel: bool,
+    #[serde(rename = "is_error", default, deserialize_with = "de_lossy_bool")]
+    pub is_error_snake: bool,
+    #[serde(default, deserialize_with = "de_opt_bool")]
+    pub success: Option<bool>,
+    #[serde(default, borrow, deserialize_with = "de_opt_str")]
+    pub status: Option<Cow<'a, str>>,
+    #[serde(default, deserialize_with = "de_opt_i64")]
+    pub exit_code: Option<i64>,
+    #[serde(rename = "exitCode", default, deserialize_with = "de_opt_i64")]
+    pub exit_code_camel: Option<i64>,
+    #[serde(default)]
+    pub metadata: Option<FastOutcomeMeta>,
+    #[serde(default)]
+    pub error: FastErrorPresent,
+}
+
+impl<'a> FastBlock<'a> {
+    pub fn failed(&self) -> bool {
+        outcome_failed(
+            self.is_error_camel,
+            self.is_error_snake,
+            self.success,
+            self.status.as_deref(),
+            self.exit_code,
+            self.exit_code_camel,
+            self.metadata.as_ref(),
+            self.error.0,
+        )
+    }
+
+    pub fn parent_tool_call_id(&self) -> Option<&str> {
+        self.parent_tool_call_id_camel
+            .as_deref()
+            .or(self.parent_tool_call_id_snake.as_deref())
+    }
+}
+
+pub(super) enum FastContent<'a> {
+    Text,
+    Blocks {
+        has_text: bool,
+        blocks: Vec<(usize, FastBlock<'a>)>,
+    },
+    Other,
+}
+
+impl<'de: 'a, 'a> Deserialize<'de> for FastContent<'a> {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        struct ContentVisitor<'a>(std::marker::PhantomData<&'a ()>);
+        impl<'de: 'a, 'a> Visitor<'de> for ContentVisitor<'a> {
+            type Value = FastContent<'a>;
+            fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+                f.write_str("message content")
+            }
+            fn visit_str<E: serde::de::Error>(self, _: &str) -> Result<Self::Value, E> {
+                Ok(FastContent::Text)
+            }
+            fn visit_borrowed_str<E: serde::de::Error>(
+                self,
+                _: &'de str,
+            ) -> Result<Self::Value, E> {
+                Ok(FastContent::Text)
+            }
+            fn visit_string<E: serde::de::Error>(self, _: String) -> Result<Self::Value, E> {
+                Ok(FastContent::Text)
+            }
+            fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> Result<Self::Value, A::Error> {
+                let mut has_text = false;
+                let mut blocks = Vec::new();
+                let mut idx = 0usize;
+                while let Some(block) = seq.next_element::<FastBlock<'de>>()? {
+                    match block.kind.as_deref() {
+                        Some("text") => has_text = true,
+                        Some("tool_use" | "toolCall" | "tool_result") => {
+                            blocks.push((idx, block));
+                        }
+                        _ => {}
+                    }
+                    idx += 1;
+                }
+                Ok(FastContent::Blocks { has_text, blocks })
+            }
+            fn visit_unit<E: serde::de::Error>(self) -> Result<Self::Value, E> {
+                Ok(FastContent::Other)
+            }
+            fn visit_none<E: serde::de::Error>(self) -> Result<Self::Value, E> {
+                Ok(FastContent::Other)
+            }
+            fn visit_bool<E: serde::de::Error>(self, _: bool) -> Result<Self::Value, E> {
+                Ok(FastContent::Other)
+            }
+            fn visit_i64<E: serde::de::Error>(self, _: i64) -> Result<Self::Value, E> {
+                Ok(FastContent::Other)
+            }
+            fn visit_u64<E: serde::de::Error>(self, _: u64) -> Result<Self::Value, E> {
+                Ok(FastContent::Other)
+            }
+            fn visit_f64<E: serde::de::Error>(self, _: f64) -> Result<Self::Value, E> {
+                Ok(FastContent::Other)
+            }
+            fn visit_map<M: MapAccess<'de>>(self, mut map: M) -> Result<Self::Value, M::Error> {
+                while map.next_entry::<IgnoredAny, IgnoredAny>()?.is_some() {}
+                Ok(FastContent::Other)
+            }
+        }
+        deserializer.deserialize_any(ContentVisitor(std::marker::PhantomData))
+    }
+}
+
+pub(super) enum FastTimestamp<'a> {
+    Str(Cow<'a, str>),
+    Num(u64),
+    Other,
+}
+
+impl FastTimestamp<'_> {
+    fn to_ns(&self) -> Option<u64> {
+        match self {
+            Self::Str(s) => {
+                if let Ok(dt) = chrono::DateTime::parse_from_rfc3339(s)
+                    && let Some(ns) = dt.timestamp_nanos_opt()
+                    && ns > 0
+                {
+                    return Some(ns as u64);
+                }
+                scale_epoch(s.parse::<u64>().ok()?)
+            }
+            Self::Num(n) => scale_epoch(*n),
+            Self::Other => None,
+        }
+    }
+}
+
+fn scale_epoch(epoch: u64) -> Option<u64> {
+    let scale = match epoch {
+        100_000_000_000_000_000.. => 1,
+        100_000_000_000_000.. => 1_000,
+        100_000_000_000.. => 1_000_000,
+        1_000_000_000.. => 1_000_000_000,
+        _ => return None,
+    };
+    Some(epoch.saturating_mul(scale))
+}
+
+impl<'de: 'a, 'a> Deserialize<'de> for FastTimestamp<'a> {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        struct TsVisitor<'a>(std::marker::PhantomData<&'a ()>);
+        impl<'de: 'a, 'a> Visitor<'de> for TsVisitor<'a> {
+            type Value = FastTimestamp<'a>;
+            fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+                f.write_str("timestamp")
+            }
+            fn visit_borrowed_str<E: serde::de::Error>(
+                self,
+                v: &'de str,
+            ) -> Result<Self::Value, E> {
+                Ok(FastTimestamp::Str(Cow::Borrowed(v)))
+            }
+            fn visit_str<E: serde::de::Error>(self, v: &str) -> Result<Self::Value, E> {
+                Ok(FastTimestamp::Str(Cow::Owned(v.to_owned())))
+            }
+            fn visit_string<E: serde::de::Error>(self, v: String) -> Result<Self::Value, E> {
+                Ok(FastTimestamp::Str(Cow::Owned(v)))
+            }
+            fn visit_u64<E: serde::de::Error>(self, v: u64) -> Result<Self::Value, E> {
+                Ok(FastTimestamp::Num(v))
+            }
+            fn visit_i64<E: serde::de::Error>(self, v: i64) -> Result<Self::Value, E> {
+                Ok(u64::try_from(v).map_or(FastTimestamp::Other, FastTimestamp::Num))
+            }
+            fn visit_f64<E: serde::de::Error>(self, _: f64) -> Result<Self::Value, E> {
+                Ok(FastTimestamp::Other)
+            }
+            fn visit_bool<E: serde::de::Error>(self, _: bool) -> Result<Self::Value, E> {
+                Ok(FastTimestamp::Other)
+            }
+            fn visit_unit<E: serde::de::Error>(self) -> Result<Self::Value, E> {
+                Ok(FastTimestamp::Other)
+            }
+            fn visit_none<E: serde::de::Error>(self) -> Result<Self::Value, E> {
+                Ok(FastTimestamp::Other)
+            }
+            fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> Result<Self::Value, A::Error> {
+                while seq.next_element::<IgnoredAny>()?.is_some() {}
+                Ok(FastTimestamp::Other)
+            }
+            fn visit_map<M: MapAccess<'de>>(self, mut map: M) -> Result<Self::Value, M::Error> {
+                while map.next_entry::<IgnoredAny, IgnoredAny>()?.is_some() {}
+                Ok(FastTimestamp::Other)
+            }
+        }
+        deserializer.deserialize_any(TsVisitor(std::marker::PhantomData))
+    }
+}
+
+#[derive(Default)]
+pub(super) struct FastErrorPresent(pub bool);
+
+impl<'de> Deserialize<'de> for FastErrorPresent {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        struct ErrVisitor;
+        impl<'de> Visitor<'de> for ErrVisitor {
+            type Value = FastErrorPresent;
+            fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+                f.write_str("error value")
+            }
+            fn visit_unit<E: serde::de::Error>(self) -> Result<Self::Value, E> {
+                Ok(FastErrorPresent(false))
+            }
+            fn visit_none<E: serde::de::Error>(self) -> Result<Self::Value, E> {
+                Ok(FastErrorPresent(false))
+            }
+            fn visit_bool<E: serde::de::Error>(self, v: bool) -> Result<Self::Value, E> {
+                Ok(FastErrorPresent(v))
+            }
+            fn visit_str<E: serde::de::Error>(self, v: &str) -> Result<Self::Value, E> {
+                Ok(FastErrorPresent(!v.trim().is_empty()))
+            }
+            fn visit_i64<E: serde::de::Error>(self, _: i64) -> Result<Self::Value, E> {
+                Ok(FastErrorPresent(true))
+            }
+            fn visit_u64<E: serde::de::Error>(self, _: u64) -> Result<Self::Value, E> {
+                Ok(FastErrorPresent(true))
+            }
+            fn visit_f64<E: serde::de::Error>(self, _: f64) -> Result<Self::Value, E> {
+                Ok(FastErrorPresent(true))
+            }
+            fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> Result<Self::Value, A::Error> {
+                while seq.next_element::<IgnoredAny>()?.is_some() {}
+                Ok(FastErrorPresent(true))
+            }
+            fn visit_map<M: MapAccess<'de>>(self, mut map: M) -> Result<Self::Value, M::Error> {
+                let mut non_empty = false;
+                while map.next_entry::<IgnoredAny, IgnoredAny>()?.is_some() {
+                    non_empty = true;
+                }
+                Ok(FastErrorPresent(non_empty))
+            }
+        }
+        deserializer.deserialize_any(ErrVisitor)
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn outcome_failed(
+    is_error_camel: bool,
+    is_error_snake: bool,
+    success: Option<bool>,
+    status: Option<&str>,
+    exit_code: Option<i64>,
+    exit_code_camel: Option<i64>,
+    meta: Option<&FastOutcomeMeta>,
+    error_present: bool,
+) -> bool {
+    is_error_camel
+        || is_error_snake
+        || success == Some(false)
+        || matches!(status, Some("failed" | "error"))
+        || exit_code.is_some_and(|c| c != 0)
+        || exit_code_camel.is_some_and(|c| c != 0)
+        || meta.is_some_and(|m| {
+            m.exit_code.is_some_and(|c| c != 0) || m.exit_code_camel.is_some_and(|c| c != 0)
+        })
+        || error_present
+}
+
+fn de_opt_str<'de, D: Deserializer<'de>>(
+    deserializer: D,
+) -> Result<Option<Cow<'de, str>>, D::Error> {
+    struct StrVisitor;
+    impl<'de> Visitor<'de> for StrVisitor {
+        type Value = Option<Cow<'de, str>>;
+        fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+            f.write_str("optional string")
+        }
+        fn visit_borrowed_str<E: serde::de::Error>(self, v: &'de str) -> Result<Self::Value, E> {
+            Ok(Some(Cow::Borrowed(v)))
+        }
+        fn visit_str<E: serde::de::Error>(self, v: &str) -> Result<Self::Value, E> {
+            Ok(Some(Cow::Owned(v.to_owned())))
+        }
+        fn visit_string<E: serde::de::Error>(self, v: String) -> Result<Self::Value, E> {
+            Ok(Some(Cow::Owned(v)))
+        }
+        fn visit_unit<E: serde::de::Error>(self) -> Result<Self::Value, E> {
+            Ok(None)
+        }
+        fn visit_none<E: serde::de::Error>(self) -> Result<Self::Value, E> {
+            Ok(None)
+        }
+        fn visit_bool<E: serde::de::Error>(self, _: bool) -> Result<Self::Value, E> {
+            Ok(None)
+        }
+        fn visit_i64<E: serde::de::Error>(self, _: i64) -> Result<Self::Value, E> {
+            Ok(None)
+        }
+        fn visit_u64<E: serde::de::Error>(self, _: u64) -> Result<Self::Value, E> {
+            Ok(None)
+        }
+        fn visit_f64<E: serde::de::Error>(self, _: f64) -> Result<Self::Value, E> {
+            Ok(None)
+        }
+        fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> Result<Self::Value, A::Error> {
+            while seq.next_element::<IgnoredAny>()?.is_some() {}
+            Ok(None)
+        }
+        fn visit_map<M: MapAccess<'de>>(self, mut map: M) -> Result<Self::Value, M::Error> {
+            while map.next_entry::<IgnoredAny, IgnoredAny>()?.is_some() {}
+            Ok(None)
+        }
+    }
+    deserializer.deserialize_any(StrVisitor)
+}
+
+fn de_opt_bool<'de, D: Deserializer<'de>>(deserializer: D) -> Result<Option<bool>, D::Error> {
+    struct BoolVisitor;
+    impl<'de> Visitor<'de> for BoolVisitor {
+        type Value = Option<bool>;
+        fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+            f.write_str("optional bool")
+        }
+        fn visit_bool<E: serde::de::Error>(self, v: bool) -> Result<Self::Value, E> {
+            Ok(Some(v))
+        }
+        fn visit_unit<E: serde::de::Error>(self) -> Result<Self::Value, E> {
+            Ok(None)
+        }
+        fn visit_none<E: serde::de::Error>(self) -> Result<Self::Value, E> {
+            Ok(None)
+        }
+        fn visit_str<E: serde::de::Error>(self, _: &str) -> Result<Self::Value, E> {
+            Ok(None)
+        }
+        fn visit_i64<E: serde::de::Error>(self, _: i64) -> Result<Self::Value, E> {
+            Ok(None)
+        }
+        fn visit_u64<E: serde::de::Error>(self, _: u64) -> Result<Self::Value, E> {
+            Ok(None)
+        }
+        fn visit_f64<E: serde::de::Error>(self, _: f64) -> Result<Self::Value, E> {
+            Ok(None)
+        }
+        fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> Result<Self::Value, A::Error> {
+            while seq.next_element::<IgnoredAny>()?.is_some() {}
+            Ok(None)
+        }
+        fn visit_map<M: MapAccess<'de>>(self, mut map: M) -> Result<Self::Value, M::Error> {
+            while map.next_entry::<IgnoredAny, IgnoredAny>()?.is_some() {}
+            Ok(None)
+        }
+    }
+    deserializer.deserialize_any(BoolVisitor)
+}
+
+fn de_lossy_bool<'de, D: Deserializer<'de>>(deserializer: D) -> Result<bool, D::Error> {
+    Ok(de_opt_bool(deserializer)?.unwrap_or(false))
+}
+
+fn de_opt_i64<'de, D: Deserializer<'de>>(deserializer: D) -> Result<Option<i64>, D::Error> {
+    struct I64Visitor;
+    impl<'de> Visitor<'de> for I64Visitor {
+        type Value = Option<i64>;
+        fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+            f.write_str("optional integer")
+        }
+        fn visit_i64<E: serde::de::Error>(self, v: i64) -> Result<Self::Value, E> {
+            Ok(Some(v))
+        }
+        fn visit_u64<E: serde::de::Error>(self, v: u64) -> Result<Self::Value, E> {
+            Ok(i64::try_from(v).ok())
+        }
+        fn visit_f64<E: serde::de::Error>(self, _: f64) -> Result<Self::Value, E> {
+            Ok(None)
+        }
+        fn visit_bool<E: serde::de::Error>(self, _: bool) -> Result<Self::Value, E> {
+            Ok(None)
+        }
+        fn visit_str<E: serde::de::Error>(self, _: &str) -> Result<Self::Value, E> {
+            Ok(None)
+        }
+        fn visit_unit<E: serde::de::Error>(self) -> Result<Self::Value, E> {
+            Ok(None)
+        }
+        fn visit_none<E: serde::de::Error>(self) -> Result<Self::Value, E> {
+            Ok(None)
+        }
+        fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> Result<Self::Value, A::Error> {
+            while seq.next_element::<IgnoredAny>()?.is_some() {}
+            Ok(None)
+        }
+        fn visit_map<M: MapAccess<'de>>(self, mut map: M) -> Result<Self::Value, M::Error> {
+            while map.next_entry::<IgnoredAny, IgnoredAny>()?.is_some() {}
+            Ok(None)
+        }
+    }
+    deserializer.deserialize_any(I64Visitor)
+}
+
+fn de_lossy_i64<'de, D: Deserializer<'de>>(deserializer: D) -> Result<i64, D::Error> {
+    Ok(de_opt_i64(deserializer)?.unwrap_or(0))
+}

@@ -122,50 +122,58 @@ pub fn detect(text: &str) -> Result<Vec<Finding>, String> {
 fn detect_text(original: &str) -> Result<Vec<Finding>, String> {
     let normalized = NormalizedText::new(original)?;
     let text = normalized.text.as_ref();
+    let bytes = text.as_bytes();
     let mut findings = Vec::new();
-    for placeholder in PLACEHOLDER.find_iter(text) {
-        normalized.push_finding(&mut findings, Kind::Placeholder, placeholder.range())?;
+    if memchr::memchr(b'[', bytes).is_some() {
+        for placeholder in PLACEHOLDER.find_iter(text) {
+            normalized.push_finding(&mut findings, Kind::Placeholder, placeholder.range())?;
+        }
     }
     crate::pii_secrets::detect(&normalized, &mut findings)?;
-    for email in EMAIL.find_iter(text) {
-        let domain = email
-            .as_str()
-            .rsplit('.')
-            .next()
-            .unwrap_or_default()
-            .to_ascii_lowercase();
-        if !matches!(
-            domain.as_str(),
-            "bmp"
-                | "css"
-                | "csv"
-                | "gif"
-                | "htm"
-                | "html"
-                | "ico"
-                | "jpeg"
-                | "jpg"
-                | "js"
-                | "json"
-                | "jsx"
-                | "md"
-                | "pdf"
-                | "png"
-                | "py"
-                | "svg"
-                | "tif"
-                | "tiff"
-                | "toml"
-                | "ts"
-                | "tsx"
-                | "txt"
-                | "webp"
-                | "xml"
-                | "yaml"
-                | "yml"
-        ) {
-            normalized.push_finding(&mut findings, Kind::Email, email.range())?;
+    if memchr::memchr(b'@', bytes).is_some() {
+        for email in EMAIL.find_iter(text) {
+            let domain = email
+                .as_str()
+                .rsplit('.')
+                .next()
+                .unwrap_or_default()
+                .to_ascii_lowercase();
+            if !matches!(
+                domain.as_str(),
+                "bmp"
+                    | "css"
+                    | "csv"
+                    | "gif"
+                    | "htm"
+                    | "html"
+                    | "ico"
+                    | "jpeg"
+                    | "jpg"
+                    | "js"
+                    | "json"
+                    | "jsx"
+                    | "md"
+                    | "pdf"
+                    | "png"
+                    | "py"
+                    | "svg"
+                    | "tif"
+                    | "tiff"
+                    | "toml"
+                    | "ts"
+                    | "tsx"
+                    | "txt"
+                    | "webp"
+                    | "xml"
+                    | "yaml"
+                    | "yml"
+            ) {
+                normalized.push_finding(&mut findings, Kind::Email, email.range())?;
+            }
         }
+    }
+    if !bytes.iter().any(u8::is_ascii_digit) {
+        return Ok(merge_findings(findings));
     }
     crate::pii_numbers::detect(&normalized, &mut findings)?;
     for run in normalized.numeric_matches(&DIGIT_RUN) {
