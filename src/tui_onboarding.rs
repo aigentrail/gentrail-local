@@ -1,3 +1,4 @@
+use super::navigation::widgets::{hit_test, printable, render_block, wrap_step};
 use super::*;
 use crate::report::Source;
 use crate::{analysis::Goal, history::History, preferences};
@@ -94,32 +95,8 @@ impl Profile {
     }
 }
 
-const QUESTIONS: [(Goal, &str, &str); 4] = [
-    (
-        Goal::Reliability,
-        "Where are my agents wasting time?",
-        "An agent repeats the same failing command instead of checking the first error.",
-    ),
-    (
-        Goal::Corrections,
-        "Why do I keep correcting my agents?",
-        "You often have to ask an agent to run tests before it says the work is done.",
-    ),
-    (
-        Goal::Automation,
-        "What could I automate?",
-        "The same edit and test sequence keeps appearing. It may be worth turning it into a skill.",
-    ),
-    (
-        Goal::Safety,
-        "Are my agents handling sensitive data?",
-        "A tool returns an email address or another piece of personal data in its output.",
-    ),
-];
-
 #[derive(Clone, Copy, PartialEq)]
 enum Page {
-    Goal,
     Access,
     Sample,
     Details,
@@ -143,15 +120,13 @@ impl Section {
         Self::Scan,
     ];
     fn step(self, delta: isize) -> Self {
-        let i = Self::ALL.iter().position(|&s| s == self).unwrap_or(0) as isize;
-        let len = Self::ALL.len() as isize;
-        Self::ALL[((i + delta).rem_euclid(len)) as usize]
+        let i = Self::ALL.iter().position(|&s| s == self).unwrap_or(0);
+        Self::ALL[wrap_step(i, Self::ALL.len(), delta)]
     }
 }
 
 #[derive(Clone, Copy)]
 enum Target {
-    Goal(usize),
     Scope,
     ScopeRow(usize),
     Source(usize),
@@ -165,8 +140,6 @@ pub(super) struct Setup {
     page: Page,
     first: bool,
     profile: Profile,
-    goal: usize,
-    goals: Vec<usize>,
     project: Scope,
     scope: Scope,
     end: DateTime<Utc>,
@@ -175,7 +148,6 @@ pub(super) struct Setup {
     sources: Vec<Source>,
     focus: usize,
     section: Section,
-    scope_choice: usize,
     scope_picker: Option<super::scope_picker::ScopePicker>,
     home: std::path::PathBuf,
     local_only: bool,
@@ -197,23 +169,11 @@ fn default_harness(home: &std::path::Path) -> fix::Agent {
         (fix::Agent::Omp, Source::Omp),
         (fix::Agent::Pi, Source::Pi),
     ];
-    let mut best: Option<(std::time::SystemTime, fix::Agent)> = None;
-    for (agent, source) in candidates {
-        if let Some(mtime) = latest_source_mtime(home, source)
-            && best.is_none_or(|(prev, _)| mtime > prev)
-        {
-            best = Some((mtime, agent));
-        }
-    }
-    if let Some((_, agent)) = best {
-        return agent;
-    }
-    // Alphabetical fallback by label: Antigravity, Claude Code, Codex, omp, pi.
     candidates
         .into_iter()
-        .map(|(agent, _)| agent)
-        .min_by_key(|agent| agent.label().to_ascii_lowercase())
-        .unwrap_or(fix::Agent::Agy)
+        .filter_map(|(agent, source)| latest_source_mtime(home, source).map(|t| (t, agent)))
+        .reduce(|best, next| if next.0 > best.0 { next } else { best })
+        .map_or(fix::Agent::Agy, |(_, agent)| agent)
 }
 
 fn latest_source_mtime(home: &std::path::Path, source: Source) -> Option<std::time::SystemTime> {
@@ -227,25 +187,31 @@ fn latest_source_mtime(home: &std::path::Path, source: Source) -> Option<std::ti
             ".gemini/antigravity/conversations",
         ],
     };
-    let mut latest: Option<std::time::SystemTime> = None;
-    for rel in roots {
-        let dir = home.join(rel);
-        let Ok(entries) = std::fs::read_dir(&dir) else {
-            continue;
-        };
-        for entry in entries.flatten().take(64) {
-            let Ok(meta) = entry.metadata() else {
-                continue;
-            };
-            let Ok(mtime) = meta.modified() else {
-                continue;
-            };
-            if latest.is_none_or(|prev| mtime > prev) {
-                latest = Some(mtime);
-            }
-        }
-    }
-    latest
+    roots
+        .iter()
+        .filter_map(|rel| std::fs::read_dir(home.join(rel)).ok())
+        .flat_map(|entries| entries.flatten().take(64))
+        .filter_map(|entry| entry.metadata().ok()?.modified().ok())
+        .max()
+}
+
+fn check_line(palette: &Palette, text: &'static str) -> Line<'static> {
+    Line::from(vec![
+        Span::styled("✓ ", Style::default().fg(palette.success)),
+        Span::raw(text),
+    ])
+}
+
+// One-line rows inside a bordered card, stopping at its bottom border.
+fn card_rows(card: Rect, count: usize) -> impl Iterator<Item = (usize, Rect)> {
+    (0..count)
+        .map(move |index| {
+            (
+                index,
+                Rect::new(card.x, card.y + 1 + index as u16, card.width, 1),
+            )
+        })
+        .take_while(move |(_, row)| row.y < card.y + card.height.saturating_sub(1))
 }
 
 impl Setup {
@@ -276,18 +242,12 @@ impl Setup {
                     })
             })
             .collect();
-        let goal = QUESTIONS
-            .iter()
-            .position(|(g, ..)| profile.goals.contains(g))
-            .unwrap_or_default();
         let has_sources = !sources.is_empty();
         Ok(Self {
             targets: Vec::new(),
             page: Page::Access,
             first,
             profile,
-            goal,
-            goals: Vec::new(),
             project,
             scope: config.scope.clone(),
             end,
@@ -296,7 +256,6 @@ impl Setup {
             sources,
             focus: 0,
             section: Section::Scope,
-            scope_choice: usize::from(config.scope != Scope::User),
             scope_picker: has_sources
                 .then(|| super::scope_picker::ScopePicker::open(&config.home, &config.scope)),
             home: config.home.clone(),
@@ -325,17 +284,7 @@ impl Setup {
                 return Ok(Outcome::Stay);
             }
             Event::Mouse(mouse) if mouse.kind == MouseEventKind::Down(MouseButton::Left) => {
-                let position = Position::new(mouse.column, mouse.row);
-                match self
-                    .targets
-                    .iter()
-                    .find(|(area, _)| area.contains(position))
-                    .map(|(_, target)| *target)
-                {
-                    Some(Target::Goal(index)) => {
-                        self.goal = index;
-                        return Ok(Outcome::Stay);
-                    }
+                match hit_test(&self.targets, *mouse) {
                     Some(Target::Scope) => {
                         self.section = Section::Scope;
                         (Enter, KeyModifiers::NONE)
@@ -346,12 +295,7 @@ impl Setup {
                             .as_ref()
                             .and_then(|p| p.select_index(home, index))
                         {
-                            self.scope = scope;
-                            self.scope_choice = usize::from(self.scope != Scope::User);
-                            self.sources
-                                .retain(|s| *s != Source::Agy || self.scope == Scope::User);
-                            self.focus = 0;
-                            self.scope_picker = None;
+                            self.select_scope(scope);
                         }
                         self.targets.clear();
                         return Ok(Outcome::Stay);
@@ -364,19 +308,14 @@ impl Setup {
                     }
                     Some(Target::Harness(agent)) => {
                         self.section = Section::Harness;
-                        self.profile.agent = Some(agent);
-                        self.local_only = false;
+                        self.choose_agent(agent);
                         self.scope_picker = None;
                         self.targets.clear();
                         return Ok(Outcome::Stay);
                     }
                     Some(Target::Activate) => {
-                        if self.page == Page::Goal {
-                            self.goal = QUESTIONS.len();
-                        } else {
-                            self.section = Section::Scan;
-                            self.scope_picker = None;
-                        }
+                        self.section = Section::Scan;
+                        self.scope_picker = None;
                         (Enter, KeyModifiers::NONE)
                     }
                     Some(Target::ToggleServices) => (Char('l'), KeyModifiers::NONE),
@@ -389,14 +328,9 @@ impl Setup {
         self.targets.clear();
         if let Some(picker) = &mut self.scope_picker {
             match code {
-                Tab => {
+                Tab | BackTab => {
                     self.scope_picker = None;
-                    self.section = self.section.step(1);
-                    return Ok(Outcome::Stay);
-                }
-                BackTab => {
-                    self.scope_picker = None;
-                    self.section = self.section.step(-1);
+                    self.section = self.section.step(if code == Tab { 1 } else { -1 });
                     return Ok(Outcome::Stay);
                 }
                 Esc if !picker.query_is_empty() => {
@@ -413,42 +347,17 @@ impl Setup {
                 super::scope_picker::ScopeAction::Continue => {}
                 super::scope_picker::ScopeAction::Cancel => self.scope_picker = None,
                 super::scope_picker::ScopeAction::Select(scope) => {
-                    self.scope_choice = if scope == Scope::User {
-                        0
-                    } else if scope == self.project {
-                        1
-                    } else {
-                        2
-                    };
-                    self.scope = scope;
-                    self.sources
-                        .retain(|s| *s != Source::Agy || self.scope == Scope::User);
-                    self.focus = 0;
-                    self.scope_picker = None;
+                    self.select_scope(scope);
                     self.section = Section::Scan;
                 }
             }
             return Ok(Outcome::Stay);
         }
         match (self.page, code) {
-            (_, Char('q')) | (Page::Goal, Esc) => return Ok(Outcome::Exit),
+            (_, Char('q')) => return Ok(Outcome::Exit),
             (Page::Sample | Page::Details, Esc | Enter) => self.page = Page::Access,
             (Page::Details, Down | PageDown) => self.scroll = self.scroll.saturating_add(1),
             (Page::Details, Up | PageUp) => self.scroll = self.scroll.saturating_sub(1),
-            (Page::Goal, Down | Tab | Char('j')) => {
-                self.goal = (self.goal + 1) % (QUESTIONS.len() + 1);
-            }
-            (Page::Goal, Up | BackTab | Char('k')) => {
-                self.goal = (self.goal + QUESTIONS.len()) % (QUESTIONS.len() + 1);
-            }
-            (Page::Goal, Char(' ') | Enter) if self.goal < QUESTIONS.len() => {
-                if let Some(pos) = self.goals.iter().position(|&g| g == self.goal) {
-                    self.goals.remove(pos);
-                } else {
-                    self.goals.push(self.goal);
-                }
-            }
-            (Page::Goal, Enter) => self.page = Page::Access,
             (Page::Access, Esc) if self.first => return Ok(Outcome::Exit),
             (Page::Access, Esc) => return Ok(Outcome::Back),
             (Page::Access, Down | Tab | Char('j')) => {
@@ -461,13 +370,9 @@ impl Setup {
                 self.scroll = 0;
                 self.page = Page::Details;
             }
-            (Page::Goal | Page::Access, Char('t')) => self.page = Page::Sample,
+            (Page::Access, Char('t')) => self.page = Page::Sample,
             (Page::Access, Char('l')) if !self.first => self.local_only = !self.local_only,
-            (Page::Access, Char('a')) => {
-                let current = self.profile.agent.unwrap_or(fix::Agent::Claude);
-                self.profile.agent = Some(current.step(1));
-                self.local_only = false;
-            }
+            (Page::Access, Char('a')) => self.step_agent(1),
             (Page::Access, Char('s')) => {
                 self.scope = if self.scope == Scope::User {
                     self.project.clone()
@@ -482,8 +387,7 @@ impl Setup {
                 let count = self.selectable().count();
                 match self.section {
                     Section::Sources if count > 0 => {
-                        let i = self.focus as isize;
-                        self.focus = ((i + delta).rem_euclid(count as isize)) as usize;
+                        self.focus = wrap_step(self.focus, count, delta);
                     }
                     Section::Scope => {}
                     Section::Window => {
@@ -495,11 +399,7 @@ impl Setup {
                             self.end = end.min(self.latest);
                         }
                     }
-                    Section::Harness => {
-                        let current = self.profile.agent.unwrap_or(fix::Agent::Claude);
-                        self.profile.agent = Some(current.step(delta));
-                        self.local_only = false;
-                    }
+                    Section::Harness => self.step_agent(delta),
                     _ => {}
                 }
             }
@@ -519,22 +419,14 @@ impl Setup {
                         self.scope_picker =
                             Some(super::scope_picker::ScopePicker::open(home, &self.scope));
                     }
-                    Section::Harness => {
-                        let current = self.profile.agent.unwrap_or(fix::Agent::Claude);
-                        self.profile.agent = Some(current.step(1));
-                        self.local_only = false;
-                    }
+                    Section::Harness => self.step_agent(1),
                     Section::Window | Section::Scan => {}
                 }
             }
             (Page::Access, Enter) if self.sources.is_empty() => self.page = Page::Sample,
             (Page::Access, Enter) => {
                 if self.first {
-                    self.profile.goals = if self.goals.is_empty() {
-                        vec![QUESTIONS[self.goal.min(QUESTIONS.len() - 1)].0]
-                    } else {
-                        self.goals.iter().map(|&i| QUESTIONS[i].0).collect()
-                    };
+                    self.profile.goals = vec![Goal::Reliability];
                     self.profile.presidio = crate::presidio::Settings::read(home)?;
                     self.profile.save(home)?;
                 }
@@ -551,24 +443,43 @@ impl Setup {
         }
         Ok(Outcome::Stay)
     }
+
+    fn select_scope(&mut self, scope: Scope) {
+        self.scope = scope;
+        self.sources
+            .retain(|s| *s != Source::Agy || self.scope == Scope::User);
+        self.focus = 0;
+        self.scope_picker = None;
+    }
+
+    fn choose_agent(&mut self, agent: fix::Agent) {
+        self.profile.agent = Some(agent);
+        self.local_only = false;
+    }
+
+    fn step_agent(&mut self, delta: isize) {
+        let current = self.profile.agent.unwrap_or(fix::Agent::Claude);
+        self.choose_agent(current.step(delta));
+    }
+
     fn scope_label(&self) -> String {
         match &self.scope {
             Scope::User => "All projects".into(),
-            Scope::Repo(p) | Scope::Dir(p) => p
-                .display()
-                .to_string()
-                .chars()
-                .filter(|c| !c.is_control())
-                .collect(),
+            Scope::Repo(p) | Scope::Dir(p) => printable(&p.display().to_string()),
         }
     }
-    pub(super) fn project_label(&self) -> String {
-        let scope_raw = self.scope_label();
-        let name = std::path::Path::new(&scope_raw)
+
+    // The folder name of the scope, or the whole label when it has none.
+    fn scope_name(&self) -> String {
+        let label = self.scope_label();
+        std::path::Path::new(&label)
             .file_name()
             .and_then(|n| n.to_str())
-            .unwrap_or(&scope_raw);
-        format!("project {name}")
+            .map_or_else(|| label.clone(), str::to_owned)
+    }
+
+    pub(super) fn project_label(&self) -> String {
+        format!("project {}", self.scope_name())
     }
 
     pub(super) fn footer_items(&self) -> &'static [(&'static str, &'static str)] {
@@ -581,7 +492,6 @@ impl Setup {
             ],
             Page::Sample => &[("⏎ / esc", "back")],
             Page::Details => &[("↑↓", "scroll"), ("esc", "back")],
-            Page::Goal => &[("↑↓", "choose"), ("⏎", "continue"), ("esc", "exit")],
         }
     }
 
@@ -592,281 +502,15 @@ impl Setup {
         shell_body: super::ShellBody,
     ) {
         let body = shell_body.rect();
-        let bold = Style::default()
-            .fg(palette.text)
-            .add_modifier(Modifier::BOLD);
-        let dim = Style::default().fg(palette.muted);
-        let accent = Style::default().fg(palette.accent);
+        let bold = palette.bold();
+        let dim = palette.muted();
+        let accent = palette.accent();
         let mut lines = Vec::new();
         let mut focus = 0usize;
         self.targets.clear();
         let mut targets = Vec::new();
         let mut body = body;
-        let keys = match self.page {
-            Page::Goal => {
-                if body.width >= 90 && body.height >= 20 {
-                    let row_bg = if palette.text == Palette::DARK.text {
-                        Color::Rgb(31, 38, 51)
-                    } else {
-                        Color::Rgb(232, 236, 242)
-                    };
-                    let [top_bar, main_area, status_bar] = Layout::vertical([
-                        Constraint::Length(7),
-                        Constraint::Min(12),
-                        Constraint::Length(2),
-                    ])
-                    .areas(body);
-
-                    let top_block = Block::new()
-                        .borders(ratatui::widgets::Borders::BOTTOM)
-                        .border_style(Style::default().fg(palette.border));
-                    let top_inner = top_block.inner(top_bar);
-                    frame.render_widget(top_block, top_bar);
-
-                    // Top bar: slant logo left, project/scope metadata right
-                    let [logo_area, meta_area] =
-                        Layout::horizontal([Constraint::Length(64), Constraint::Min(0)])
-                            .areas(top_inner);
-                    frame.render_widget(
-                        Paragraph::new(navigation::gentrail_logo_lines(palette)),
-                        logo_area,
-                    );
-                    let scope_raw = self.scope_label();
-                    let project_name = std::path::Path::new(&scope_raw)
-                        .file_name()
-                        .and_then(|n| n.to_str())
-                        .unwrap_or(&scope_raw);
-                    frame.render_widget(
-                        Paragraph::new(vec![
-                            Line::raw(""),
-                            Line::raw(""),
-                            Line::raw(""),
-                            Line::raw(""),
-                            Line::from(vec![
-                                Span::styled("project ", dim),
-                                Span::styled(project_name.to_owned(), bold),
-                                Span::styled("   step ", dim),
-                                Span::styled("1 of 2", bold),
-                            ]),
-                        ])
-                        .alignment(Alignment::Right),
-                        meta_area,
-                    );
-
-                    // Detected sessions strip above goals + compact Continue button below
-                    let [detected_strip, _, goals_area, _, cta_row, _] = Layout::vertical([
-                        Constraint::Length(2),
-                        Constraint::Length(1),
-                        Constraint::Length(15),
-                        Constraint::Length(1),
-                        Constraint::Length(3),
-                        Constraint::Min(0),
-                    ])
-                    .areas(main_area.inner(Margin::new(GUTTER_X, GUTTER_Y)));
-
-                    let found: Vec<&str> = Source::ALL
-                        .into_iter()
-                        .filter(|s| self.sources.contains(s))
-                        .map(|s| s.identity().1)
-                        .collect();
-                    let missing: Vec<&str> = Source::ALL
-                        .into_iter()
-                        .filter(|s| !self.sources.contains(s))
-                        .map(|s| s.identity().1)
-                        .collect();
-                    let detected_lines = vec![
-                        Line::from(vec![
-                            Span::styled("Detected    ", dim),
-                            if found.is_empty() {
-                                Span::styled("None yet", dim)
-                            } else {
-                                Span::styled("✓ ", Style::default().fg(palette.success))
-                            },
-                            Span::styled(found.join(" · "), bold),
-                        ]),
-                        Line::from(vec![
-                            Span::styled("Supported   ", dim),
-                            Span::styled(
-                                if missing.is_empty() {
-                                    "All detected".to_owned()
-                                } else {
-                                    missing.join(" · ")
-                                },
-                                dim,
-                            ),
-                        ]),
-                    ];
-                    frame.render_widget(Paragraph::new(detected_lines), detected_strip);
-
-                    // Goals multi-select list below detected strip
-                    let mut left_lines = vec![
-                        Line::raw(""),
-                        Line::from(vec![
-                            Span::styled("What would you like to improve?", bold),
-                            Span::styled("   Space to toggle multiple", dim),
-                        ]),
-                        Line::raw(""),
-                    ];
-                    let full_pad = " ".repeat(usize::from(goals_area.width).saturating_sub(1));
-                    let bar_style = Style::default()
-                        .fg(palette.accent)
-                        .bg(row_bg)
-                        .add_modifier(Modifier::BOLD);
-                    let bg_style = Style::default().bg(row_bg);
-                    for (i, (_, question, _)) in QUESTIONS.iter().enumerate() {
-                        let focused = i == self.goal;
-                        let checked = self.goals.contains(&i);
-                        let mark = if checked { "[x] " } else { "[ ] " };
-                        let row_y = goals_area.y + left_lines.len() as u16;
-                        if row_y + 2 < goals_area.bottom() {
-                            self.targets.push((
-                                Rect::new(goals_area.x, row_y, goals_area.width, 3),
-                                Target::Goal(i),
-                            ));
-                        }
-                        if focused {
-                            let pad = usize::from(goals_area.width)
-                                .saturating_sub(7 + question.chars().count());
-                            left_lines.push(Line::from(vec![
-                                Span::styled("▌", bar_style),
-                                Span::styled(full_pad.clone(), bg_style),
-                            ]));
-                            left_lines.push(Line::from(vec![
-                                Span::styled("▌  ", bar_style),
-                                Span::styled(
-                                    mark,
-                                    Style::default()
-                                        .fg(if checked {
-                                            palette.success
-                                        } else {
-                                            palette.muted
-                                        })
-                                        .bg(row_bg),
-                                ),
-                                Span::styled(*question, bold.bg(row_bg)),
-                                Span::styled(" ".repeat(pad), bg_style),
-                            ]));
-                            left_lines.push(Line::from(vec![
-                                Span::styled("▌", bar_style),
-                                Span::styled(full_pad.clone(), bg_style),
-                            ]));
-                        } else {
-                            left_lines.push(Line::raw(""));
-                            left_lines.push(Line::from(vec![
-                                Span::raw("   "),
-                                Span::styled(
-                                    mark,
-                                    Style::default().fg(if checked {
-                                        palette.success
-                                    } else {
-                                        palette.muted
-                                    }),
-                                ),
-                                Span::styled(*question, Style::default().fg(palette.text)),
-                            ]));
-                            left_lines.push(Line::raw(""));
-                        }
-                    }
-                    frame.render_widget(
-                        Paragraph::new(left_lines).wrap(Wrap { trim: false }),
-                        goals_area,
-                    );
-
-                    // Compact primary Continue button (rounded border, cobalt accent + surface_bg when focused)
-                    let continue_focused = self.goal == QUESTIONS.len();
-                    let cta_text = "Continue";
-                    let cta_w = (cta_text.chars().count() as u16 + 10).min(cta_row.width);
-                    let cta_area = Rect::new(cta_row.x, cta_row.y, cta_w, cta_row.height);
-                    let cta_box = if continue_focused {
-                        Block::new()
-                            .borders(ratatui::widgets::Borders::ALL)
-                            .border_type(BorderType::Rounded)
-                            .border_style(Style::default().fg(palette.accent))
-                            .style(Style::default().bg(palette.surface_bg()))
-                            .padding(COMPACT_PADDING)
-                    } else {
-                        Block::new()
-                            .borders(ratatui::widgets::Borders::ALL)
-                            .border_type(BorderType::Rounded)
-                            .border_style(Style::default().fg(palette.border))
-                            .padding(COMPACT_PADDING)
-                    };
-                    let inner = cta_box.inner(cta_area);
-                    frame.render_widget(cta_box, cta_area);
-                    let cta_line = if continue_focused {
-                        Line::from(vec![
-                            Span::styled(cta_text, bold),
-                            Span::styled("  ⏎", accent),
-                        ])
-                    } else {
-                        Line::styled(cta_text, dim)
-                    };
-                    frame.render_widget(Paragraph::new(cta_line), inner);
-                    self.targets.push((cta_area, Target::Activate));
-
-                    // Bottom status strip with top border
-                    let status_block = Block::new()
-                        .borders(ratatui::widgets::Borders::TOP)
-                        .border_style(Style::default().fg(palette.border));
-                    let status_inner = status_block.inner(status_bar);
-                    frame.render_widget(status_block, status_bar);
-                    frame.render_widget(
-                        Line::from(vec![
-                            Span::styled("● local", Style::default().fg(palette.success)),
-                            Span::styled("   no hooks installed", dim),
-                        ]),
-                        status_inner,
-                    );
-
-                    return;
-                }
-                body = contextual_panel(
-                    frame,
-                    body,
-                    palette,
-                    vec![
-                        Line::styled("Example finding", section_style(palette)),
-                        Line::raw(""),
-                        Line::raw(QUESTIONS[self.goal.min(QUESTIONS.len() - 1)].2),
-                        Line::raw(""),
-                        Line::styled(
-                            "Next, choose agents and dates. No session history has been read.",
-                            dim,
-                        ),
-                    ],
-                );
-                lines.push(Line::styled(
-                    "1 of 2   What would you like to find out first?",
-                    bold,
-                ));
-                if body.height >= 10 {
-                    lines.push(Line::raw(
-                        "See what your AI agents are doing. No account or telemetry.",
-                    ));
-                    lines.push(Line::raw(""));
-                }
-                for (i, (_, question, _)) in QUESTIONS.iter().enumerate() {
-                    targets.push((lines.len(), Target::Goal(i)));
-                    if i == self.goal {
-                        focus = lines.len();
-                    }
-                    lines.push(palette.list_line(
-                        i == self.goal,
-                        Some(ListMark::Radio(i == self.goal)),
-                        *question,
-                    ));
-                }
-                if body.height >= 12 {
-                    lines.push(Line::raw(""));
-                }
-                lines.push(Line::styled(
-                    "We check all four. Your choice sets the order.",
-                    dim,
-                ));
-                targets.push((lines.len(), Target::Activate));
-                lines.push(palette.action_line(true, "Enter  Continue"));
-                "↑↓ Choose    Enter Continue    Esc Exit"
-            }
+        match self.page {
             Page::Sample => {
                 lines.extend([
                     Line::styled("Sample only · No personal history read", bold),
@@ -876,7 +520,6 @@ impl Setup {
                     Line::raw("After three identical failures, stop and inspect the error."),
                     Line::raw("A repeated failure alone doesn’t tell us the cause."),
                 ]);
-                "Enter or Esc  Back to scan preview"
             }
             Page::Details => {
                 lines.push(Line::styled("What Gentrail reads and saves", bold));
@@ -890,7 +533,6 @@ impl Setup {
                 ] {
                     lines.push(Line::raw(note));
                 }
-                "↑↓ Scroll    Esc Back"
             }
             Page::Access => {
                 if body.width >= 80 && body.height >= 16 {
@@ -943,9 +585,7 @@ impl Setup {
                         super::focus_card(palette, title, focused, COMPACT_PADDING)
                     };
 
-                    let active_style = Style::default()
-                        .fg(palette.accent)
-                        .add_modifier(Modifier::BOLD);
+                    let active_style = palette.accent_bold();
 
                     frame.render_widget(
                         Line::styled(
@@ -973,14 +613,7 @@ impl Setup {
                         let mark = if checked { "[x] " } else { "[ ] " };
                         src_lines.push(Line::from(vec![
                             cursor,
-                            Span::styled(
-                                mark,
-                                Style::default().fg(if checked {
-                                    palette.success
-                                } else {
-                                    palette.muted
-                                }),
-                            ),
+                            Span::styled(mark, palette.toggle_style(checked)),
                             Span::styled(
                                 source.identity().1,
                                 if focused { active_style } else { bold },
@@ -994,14 +627,8 @@ impl Setup {
                         Paragraph::new(src_lines).block(card("Sources", sources_focused)),
                         card_sources,
                     );
-                    for (idx, _) in selectable.iter().enumerate() {
-                        let y = card_sources.y + 1 + idx as u16;
-                        if y < card_sources.y + card_sources.height.saturating_sub(1) {
-                            self.targets.push((
-                                Rect::new(card_sources.x, y, card_sources.width, 1),
-                                Target::Source(idx),
-                            ));
-                        }
+                    for (idx, row) in card_rows(card_sources, selectable.len()) {
+                        self.targets.push((row, Target::Source(idx)));
                     }
 
                     // 1. Scope card (inline frecency/fuzzy search when active)
@@ -1010,11 +637,7 @@ impl Setup {
                         Line::from(vec![
                             Span::styled(
                                 if active { "(●) " } else { "( ) " },
-                                Style::default().fg(if active {
-                                    palette.success
-                                } else {
-                                    palette.muted
-                                }),
+                                palette.toggle_style(active),
                             ),
                             Span::styled(label, if active { bold } else { Style::default() }),
                         ])
@@ -1022,30 +645,17 @@ impl Setup {
                     if let Some(picker) = &self.scope_picker
                         && card_scope.height >= 5
                     {
-                        let block = card("Scope", true);
-                        let inner = block.inner(card_scope);
-                        frame.render_widget(block, card_scope);
+                        let inner = render_block(frame, card("Scope", true), card_scope);
                         for (rect, idx) in picker.draw_inline(frame, inner, palette, &self.home) {
                             self.targets.push((rect, Target::ScopeRow(idx)));
                         }
                     } else {
-                        let scope_title = "Scope";
-                        let scope_raw = self.scope_label();
-                        let scope_display = if self.scope == Scope::User {
-                            "All projects".to_owned()
-                        } else {
-                            std::path::Path::new(&scope_raw)
-                                .file_name()
-                                .and_then(|n| n.to_str())
-                                .unwrap_or(&scope_raw)
-                                .to_owned()
-                        };
                         frame.render_widget(
                             Paragraph::new(Line::from(vec![
                                 Span::styled("● ", Style::default().fg(palette.success)),
-                                Span::styled(scope_display, bold),
+                                Span::styled(self.scope_name(), bold),
                             ]))
-                            .block(card(scope_title, scope_focused)),
+                            .block(card("Scope", scope_focused)),
                             card_scope,
                         );
                         self.targets.push((card_scope, Target::Scope));
@@ -1083,14 +693,11 @@ impl Setup {
                         Paragraph::new(harness_lines).block(card("Harness", harness_focused)),
                         card_harness,
                     );
-                    for (idx, agent) in harnesses.into_iter().enumerate() {
-                        let y = card_harness.y + 1 + idx as u16;
-                        if y < card_harness.y + card_harness.height.saturating_sub(1) {
-                            self.targets.push((
-                                Rect::new(card_harness.x, y, card_harness.width, 1),
-                                Target::Harness(agent),
-                            ));
-                        }
+                    for (agent, (_, row)) in harnesses
+                        .into_iter()
+                        .zip(card_rows(card_harness, harnesses.len()))
+                    {
+                        self.targets.push((row, Target::Harness(agent)));
                     }
 
                     // 5. Compact primary CTA button (shared ActionButton)
@@ -1116,22 +723,10 @@ impl Setup {
                     frame.render_widget(
                         Paragraph::new(vec![
                             Line::raw(""),
-                            Line::from(vec![
-                                Span::styled("✓ ", Style::default().fg(palette.success)),
-                                Span::raw("Finds retry loops, tool failures, and friction"),
-                            ]),
-                            Line::from(vec![
-                                Span::styled("✓ ", Style::default().fg(palette.success)),
-                                Span::raw("Drafts targeted rules, instructions, and skills"),
-                            ]),
-                            Line::from(vec![
-                                Span::styled("✓ ", Style::default().fg(palette.success)),
-                                Span::raw("Lets you review and apply diffs in your repo"),
-                            ]),
-                            Line::from(vec![
-                                Span::styled("✓ ", Style::default().fg(palette.success)),
-                                Span::raw("Optional session protection and hook guardrails"),
-                            ]),
+                            check_line(palette, "Finds retry loops, tool failures, and friction"),
+                            check_line(palette, "Drafts targeted rules, instructions, and skills"),
+                            check_line(palette, "Lets you review and apply diffs in your repo"),
+                            check_line(palette, "Optional session protection and hook guardrails"),
                             Line::raw(""),
                             Line::styled("Log folders checked:", dim),
                             Line::styled("  ~/.claude/projects", dim),
@@ -1171,6 +766,11 @@ impl Setup {
                     ),
                     _ => "No AI provider involved. Press a to pick an agent harness.".into(),
                 };
+                let safeguards = [
+                    check_line(palette, "saves summaries only"),
+                    check_line(palette, "no hooks installed"),
+                    check_line(palette, "cancellable between files"),
+                ];
                 if body.width >= 96 && body.height >= 14 {
                     let [left, _, right] = Layout::horizontal([
                         Constraint::Min(54),
@@ -1186,22 +786,11 @@ impl Setup {
                         Constraint::Min(0),
                     ])
                     .areas(right);
-                    let card_block = |heading: &str| {
-                        Block::new()
-                            .title(Line::styled(format!(" {heading} "), dim))
-                            .borders(ratatui::widgets::Borders::ALL)
-                            .border_type(BorderType::Rounded)
-                            .border_style(Style::default().fg(palette.border))
-                            .padding(COMPACT_PADDING)
-                    };
+                    let card_block =
+                        |heading: &str| super::focus_card(palette, heading, false, COMPACT_PADDING);
                     frame.render_widget(
                         Paragraph::new(vec![
-                            Line::styled(
-                                analysis_label,
-                                Style::default()
-                                    .fg(palette.accent)
-                                    .add_modifier(Modifier::BOLD),
-                            ),
+                            Line::styled(analysis_label, palette.accent_bold()),
                             Line::styled(analysis_note, dim),
                         ])
                         .wrap(Wrap { trim: true })
@@ -1209,22 +798,12 @@ impl Setup {
                         top_card,
                     );
                     frame.render_widget(
-                        Paragraph::new(vec![
-                            Line::styled(message, dim),
-                            Line::raw(""),
-                            Line::from(vec![
-                                Span::styled("✓ ", Style::default().fg(palette.success)),
-                                Span::raw("saves summaries only"),
-                            ]),
-                            Line::from(vec![
-                                Span::styled("✓ ", Style::default().fg(palette.success)),
-                                Span::raw("no hooks installed"),
-                            ]),
-                            Line::from(vec![
-                                Span::styled("✓ ", Style::default().fg(palette.success)),
-                                Span::raw("cancellable between files"),
-                            ]),
-                        ])
+                        Paragraph::new(
+                            [Line::styled(message, dim), Line::raw("")]
+                                .into_iter()
+                                .chain(safeguards)
+                                .collect::<Vec<_>>(),
+                        )
                         .wrap(Wrap { trim: true })
                         .block(card_block(title)),
                         bottom_card,
@@ -1235,29 +814,20 @@ impl Setup {
                         frame,
                         body,
                         palette,
-                        vec![
+                        [
                             Line::styled(title, dim),
                             Line::raw(""),
                             Line::raw(message),
                             Line::raw(""),
-                            Line::from(vec![
-                                Span::styled("✓ ", Style::default().fg(palette.success)),
-                                Span::raw("saves summaries only"),
-                            ]),
-                            Line::from(vec![
-                                Span::styled("✓ ", Style::default().fg(palette.success)),
-                                Span::raw("no hooks installed"),
-                            ]),
-                            Line::from(vec![
-                                Span::styled("✓ ", Style::default().fg(palette.success)),
-                                Span::raw("cancellable between files"),
-                            ]),
-                        ],
+                        ]
+                        .into_iter()
+                        .chain(safeguards)
+                        .collect(),
                     );
                 }
                 if self.first {
                     lines.push(Line::raw(""));
-                    lines.push(Line::styled(QUESTIONS[self.goal].1, bold));
+                    lines.push(Line::styled("Where are my agents wasting time?", bold));
                     lines.push(Line::raw(""));
                 }
                 let scope_raw = self.scope_label();
@@ -1268,12 +838,7 @@ impl Setup {
                     .unwrap_or(scope_raw);
                 lines.push(Line::from(vec![
                     Span::styled("SCOPE   ", dim),
-                    Span::styled(
-                        format!("● {scope_short}"),
-                        Style::default()
-                            .fg(palette.accent)
-                            .add_modifier(Modifier::BOLD),
-                    ),
+                    Span::styled(format!("● {scope_short}"), palette.accent_bold()),
                     Span::styled("   s switch", dim),
                 ]));
                 lines.push(Line::from(vec![
@@ -1356,22 +921,14 @@ impl Setup {
                     if self.services() && !self.first {
                         consent.push(Line::raw("l  Toggle local only / saved services"));
                     }
-                    consent.push(palette.action_line(
-                        true,
-                        if self.local() {
-                            "Enter  Scan locally"
-                        } else if let Some(agent) = self.profile.agent {
-                            match agent {
-                                fix::Agent::Claude => "Enter  Scan with Claude Code",
-                                fix::Agent::Codex => "Enter  Scan with Codex",
-                                fix::Agent::Omp => "Enter  Scan with omp",
-                                fix::Agent::Pi => "Enter  Scan with pi",
-                                fix::Agent::Agy => "Enter  Scan with Antigravity",
-                            }
-                        } else {
-                            "Enter  Scan with saved services"
-                        },
-                    ));
+                    let action_label = if self.local() {
+                        "Enter  Scan locally".to_owned()
+                    } else if let Some(agent) = self.profile.agent {
+                        format!("Enter  Scan with {}", agent.label())
+                    } else {
+                        "Enter  Scan with saved services".to_owned()
+                    };
+                    consent.push(palette.action_line(true, &action_label));
                 }
                 let height = wrapped_height(&consent, body.width);
                 let used = wrapped_height(&lines, body.width);
@@ -1409,13 +966,8 @@ impl Setup {
                     );
                     body = choices;
                 }
-                if self.selectable().next().is_some() {
-                    "↑↓ Move  Space Toggle  s Scope  ←→ Dates  t Sample  ? Info  Esc Back"
-                } else {
-                    "Enter Sample  s Scope  ? Info  Esc Back"
-                }
             }
-        };
+        }
         let focus_height = wrapped_height(&lines[..=focus], body.width);
         let paragraph = Paragraph::new(lines.clone()).wrap(Wrap { trim: false });
         let max = paragraph
@@ -1437,6 +989,5 @@ impl Setup {
             }
         }
         frame.render_widget(paragraph.scroll((self.scroll, 0)), body);
-        let _ = keys;
     }
 }

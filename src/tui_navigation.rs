@@ -1,5 +1,9 @@
+#[path = "tui_widgets.rs"]
+pub(super) mod widgets;
+
 use super::*;
 use ratatui::widgets::{BorderType, Borders};
+use widgets::{plural, render_block, wrap_step};
 
 const NAV_BAR_HEIGHT: u16 = 2;
 const NAV_LOGO_BAR_HEIGHT: u16 = 9;
@@ -12,9 +16,7 @@ const GENTRAIL_LOGO: [&str; 5] = [
 ];
 
 pub(super) fn gentrail_logo_lines(palette: &Palette) -> Vec<Line<'static>> {
-    let block_style = Style::default()
-        .fg(palette.accent)
-        .add_modifier(Modifier::BOLD);
+    let block_style = palette.accent_bold();
     let bar_style = block_style.add_modifier(Modifier::REVERSED);
     GENTRAIL_LOGO
         .iter()
@@ -40,6 +42,15 @@ pub(super) fn gentrail_logo_lines(palette: &Palette) -> Vec<Line<'static>> {
         .collect()
 }
 
+fn draw_logo_bar(frame: &mut Frame, palette: &Palette, area: Rect) -> (Rect, Rect, Rect) {
+    let [bar, page] =
+        Layout::vertical([Constraint::Length(NAV_LOGO_BAR_HEIGHT), Constraint::Min(0)]).areas(area);
+    frame.render_widget(widgets::rule(palette, Borders::BOTTOM), bar);
+    let logo_rect = Rect::new(bar.x + GUTTER_X, bar.y + GUTTER_Y, 64, 5).intersection(bar);
+    frame.render_widget(Paragraph::new(gentrail_logo_lines(palette)), logo_rect);
+    (bar, page, logo_rect)
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum NavPage {
     See,
@@ -56,10 +67,6 @@ const NAV_PAGES: [(NavPage, char, &str); 4] = [
 ];
 
 impl App {
-    fn visible_nav_pages(&self) -> Vec<(NavPage, char, &'static str)> {
-        NAV_PAGES.to_vec()
-    }
-
     // Do not offer a route around confirmation, editing or scan cancellation.
     fn can_navigate(&self) -> bool {
         self.setup.is_none()
@@ -95,12 +102,7 @@ impl App {
     }
 
     fn open_nav_page(&mut self, page: NavPage) -> Action {
-        self.rail_focus = None;
-        self.focus = None;
-        self.targets = HitTargets::default();
-        self.settings = None;
-        self.screen = None;
-        self.notice = None;
+        self.leave_page();
         match page {
             NavPage::See => {
                 self.view = View::ScanDetails;
@@ -113,6 +115,15 @@ impl App {
             NavPage::Control => self.control(Control::Hooks),
             NavPage::Settings => self.control(Control::Settings),
         }
+    }
+
+    fn leave_page(&mut self) {
+        self.rail_focus = None;
+        self.focus = None;
+        self.targets = HitTargets::default();
+        self.settings = None;
+        self.screen = None;
+        self.notice = None;
     }
 
     pub(super) fn home_label(&self, control: Control) -> String {
@@ -150,28 +161,22 @@ impl App {
                     return None;
                 }
                 if self.targets.rescan.contains(point) {
-                    self.rail_focus = None;
-                    self.focus = None;
-                    self.targets = HitTargets::default();
-                    self.settings = None;
-                    self.screen = None;
-                    self.notice = None;
+                    self.leave_page();
                     return Some(self.control(Control::Rescan));
                 }
                 if self.targets.home.contains(point) {
                     return Some(self.open_nav_page(NavPage::Optimize));
                 }
-                let pages = self.visible_nav_pages();
                 let Some(index) = self
                     .targets
                     .nav_pages
                     .iter()
-                    .take(pages.len())
+                    .take(NAV_PAGES.len())
                     .position(|rect| rect.contains(point))
                 else {
                     return Some(Action::Continue);
                 };
-                Some(self.open_nav_page(pages[index].0))
+                Some(self.open_nav_page(NAV_PAGES[index].0))
             }
             Event::Key(key)
                 if key.kind == KeyEventKind::Press
@@ -180,36 +185,30 @@ impl App {
                         .intersects(KeyModifiers::CONTROL | KeyModifiers::ALT) =>
             {
                 let active = self.active_nav_page();
-                let pages = self.visible_nav_pages();
                 match key.code {
-                    KeyCode::Char(ch @ '1'..='4') => pages
+                    KeyCode::Char(ch @ '1'..='4') => NAV_PAGES
                         .iter()
                         .find(|&&(_, key_ch, _)| key_ch == ch)
                         .map(|&(page, _, _)| self.open_nav_page(page)),
                     KeyCode::Char('r') => {
-                        self.rail_focus = None;
-                        self.focus = None;
-                        self.targets = HitTargets::default();
-                        self.settings = None;
-                        self.screen = None;
-                        self.notice = None;
+                        self.leave_page();
                         Some(self.control(Control::Rescan))
                     }
-                    KeyCode::Left | KeyCode::Char('h') => {
-                        let current = pages
+                    KeyCode::Left | KeyCode::Char('h') | KeyCode::Right | KeyCode::Char('l') => {
+                        let current = NAV_PAGES
                             .iter()
                             .position(|&(page, _, _)| page == active)
                             .unwrap_or(0);
-                        let next = (current + pages.len() - 1) % pages.len();
-                        Some(self.open_nav_page(pages[next].0))
-                    }
-                    KeyCode::Right | KeyCode::Char('l') => {
-                        let current = pages
-                            .iter()
-                            .position(|&(page, _, _)| page == active)
-                            .unwrap_or(0);
-                        let next = (current + 1) % pages.len();
-                        Some(self.open_nav_page(pages[next].0))
+                        let delta = if matches!(key.code, KeyCode::Left | KeyCode::Char('h')) {
+                            -1
+                        } else {
+                            1
+                        };
+                        Some(
+                            self.open_nav_page(
+                                NAV_PAGES[wrap_step(current, NAV_PAGES.len(), delta)].0,
+                            ),
+                        )
                     }
                     _ => None,
                 }
@@ -228,16 +227,8 @@ impl App {
             if area.height < 26 || area.width < 115 {
                 return area;
             }
-            let [bar, page] =
-                Layout::vertical([Constraint::Length(NAV_LOGO_BAR_HEIGHT), Constraint::Min(0)])
-                    .areas(area);
             let palette = &self.palette;
-            let divider = Block::new()
-                .borders(Borders::BOTTOM)
-                .border_style(Style::default().fg(palette.border));
-            frame.render_widget(divider, bar);
-            let logo_rect = Rect::new(bar.x + GUTTER_X, bar.y + GUTTER_Y, 64, 5).intersection(bar);
-            frame.render_widget(Paragraph::new(gentrail_logo_lines(palette)), logo_rect);
+            let (bar, page, _) = draw_logo_bar(frame, palette, area);
             let label = if self.implementation.is_some() {
                 "Suggestions › Implement"
             } else if self.recommendations.in_detail() {
@@ -253,10 +244,7 @@ impl App {
                 let x = bar.x + GUTTER_X;
                 let rect =
                     Rect::new(x, bar.y + 7, bar.right().saturating_sub(x), 1).intersection(bar);
-                frame.render_widget(
-                    Span::styled(label, Style::default().fg(palette.muted)),
-                    rect,
-                );
+                frame.render_widget(Span::styled(label, palette.muted()), rect);
             }
             return page;
         }
@@ -268,56 +256,32 @@ impl App {
             self.view = View::ScanDetails;
         }
         let tall = area.height >= 26 && area.width >= 115;
-        let bar_height = if tall {
-            NAV_LOGO_BAR_HEIGHT
-        } else {
-            NAV_BAR_HEIGHT
-        };
-        let [bar, page] =
-            Layout::vertical([Constraint::Length(bar_height), Constraint::Min(0)]).areas(area);
-        self.targets.rail = bar;
         let palette = &self.palette;
-        let divider = Block::new()
-            .borders(Borders::BOTTOM)
-            .border_style(Style::default().fg(palette.border));
-        frame.render_widget(divider, bar);
-
         let active = self.active_nav_page();
-        let gap: u16 = if bar.width >= 100 { 3 } else { 2 };
-        let y = if tall { bar.y + 7 } else { bar.y };
-        let mut x = if tall {
-            let logo_rect = Rect::new(bar.x + GUTTER_X, bar.y + GUTTER_Y, 64, 5).intersection(bar);
-            frame.render_widget(Paragraph::new(gentrail_logo_lines(palette)), logo_rect);
+        let (bar, page, y, mut x) = if tall {
+            let (bar, page, logo_rect) = draw_logo_bar(frame, palette, area);
             self.targets.home = logo_rect;
-            bar.x + GUTTER_X
+            (bar, page, bar.y + 7, bar.x + GUTTER_X)
         } else {
-            let brand = "◆";
-            let brand_rect = Rect::new(bar.x + GUTTER_X, y, 1, 1).intersection(bar);
-            frame.render_widget(
-                Span::styled(
-                    brand,
-                    Style::default()
-                        .fg(palette.accent)
-                        .add_modifier(Modifier::BOLD),
-                ),
-                brand_rect,
-            );
+            let [bar, page] =
+                Layout::vertical([Constraint::Length(NAV_BAR_HEIGHT), Constraint::Min(0)])
+                    .areas(area);
+            frame.render_widget(widgets::rule(palette, Borders::BOTTOM), bar);
+            let gap: u16 = if bar.width >= 100 { 3 } else { 2 };
+            let brand_rect = Rect::new(bar.x + GUTTER_X, bar.y, 1, 1).intersection(bar);
+            frame.render_widget(Span::styled("◆", palette.accent_bold()), brand_rect);
             self.targets.home = brand_rect;
-            brand_rect.right().saturating_add(gap)
+            (bar, page, bar.y, brand_rect.right().saturating_add(gap))
         };
+        self.targets.rail = bar;
+        let gap: u16 = if bar.width >= 100 { 3 } else { 2 };
 
         let right_text = match &self.scan {
-            ScanState::Ready(analysis) if bar.width >= 108 => {
-                let files = u64::from(analysis.coverage.files);
-                let sources = analysis.coverage.by_source.len();
-                format!(
-                    "✓ {} {} · {} {}",
-                    format_count(files),
-                    if files == 1 { "log" } else { "logs" },
-                    sources,
-                    if sources == 1 { "source" } else { "sources" }
-                )
-            }
+            ScanState::Ready(analysis) if bar.width >= 108 => format!(
+                "✓ {} · {}",
+                plural(u64::from(analysis.coverage.files), "log"),
+                plural(analysis.coverage.by_source.len() as u64, "source")
+            ),
             _ => "r Rescan".into(),
         };
         let right_len = right_text.chars().count() as u16;
@@ -328,15 +292,12 @@ impl App {
             _ => 0,
         };
 
-        let pages = self.visible_nav_pages();
-        for (i, (nav_page, key, label)) in pages.into_iter().enumerate() {
+        for (i, (nav_page, key, label)) in NAV_PAGES.into_iter().enumerate() {
             let current = active == nav_page;
             let style = if current {
-                Style::default()
-                    .fg(palette.text)
-                    .add_modifier(Modifier::BOLD | Modifier::UNDERLINED)
+                palette.bold().add_modifier(Modifier::UNDERLINED)
             } else {
-                Style::default().fg(palette.muted)
+                palette.muted()
             };
             let key_prefix = format!("{key} ");
             let badge = if nav_page == NavPage::Optimize && open_count > 0 {
@@ -353,16 +314,16 @@ impl App {
             let mut spans = vec![
                 Span::styled(
                     key_prefix,
-                    Style::default().fg(if current {
-                        palette.accent
+                    if current {
+                        palette.accent()
                     } else {
-                        palette.muted
-                    }),
+                        palette.muted()
+                    },
                 ),
                 Span::styled(label, style),
             ];
             if !badge.is_empty() {
-                spans.push(Span::styled(badge, Style::default().fg(palette.muted)));
+                spans.push(Span::styled(badge, palette.muted()));
             }
             frame.render_widget(Line::from(spans), target);
             self.targets.nav_pages[i] = target;
@@ -376,8 +337,8 @@ impl App {
                 Line::styled(right_text, Style::default().fg(palette.success))
             } else {
                 Line::from(vec![
-                    Span::styled("r ", Style::default().fg(palette.accent)),
-                    Span::styled("Rescan", Style::default().fg(palette.muted)),
+                    Span::styled("r ", palette.accent()),
+                    Span::styled("Rescan", palette.muted()),
                 ])
             };
             frame.render_widget(line, rescan_rect);
@@ -388,7 +349,7 @@ impl App {
 
     pub(super) fn draw_overview(&mut self, frame: &mut Frame, area: Rect) {
         let palette = &self.palette;
-        let muted = Style::default().fg(palette.muted);
+        let muted = palette.muted();
         let ScanState::Ready(report) = &self.scan else {
             let message = if matches!(self.scan, ScanState::Failed(_)) {
                 "Scan unavailable. Press r to review access and try again."
@@ -408,15 +369,11 @@ impl App {
         let totals = report.totals();
         let count = report.open_suggestions();
         let summary = format!(
-            "{} open suggestion{}  ·  {} task{}  ·  {} call{}  ·  {} retry loop{}",
-            count,
-            if count == 1 { "" } else { "s" },
-            format_count(totals.tasks),
-            if totals.tasks == 1 { "" } else { "s" },
-            format_count(totals.tool_calls),
-            if totals.tool_calls == 1 { "" } else { "s" },
-            format_count(totals.retry_loops),
-            if totals.retry_loops == 1 { "" } else { "s" },
+            "{}  ·  {}  ·  {}  ·  {}",
+            plural(count as u64, "open suggestion"),
+            plural(totals.tasks, "task"),
+            plural(totals.tool_calls, "call"),
+            plural(totals.retry_loops, "retry loop"),
         );
         let stamp = format!(
             "{} · {} UTC · {}",
@@ -426,14 +383,10 @@ impl App {
         );
         frame.render_widget(
             Line::from(vec![
-                Span::styled(summary, Style::default().fg(palette.text)),
+                Span::styled(summary, palette.text()),
                 Span::styled(
                     format!("   {stamp}"),
-                    if partial {
-                        muted.fg(palette.accent)
-                    } else {
-                        muted
-                    },
+                    if partial { palette.accent() } else { muted },
                 ),
             ]),
             top,
@@ -447,27 +400,17 @@ impl App {
             ])
             .areas(body);
             let _ = gap;
-            let right_block = Block::new()
-                .title(Line::styled(
-                    " Coverage & activity ",
-                    section_style(palette),
-                ))
-                .borders(Borders::ALL)
-                .border_type(BorderType::Rounded)
-                .border_style(Style::default().fg(palette.border))
-                .padding(PANEL_PADDING);
-            let right_inner = right_block.inner(right);
-            frame.render_widget(right_block, right);
+            let card = |title: &str| {
+                Block::new()
+                    .title(Line::styled(format!(" {title} "), section_style(palette)))
+                    .borders(Borders::ALL)
+                    .border_type(BorderType::Rounded)
+                    .border_style(Style::default().fg(palette.border))
+                    .padding(PANEL_PADDING)
+            };
+            let right_inner = render_block(frame, card("Coverage & activity"), right);
             self.draw_activity_inner(frame, right_inner, report);
-
-            let left_block = Block::new()
-                .title(Line::styled(" Top suggestions ", section_style(palette)))
-                .borders(Borders::ALL)
-                .border_type(BorderType::Rounded)
-                .border_style(Style::default().fg(palette.border))
-                .padding(PANEL_PADDING);
-            let left_inner = left_block.inner(left);
-            frame.render_widget(left_block, left);
+            let left_inner = render_block(frame, card("Top suggestions"), left);
             self.draw_highlights(frame, left_inner);
         } else {
             self.draw_highlights(frame, body);
@@ -475,66 +418,12 @@ impl App {
     }
 
     fn draw_activity_inner(&self, frame: &mut Frame, area: Rect, report: &Analysis) {
-        let muted = Style::default().fg(self.palette.muted);
-        let mut lines = vec![Line::styled("Last 30 days", muted), Line::raw("")];
-        for (source, counts) in report.sources() {
-            if let Some(&sessions) = report.sessions_by_agent.get(&source) {
-                lines.push(Line::from(vec![
-                    Span::styled(
-                        format!("{:<15}", source.identity().1),
-                        Style::default().fg(self.palette.text),
-                    ),
-                    Span::styled(
-                        format!(
-                            "{} session{} · {} call{}",
-                            format_count(sessions.into()),
-                            if sessions == 1 { "" } else { "s" },
-                            format_count(counts.tool_calls),
-                            if counts.tool_calls == 1 { "" } else { "s" }
-                        ),
-                        muted,
-                    ),
-                ]));
-            }
-        }
-        if report.sessions_by_agent.is_empty() {
-            lines.push(Line::styled(
-                "No sessions counted. Review the scope and dates.",
-                muted,
-            ));
-        }
+        let lines = self.session_lines(report, self.palette.muted(), self.palette.text());
         frame.render_widget(Paragraph::new(lines).wrap(Wrap { trim: true }), area);
     }
 
     pub(super) fn draw_activity(&self, frame: &mut Frame, area: Rect, report: &Analysis) -> bool {
-        let muted = Style::default().fg(self.palette.muted);
-        let mut lines = vec![
-            Line::styled("Last 30 days", section_style(&self.palette)),
-            Line::raw(""),
-        ];
-        for (source, counts) in report.sources() {
-            if let Some(&sessions) = report.sessions_by_agent.get(&source) {
-                lines.push(Line::from(vec![
-                    Span::raw(format!("{:<15}", source.identity().1)),
-                    Span::styled(
-                        format!(
-                            "{} session{} · {} call{}",
-                            format_count(sessions.into()),
-                            if sessions == 1 { "" } else { "s" },
-                            format_count(counts.tool_calls),
-                            if counts.tool_calls == 1 { "" } else { "s" }
-                        ),
-                        muted,
-                    ),
-                ]));
-            }
-        }
-        if report.sessions_by_agent.is_empty() {
-            lines.push(Line::styled(
-                "No sessions counted. Review the scope and dates.",
-                muted,
-            ));
-        }
+        let lines = self.session_lines(report, section_style(&self.palette), Style::default());
         let panel = side_panel(&self.palette);
         let inner = panel.inner(area);
         let text = Paragraph::new(lines).wrap(Wrap { trim: true });
@@ -543,6 +432,38 @@ impl App {
         }
         frame.render_widget(text.block(panel), area);
         true
+    }
+
+    fn session_lines(
+        &self,
+        report: &Analysis,
+        heading_style: Style,
+        agent_style: Style,
+    ) -> Vec<Line<'static>> {
+        let muted = self.palette.muted();
+        let mut lines = vec![Line::styled("Last 30 days", heading_style), Line::raw("")];
+        for (source, counts) in report.sources() {
+            if let Some(&sessions) = report.sessions_by_agent.get(&source) {
+                lines.push(Line::from(vec![
+                    Span::styled(format!("{:<15}", source.identity().1), agent_style),
+                    Span::styled(
+                        format!(
+                            "{} · {}",
+                            plural(sessions.into(), "session"),
+                            plural(counts.tool_calls, "call")
+                        ),
+                        muted,
+                    ),
+                ]));
+            }
+        }
+        if report.sessions_by_agent.is_empty() {
+            lines.push(Line::styled(
+                "No sessions counted. Review the scope and dates.",
+                muted,
+            ));
+        }
+        lines
     }
 
     pub(super) fn draw_highlights(&mut self, frame: &mut Frame, area: Rect) {
@@ -568,10 +489,7 @@ impl App {
         let title = if self.targets.rail.is_empty() {
             "Worth reviewing".to_owned()
         } else {
-            format!(
-                "{count} open suggestion{}",
-                if count == 1 { "" } else { "s" }
-            )
+            plural(count as u64, "open suggestion")
         };
         frame.render_widget(
             Span::styled(title, section_style(&self.palette)),
@@ -585,7 +503,7 @@ impl App {
                     recommendations::display_text(item.suggestion()),
                     Style::default().add_modifier(Modifier::BOLD),
                 ),
-                Line::styled(item.reason(), Style::default().fg(self.palette.muted)),
+                Line::styled(item.reason(), self.palette.muted()),
             ])
             .wrap(Wrap { trim: true });
             let width = area.width - 2;

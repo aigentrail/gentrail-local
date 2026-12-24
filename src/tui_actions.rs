@@ -2,6 +2,9 @@
 #[path = "tui_actions_tests.rs"]
 mod tests;
 
+use super::navigation::widgets::{
+    clamp_step, draw_menu_split, list_window, printable, render_block, wrap_step,
+};
 use super::*;
 use crate::{hooks, pii, protection::Mode as ProtectionMode, update};
 
@@ -75,22 +78,16 @@ enum HistoryWindow {
 }
 
 impl HistoryWindow {
-    fn next(self) -> Self {
-        match self {
-            Self::Last30Days => Self::AllHistory,
-            Self::AllHistory => Self::DryRun30Days,
-            Self::DryRun30Days => Self::DryRunAll,
-            Self::DryRunAll => Self::Last30Days,
-        }
-    }
+    const ALL: [Self; 4] = [
+        Self::Last30Days,
+        Self::AllHistory,
+        Self::DryRun30Days,
+        Self::DryRunAll,
+    ];
 
-    fn prev(self) -> Self {
-        match self {
-            Self::Last30Days => Self::DryRunAll,
-            Self::AllHistory => Self::Last30Days,
-            Self::DryRun30Days => Self::AllHistory,
-            Self::DryRunAll => Self::DryRun30Days,
-        }
+    fn step(self, delta: isize) -> Self {
+        let index = Self::ALL.iter().position(|&w| w == self).unwrap_or(0);
+        Self::ALL[wrap_step(index, Self::ALL.len(), delta)]
     }
 
     fn label(self) -> &'static str {
@@ -241,27 +238,20 @@ fn select_default_saas_agent(
     } else {
         Vec::new()
     };
-    for agent in fix::Agent::ALL {
-        if let Ok(Some(_)) = crate::saas::Connection::load(home, agent)
-            && local_counts.iter().any(|(a, _)| *a == agent)
-        {
-            return crate::saas::ImportAgent::One(agent);
-        }
-    }
+    let mut first_connected = None;
     for agent in fix::Agent::ALL {
         if let Ok(Some(_)) = crate::saas::Connection::load(home, agent) {
-            return crate::saas::ImportAgent::One(agent);
+            if local_counts.iter().any(|(a, _)| *a == agent) {
+                return crate::saas::ImportAgent::One(agent);
+            }
+            first_connected.get_or_insert(agent);
         }
     }
-    if let Some((agent, _)) = local_counts.first() {
-        return crate::saas::ImportAgent::One(*agent);
-    }
-    crate::saas::ImportAgent::One(
-        installed
-            .first()
-            .map(|entry| entry.agent)
-            .unwrap_or(fix::Agent::Claude),
-    )
+    let agent = first_connected
+        .or_else(|| local_counts.first().map(|(a, _)| *a))
+        .or_else(|| installed.first().map(|entry| entry.agent))
+        .unwrap_or(fix::Agent::Claude);
+    crate::saas::ImportAgent::One(agent)
 }
 
 fn sanitize_tui_error(message: &str) -> String {
@@ -274,7 +264,7 @@ fn saas_status_lines(
     selected: crate::saas::ImportAgent,
 ) -> Vec<Line<'static>> {
     let home = &configuration.home;
-    let muted = Style::default().fg(palette.muted);
+    let muted = palette.muted();
     let mut connected = Vec::new();
     let mut user_hooks = Vec::new();
     let mut org_rules = Vec::new();
@@ -343,21 +333,111 @@ fn saas_status_lines(
                 crate::saas::PolicyAction::Allow => ("ALLOW", palette.success),
             };
             out.push(Line::from(vec![
-                Span::styled(
-                    format!("{tier_label}  "),
-                    Style::default().fg(palette.accent),
-                ),
+                Span::styled(format!("{tier_label}  "), palette.accent()),
                 Span::styled(
                     format!("{}  ", action_label.0),
                     Style::default()
                         .fg(action_label.1)
                         .add_modifier(Modifier::BOLD),
                 ),
-                Span::styled(name, Style::default().fg(palette.text)),
+                Span::styled(name, palette.text()),
             ]));
         }
     }
     out
+}
+
+fn activity_totals(week: &crate::guard::WeeklyActivity) -> crate::activity::Counts {
+    let mut totals = crate::activity::Counts::default();
+    for row in &week.dashboard.agents {
+        totals.add(&row.counts);
+    }
+    totals
+}
+
+fn sparkline(week: &crate::guard::WeeklyActivity, peak: u64) -> String {
+    week.checks
+        .map(|checks| {
+            let level = (u128::from(checks) * 8).div_ceil(u128::from(peak)) as usize;
+            ['·', '▁', '▂', '▃', '▄', '▅', '▆', '▇', '█'][level]
+        })
+        .iter()
+        .collect()
+}
+
+fn shows_activity(row: &crate::guard::AgentActivity) -> bool {
+    !matches!(row.health, crate::guard::Health::Off)
+        || row.counts.checks() > 0
+        || row.counts.last_seen.is_some()
+}
+
+struct AgentSummary {
+    name: &'static str,
+    mode: &'static str,
+    last_check: String,
+    color: Color,
+}
+
+fn agent_summary(row: &crate::guard::AgentActivity, palette: &Palette) -> AgentSummary {
+    use crate::guard::Health;
+    AgentSummary {
+        name: if row.agent == hooks::Agent::Agy {
+            "agy"
+        } else {
+            row.agent.label()
+        },
+        mode: match row.health {
+            Health::Off => "Off",
+            Health::Review => "Review",
+            Health::Stale => "Repair",
+            Health::Legacy => "Reinstall",
+            Health::Ask => "Ask",
+            Health::Block => "Block",
+            Health::Warn => "Warn",
+            Health::Tokenize => "Tokenize",
+            Health::Redact => "Redact",
+        },
+        last_check: row
+            .counts
+            .last_seen
+            .map(|now| now.format("%b %d %H:%M").to_string())
+            .unwrap_or_else(|| "—".into()),
+        color: match row.health {
+            Health::Review | Health::Stale | Health::Legacy => palette.warning,
+            Health::Off => palette.muted,
+            _ => palette.text,
+        },
+    }
+}
+
+fn fault_summary(fs: &crate::replay::FaultSuiteReport) -> String {
+    format!(
+        "{}/{} risky caught, {}/{} benign false positives",
+        fs.risky_caught, fs.risky_total, fs.benign_false_positives, fs.benign_total
+    )
+}
+
+fn findings_summary(totals: &crate::activity::Counts) -> String {
+    totals
+        .findings
+        .iter()
+        .map(|(kind, n)| format!("{kind:?} {n}"))
+        .collect::<Vec<_>>()
+        .join(" · ")
+}
+
+fn metric_row(pairs: &[(&str, String)], muted: Style, bold: Style) -> Line<'static> {
+    let mut spans = Vec::with_capacity(pairs.len() * 2);
+    for (idx, (label, value)) in pairs.iter().enumerate() {
+        spans.push(Span::styled(format!("{label:<16}"), muted));
+        let value = if idx + 1 < pairs.len() {
+            format!("{value:<10}")
+        } else {
+            value.clone()
+        };
+        spans.push(Span::styled(value, bold));
+    }
+    Line::from(spans)
 }
 
 fn draw_activity_dashboard(
@@ -367,20 +447,10 @@ fn draw_activity_dashboard(
     area: Rect,
     output: &str,
 ) {
-    use crate::guard::Health;
     let data = &week.dashboard;
-    let bold = Style::default()
-        .fg(palette.text)
-        .add_modifier(Modifier::BOLD);
-    let muted = Style::default().fg(palette.muted);
-    let accent = Style::default()
-        .fg(palette.accent)
-        .add_modifier(Modifier::BOLD);
-
-    let mut totals = crate::activity::Counts::default();
-    for row in &data.agents {
-        totals.add(&row.counts);
-    }
+    let bold = palette.bold();
+    let muted = palette.muted();
+    let totals = activity_totals(week);
     let peak = week.checks.iter().copied().max().unwrap_or_default();
 
     let area = Rect {
@@ -405,14 +475,10 @@ fn draw_activity_dashboard(
     ])
     .areas(cards_row);
 
-    // Card 1: Checks
-    let c1 = panel(palette, "Checks (7 days)");
-    let c1_inner = c1.inner(c1_area);
-    frame.render_widget(c1, c1_area);
     frame.render_widget(
         Paragraph::new(vec![
             Line::from(vec![
-                Span::styled(format_count(totals.checks()), accent),
+                Span::styled(format_count(totals.checks()), palette.accent_bold()),
                 Span::styled(" total checks", bold),
             ]),
             Line::styled(
@@ -423,14 +489,11 @@ fn draw_activity_dashboard(
                 ),
                 muted,
             ),
-        ]),
-        c1_inner,
+        ])
+        .block(panel(palette, "Checks (7 days)")),
+        c1_area,
     );
 
-    // Card 2: Blocked & Errors
-    let c2 = panel(palette, "Blocked");
-    let c2_inner = c2.inner(c2_area);
-    frame.render_widget(c2, c2_area);
     frame.render_widget(
         Paragraph::new(vec![
             Line::from(vec![
@@ -458,22 +521,13 @@ fn draw_activity_dashboard(
                     palette.muted
                 }),
             ),
-        ]),
-        c2_inner,
+        ])
+        .block(panel(palette, "Blocked")),
+        c2_area,
     );
 
-    // Card 3: Daily trend sparkline
-    let c3 = panel(palette, "Daily checks");
-    let c3_inner = c3.inner(c3_area);
-    frame.render_widget(c3, c3_area);
     let bars = if peak > 0 {
-        week.checks
-            .map(|checks| {
-                let level = (u128::from(checks) * 8).div_ceil(u128::from(peak)) as usize;
-                ['·', '▁', '▂', '▃', '▄', '▅', '▆', '▇', '█'][level]
-            })
-            .iter()
-            .collect::<String>()
+        sparkline(week, peak)
     } else {
         "·······".into()
     };
@@ -481,23 +535,17 @@ fn draw_activity_dashboard(
         Paragraph::new(vec![
             Line::styled(bars, Style::default().fg(palette.accent)),
             Line::styled("Last 7 UTC days · All projects", muted),
-        ]),
-        c3_inner,
+        ])
+        .block(panel(palette, "Daily checks")),
+        c3_area,
     );
 
-    // Middle card: Agents
-    let agents_card = panel(palette, "Agents");
-    let agents_inner = agents_card.inner(agents_row);
-    frame.render_widget(agents_card, agents_row);
+    let agents_inner = render_block(frame, panel(palette, "Agents"), agents_row);
     let mut agent_lines = Vec::new();
     let visible: Vec<_> = data
         .agents
         .iter()
-        .filter(|row| {
-            !matches!(row.health, Health::Off)
-                || row.counts.checks() > 0
-                || row.counts.last_seen.is_some()
-        })
+        .filter(|row| shows_activity(row))
         .collect();
     if visible.is_empty() {
         agent_lines.push(Line::styled(
@@ -517,32 +565,12 @@ fn draw_activity_dashboard(
             Style::default().fg(palette.border),
         ));
         for row in visible {
-            let mode = match row.health {
-                Health::Off => "Off",
-                Health::Review => "Review",
-                Health::Stale => "Repair",
-                Health::Legacy => "Reinstall",
-                Health::Ask => "Ask",
-                Health::Block => "Block",
-                Health::Warn => "Warn",
-                Health::Tokenize => "Tokenize",
-                Health::Redact => "Redact",
-            };
-            let time = row
-                .counts
-                .last_seen
-                .map(|now| now.format("%b %d %H:%M").to_string())
-                .unwrap_or_else(|| "—".into());
-            let name = if row.agent == hooks::Agent::Agy {
-                "agy"
-            } else {
-                row.agent.label()
-            };
-            let color = match row.health {
-                Health::Review | Health::Stale | Health::Legacy => palette.warning,
-                Health::Off => palette.muted,
-                _ => palette.text,
-            };
+            let AgentSummary {
+                name,
+                mode,
+                last_check: time,
+                color,
+            } = agent_summary(row, palette);
             agent_lines.push(Line::styled(
                 format!(
                     "{name:<16}{mode:<12}{:>10}{:>10}   {time}",
@@ -555,51 +583,42 @@ fn draw_activity_dashboard(
     }
     frame.render_widget(Paragraph::new(agent_lines), agents_inner);
 
-    // Bottom card: Breakdown
-    let breakdown_card = panel(palette, "Breakdown");
-    let breakdown_inner = breakdown_card.inner(breakdown_row);
-    frame.render_widget(breakdown_card, breakdown_row);
     let mut b_lines = Vec::new();
     if !output.is_empty() {
         b_lines.push(Line::styled(output.to_owned(), bold));
         b_lines.push(Line::raw(""));
     }
-    b_lines.push(Line::from(vec![
-        Span::styled(format!("{:<16}", "Prompts"), muted),
-        Span::styled(format!("{:<10}", format_count(totals.prompts)), bold),
-        Span::styled(format!("{:<16}", "Tool inputs"), muted),
-        Span::styled(format!("{:<10}", format_count(totals.inputs)), bold),
-        Span::styled(format!("{:<16}", "Results"), muted),
-        Span::styled(format_count(totals.outputs), bold),
-    ]));
-    b_lines.push(Line::from(vec![
-        Span::styled(format!("{:<16}", "Rule blocks"), muted),
-        Span::styled(format!("{:<10}", data.rule_blocks), bold),
-        Span::styled(format!("{:<16}", "Warnings"), muted),
-        Span::styled(format!("{:<10}", totals.warned), bold),
-        Span::styled(format!("{:<16}", "Redactions"), muted),
-        Span::styled(format!("{:<10}", totals.redacted), bold),
-        Span::styled(format!("{:<16}", "Token matches"), muted),
-        Span::styled(format!("{}", totals.tokenization_matches), bold),
-    ]));
+    b_lines.push(metric_row(
+        &[
+            ("Prompts", format_count(totals.prompts)),
+            ("Tool inputs", format_count(totals.inputs)),
+            ("Results", format_count(totals.outputs)),
+        ],
+        muted,
+        bold,
+    ));
+    b_lines.push(metric_row(
+        &[
+            ("Rule blocks", data.rule_blocks.to_string()),
+            ("Warnings", totals.warned.to_string()),
+            ("Redactions", totals.redacted.to_string()),
+            ("Token matches", totals.tokenization_matches.to_string()),
+        ],
+        muted,
+        bold,
+    ));
     if !totals.findings.is_empty() {
         b_lines.push(Line::raw(""));
         b_lines.push(Line::from(vec![
             Span::styled("Findings: ", muted),
-            Span::styled(
-                totals
-                    .findings
-                    .iter()
-                    .map(|(kind, n)| format!("{kind:?} {n}"))
-                    .collect::<Vec<_>>()
-                    .join(" · "),
-                bold,
-            ),
+            Span::styled(findings_summary(&totals), bold),
         ]));
     }
     frame.render_widget(
-        Paragraph::new(b_lines).wrap(Wrap { trim: false }),
-        breakdown_inner,
+        Paragraph::new(b_lines)
+            .wrap(Wrap { trim: false })
+            .block(panel(palette, "Breakdown")),
+        breakdown_row,
     );
 }
 
@@ -612,24 +631,18 @@ fn activity_lines(
     let data = &week.dashboard;
     let mut lines = vec![Line::styled(
         "Last 7 UTC days · All projects",
-        Style::default()
-            .fg(palette.text)
-            .add_modifier(Modifier::BOLD),
+        palette.bold(),
     )];
-    let mut totals = crate::activity::Counts::default();
-    let mut legacy = false;
+    let totals = activity_totals(week);
+    let legacy = data
+        .agents
+        .iter()
+        .any(|row| matches!(row.health, Health::Legacy));
     let peak = week.checks.iter().copied().max().unwrap_or_default();
     if peak > 0 {
-        let bars = week.checks.map(|checks| {
-            let level = (u128::from(checks) * 8).div_ceil(u128::from(peak)) as usize;
-            ['·', '▁', '▂', '▃', '▄', '▅', '▆', '▇', '█'][level]
-        });
         lines.push(Line::from(vec![
             Span::raw("Daily checks   "),
-            Span::styled(
-                bars.iter().collect::<String>(),
-                Style::default().fg(palette.accent),
-            ),
+            Span::styled(sparkline(week, peak), Style::default().fg(palette.accent)),
             Span::raw(format!(
                 "   Today {} · Peak {}",
                 format_count(week.checks[6]),
@@ -638,11 +651,7 @@ fn activity_lines(
         ]));
     }
     lines.push(Line::raw(""));
-    let visible = data.agents.iter().filter(|row| {
-        !matches!(row.health, Health::Off)
-            || row.counts.checks() > 0
-            || row.counts.last_seen.is_some()
-    });
+    let visible = data.agents.iter().filter(|row| shows_activity(row));
     if width >= 60 && visible.clone().next().is_some() {
         lines.push(Line::styled(
             format!(
@@ -652,34 +661,14 @@ fn activity_lines(
             Style::default().fg(palette.muted),
         ));
     }
-    for row in &data.agents {
-        totals.add(&row.counts);
-    }
     for row in visible {
         let counts = &row.counts;
-        let mode = match row.health {
-            Health::Off => "Off",
-            Health::Review => "Review",
-            Health::Stale => "Repair",
-            Health::Legacy => {
-                legacy = true;
-                "Reinstall"
-            }
-            Health::Ask => "Ask",
-            Health::Block => "Block",
-            Health::Warn => "Warn",
-            Health::Tokenize => "Tokenize",
-            Health::Redact => "Redact",
-        };
-        let time = counts
-            .last_seen
-            .map(|now| now.format("%b %d %H:%M").to_string())
-            .unwrap_or_else(|| "—".into());
-        let name = if row.agent == hooks::Agent::Agy {
-            "agy"
-        } else {
-            row.agent.label()
-        };
+        let AgentSummary {
+            name,
+            mode,
+            last_check: time,
+            color,
+        } = agent_summary(row, palette);
         let line = if width >= 60 {
             format!(
                 "{name:<14}{mode:<12}{:>8}{:>9}   {time}",
@@ -692,11 +681,6 @@ fn activity_lines(
                 counts.checks(),
                 counts.blocked
             )
-        };
-        let color = match row.health {
-            Health::Review | Health::Stale | Health::Legacy => palette.warning,
-            Health::Off => palette.muted,
-            _ => palette.text,
         };
         lines.push(Line::styled(line, Style::default().fg(color)));
     }
@@ -755,14 +739,7 @@ fn activity_lines(
         )));
     }
     if !totals.findings.is_empty() {
-        lines.push(Line::raw(
-            totals
-                .findings
-                .iter()
-                .map(|(kind, n)| format!("{kind:?} {n}"))
-                .collect::<Vec<_>>()
-                .join(" · "),
-        ));
+        lines.push(Line::raw(findings_summary(&totals)));
     }
     if legacy {
         lines.push(Line::raw(
@@ -1029,19 +1006,32 @@ impl Screen {
         name: &str,
         initial: impl Into<String>,
         error_message: &str,
-        work: impl FnOnce(mpsc::SyncSender<TaskEvent>) + Send + 'static,
+        work: impl FnOnce(&mpsc::SyncSender<TaskEvent>) -> Result<String, String> + Send + 'static,
     ) -> Result<String, String> {
         let (sender, receiver) = mpsc::sync_channel(32);
         match std::thread::Builder::new()
             .name(name.into())
-            .spawn(move || work(sender))
-        {
+            .spawn(move || {
+                let result = work(&sender);
+                let _ = sender.send(TaskEvent::Done(result));
+            }) {
             Ok(_) => {
                 self.task = TaskState::Loading(receiver);
                 Ok(initial.into())
             }
             Err(_) => Err(error_message.into()),
         }
+    }
+
+    fn set_output(&mut self, result: Result<String, String>) {
+        self.output = result.unwrap_or_else(|error| error);
+        self.scroll = 0;
+    }
+
+    fn confirm(&mut self, confirmation: Confirmation, selected: usize) -> ScreenAction {
+        self.confirmation = Some(confirmation);
+        self.selected = selected;
+        ScreenAction::Continue
     }
 
     pub(super) fn invalidate(&mut self) {
@@ -1062,47 +1052,33 @@ impl Screen {
                     return ScreenAction::Continue;
                 }
                 if self.editing {
-                    if self.page == Page::Hooks {
-                        match key.code {
-                            KeyCode::Esc => {
-                                self.editing = false;
-                            }
-                            KeyCode::Enter => {
-                                self.editing = false;
+                    match key.code {
+                        KeyCode::Esc => self.editing = false,
+                        KeyCode::Enter => {
+                            self.editing = false;
+                            if self.page == Page::Hooks {
                                 let expr = self.cel_input.trim().to_owned();
-                                if expr.is_empty() {
-                                    self.output =
-                                        "Enter a CEL expression before running replay.".into();
-                                    self.scroll = 0;
+                                let result = if expr.is_empty() {
+                                    Err("Enter a CEL expression before running replay.".into())
                                 } else {
-                                    let result = self.run_custom_replay(expr, configuration);
-                                    self.output = result.unwrap_or_else(|error| error);
-                                    self.scroll = 0;
-                                }
+                                    self.run_custom_replay(expr, configuration)
+                                };
+                                self.set_output(result);
                             }
-                            KeyCode::Backspace => {
-                                self.cel_input.pop();
-                            }
-                            KeyCode::Char(character)
-                                if !key.modifiers.contains(KeyModifiers::CONTROL) =>
-                            {
-                                self.append_cel(&character.to_string());
-                            }
-                            _ => {}
                         }
-                    } else {
-                        match key.code {
-                            KeyCode::Esc | KeyCode::Enter => self.editing = false,
-                            KeyCode::Backspace => {
+                        KeyCode::Backspace => {
+                            if self.page == Page::Hooks {
+                                self.cel_input.pop();
+                            } else {
                                 self.input.pop();
                             }
-                            KeyCode::Char(character)
-                                if !key.modifiers.contains(KeyModifiers::CONTROL) =>
-                            {
-                                self.append(&character.to_string());
-                            }
-                            _ => {}
                         }
+                        KeyCode::Char(character)
+                            if !key.modifiers.contains(KeyModifiers::CONTROL) =>
+                        {
+                            self.append_input(&character.to_string());
+                        }
+                        _ => {}
                     }
                     return ScreenAction::Continue;
                 }
@@ -1122,29 +1098,17 @@ impl Screen {
                     && matches!(key.code, KeyCode::Left | KeyCode::Right)
                     && let Some(&(_, selected_command)) = self.commands().get(self.selected)
                 {
-                    let backwards = key.code == KeyCode::Left;
+                    let delta = if key.code == KeyCode::Left { -1 } else { 1 };
                     match selected_command {
-                        Command::SaasAgent => {
-                            self.saas_agent = self.saas_agent.step(if backwards { -1 } else { 1 });
-                            self.targets.clear();
-                            return ScreenAction::Continue;
-                        }
+                        Command::SaasAgent => self.saas_agent = self.saas_agent.step(delta),
                         Command::HistoryWindow => {
-                            self.history_window = if backwards {
-                                self.history_window.prev()
-                            } else {
-                                self.history_window.next()
-                            };
-                            self.targets.clear();
-                            return ScreenAction::Continue;
+                            self.history_window = self.history_window.step(delta);
                         }
-                        Command::ToolArgs => {
-                            self.tool_args = self.tool_args.toggle();
-                            self.targets.clear();
-                            return ScreenAction::Continue;
-                        }
-                        _ => {}
+                        Command::ToolArgs => self.tool_args = self.tool_args.toggle(),
+                        _ => return ScreenAction::Continue,
                     }
+                    self.targets.clear();
+                    return ScreenAction::Continue;
                 }
                 match key.code {
                     KeyCode::Char('q') => return ScreenAction::Quit,
@@ -1164,12 +1128,13 @@ impl Screen {
                         };
                         return ScreenAction::Continue;
                     }
-                    KeyCode::Down | KeyCode::Char('j') => {
-                        self.selected = (self.selected + 1).min(self.commands().len() - 1);
-                        return ScreenAction::Continue;
-                    }
-                    KeyCode::Up | KeyCode::Char('k') => {
-                        self.selected = self.selected.saturating_sub(1);
+                    KeyCode::Down | KeyCode::Char('j') | KeyCode::Up | KeyCode::Char('k') => {
+                        let delta = if matches!(key.code, KeyCode::Down | KeyCode::Char('j')) {
+                            1
+                        } else {
+                            -1
+                        };
+                        self.selected = clamp_step(self.selected, self.commands().len(), delta);
                         return ScreenAction::Continue;
                     }
                     KeyCode::Enter | KeyCode::Char(' ') => self.commands()[self.selected].1,
@@ -1185,11 +1150,7 @@ impl Screen {
                 }
             }
             Event::Paste(text) if self.editing => {
-                if self.page == Page::Hooks {
-                    self.append_cel(&text);
-                } else {
-                    self.append(&text);
-                }
+                self.append_input(&text);
                 return ScreenAction::Continue;
             }
             Event::Mouse(mouse) => match mouse.kind {
@@ -1222,25 +1183,29 @@ impl Screen {
         self.activate(command, configuration, scan)
     }
 
-    fn append(&mut self, text: &str) {
-        if self.input.len().saturating_add(text.len()) > pii::TEXT_BYTES_MAX {
-            self.output = "Text exceeds the one MiB local analysis limit. Nothing added.".into();
+    fn append_input(&mut self, text: &str) {
+        let (target, max_bytes, allow_newlines, limit_error) = if self.page == Page::Hooks {
+            (
+                &mut self.cel_input,
+                CEL_INPUT_BYTES_MAX,
+                false,
+                "CEL expression exceeds the 4 KiB limit. Nothing added.",
+            )
         } else {
-            self.input.extend(
-                text.chars().filter(|character| {
-                    !character.is_control() || matches!(character, '\n' | '\t')
-                }),
-            );
-            self.output.clear();
-        }
-    }
-
-    fn append_cel(&mut self, text: &str) {
-        if self.cel_input.len().saturating_add(text.len()) > CEL_INPUT_BYTES_MAX {
-            self.output = "CEL expression exceeds the 4 KiB limit. Nothing added.".into();
+            (
+                &mut self.input,
+                pii::TEXT_BYTES_MAX,
+                true,
+                "Text exceeds the one MiB local analysis limit. Nothing added.",
+            )
+        };
+        if target.len().saturating_add(text.len()) > max_bytes {
+            self.output = limit_error.into();
         } else {
-            self.cel_input
-                .extend(text.chars().filter(|character| !character.is_control()));
+            target
+                .extend(text.chars().filter(|ch| {
+                    !ch.is_control() || (allow_newlines && matches!(ch, '\n' | '\t'))
+                }));
             self.output.clear();
         }
     }
@@ -1256,50 +1221,47 @@ impl Screen {
             "gentrail-custom-replay",
             initial,
             "Cannot start custom CEL replay.",
-            move |sender| {
-                let result = match crate::replay::replay_cel_with_options(&home, &expr, true) {
-                    Ok(res) => {
-                        let mut lines = vec![
-                            format!("Custom CEL replay: {expr}"),
-                            format!(
-                                "History: matched {} / {} calls across {} sessions ({} files scanned)",
-                                res.matched_calls,
-                                res.total_calls,
-                                res.matched_sessions,
-                                res.files_scanned
-                            ),
-                        ];
-                        if !res.by_tool.is_empty() {
-                            let by_tool = res
-                                .by_tool
-                                .iter()
-                                .map(|(tool, count)| format!("{tool}: {count}"))
-                                .collect::<Vec<_>>()
-                                .join(", ");
-                            lines.push(format!("By tool: {by_tool}"));
-                        }
-                        if let Some(fs) = &res.fault_suite {
-                            lines.push(format!(
-                                "Fault suite: {}/{} risky caught, {}/{} benign false positives ({} cases)",
-                                fs.risky_caught,
-                                fs.risky_total,
-                                fs.benign_false_positives,
-                                fs.benign_total,
-                                fs.total_cases
-                            ));
-                            for case in &fs.cases {
-                                let outcome = if case.matched { "MATCH" } else { "PASS " };
-                                lines.push(format!(
-                                    "  [{outcome}] {} ({}, {})",
-                                    case.id, case.category, case.tool_name
-                                ));
-                            }
-                        }
-                        Ok(lines.join("\n"))
+            move |_| match crate::replay::replay_cel_with_options(&home, &expr, true) {
+                Ok(res) => {
+                    let mut lines = vec![
+                        format!("Custom CEL replay: {expr}"),
+                        format!(
+                            "History: matched {} / {} calls across {} sessions ({} files scanned)",
+                            res.matched_calls,
+                            res.total_calls,
+                            res.matched_sessions,
+                            res.files_scanned
+                        ),
+                    ];
+                    if !res.by_tool.is_empty() {
+                        let by_tool = res
+                            .by_tool
+                            .iter()
+                            .map(|(tool, count)| format!("{tool}: {count}"))
+                            .collect::<Vec<_>>()
+                            .join(", ");
+                        lines.push(format!("By tool: {by_tool}"));
                     }
-                    Err(e) => Err(format!("Custom CEL replay failed: {}", sanitize_tui_error(&e))),
-                };
-                let _ = sender.send(TaskEvent::Done(result));
+                    if let Some(fs) = &res.fault_suite {
+                        lines.push(format!(
+                            "Fault suite: {} ({} cases)",
+                            fault_summary(fs),
+                            fs.total_cases
+                        ));
+                        for case in &fs.cases {
+                            let outcome = if case.matched { "MATCH" } else { "PASS " };
+                            lines.push(format!(
+                                "  [{outcome}] {} ({}, {})",
+                                case.id, case.category, case.tool_name
+                            ));
+                        }
+                    }
+                    Ok(lines.join("\n"))
+                }
+                Err(e) => Err(format!(
+                    "Custom CEL replay failed: {}",
+                    sanitize_tui_error(&e)
+                )),
             },
         )
     }
@@ -1320,11 +1282,9 @@ impl Screen {
             "gentrail-doctor",
             initial,
             "Cannot start doctor check.",
-            move |sender| {
+            move |_| {
                 let report = crate::doctor::run(&home, &scope, online);
-                let _ = sender.send(TaskEvent::Done(Ok(sanitize_tui_error(
-                    &report.render_text(),
-                ))));
+                Ok(sanitize_tui_error(&report.render_text()))
             },
         )
     }
@@ -1350,11 +1310,7 @@ impl Screen {
                 );
                 return ScreenAction::Continue;
             }
-            Command::Doctor => {
-                self.confirmation = Some(Confirmation::Doctor);
-                self.selected = 0;
-                return ScreenAction::Continue;
-            }
+            Command::Doctor => return self.confirm(Confirmation::Doctor, 0),
             Command::DoctorOnline => {
                 self.confirmation = None;
                 self.selected = 0;
@@ -1364,30 +1320,23 @@ impl Screen {
                 self.saas_agent = self.saas_agent.step(1);
                 return ScreenAction::Continue;
             }
-            Command::SaasLogin => {
-                if matches!(self.saas_agent, crate::saas::ImportAgent::All) {
-                    self.output =
-                        "Select a single SaaS agent above (claude, codex, pi, omp, or agy) to connect."
-                            .into();
-                    return ScreenAction::Continue;
-                }
-                self.confirmation = Some(Confirmation::SaasLogin);
-                self.selected = 0;
+            Command::SaasLogin | Command::SaasDisconnect
+                if matches!(self.saas_agent, crate::saas::ImportAgent::All) =>
+            {
+                let verb = if matches!(command, Command::SaasLogin) {
+                    "connect"
+                } else {
+                    "disconnect"
+                };
+                self.output = format!(
+                    "Select a single SaaS agent above (claude, codex, pi, omp, or agy) to {verb}."
+                );
                 return ScreenAction::Continue;
             }
-            Command::SaasDisconnect => {
-                if matches!(self.saas_agent, crate::saas::ImportAgent::All) {
-                    self.output =
-                        "Select a single SaaS agent above (claude, codex, pi, omp, or agy) to disconnect."
-                            .into();
-                    return ScreenAction::Continue;
-                }
-                self.confirmation = Some(Confirmation::SaasDisconnect);
-                self.selected = 0;
-                return ScreenAction::Continue;
-            }
+            Command::SaasLogin => return self.confirm(Confirmation::SaasLogin, 0),
+            Command::SaasDisconnect => return self.confirm(Confirmation::SaasDisconnect, 0),
             Command::HistoryWindow => {
-                self.history_window = self.history_window.next();
+                self.history_window = self.history_window.step(1);
                 return ScreenAction::Continue;
             }
             Command::ToolArgs => {
@@ -1422,7 +1371,6 @@ impl Screen {
                             strip_args: matches!(tool_args, ToolArgsMode::MetadataOnly),
                             ..crate::saas::ImportOptions::default()
                         };
-                        let progress_sender = sender.clone();
                         let on_progress = |agent: fix::Agent, p: crate::saas::ImportProgress| {
                             let throttle = if p.throttled { " · throttled, backing off" } else { "" };
                             let rate = if p.elapsed_ms > 0 {
@@ -1430,7 +1378,7 @@ impl Screen {
                             } else {
                                 0
                             };
-                            let _ = progress_sender.try_send(TaskEvent::Progress(format!(
+                            let _ = sender.try_send(TaskEvent::Progress(format!(
                                 "Importing {} ({}, {}): {} ({} spans/s) · {} sessions done, {} resumed{}",
                                 agent.name(),
                                 window.label(),
@@ -1450,7 +1398,7 @@ impl Screen {
                                 sanitize_tui_error(&e)
                             )
                         };
-                        let result = match target {
+                        match target {
                             crate::saas::ImportAgent::One(agent) => {
                                 let on_progress = |p| on_progress(agent, p);
                                 crate::saas::import_history_in_scope(
@@ -1508,8 +1456,7 @@ impl Screen {
                                     None => Ok(lines.join("\n")),
                                 }
                             }),
-                        };
-                        let _ = sender.send(TaskEvent::Done(result));
+                        }
                     },
                 )
             }
@@ -1521,14 +1468,14 @@ impl Screen {
                     "gentrail-feedback",
                     "Building redacted feedback bundle…",
                     "Cannot start feedback export.",
-                    move |sender| {
+                    move |_| {
                         let out_dir = if use_agent_dirs {
                             std::env::current_dir().unwrap_or_else(|_| home.clone())
                         } else {
                             home.clone()
                         };
                         let out_path = out_dir.join("gentrail-feedback.json");
-                        let result = crate::feedback::build_bundle(&home, &scope, None)
+                        crate::feedback::build_bundle(&home, &scope, None)
                             .and_then(|b| {
                                 let encoded = serde_json::to_vec_pretty(&b)
                                     .map_err(|e| format!("encode feedback: {e}"))?;
@@ -1541,8 +1488,7 @@ impl Screen {
                                     out_path.display()
                                 )
                             })
-                            .map_err(|e| format!("Feedback export failed: {}", sanitize_tui_error(&e)));
-                        let _ = sender.send(TaskEvent::Done(result));
+                            .map_err(|e| format!("Feedback export failed: {}", sanitize_tui_error(&e)))
                     },
                 )
             }
@@ -1552,7 +1498,7 @@ impl Screen {
                     "gentrail-replay-rules",
                     "Replaying local CEL rules against history and fault suite…",
                     "Cannot start rule replay.",
-                    move |sender| {
+                    move |_| {
                         let rules_path = home.join(".config/gentrail/rules.json");
                         let mut report_lines = Vec::new();
                         if let Ok(raw) = std::fs::read_to_string(&rules_path)
@@ -1578,15 +1524,7 @@ impl Screen {
                                         let fault_summary = res
                                             .fault_suite
                                             .as_ref()
-                                            .map(|fs| {
-                                                format!(
-                                                    " · fault suite: {}/{} risky caught, {}/{} benign false positives",
-                                                    fs.risky_caught,
-                                                    fs.risky_total,
-                                                    fs.benign_false_positives,
-                                                    fs.benign_total
-                                                )
-                                            })
+                                            .map(|fs| format!(" · fault suite: {}", fault_summary(fs)))
                                             .unwrap_or_default();
                                         report_lines.push(format!(
                                             "• {name}: matched {} / {} calls across {} sessions{fault_summary}",
@@ -1600,16 +1538,15 @@ impl Screen {
                                 }
                             }
                         }
-                        let output = if report_lines.is_empty() {
-                            "No local CEL rules found in ~/.config/gentrail/rules.json to replay."
-                                .into()
+                        if report_lines.is_empty() {
+                            Ok("No local CEL rules found in ~/.config/gentrail/rules.json to replay."
+                                .into())
                         } else {
-                            format!(
+                            Ok(format!(
                                 "Rule replay results (read-only):\n{}",
                                 report_lines.join("\n")
-                            )
-                        };
-                        let _ = sender.send(TaskEvent::Done(Ok(output)));
+                            ))
+                        }
                     },
                 )
             }
@@ -1617,16 +1554,8 @@ impl Screen {
                 self.editing = true;
                 return ScreenAction::Continue;
             }
-            Command::ChooseRepairAgent => {
-                self.confirmation = Some(Confirmation::ChooseRepairAgent);
-                self.selected = 0;
-                return ScreenAction::Continue;
-            }
-            Command::Repair(agent) => {
-                self.confirmation = Some(Confirmation::Repair(agent));
-                self.selected = 1;
-                return ScreenAction::Continue;
-            }
+            Command::ChooseRepairAgent => return self.confirm(Confirmation::ChooseRepairAgent, 0),
+            Command::Repair(agent) => return self.confirm(Confirmation::Repair(agent), 1),
             Command::Modes => {
                 let installed = fix::native_agents();
                 self.activity = Some(crate::guard::weekly_activity(configuration.hook_home()));
@@ -1652,9 +1581,7 @@ impl Screen {
                 return ScreenAction::Continue;
             }
             Command::ChangeMode(agent, mode) => {
-                self.confirmation = Some(Confirmation::ChangeMode(agent, mode));
-                self.selected = 1;
-                return ScreenAction::Continue;
+                return self.confirm(Confirmation::ChangeMode(agent, mode), 1);
             }
             Command::Verify => {
                 *self = Self::new(Page::Activity, configuration);
@@ -1663,10 +1590,7 @@ impl Screen {
                     "gentrail-verify",
                     "Checking installed protection with synthetic text…",
                     "Cannot start verification.",
-                    move |sender| {
-                        let message = crate::guard::verification_summary(home.as_deref());
-                        let _ = sender.send(TaskEvent::Done(Ok(message)));
-                    },
+                    move |_| Ok(crate::guard::verification_summary(home.as_deref())),
                 )
             }
             Command::Back => return ScreenAction::Back,
@@ -1675,19 +1599,18 @@ impl Screen {
             }
             Command::Send(agent) => {
                 let handoff = fix::select(&self.agents, Some(agent)).and_then(|installed| {
-                    match (&self.review, scan) {
-                        (Some(prompt), _) => Ok(fix::Handoff::with_prompt(
-                            installed,
-                            prompt.clone(),
-                            &configuration.scope,
-                        )),
-                        (None, ScanState::Ready(report)) => Ok(fix::Handoff::with_prompt(
-                            installed,
-                            fix::workflow_prompt(report, &configuration.scope),
-                            &configuration.scope,
-                        )),
-                        _ => Err("Scan local sessions first. No agent was started.".into()),
-                    }
+                    let prompt = match (&self.review, scan) {
+                        (Some(prompt), _) => prompt.clone(),
+                        (None, ScanState::Ready(report)) => {
+                            fix::workflow_prompt(report, &configuration.scope)
+                        }
+                        _ => return Err("Scan local sessions first. No agent was started.".into()),
+                    };
+                    Ok(fix::Handoff::with_prompt(
+                        installed,
+                        prompt,
+                        &configuration.scope,
+                    ))
                 });
                 match handoff {
                     Ok(handoff) => {
@@ -1719,30 +1642,17 @@ impl Screen {
                     Scope::Dir(_) => "repo",
                     Scope::Repo(_) => "user",
                 };
-                match Scope::resolve(name) {
+                self.output = match Scope::resolve(name) {
                     Ok(scope) => {
                         self.scope = scope;
-                        self.hook_status = hooks::run(
-                            hooks::Action::Status,
-                            hooks::Selection::All,
-                            &self.scope,
-                            self.mode,
-                            configuration.hook_home(),
-                        );
-                        self.output.clear();
+                        String::new()
                     }
                     Err(error) => {
                         self.scope = Scope::User;
-                        self.hook_status = hooks::run(
-                            hooks::Action::Status,
-                            hooks::Selection::All,
-                            &self.scope,
-                            self.mode,
-                            configuration.hook_home(),
-                        );
-                        self.output = format!("{error}. User scope selected.");
+                        format!("{error}. User scope selected.")
                     }
-                }
+                };
+                self.hook_status = self.run_hooks(hooks::Action::Status, self.mode, configuration);
                 return ScreenAction::Continue;
             }
             Command::Mode => {
@@ -1752,21 +1662,9 @@ impl Screen {
                 };
                 return ScreenAction::Continue;
             }
-            Command::Install => {
-                self.confirmation = Some(Confirmation::Install(self.mode));
-                self.selected = 0;
-                return ScreenAction::Continue;
-            }
-            Command::Remove => {
-                self.confirmation = Some(Confirmation::Remove);
-                self.selected = 0;
-                return ScreenAction::Continue;
-            }
-            Command::Update => {
-                self.confirmation = Some(Confirmation::Update);
-                self.selected = 0;
-                return ScreenAction::Continue;
-            }
+            Command::Install => return self.confirm(Confirmation::Install(self.mode), 0),
+            Command::Remove => return self.confirm(Confirmation::Remove, 0),
+            Command::Update => return self.confirm(Confirmation::Update, 0),
             Command::InstallUpdate => {
                 self.confirmation = None;
                 self.selected = 0;
@@ -1774,10 +1672,7 @@ impl Screen {
                     "gentrail-update-install",
                     "Downloading and verifying release update…",
                     "Cannot start update install.",
-                    move |sender| {
-                        let result = update::run(false).map_err(|e| sanitize_tui_error(&e));
-                        let _ = sender.send(TaskEvent::Done(result));
-                    },
+                    move |_| update::run(false).map_err(|e| sanitize_tui_error(&e)),
                 )
             }
             Command::Edit => {
@@ -1823,16 +1718,15 @@ impl Screen {
                         "gentrail-update-check",
                         "Checking release metadata…",
                         "Cannot start update check.",
-                        move |sender| {
-                            let result = update::run(true)
+                        move |_| {
+                            update::run(true)
                                 .map(|message| {
                                     message.replace(
                                         " Run gentrail update to install.",
                                         " No update was installed.",
                                     )
                                 })
-                                .map_err(|e| sanitize_tui_error(&e));
-                            let _ = sender.send(TaskEvent::Done(result));
+                                .map_err(|e| sanitize_tui_error(&e))
                         },
                     ),
                     Some(Confirmation::Doctor) => self.run_doctor(false, configuration),
@@ -1847,14 +1741,13 @@ impl Screen {
                             initial,
                             "Cannot start browser login.",
                             move |sender| {
-                                let url_sender = sender.clone();
                                 let origin = saas_login_origin();
-                                let result = crate::saas::desktop_login(
+                                crate::saas::desktop_login(
                                     &home,
                                     agent,
                                     &origin,
                                     |url| {
-                                        let _ = url_sender.try_send(TaskEvent::Progress(format!(
+                                        let _ = sender.try_send(TaskEvent::Progress(format!(
                                             "Open this link in your browser to approve {}:\n  {url}\nWaiting for approval…",
                                             agent.name()
                                         )));
@@ -1865,8 +1758,7 @@ impl Screen {
                                 })
                                 .map_err(|e| {
                                     format!("SaaS login failed: {}", sanitize_tui_error(&e))
-                                });
-                                let _ = sender.send(TaskEvent::Done(result));
+                                })
                             },
                         )
                     }
@@ -1910,13 +1802,12 @@ impl Screen {
                             "gentrail-presidio",
                             "Checking with Presidio…",
                             "Cannot start Presidio check.",
-                            move |sender| {
-                                let result = if detect {
+                            move |_| {
+                                if detect {
                                     client.detect(&input).and_then(format)
                                 } else {
                                     client.redact(&input)
-                                };
-                                let _ = sender.send(TaskEvent::Done(result));
+                                }
                             },
                         )
                     }
@@ -1928,17 +1819,28 @@ impl Screen {
                 _ => Err("Scan local sessions on Home first. No summary was sent or saved.".into()),
             },
         };
-        self.output = result.unwrap_or_else(|error| error);
-        self.scroll = 0;
+        self.set_output(result);
         ScreenAction::Continue
     }
 
     pub(super) fn handoff_finished(&mut self, result: Result<(), String>) {
-        self.output = result
-            .map(|()| "Agent session finished.".to_owned())
-            .unwrap_or_else(|error| error);
+        self.set_output(result.map(|()| "Agent session finished.".to_owned()));
         self.selected = 0;
-        self.scroll = 0;
+    }
+
+    fn run_hooks(
+        &self,
+        action: hooks::Action,
+        mode: Mode,
+        configuration: &Configuration,
+    ) -> Result<Vec<hooks::Status>, String> {
+        hooks::run(
+            action,
+            hooks::Selection::All,
+            &self.scope,
+            mode,
+            configuration.hook_home(),
+        )
     }
 
     fn hooks(
@@ -1947,14 +1849,7 @@ impl Screen {
         mode: Mode,
         configuration: &Configuration,
     ) -> Result<String, String> {
-        let statuses = hooks::run(
-            action,
-            hooks::Selection::All,
-            &self.scope,
-            mode,
-            configuration.hook_home(),
-        )?;
-        self.hook_status = Ok(statuses);
+        self.hook_status = Ok(self.run_hooks(action, mode, configuration)?);
         Ok(if action == hooks::Action::Remove {
             "Hooks removed."
         } else {
@@ -2051,43 +1946,22 @@ impl Screen {
         let commands = self.commands();
         let split = self.has_overview() && area.width >= 104 && area.height >= 12;
         let (content, controls) = if split {
-            let [menu, details] =
-                Layout::horizontal([Constraint::Length(36), Constraint::Min(0)]).areas(area);
-            let panel = side_panel(palette);
-            let raw_content = panel.inner(details);
-            let content = Rect {
-                y: raw_content.y.saturating_add(1),
-                height: raw_content.height.saturating_sub(1),
-                ..raw_content
-            };
-            frame.render_widget(panel, details);
-            let [_, heading, _, controls] = Layout::vertical([
-                Constraint::Length(1),
-                Constraint::Length(1),
-                Constraint::Length(1),
-                Constraint::Min(0),
-            ])
-            .areas(menu);
-            frame.render_widget(
-                Span::styled(
-                    if self.page == Page::Hooks {
-                        "Control · Runtime guards"
-                    } else {
-                        "Protection controls"
-                    },
-                    section_style(palette),
-                ),
-                heading,
-            );
-            (content, controls)
+            draw_menu_split(
+                frame,
+                palette,
+                area,
+                if self.page == Page::Hooks {
+                    "Control · Runtime guards"
+                } else {
+                    "Protection controls"
+                },
+            )
         } else {
             action_layout(area, commands.len() as u16)
         };
         let mut lines = Vec::new();
-        let bold = Style::default()
-            .fg(palette.text)
-            .add_modifier(Modifier::BOLD);
-        let muted = Style::default().fg(palette.muted);
+        let bold = palette.bold();
+        let muted = palette.muted();
         if self.confirmation.is_some() {
             let question = match &self.confirmation {
                 Some(Confirmation::Send(handoff) | Confirmation::Review(handoff)) => {
@@ -2143,20 +2017,17 @@ impl Screen {
                     .ok()
                     .and_then(|statuses| statuses.iter().find(|status| status.agent == agent));
                 let (state, mode, color) = match status {
-                    Some(status) => (
-                        match status.state {
-                            hooks::State::Absent => "Not installed",
-                            hooks::State::Configured if status.saas => "SaaS hook",
-                            hooks::State::Configured => "Installed",
-                            hooks::State::Modified => "Modified",
-                        },
-                        status.mode.map(mode_label).unwrap_or("—"),
-                        match status.state {
-                            hooks::State::Absent => palette.muted,
-                            hooks::State::Configured => palette.success,
-                            hooks::State::Modified => palette.warning,
-                        },
-                    ),
+                    Some(status) => {
+                        let (state, color) = match status.state {
+                            hooks::State::Absent => ("Not installed", palette.muted),
+                            hooks::State::Configured if status.saas => {
+                                ("SaaS hook", palette.success)
+                            }
+                            hooks::State::Configured => ("Installed", palette.success),
+                            hooks::State::Modified => ("Modified", palette.warning),
+                        };
+                        (state, status.mode.map(mode_label).unwrap_or("—"), color)
+                    }
                     None => ("Unavailable", "—", palette.warning),
                 };
                 rows.push(vec![
@@ -2184,10 +2055,7 @@ impl Screen {
             if content.height >= 12
                 && let Some(Ok(week)) = &self.activity
             {
-                let mut totals = crate::activity::Counts::default();
-                for row in &week.dashboard.agents {
-                    totals.add(&row.counts);
-                }
+                let totals = activity_totals(week);
                 lines.push(Line::default());
                 if totals.checks() == 0 {
                     lines.push(Line::styled(
@@ -2217,26 +2085,7 @@ impl Screen {
         {
             draw_activity_dashboard(data, palette, frame, content, &self.output);
             self.height = content.height;
-            let stride = if usize::from(controls.height) >= commands.len() * 2 {
-                2
-            } else {
-                1
-            };
-            for (index, (label, command)) in commands.into_iter().enumerate() {
-                if matches!(command, Command::Back) {
-                    continue;
-                }
-                let line = palette.list_line(index == self.selected, None, label);
-                let target = Rect::new(
-                    controls.x,
-                    controls.y + index as u16 * stride,
-                    controls.width,
-                    1,
-                )
-                .intersection(controls);
-                frame.render_widget(line, target);
-                self.targets.push((target, index, command));
-            }
+            self.draw_commands(palette, frame, controls, commands, split);
             return;
         }
         if self.page == Page::Activity && self.confirmation.is_none() {
@@ -2270,43 +2119,57 @@ impl Screen {
                     "Review and save one agent at a time. Changes apply across projects.",
                 )]
             }
-            Page::Activity | Page::Hooks if self.confirmation.is_some() => {
+            Page::Activity | Page::Hooks
+                if let Some(Confirmation::ChangeMode(agent, mode)) = self.confirmation =>
+            {
                 let mut details = Vec::new();
-                if let Some(Confirmation::ChangeMode(agent, mode)) = self.confirmation {
-                    if let Ok((_, path)) = crate::guard::paths(agent, configuration.hook_home()) {
-                        details.push(Line::raw(format!(
-                            "Configuration: {}",
-                            path.to_string_lossy()
-                                .chars()
-                                .filter(|ch| !ch.is_control())
-                                .collect::<String>()
-                        )));
+                if let Ok((_, path)) = crate::guard::paths(agent, configuration.hook_home()) {
+                    details.push(Line::raw(format!(
+                        "Configuration: {}",
+                        printable(&path.to_string_lossy())
+                    )));
+                }
+                details.push(Line::raw(match mode {
+                    ProtectionMode::Off => {
+                        "Remove sensitive data protection. Rule hooks stay unchanged."
                     }
-                    details.push(Line::raw(match mode {
-                        ProtectionMode::Off => "Remove sensitive data protection. Rule hooks stay unchanged.",
-                        ProtectionMode::Ask if matches!(agent, hooks::Agent::Pi | hooks::Agent::Omp) => "Ask about prompts, tool calls and results. Approved text can stay in history. Without an interactive UI, matches are withheld.",
-                        ProtectionMode::Ask => "Ask about tool calls only. Approved text can stay in history. Matching prompts and supported results stay blocked.",
-                        ProtectionMode::Tokenize => "Mask prompt and result text, not tool arguments. No Presidio. The token map disappears at session end.",
-                        ProtectionMode::Warn => "Warn about matches but send the original text unchanged.",
-                        ProtectionMode::Redact => "Replace matches in prompts and results. Original text cannot be restored.",
-                        ProtectionMode::Block => "Withhold sensitive prompts and supported tool inputs and results.",
-                    }));
-                    if !matches!(mode, ProtectionMode::Off | ProtectionMode::Tokenize) {
-                        details.push(Line::raw(
-                            "If enabled for hooks, Presidio receives text for checking.",
-                        ));
+                    ProtectionMode::Ask if matches!(agent, hooks::Agent::Pi | hooks::Agent::Omp) => {
+                        "Ask about prompts, tool calls and results. Approved text can stay in history. Without an interactive UI, matches are withheld."
                     }
-                    if agent == hooks::Agent::Claude && mode != ProtectionMode::Off {
-                        details.push(Line::raw("Only Bash and Read results are covered. Tool inputs may already be in model history."));
+                    ProtectionMode::Ask => {
+                        "Ask about tool calls only. Approved text can stay in history. Matching prompts and supported results stay blocked."
                     }
-                    if matches!(agent, hooks::Agent::Pi | hooks::Agent::Omp) {
-                        details.push(Line::raw(
-                            "If pi and omp share a profile, this affects both.",
-                        ));
+                    ProtectionMode::Tokenize => {
+                        "Mask prompt and result text, not tool arguments. No Presidio. The token map disappears at session end."
                     }
+                    ProtectionMode::Warn => {
+                        "Warn about matches but send the original text unchanged."
+                    }
+                    ProtectionMode::Redact => {
+                        "Replace matches in prompts and results. Original text cannot be restored."
+                    }
+                    ProtectionMode::Block => {
+                        "Withhold sensitive prompts and supported tool inputs and results."
+                    }
+                }));
+                if !matches!(mode, ProtectionMode::Off | ProtectionMode::Tokenize) {
+                    details.push(Line::raw(
+                        "If enabled for hooks, Presidio receives text for checking.",
+                    ));
+                }
+                if agent == hooks::Agent::Claude && mode != ProtectionMode::Off {
+                    details.push(Line::raw(
+                        "Only Bash and Read results are covered. Tool inputs may already be in model history.",
+                    ));
+                }
+                if matches!(agent, hooks::Agent::Pi | hooks::Agent::Omp) {
+                    details.push(Line::raw(
+                        "If pi and omp share a profile, this affects both.",
+                    ));
                 }
                 details
             }
+            Page::Activity | Page::Hooks if self.confirmation.is_some() => Vec::new(),
             Page::Activity => Vec::new(),
             Page::Hooks if split => vec![
                 Line::raw(""),
@@ -2406,29 +2269,14 @@ impl Screen {
                 "Custom CEL expression",
                 section_style(palette),
             ));
-            let prompt = if self.cel_input.is_empty() {
-                Line::from(vec![
-                    Span::styled(
-                        "> ",
-                        Style::default()
-                            .fg(palette.accent)
-                            .add_modifier(Modifier::BOLD),
-                    ),
-                    Span::styled("e.tool_name == 'Bash'", muted),
-                ])
+            let mut prompt = vec![Span::styled("> ", palette.accent_bold())];
+            if self.cel_input.is_empty() {
+                prompt.push(Span::styled("e.tool_name == 'Bash'", muted));
             } else {
-                Line::from(vec![
-                    Span::styled(
-                        "> ",
-                        Style::default()
-                            .fg(palette.accent)
-                            .add_modifier(Modifier::BOLD),
-                    ),
-                    Span::styled(self.cel_input.clone(), bold),
-                    Span::styled("▏", Style::default().fg(palette.accent)),
-                ])
-            };
-            lines.push(prompt);
+                prompt.push(Span::styled(self.cel_input.clone(), bold));
+                prompt.push(Span::styled("▏", Style::default().fg(palette.accent)));
+            }
+            lines.push(Line::from(prompt));
         }
         if self.page == Page::Hooks {
             if let Err(error) = &self.hook_status {
@@ -2448,70 +2296,60 @@ impl Screen {
                 lines.push(Line::raw(format!(
                     "Scope: {} · {}",
                     self.scope.name(),
-                    root.to_string_lossy()
-                        .chars()
-                        .filter(|character| !character.is_control())
-                        .collect::<String>()
+                    printable(&root.to_string_lossy())
                 )));
             }
         }
-        if let Some(Confirmation::Install(mode)) = &self.confirmation {
-            lines.push(Line::raw(match mode {
-                Mode::Observe => "Record only logs locally. Restart agents after applying.",
-                Mode::Enforce => {
-                    "Enforce can block tool calls. Restart agents and review trust prompts."
+        match &self.confirmation {
+            Some(Confirmation::Install(mode)) => {
+                lines.push(Line::raw(match mode {
+                    Mode::Observe => "Record only logs locally. Restart agents after applying.",
+                    Mode::Enforce => {
+                        "Enforce can block tool calls. Restart agents and review trust prompts."
+                    }
+                }));
+                if self
+                    .hook_status
+                    .as_ref()
+                    .is_ok_and(|rows| rows.iter().any(|row| row.saas))
+                {
+                    lines.push(Line::raw(
+                        "Agents with a SaaS hook stay connected and keep reporting to Gentrail.",
+                    ));
                 }
-            }));
-            if self
-                .hook_status
-                .as_ref()
-                .is_ok_and(|rows| rows.iter().any(|row| row.saas))
-            {
+            }
+            Some(Confirmation::Update) => {
+                lines.push(Line::styled(
+                    "No session data is sent. Check only reads release metadata.",
+                    Style::default().fg(palette.warning),
+                ));
                 lines.push(Line::raw(
-                    "Agents with a SaaS hook stay connected and keep reporting to Gentrail.",
+                    "Install downloads the latest release and verifies its SHA-256 checksum before replacing this binary.",
                 ));
             }
-        }
-        if let Some(Confirmation::Update) = &self.confirmation {
-            lines.push(Line::styled(
-                "No session data is sent. Check only reads release metadata.",
-                Style::default().fg(palette.warning),
-            ));
-            lines.push(Line::raw(
-                "Install downloads the latest release and verifies its SHA-256 checksum before replacing this binary.",
-            ));
-        }
-        if let Some(Confirmation::Doctor) = &self.confirmation {
-            lines.push(Line::raw(
-                "Offline check stays local and inspects binaries, sessions, hooks, and instruction files.",
-            ));
-            lines.push(Line::raw(
-                "Online check also contacts your configured SaaS endpoint to verify credentials.",
-            ));
-        }
-        if let Some(Confirmation::SaasLogin) = &self.confirmation {
-            lines.push(Line::raw(format!(
-                "Opens browser approval on {SAAS_DEFAULT_ORIGIN}."
-            )));
-            lines.push(Line::raw(
-                "Credentials are saved locally. No session transcripts are uploaded during login.",
-            ));
-        }
-        if let Some(Confirmation::SaasDisconnect) = &self.confirmation {
-            lines.push(Line::raw(
-                "Removes the saved local SaaS connection and API key for this agent.",
-            ));
-            lines.push(Line::raw("Local history and rule hooks stay unchanged."));
+            Some(Confirmation::Doctor) => lines.extend([
+                Line::raw(
+                    "Offline check stays local and inspects binaries, sessions, hooks, and instruction files.",
+                ),
+                Line::raw(
+                    "Online check also contacts your configured SaaS endpoint to verify credentials.",
+                ),
+            ]),
+            Some(Confirmation::SaasLogin) => lines.extend([
+                Line::raw(format!("Opens browser approval on {SAAS_DEFAULT_ORIGIN}.")),
+                Line::raw(
+                    "Credentials are saved locally. No session transcripts are uploaded during login.",
+                ),
+            ]),
+            Some(Confirmation::SaasDisconnect) => lines.extend([
+                Line::raw("Removes the saved local SaaS connection and API key for this agent."),
+                Line::raw("Local history and rule hooks stay unchanged."),
+            ]),
+            _ => {}
         }
         if self.page != Page::Activity && self.confirmation.is_none() && !self.output.is_empty() {
             lines.push(Line::raw(""));
-            lines.extend(self.output.lines().map(|line| {
-                Line::raw(
-                    line.chars()
-                        .filter(|character| !character.is_control())
-                        .collect::<String>(),
-                )
-            }));
+            lines.extend(self.output.lines().map(|line| Line::raw(printable(line))));
         }
         let content = if self.confirmation.is_some() && content.height >= 9 {
             let border = panel(palette, "Confirmation");
@@ -2528,12 +2366,23 @@ impl Screen {
         };
         self.height = content.height;
         draw_scrolled(palette, frame, content, lines, &mut self.scroll);
+        self.draw_commands(palette, frame, controls, commands, split);
+    }
+
+    fn draw_commands(
+        &mut self,
+        palette: &Palette,
+        frame: &mut Frame,
+        controls: Rect,
+        commands: Vec<(&'static str, Command)>,
+        split: bool,
+    ) {
         let stride = if split && usize::from(controls.height) >= commands.len() * 2 {
             2
         } else {
             1
         };
-        let first = (self.selected + 1).saturating_sub(usize::from(controls.height));
+        let first = list_window(self.selected, usize::from(controls.height));
         for (index, (label, command)) in commands
             .into_iter()
             .enumerate()

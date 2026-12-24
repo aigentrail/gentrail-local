@@ -1,6 +1,19 @@
+use super::navigation::widgets::{
+    draw_menu_rows, draw_menu_split, hit_test, list_window, render_block, wrap_step,
+};
 use super::priorities::{Choice, Field, Picker, Purpose};
 use super::*;
 use crate::presidio::{Client, Settings as Detection};
+
+const LOOPBACK_HINT: &str = "Enter a loopback URL, for example http://127.0.0.1:5002";
+
+fn join_labels<T>(items: &[T], label: impl Fn(&T) -> &'static str, empty: &str) -> String {
+    if items.is_empty() {
+        empty.to_owned()
+    } else {
+        items.iter().map(label).collect::<Vec<_>>().join(", ")
+    }
+}
 
 // Returning users edit a draft. Only the overview's Save changes writes it.
 enum Page {
@@ -128,17 +141,23 @@ impl Settings {
                     return Outcome::Stay;
                 }
                 KeyCode::Esc => return Outcome::Cancel,
-                KeyCode::Up | KeyCode::BackTab | KeyCode::Char('k') => {
-                    *focus = (*focus + count - 1) % count;
+                KeyCode::Up
+                | KeyCode::BackTab
+                | KeyCode::Char('k')
+                | KeyCode::Down
+                | KeyCode::Tab
+                | KeyCode::Char('j') => {
+                    let delta = if matches!(
+                        key.code,
+                        KeyCode::Up | KeyCode::BackTab | KeyCode::Char('k')
+                    ) {
+                        -1
+                    } else {
+                        1
+                    };
+                    *focus = wrap_step(*focus, count, delta);
                     if self.wide && matches!(self.page, Page::Overview) && *focus == 3 {
-                        *focus = 2;
-                    }
-                    false
-                }
-                KeyCode::Down | KeyCode::Tab | KeyCode::Char('j') => {
-                    *focus = (*focus + 1) % count;
-                    if self.wide && matches!(self.page, Page::Overview) && *focus == 3 {
-                        *focus = 4;
+                        *focus = if delta < 0 { 2 } else { 4 };
                     }
                     false
                 }
@@ -154,14 +173,10 @@ impl Settings {
                 _ => false,
             },
             Event::Mouse(mouse) if mouse.kind == MouseEventKind::Down(MouseButton::Left) => {
-                let Some((_, index)) = self
-                    .targets
-                    .iter()
-                    .find(|(area, _)| area.contains(Position::new(mouse.column, mouse.row)))
-                else {
+                let Some(index) = hit_test(&self.targets, *mouse) else {
                     return Outcome::Stay;
                 };
-                *focus = *index;
+                *focus = index;
                 true
             }
             _ => false,
@@ -190,7 +205,7 @@ impl Settings {
                 4 if probe.is_none() => {
                     let Ok(client) = Client::with_timeout(&draft.origin, Duration::from_secs(3))
                     else {
-                        *status = "Enter a loopback URL, for example http://127.0.0.1:5002";
+                        *status = LOOPBACK_HINT;
                         return Outcome::Stay;
                     };
                     let (sender, receiver) = mpsc::sync_channel(1);
@@ -210,7 +225,7 @@ impl Settings {
                 }
                 5 => {
                     if Client::new(&draft.origin).is_err() {
-                        *status = "Enter a loopback URL, for example http://127.0.0.1:5002";
+                        *status = LOOPBACK_HINT;
                         return Outcome::Stay;
                     }
                     self.profile.presidio = draft.clone();
@@ -252,7 +267,7 @@ impl Settings {
 
     pub(super) fn draw(&mut self, palette: &Palette, frame: &mut Frame, body: Rect, footer: Rect) {
         self.targets.clear();
-        let muted = Style::default().fg(palette.muted);
+        let muted = palette.muted();
         if let Page::Edit(_, picker) = &mut self.page {
             picker.draw_page(palette, frame, body, footer);
             return;
@@ -309,7 +324,7 @@ impl Settings {
                 row(0),
             );
             let visible = usize::from(body.height.saturating_sub(2));
-            let first = (self.focus + 1).saturating_sub(visible);
+            let first = list_window(self.focus, visible);
             for (i, label) in controls.iter().enumerate().skip(first).take(visible) {
                 let area = row((i - first + 1) as u16);
                 let line = palette.action_line(self.focus == i, label);
@@ -331,6 +346,97 @@ impl Settings {
                 "↑↓ Move  Enter Select  Esc Discard  Done returns to Settings"
             };
             frame.render_widget(Span::styled(hint, muted), footer);
+            return;
+        }
+        let work = join_labels(&self.profile.work, |w| w.label(), "Not specified");
+        let goals = join_labels(&self.profile.goals, |g| g.label(), "Default ranking");
+        let analysis = match self.profile.agent {
+            Some(a) if !self.reviewers.contains(&a) => format!("{} unavailable", a.label()),
+            agent => analysis_label(agent),
+        };
+        let detection = &self.profile.presidio;
+        let label = if detection.scans || detection.text_checks || detection.hooks {
+            "Built-in + Presidio"
+        } else {
+            "Built-in"
+        };
+        let split = body.width >= 104 && body.height >= 12;
+        self.wide = split;
+        if split {
+            let (detail_area, controls) = draw_menu_split(frame, palette, body, "Settings");
+            let fields = [
+                (
+                    0,
+                    "Work",
+                    work.as_str(),
+                    "Describe your stack or workflow so suggestions match your project.",
+                ),
+                (
+                    1,
+                    "Priorities",
+                    goals.as_str(),
+                    "Order suggestions by the outcomes you care about most.",
+                ),
+                (
+                    2,
+                    "Analysis",
+                    analysis.as_str(),
+                    "Choose which local agent harness reviews scan evidence.",
+                ),
+                (
+                    4,
+                    "PII detection",
+                    label,
+                    "Use built-in detectors or connect a local Presidio endpoint.",
+                ),
+            ];
+            let stride: u16 = if controls.height >= 16 { 2 } else { 1 };
+            draw_menu_rows(
+                frame,
+                palette,
+                controls,
+                stride,
+                self.focus,
+                fields.iter().map(|&(idx, name, _, _)| (idx, name)),
+                &mut self.targets,
+            );
+            let actions_y = controls.y + fields.len() as u16 * stride + 1;
+            let actions_bounds = Rect::new(
+                controls.x,
+                actions_y,
+                controls.width,
+                controls.bottom().saturating_sub(actions_y),
+            );
+            draw_menu_rows(
+                frame,
+                palette,
+                actions_bounds,
+                stride,
+                self.focus,
+                [(5, "Save"), (6, "Cancel")],
+                &mut self.targets,
+            );
+            let selected_field = fields
+                .iter()
+                .find(|(idx, _, _, _)| *idx == self.focus)
+                .copied()
+                .unwrap_or(fields[0]);
+            let card_rect = Rect {
+                width: detail_area.width.min(84),
+                height: 9_u16.min(detail_area.height),
+                ..detail_area
+            };
+            let inner = render_block(frame, panel(palette, selected_field.1), card_rect);
+            frame.render_widget(
+                Paragraph::new(vec![
+                    Line::styled(selected_field.2, palette.bold()),
+                    Line::raw(""),
+                    Line::styled(selected_field.3, muted),
+                ])
+                .wrap(Wrap { trim: true }),
+                inner,
+            );
+            draw_key_footer(frame, footer, palette, NAV_FOOTER_ITEMS);
             return;
         }
         let (title, help) = match self.focus {
@@ -364,184 +470,28 @@ impl Settings {
             ),
             _ => unreachable!("settings focus"),
         };
-        let split = body.width >= 104 && body.height >= 12;
-        self.wide = split;
-        let body = if split {
-            body
-        } else {
-            contextual_panel(
-                frame,
-                body,
-                palette,
-                vec![
-                    Line::styled(title, section_style(palette)),
-                    Line::raw(""),
-                    Line::raw(help),
-                ],
-            )
-        };
-        let work = self
-            .profile
-            .work
-            .iter()
-            .map(|w| w.label())
-            .collect::<Vec<_>>()
-            .join(", ");
-        let goals = self
-            .profile
-            .goals
-            .iter()
-            .map(|g| g.label())
-            .collect::<Vec<_>>()
-            .join(", ");
-        let analysis = match self.profile.agent {
-            Some(a) if !self.reviewers.contains(&a) => format!("{} unavailable", a.label()),
-            agent => analysis_label(agent),
-        };
-        let detection = &self.profile.presidio;
-        let label = if detection.scans || detection.text_checks || detection.hooks {
-            "Built-in + Presidio"
-        } else {
-            "Built-in"
-        };
-        let split = body.width >= 104 && body.height >= 12;
-        self.wide = split;
-        if split {
-            let [menu, details] =
-                Layout::horizontal([Constraint::Length(36), Constraint::Min(0)]).areas(body);
-            let divider = side_panel(palette);
-            let raw_detail = divider.inner(details);
-            let detail_area = Rect {
-                y: raw_detail.y.saturating_add(1),
-                height: raw_detail.height.saturating_sub(1),
-                ..raw_detail
-            };
-            frame.render_widget(divider, details);
-            let [_, heading, _, controls] = Layout::vertical([
-                Constraint::Length(1),
-                Constraint::Length(1),
-                Constraint::Length(1),
-                Constraint::Min(0),
-            ])
-            .areas(menu);
-            frame.render_widget(Span::styled("Settings", section_style(palette)), heading);
-            let fields = [
-                (
-                    0,
-                    "Work",
-                    if work.is_empty() {
-                        "Not specified"
-                    } else {
-                        &work
-                    },
-                    "Describe your stack or workflow so suggestions match your project.",
-                ),
-                (
-                    1,
-                    "Priorities",
-                    if goals.is_empty() {
-                        "Default ranking"
-                    } else {
-                        &goals
-                    },
-                    "Order suggestions by the outcomes you care about most.",
-                ),
-                (
-                    2,
-                    "Analysis",
-                    analysis.as_str(),
-                    "Choose which local agent harness reviews scan evidence.",
-                ),
-                (
-                    4,
-                    "PII detection",
-                    label,
-                    "Use built-in detectors or connect a local Presidio endpoint.",
-                ),
-            ];
-            let stride: u16 = if controls.height >= 16 { 2 } else { 1 };
-            for (row_idx, (field_idx, name, _, _)) in fields.iter().enumerate() {
-                let target = Rect::new(
-                    controls.x,
-                    controls.y + row_idx as u16 * stride,
-                    controls.width,
-                    1,
-                )
-                .intersection(controls);
-                frame.render_widget(
-                    palette.list_line(self.focus == *field_idx, None, *name),
-                    target,
-                );
-                self.targets.push((target, *field_idx));
-            }
-            let actions_y = controls.y + fields.len() as u16 * stride + 1;
-            for (offset, (idx, title)) in [(5, "Save"), (6, "Cancel")].into_iter().enumerate() {
-                let target = Rect::new(
-                    controls.x,
-                    actions_y + offset as u16 * stride,
-                    controls.width,
-                    1,
-                )
-                .intersection(controls);
-                frame.render_widget(palette.list_line(self.focus == idx, None, title), target);
-                self.targets.push((target, idx));
-            }
-            let selected_field = fields
-                .iter()
-                .find(|(idx, _, _, _)| *idx == self.focus)
-                .copied()
-                .unwrap_or(fields[0]);
-            let card_rect = Rect {
-                width: detail_area.width.min(84),
-                height: 9_u16.min(detail_area.height),
-                ..detail_area
-            };
-            let card = panel(palette, selected_field.1);
-            let inner = card.inner(card_rect);
-            frame.render_widget(card, card_rect);
-            frame.render_widget(
-                Paragraph::new(vec![
-                    Line::styled(
-                        selected_field.2,
-                        Style::default()
-                            .fg(palette.text)
-                            .add_modifier(Modifier::BOLD),
-                    ),
-                    Line::raw(""),
-                    Line::styled(selected_field.3, muted),
-                ])
-                .wrap(Wrap { trim: true }),
-                inner,
-            );
-            draw_key_footer(frame, footer, palette, NAV_FOOTER_ITEMS);
-            return;
-        }
+        let body = contextual_panel(
+            frame,
+            body,
+            palette,
+            vec![
+                Line::styled(title, section_style(palette)),
+                Line::raw(""),
+                Line::raw(help),
+            ],
+        );
         let (body, buttons) = action_layout(body, 2);
         let fields_height = body.height.saturating_sub(1);
         let gap = u16::from(fields_height >= 10);
         let fields = [
-            (
-                "Work",
-                if work.is_empty() {
-                    "Not specified"
-                } else {
-                    &work
-                },
-            ),
-            (
-                "Priorities",
-                if goals.is_empty() {
-                    "Default ranking"
-                } else {
-                    &goals
-                },
-            ),
+            ("Work", work.as_str()),
+            ("Priorities", goals.as_str()),
             ("Analysis", analysis.as_str()),
             ("Pi protection", self.profile.protection.label()),
             ("PII detection", label),
         ];
         let visible = usize::from(fields_height).min(fields.len()).max(1);
-        let first = (self.focus.min(fields.len() - 1) + 1).saturating_sub(visible);
+        let first = list_window(self.focus.min(fields.len() - 1), visible);
         let height =
             (fields_height.saturating_sub(visible as u16 * gap) / visible as u16).clamp(1, 4);
         let mut y = body.y;
@@ -618,17 +568,11 @@ impl Settings {
         value: &str,
     ) {
         let selected = self.focus == index;
-        let style = Style::default()
-            .fg(if selected {
-                palette.accent
-            } else {
-                palette.text
-            })
-            .add_modifier(if selected {
-                Modifier::BOLD
-            } else {
-                Modifier::empty()
-            });
+        let style = if selected {
+            palette.accent_bold()
+        } else {
+            palette.text()
+        };
         let [label_area, value_area] =
             Layout::horizontal([Constraint::Length(17), Constraint::Min(0)]).areas(area);
         frame.render_widget(

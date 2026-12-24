@@ -1,3 +1,4 @@
+use super::navigation::widgets::{clamp_step, list_window, render_block};
 use super::*;
 use ratatui::widgets::Clear;
 use std::path::{Path, PathBuf};
@@ -10,28 +11,45 @@ struct ScopeEntry {
     frecency: u64,
 }
 
+impl ScopeEntry {
+    fn for_dir(home: &Path, path: PathBuf, fallback: &str) -> Self {
+        let label = path
+            .file_name()
+            .and_then(|n| n.to_str())
+            .unwrap_or(fallback)
+            .to_owned();
+        let detail = display_path(home, &path);
+        let frecency = dir_frecency(&path);
+        let scope = if path.join(".git").exists() {
+            Scope::Repo(path)
+        } else {
+            Scope::Dir(path)
+        };
+        Self {
+            label,
+            detail,
+            scope,
+            frecency,
+        }
+    }
+}
+
 fn dir_frecency(path: &Path) -> u64 {
     let probe = path.join(".git/HEAD");
-    let modified = std::fs::metadata(&probe)
+    let age_secs = std::fs::metadata(&probe)
         .or_else(|_| std::fs::metadata(path))
         .and_then(|m| m.modified())
-        .ok();
-    let age_secs = modified
+        .ok()
         .and_then(|t| std::time::SystemTime::now().duration_since(t).ok())
         .map_or(u64::MAX, |d| d.as_secs());
-    let recency = if age_secs < 3_600 {
-        1_000
-    } else if age_secs < 86_400 {
-        600
-    } else if age_secs < 7 * 86_400 {
-        300
-    } else if age_secs < 30 * 86_400 {
-        100
-    } else {
-        10
+    let recency = match age_secs {
+        0..3_600 => 1_000,
+        3_600..86_400 => 600,
+        86_400..604_800 => 300,
+        604_800..2_592_000 => 100,
+        _ => 10,
     };
-    let git_bonus = if probe.exists() { 200 } else { 0 };
-    recency + git_bonus
+    recency + if probe.exists() { 200 } else { 0 }
 }
 
 #[derive(Clone, Debug)]
@@ -103,22 +121,7 @@ impl ScopePicker {
                 if !seen.insert(path.clone()) {
                     continue;
                 }
-                let label = path
-                    .file_name()
-                    .and_then(|n| n.to_str())
-                    .unwrap_or("")
-                    .to_owned();
-                let scope = if path.join(".git").exists() {
-                    Scope::Repo(path.clone())
-                } else {
-                    Scope::Dir(path.clone())
-                };
-                entries.push(ScopeEntry {
-                    label,
-                    detail: display_path(home, &path),
-                    scope,
-                    frecency: dir_frecency(&path),
-                });
+                entries.push(ScopeEntry::for_dir(home, path, ""));
             }
         }
         // Keep All projects + Current pinned at top; rank remaining folders by frecency.
@@ -170,25 +173,7 @@ impl ScopePicker {
                 Scope::User => false,
             });
             if !already {
-                let label = expanded
-                    .file_name()
-                    .and_then(|n| n.to_str())
-                    .unwrap_or(query)
-                    .to_owned();
-                let scope = if expanded.join(".git").exists() {
-                    Scope::Repo(expanded.clone())
-                } else {
-                    Scope::Dir(expanded.clone())
-                };
-                results.insert(
-                    0,
-                    ScopeEntry {
-                        label,
-                        detail: display_path(home, &expanded),
-                        scope,
-                        frecency: dir_frecency(&expanded),
-                    },
-                );
+                results.insert(0, ScopeEntry::for_dir(home, expanded, query));
             }
         }
         results
@@ -219,69 +204,49 @@ impl ScopePicker {
         modifiers: KeyModifiers,
     ) -> ScopeAction {
         let count = self.filtered(home).len();
-        if modifiers.contains(KeyModifiers::CONTROL) {
-            match code {
-                KeyCode::Char('u') => {
-                    self.query.clear();
-                    self.selected = 0;
-                }
-                KeyCode::Char('w') => {
-                    while self.query.ends_with(char::is_whitespace) {
-                        self.query.pop();
-                    }
-                    while !self.query.is_empty() && !self.query.ends_with(char::is_whitespace) {
-                        self.query.pop();
-                    }
-                    self.selected = 0;
-                }
-                KeyCode::Char('h') => {
-                    self.query.pop();
-                    self.selected = 0;
-                }
-                KeyCode::Char('n') | KeyCode::Char('j') if count > 0 => {
-                    self.selected = (self.selected + 1).min(count - 1);
-                }
-                KeyCode::Char('p') | KeyCode::Char('k') if count > 0 => {
-                    self.selected = self.selected.saturating_sub(1);
-                }
-                _ => {}
-            }
-            return ScopeAction::Continue;
-        }
+        let ctrl = modifiers.contains(KeyModifiers::CONTROL);
         match code {
-            KeyCode::Esc => ScopeAction::Cancel,
+            KeyCode::Char('u') if ctrl => self.clear_query(),
+            KeyCode::Char('w') if ctrl => {
+                while self.query.ends_with(char::is_whitespace) {
+                    self.query.pop();
+                }
+                while !self.query.is_empty() && !self.query.ends_with(char::is_whitespace) {
+                    self.query.pop();
+                }
+                self.selected = 0;
+            }
+            KeyCode::Char('h') if ctrl => {
+                self.query.pop();
+                self.selected = 0;
+            }
+            KeyCode::Char('n' | 'j') if ctrl => self.selected = clamp_step(self.selected, count, 1),
+            KeyCode::Char('p' | 'k') if ctrl => {
+                self.selected = clamp_step(self.selected, count, -1);
+            }
+            _ if ctrl => {}
+            KeyCode::Esc => return ScopeAction::Cancel,
             KeyCode::Enter => {
-                let items = self.filtered(home);
-                if let Some(entry) = items.get(self.selected) {
-                    ScopeAction::Select(entry.scope.clone())
-                } else {
-                    ScopeAction::Cancel
-                }
+                return self
+                    .filtered(home)
+                    .get(self.selected)
+                    .map_or(ScopeAction::Cancel, |entry| {
+                        ScopeAction::Select(entry.scope.clone())
+                    });
             }
-            KeyCode::Up => {
-                if count > 0 {
-                    self.selected = self.selected.saturating_sub(1);
-                }
-                ScopeAction::Continue
-            }
-            KeyCode::Down => {
-                if count > 0 {
-                    self.selected = (self.selected + 1).min(count - 1);
-                }
-                ScopeAction::Continue
-            }
+            KeyCode::Up => self.selected = clamp_step(self.selected, count, -1),
+            KeyCode::Down => self.selected = clamp_step(self.selected, count, 1),
             KeyCode::Backspace => {
                 self.query.pop();
                 self.selected = 0;
-                ScopeAction::Continue
             }
             KeyCode::Char(ch) if !ch.is_control() => {
                 self.query.push(ch);
                 self.selected = 0;
-                ScopeAction::Continue
             }
-            _ => ScopeAction::Continue,
+            _ => {}
         }
+        ScopeAction::Continue
     }
 
     pub(super) fn select_index(&self, home: &Path, idx: usize) -> Option<Scope> {
@@ -295,80 +260,17 @@ impl ScopePicker {
         palette: &Palette,
         home: &Path,
     ) -> Vec<(Rect, usize)> {
-        let mut row_targets = Vec::new();
         if inner.height < 3 {
-            return row_targets;
+            return Vec::new();
         }
-        let [input_area, _, list_area] = Layout::vertical([
-            Constraint::Length(1),
-            Constraint::Length(1),
-            Constraint::Min(1),
-        ])
-        .areas(inner);
-
-        let muted = Style::default().fg(palette.muted);
-        let bold = Style::default()
-            .fg(palette.text)
-            .add_modifier(Modifier::BOLD);
-        let prompt = if self.query.is_empty() {
-            Line::from(vec![
-                Span::styled("> ", Style::default().fg(palette.accent)),
-                Span::styled("Type to filter or enter a path...", muted),
-            ])
-        } else {
-            Line::from(vec![
-                Span::styled("> ", Style::default().fg(palette.accent)),
-                Span::styled(self.query.clone(), bold),
-            ])
-        };
-        frame.render_widget(Paragraph::new(prompt), input_area);
-
-        let items = self.filtered(home);
-        let max_rows = list_area.height as usize;
-        let offset = self.selected.saturating_sub(max_rows.saturating_sub(1));
-        let mut lines = Vec::new();
-        if items.is_empty() {
-            lines.push(Line::styled("  No matching folders.", muted));
-        } else {
-            for (row_offset, (idx, entry)) in items
-                .iter()
-                .enumerate()
-                .skip(offset)
-                .take(max_rows)
-                .enumerate()
-            {
-                let focused = idx == self.selected;
-                let bg = if focused {
-                    Style::default().bg(palette.surface_bg())
-                } else {
-                    Style::default()
-                };
-                let bar = if focused {
-                    Span::styled("▌ ", bold.fg(palette.accent).patch(bg))
-                } else {
-                    Span::raw("  ")
-                };
-                lines.push(Line::from(vec![
-                    bar,
-                    Span::styled(
-                        format!("{:<24} ", truncate_chars(&entry.label, 24)),
-                        bold.patch(bg),
-                    ),
-                    Span::styled(entry.detail.clone(), muted.patch(bg)),
-                ]));
-                row_targets.push((
-                    Rect::new(
-                        list_area.x,
-                        list_area.y + row_offset as u16,
-                        list_area.width,
-                        1,
-                    ),
-                    idx,
-                ));
-            }
-        }
-        frame.render_widget(Paragraph::new(lines), list_area);
-        row_targets
+        self.draw_query(
+            frame,
+            inner,
+            palette,
+            home,
+            "Type to filter or enter a path...",
+            "  No matching folders.",
+        )
     }
 
     pub(super) fn draw(&self, frame: &mut Frame, area: Rect, palette: &Palette, home: &Path) {
@@ -387,70 +289,98 @@ impl ScopePicker {
         let block = Block::bordered()
             .border_type(BorderType::Rounded)
             .border_style(Style::default().fg(palette.accent))
-            .title(Line::styled(
-                " Scope ",
-                Style::default()
-                    .fg(palette.accent)
-                    .add_modifier(Modifier::BOLD),
-            ))
+            .title(Line::styled(" Scope ", palette.accent_bold()))
             .padding(PANEL_PADDING);
-        let inner = block.inner(modal);
-        frame.render_widget(block, modal);
+        let inner = render_block(frame, block, modal);
+        self.draw_query(
+            frame,
+            inner,
+            palette,
+            home,
+            "Filter or type a folder path...",
+            "No matching folders.",
+        );
+    }
 
+    // Draws the query prompt above the matching folders and returns each
+    // visible row with its index into the filtered list.
+    fn draw_query(
+        &self,
+        frame: &mut Frame,
+        area: Rect,
+        palette: &Palette,
+        home: &Path,
+        placeholder: &'static str,
+        no_matches: &'static str,
+    ) -> Vec<(Rect, usize)> {
         let [input_area, _, list_area] = Layout::vertical([
             Constraint::Length(1),
             Constraint::Length(1),
             Constraint::Min(1),
         ])
-        .areas(inner);
+        .areas(area);
 
-        let muted = Style::default().fg(palette.muted);
-        let bold = Style::default()
-            .fg(palette.text)
-            .add_modifier(Modifier::BOLD);
-        let prompt = if self.query.is_empty() {
-            Line::from(vec![
-                Span::styled("> ", Style::default().fg(palette.accent)),
-                Span::styled("Filter or type a folder path...", muted),
-            ])
+        let muted = palette.muted();
+        let bold = palette.bold();
+        let query = if self.query.is_empty() {
+            Span::styled(placeholder, muted)
         } else {
-            Line::from(vec![
-                Span::styled("> ", Style::default().fg(palette.accent)),
-                Span::styled(self.query.clone(), bold),
-            ])
+            Span::styled(self.query.clone(), bold)
         };
-        frame.render_widget(Paragraph::new(prompt), input_area);
+        frame.render_widget(
+            Paragraph::new(Line::from(vec![
+                Span::styled("> ", palette.accent()),
+                query,
+            ])),
+            input_area,
+        );
 
         let items = self.filtered(home);
         let max_rows = list_area.height as usize;
-        let offset = self.selected.saturating_sub(max_rows.saturating_sub(1));
+        let offset = list_window(self.selected, max_rows);
         let mut lines = Vec::new();
+        let mut row_targets = Vec::new();
         if items.is_empty() {
-            lines.push(Line::styled("No matching folders.", muted));
-        } else {
-            for (idx, entry) in items.iter().enumerate().skip(offset).take(max_rows) {
-                let focused = idx == self.selected;
-                let bg = if focused {
-                    Style::default().bg(palette.surface_bg())
-                } else {
-                    Style::default()
-                };
-                let bar = if focused {
-                    Span::styled("▌ ", bold.fg(palette.accent).patch(bg))
-                } else {
-                    Span::raw("  ")
-                };
-                lines.push(Line::from(vec![
-                    bar,
-                    Span::styled(
-                        format!("{:<24} ", truncate_chars(&entry.label, 24)),
-                        bold.patch(bg),
-                    ),
-                    Span::styled(entry.detail.clone(), muted.patch(bg)),
-                ]));
-            }
+            lines.push(Line::styled(no_matches, muted));
+        }
+        for (row_offset, (idx, entry)) in items
+            .iter()
+            .enumerate()
+            .skip(offset)
+            .take(max_rows)
+            .enumerate()
+        {
+            let focused = idx == self.selected;
+            let bg = if focused {
+                Style::default().bg(palette.surface_bg())
+            } else {
+                Style::default()
+            };
+            let bar = if focused {
+                Span::styled("▌ ", bold.fg(palette.accent).patch(bg))
+            } else {
+                Span::raw("  ")
+            };
+            lines.push(Line::from(vec![
+                bar,
+                Span::styled(
+                    format!("{:<24} ", truncate_chars(&entry.label, 24)),
+                    bold.patch(bg),
+                ),
+                Span::styled(entry.detail.clone(), muted.patch(bg)),
+            ]));
+            row_targets.push((
+                Rect::new(
+                    list_area.x,
+                    list_area.y + row_offset as u16,
+                    list_area.width,
+                    1,
+                ),
+                idx,
+            ));
         }
         frame.render_widget(Paragraph::new(lines), list_area);
+        row_targets
     }
 }
 
