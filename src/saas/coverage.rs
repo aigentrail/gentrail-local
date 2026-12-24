@@ -7,7 +7,7 @@ use std::{
 };
 
 /// Each file counts once: `found` is the sum of the five outcomes after it.
-#[derive(Clone, Debug, Default, Serialize, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, Default, Serialize, PartialEq, Eq)]
 pub struct HistoryCoverage {
     pub found: usize,
     /// Read and sent, or ready to send in a dry run.
@@ -47,6 +47,27 @@ impl HistoryCoverage {
             Outcome::Unsupported => &mut self.unsupported,
             Outcome::Failed => &mut self.failed,
         } += 1;
+    }
+
+    /// Files with an outcome. Less than `found` only while an import runs.
+    pub fn done(&self) -> usize {
+        self.imported + self.already_imported + self.excluded + self.unsupported + self.failed
+    }
+
+    /// The outcomes so far, in the words of the summary.
+    pub(super) fn outcomes(&self) -> String {
+        [
+            (self.imported, "imported"),
+            (self.already_imported, "already imported"),
+            (self.excluded, "excluded"),
+            (self.unsupported, "unsupported"),
+            (self.failed, "failed"),
+        ]
+        .into_iter()
+        .filter(|(count, _)| *count > 0)
+        .map(|(count, label)| format!("{count} {label}"))
+        .collect::<Vec<_>>()
+        .join(", ")
     }
 
     /// One line for people. None when there is no history for this agent.

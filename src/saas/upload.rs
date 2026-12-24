@@ -1,23 +1,31 @@
 //! Stream complete trace units to a bounded queue. Only a session being parsed,
 //! in-flight batches and tiny per-file checkpoints need to stay in memory.
 use super::{
-    CHECKPOINT_FLUSH_EVERY_SESSIONS, CollectContext, CollectedImport, Connection,
+    CHECKPOINT_FLUSH_EVERY_SESSIONS, CollectContext, CollectedImport, Connection, HistoryCoverage,
     HistoryImportReport, HistoryImportState, ImportOptions, ImportProgress, SessionMeta,
-    ThrottleState, batch_encoder, bulk_http_agent, collect, epoch_scope_key, receipts,
-    save_import_state, send_batch_with_retry,
+    ThrottleState, batch_encoder, bulk_http_agent, collect, epoch_scope_key,
+    progress::{SILENT_MS, Speed},
+    receipts, save_import_state, send_batch_with_retry,
 };
 use std::{
+    collections::HashMap,
     path::Path,
     sync::{
-        Arc, Mutex,
+        Arc, Mutex, MutexGuard,
         atomic::{AtomicBool, AtomicUsize, Ordering},
-        mpsc::{self, SyncSender},
+        mpsc::{self, RecvTimeoutError, SyncSender},
     },
     time::{Duration, Instant},
 };
 
+/// Keeps the clock running while the server is slow or files hold no usage.
+const PROGRESS_EVERY: Duration = Duration::from_millis(250);
+
 struct Session {
     meta: SessionMeta,
+    /// Spans without an answer from the server.
+    unanswered: AtomicUsize,
+    /// Spans that the server didn't confirm in full.
     remaining: AtomicUsize,
 }
 
@@ -35,6 +43,34 @@ struct Totals {
     spans: AtomicUsize,
     sessions: AtomicUsize,
     scanned: AtomicBool,
+    files: Mutex<Files>,
+}
+
+/// What the reader knows about the history files so far.
+#[derive(Default)]
+struct Files {
+    coverage: HistoryCoverage,
+    /// Files listed before the first one was read.
+    expected: usize,
+    /// Bytes to upload per file that wasn't read yet, by path key.
+    unread: HashMap<String, u64>,
+    unread_bytes: u64,
+    read_bytes: u64,
+}
+
+impl Files {
+    fn read(&mut self, path_key: &str) {
+        if let Some(bytes) = self.unread.remove(path_key) {
+            self.unread_bytes -= bytes;
+            self.read_bytes += bytes;
+        }
+    }
+}
+
+impl Totals {
+    fn files(&self) -> MutexGuard<'_, Files> {
+        self.files.lock().unwrap_or_else(|e| e.into_inner())
+    }
 }
 
 pub(super) struct Writer {
@@ -46,6 +82,19 @@ pub(super) struct Writer {
 }
 
 impl Writer {
+    pub(super) fn expect_files(&self, found: usize, sizes: impl Iterator<Item = (String, u64)>) {
+        let mut files = self.totals.files();
+        files.expected = found;
+        files.unread = sizes.filter(|(_, bytes)| *bytes > 0).collect();
+        files.unread_bytes = files.unread.values().sum();
+    }
+
+    pub(super) fn file_done(&self, coverage: HistoryCoverage, path_key: &str) {
+        let mut files = self.totals.files();
+        files.coverage = coverage;
+        files.read(path_key);
+    }
+
     pub(super) fn add_session_iter<I>(
         &mut self,
         meta: SessionMeta,
@@ -58,8 +107,10 @@ impl Writer {
         if total_spans == 0 {
             return Ok(());
         }
+        self.totals.files().read(&meta.path_key);
         let session = Arc::new(Session {
             meta,
+            unanswered: AtomicUsize::new(total_spans),
             remaining: AtomicUsize::new(total_spans),
         });
         self.totals.sessions.fetch_add(1, Ordering::Relaxed);
@@ -104,8 +155,9 @@ impl Writer {
             .map_err(|_| "history upload stopped".to_owned())
     }
 
-    pub(super) fn finish(mut self) -> Result<(), String> {
+    pub(super) fn finish(mut self, coverage: HistoryCoverage) -> Result<(), String> {
         self.flush()?;
+        self.totals.files().coverage = coverage;
         self.totals.scanned.store(true, Ordering::Release);
         Ok(())
     }
@@ -118,6 +170,11 @@ struct State {
     dirty: bool,
     unsaved: usize,
     sessions_completed: usize,
+    files_answered: usize,
+    speed: Speed,
+    open_requests: usize,
+    /// The last answer, or the first request that is still open.
+    waiting_since: Option<Instant>,
     active_epoch: Option<u64>,
     epoch_reset: bool,
     error: Option<String>,
@@ -135,9 +192,50 @@ pub(super) struct Upload<'a> {
 }
 
 impl Upload<'_> {
-    fn progress(&self, state: &State, totals: &Totals, throttle: &ThrottleState, throttled: bool) {
+    fn progress(
+        &self,
+        state: &mut State,
+        totals: &Totals,
+        throttle: &ThrottleState,
+        throttled: bool,
+    ) {
         let Some(cb) = self.on_progress else { return };
         let scanned = totals.scanned.load(Ordering::Acquire);
+        let elapsed_ms = self.started.elapsed().as_millis() as u64;
+        let sent = state.report.spans_submitted;
+        let (now, pause) = (Instant::now(), throttle.pause_until());
+        let pause_ms = pause.saturating_duration_since(now).as_millis() as u64;
+        let silent_ms = state.waiting_since.map_or(0, |since| {
+            now.saturating_duration_since(since.max(pause)).as_millis() as u64
+        });
+        if pause_ms > 0 || silent_ms >= SILENT_MS {
+            // A wait says nothing about the speed after it. Measure again.
+            state.speed = Speed::default();
+        } else {
+            state.speed.record(elapsed_ms, sent);
+        }
+        let (files, left) = {
+            let files = totals.files();
+            let known = totals.spans.load(Ordering::Acquire);
+            let queued = known.saturating_sub(sent) as f64;
+            // Files not read yet probably hold as many spans per byte as the
+            // ones before them.
+            let left = match (files.unread_bytes, files.read_bytes) {
+                (0, _) => Some(queued),
+                (_, 0) => None,
+                (unread, read) => Some(queued + known as f64 * (unread as f64 / read as f64)),
+            };
+            let coverage = HistoryCoverage {
+                found: if scanned {
+                    files.coverage.found
+                } else {
+                    files.expected.max(files.coverage.found)
+                },
+                imported: state.files_answered,
+                ..files.coverage
+            };
+            (coverage, left)
+        };
         cb(ImportProgress {
             batches_completed: state.report.batches_sent,
             batches_total: if scanned {
@@ -147,17 +245,25 @@ impl Upload<'_> {
             },
             spans_submitted: state.report.spans_submitted,
             spans_accepted: state.report.spans_accepted,
+            spans_rejected: state.report.spans_rejected,
+            spans_unverified: state.report.spans_unverified,
+            spans_created: state.report.spans_created,
+            spans_replayed: state.report.spans_replayed,
             spans_total: if scanned {
                 totals.spans.load(Ordering::Acquire)
             } else {
                 0
             },
             sessions_completed: state.sessions_completed,
-            sessions_resumed: state.report.sessions_skipped_resumed,
+            sessions_resumed: files.already_imported,
             sessions_total: totals.sessions.load(Ordering::Acquire),
+            files,
             retries: throttle.retries.load(Ordering::Acquire),
             throttled,
-            elapsed_ms: self.started.elapsed().as_millis() as u64,
+            pause_ms,
+            silent_ms,
+            left_ms: left.and_then(|spans| state.speed.time_left_ms(spans)),
+            elapsed_ms,
         });
     }
 
@@ -177,6 +283,8 @@ impl Upload<'_> {
         receipt: receipts::Receipt,
         bytes: usize,
     ) -> Result<(), String> {
+        state.open_requests -= 1;
+        state.waiting_since = (state.open_requests > 0).then(Instant::now);
         // Detect server-side history resets mid-import before counting or
         // checkpointing the batch. Never persist a cursor without a verified
         // server trace epoch.
@@ -218,6 +326,11 @@ impl Upload<'_> {
             report.spans_replayed = None;
         }
         report.batches_sent += 1;
+        for (session, count) in &batch.sessions {
+            if session.unanswered.fetch_sub(*count, Ordering::AcqRel) == *count {
+                state.files_answered += 1;
+            }
+        }
         // Partial success does not say *which* spans landed. Leave every
         // affected session pending, including any spanning multiple batches.
         if receipt.accepted != batch.spans.len() {
@@ -294,6 +407,11 @@ impl Upload<'_> {
                 let next = receiver.lock().unwrap_or_else(|e| e.into_inner()).recv();
                 let Ok(batch) = next else { break };
                 let body = encoder.gzip(&batch.spans)?;
+                {
+                    let mut state = lock();
+                    state.open_requests += 1;
+                    state.waiting_since.get_or_insert_with(Instant::now);
+                }
                 let Some(receipt) = send_batch_with_retry(
                     &http,
                     &trace_url,
@@ -304,35 +422,50 @@ impl Upload<'_> {
                     batch.index,
                     self.options,
                     &throttle,
-                    || self.progress(&lock(), &totals, &throttle, true),
+                    || self.progress(&mut lock(), &totals, &throttle, true),
                 )?
                 else {
                     break;
                 };
                 let mut guard = lock();
                 self.record(&mut guard, batch, receipt, body.len())?;
-                self.progress(&guard, &totals, &throttle, throttle.is_throttled());
+                self.progress(&mut guard, &totals, &throttle, throttle.is_throttled());
             }
             Ok(())
         };
+        let upload = || {
+            std::thread::scope(|scope| {
+                for _ in 0..concurrency {
+                    let receiver = Arc::clone(&receiver);
+                    let throttle = &throttle;
+                    scope.spawn(move || {
+                        if let Err(e) = worker(receiver) {
+                            throttle.abort.store(true, Ordering::Release);
+                            lock().error.get_or_insert(e);
+                        }
+                    });
+                }
+                // Dropping the last worker must also unblock a full producer queue.
+                drop(receiver);
+                let result = collect(self.home, ctx, Some(writer));
+                if result.is_err() {
+                    throttle.abort.store(true, Ordering::Release);
+                }
+                result
+            })
+        };
         let collected = std::thread::scope(|scope| {
-            for _ in 0..concurrency {
-                let receiver = Arc::clone(&receiver);
-                let throttle = &throttle;
-                scope.spawn(move || {
-                    if let Err(e) = worker(receiver) {
-                        throttle.abort.store(true, Ordering::Release);
-                        lock().error.get_or_insert(e);
+            // Dropped when the upload ends, even by a panic. That ends the clock.
+            let (_running, stopped) = mpsc::channel::<()>();
+            if self.on_progress.is_some() {
+                scope.spawn(|| {
+                    let stopped = stopped;
+                    while stopped.recv_timeout(PROGRESS_EVERY) == Err(RecvTimeoutError::Timeout) {
+                        self.progress(&mut lock(), &totals, &throttle, throttle.is_throttled());
                     }
                 });
             }
-            // Dropping the last worker must also unblock a full producer queue.
-            drop(receiver);
-            let result = collect(self.home, ctx, Some(writer));
-            if result.is_err() {
-                throttle.abort.store(true, Ordering::Release);
-            }
-            result
+            upload()
         });
         let mut state = lock();
         self.save(&mut state)?;
@@ -341,7 +474,7 @@ impl Upload<'_> {
             Err(error) => {
                 // All workers have now finished. A lost response is ambiguous,
                 // so the final snapshot only includes confirmed server counts.
-                self.progress(&state, &totals, &throttle, false);
+                self.progress(&mut state, &totals, &throttle, false);
                 if state.epoch_reset {
                     return Err(format!(
                         "{error}. Import interrupted. Re-run to import cleanly."
@@ -364,7 +497,7 @@ impl Upload<'_> {
         state.report.sessions_skipped_resumed = collected.sessions_skipped_resumed;
         state.report.retries = throttle.retries.load(Ordering::Acquire);
         if state.report.batches_sent > 0 {
-            self.progress(&state, &totals, &throttle, false);
+            self.progress(&mut state, &totals, &throttle, false);
         }
         Ok((std::mem::take(&mut state.report), collected))
     }

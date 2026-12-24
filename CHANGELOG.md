@@ -8,8 +8,28 @@ and this project adheres to
 
 ## [Unreleased]
 
+### Added
+
+- Progress for `history-import`, `saas sync` and `setup --import yes` shows how
+  many history files were found and how many are done, with the same outcomes as
+  the final report. It also counts new, already stored and rejected spans. The
+  time left appears only after enough steady uploads to measure it. When the
+  output goes to a log, the same counts appear every 30 seconds.
+- After a resumed import, the report adds the spans from earlier runs to those
+  of this run, so the total matches what the server stored. The JSON report has
+  the earlier part as `spans_already_imported`. `setup --import yes` also
+  accounts for every history file.
+
 ### Fixed
 
+- Import progress shows files from an earlier run while the import runs. They
+  used to appear only at the end, and the total was unknown until the last
+  uploads.
+- Import progress says when the server asked to slow down, and counts down to
+  the next try. A server that stops answering is reported too. The line used to
+  freeze, and it kept saying `[retrying]` after a single retry.
+- Import progress no longer fills an 80-column terminal with repeated lines
+  after a retry.
 - Aligned setup, sign-in and help on one last step, `gentrail doctor --online`.
   `gentrail doctor` was missing from `--help` and reported a connected agent
   without a hook as healthy. It now says for each connected agent whether live

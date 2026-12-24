@@ -18,10 +18,7 @@ use std::fs::OpenOptions;
 use std::io::{IsTerminal, Read, Write};
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
-use std::sync::{
-    Mutex,
-    atomic::{AtomicBool, Ordering},
-};
+use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
 fn main() -> ExitCode {
@@ -384,13 +381,12 @@ fn run(arguments: impl Iterator<Item = OsString>) -> Result<ExitCode, String> {
             home,
         } => {
             let (home, _) = scan_inputs(home, None)?;
-            let show_progress = !json && !options.dry_run && std::io::stderr().is_terminal();
             // A terminal upload error still has a useful partial receipt. Keep
             // numeric acknowledgements separate from the diagnostic on stderr.
-            let progress = TerminalImportProgress::new(show_progress);
+            let progress = ImportProgressView::new(!json && !options.dry_run);
             let rejected = match agent {
                 HistoryImportTarget::Builtin(ImportAgent::One(agent)) => {
-                    let progress_cb = progress.callback(None);
+                    let progress_cb = progress.callback(agent.name());
                     let last = Mutex::new(None);
                     let remember = |p: gentrail_local::saas::ImportProgress| {
                         *last.lock().unwrap_or_else(|e| e.into_inner()) = Some(p);
@@ -462,7 +458,7 @@ fn run(arguments: impl Iterator<Item = OsString>) -> Result<ExitCode, String> {
                             }
                         }
                     };
-                    let progress_cb = progress.callback(None);
+                    let progress_cb = progress.callback(&harness_id);
                     let result = gentrail_local::saas::import_custom_history_in_scope(
                         &home,
                         &harness_id,
@@ -1042,11 +1038,10 @@ fn run(arguments: impl Iterator<Item = OsString>) -> Result<ExitCode, String> {
             } => {
                 let (home, end) = scan_inputs(home, end)?;
                 let end = scan::window_end(end)?;
-                let show_progress = !options.dry_run && std::io::stderr().is_terminal();
-                let progress = TerminalImportProgress::new(show_progress);
+                let progress = ImportProgressView::new(!options.dry_run);
                 let rejected = match agent {
                     ImportAgent::One(agent) => {
-                        let progress_cb = progress.callback(None);
+                        let progress_cb = progress.callback(agent.name());
                         let result = gentrail_local::saas::sync_sessions_with_options(
                             &home,
                             end,
@@ -2139,10 +2134,25 @@ fn sync_text(report: &gentrail_local::saas::HistoryImportReport) -> String {
     )
 }
 
-fn write_coverage(report: &gentrail_local::saas::HistoryImportReport) -> Result<(), String> {
+/// Accounts for every history file, and after a resume for every span.
+fn write_file_totals(report: &gentrail_local::saas::HistoryImportReport) -> Result<(), String> {
     if let Some(line) = report.coverage.summary(&report.agent, report.dry_run) {
         write_output(format!("{line}\n").as_bytes())?;
     }
+    if report.coverage.already_imported > 0 {
+        write_text!(
+            "All spans ({}): {}. This run submitted {}, and earlier runs uploaded {} from the files already imported.\n",
+            report.agent,
+            report.spans_submitted + report.spans_already_imported,
+            report.spans_submitted,
+            report.spans_already_imported,
+        )?;
+    }
+    Ok(())
+}
+
+fn write_coverage(report: &gentrail_local::saas::HistoryImportReport) -> Result<(), String> {
+    write_file_totals(report)?;
     if let Some(requests) = &report.supporting_requests {
         let summary = requests.summary(&report.agent);
         write_output(summary.as_bytes())?;
@@ -2176,94 +2186,95 @@ fn write_unconnected(multi: &gentrail_local::saas::MultiHistoryImportReport) -> 
     }
 }
 
-struct TerminalImportProgress {
-    enabled: bool,
-    drew: AtomicBool,
-    last_draw: Mutex<Option<(Instant, bool)>>,
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ProgressStyle {
+    Off,
+    /// Redraws a few lines in place.
+    Terminal,
+    /// Adds a line now and then, so that a long import in a log looks alive.
+    Log,
 }
 
-impl TerminalImportProgress {
-    fn new(enabled: bool) -> Self {
-        Self {
-            enabled,
-            drew: AtomicBool::new(false),
-            last_draw: Mutex::new(None),
-        }
-    }
+/// Import progress on stderr. Standard output only gets the final report.
+struct ImportProgressView {
+    style: ProgressStyle,
+    /// Time of the last update and the lines it left on the terminal.
+    last: Mutex<(Instant, usize)>,
+}
 
-    fn render(&self, label: Option<&str>, p: gentrail_local::saas::ImportProgress) {
-        let now = Instant::now();
-        let done = p.batches_total > 0 && p.batches_completed >= p.batches_total;
+impl ImportProgressView {
+    const REDRAW_EVERY: Duration = Duration::from_millis(120);
+    const LOG_EVERY: Duration = Duration::from_secs(30);
+
+    fn new(show: bool) -> Self {
+        let style = if !show {
+            ProgressStyle::Off
+        } else if std::io::stderr().is_terminal()
+            && std::env::var_os("TERM").is_none_or(|term| term != "dumb")
         {
-            let mut guard = self.last_draw.lock().unwrap_or_else(|e| e.into_inner());
-            if let Some((prev, prev_throttled)) = *guard
-                && !done
-                && !(p.throttled && !prev_throttled)
-                && now.duration_since(prev) < Duration::from_millis(120)
-            {
-                return;
-            }
-            *guard = Some((now, p.throttled));
+            ProgressStyle::Terminal
+        } else {
+            ProgressStyle::Log
+        };
+        Self {
+            style,
+            last: Mutex::new((Instant::now(), 0)),
         }
-        let secs = (p.elapsed_ms as f64 / 1000.0).max(0.001);
-        let rate = p.spans_submitted as f64 / secs;
-        let resumed = if p.sessions_resumed > 0 {
-            format!(", {} resumed", p.sessions_resumed)
-        } else {
-            String::new()
-        };
-        let throttle_note = if p.throttled {
-            " [throttled]"
-        } else if p.retries > 0 {
-            " [retrying]"
-        } else {
-            ""
-        };
-        let prefix = match label {
-            Some(name) => format!("Importing {name}:"),
-            None => "Importing:".to_owned(),
-        };
-        let mut stderr = std::io::stderr().lock();
-        let _ = write!(
-            stderr,
-            "\r\x1b[2K{prefix} {} ({rate:.0} spans/s{resumed}){throttle_note}",
-            p.counts(),
-        );
-        let _ = stderr.flush();
-        self.drew.store(true, Ordering::Release);
     }
 
-    fn callback(
-        &self,
-        label: Option<&'static str>,
-    ) -> Option<Box<dyn Fn(gentrail_local::saas::ImportProgress) + Sync + '_>> {
-        if !self.enabled {
-            return None;
+    fn update(&self, label: &str, p: gentrail_local::saas::ImportProgress) {
+        let mut last = self.last.lock().unwrap_or_else(|e| e.into_inner());
+        let (at, drawn) = *last;
+        let mut stderr = std::io::stderr().lock();
+        if self.style == ProgressStyle::Log {
+            if at.elapsed() >= Self::LOG_EVERY {
+                let _ = writeln!(stderr, "{}.", p.lines(label).join(". "));
+                *last = (Instant::now(), 0);
+            }
+        } else if drawn == 0 || at.elapsed() >= Self::REDRAW_EVERY {
+            // A full last column would wrap on some terminals.
+            let width = match crossterm::terminal::size() {
+                Ok((columns, _)) if columns > 0 => columns.max(20),
+                _ => 80,
+            };
+            let block = p.block(label, usize::from(width) - 1);
+            let _ = write!(stderr, "{}{}", erase(drawn), block.join("\n"));
+            let _ = stderr.flush();
+            *last = (Instant::now(), block.len());
         }
-        Some(Box::new(move |p: gentrail_local::saas::ImportProgress| {
-            self.render(label, p);
-        }))
+    }
+
+    fn callback<'a>(
+        &'a self,
+        label: &'a str,
+    ) -> Option<Box<dyn Fn(gentrail_local::saas::ImportProgress) + Sync + 'a>> {
+        (self.style != ProgressStyle::Off)
+            .then(|| Box::new(move |p| self.update(label, p)) as Box<dyn Fn(_) + Sync>)
     }
 
     fn multi_callback(
         &self,
     ) -> Option<Box<dyn Fn(fix::Agent, gentrail_local::saas::ImportProgress) + Sync + '_>> {
-        if !self.enabled {
-            return None;
-        }
-        Some(Box::new(
-            move |agent: fix::Agent, p: gentrail_local::saas::ImportProgress| {
-                self.render(Some(agent.name()), p);
-            },
-        ))
+        (self.style != ProgressStyle::Off).then(|| {
+            Box::new(|agent: fix::Agent, p| self.update(agent.name(), p))
+                as Box<dyn Fn(_, _) + Sync>
+        })
     }
 
+    /// Clears the terminal lines, so that only the report stays.
     fn finish(&self) {
-        if self.drew.load(Ordering::Acquire) {
-            let mut stderr = std::io::stderr().lock();
-            let _ = write!(stderr, "\r\x1b[2K");
-            let _ = stderr.flush();
-        }
+        let mut last = self.last.lock().unwrap_or_else(|e| e.into_inner());
+        let _ = write!(std::io::stderr().lock(), "{}", erase(last.1));
+        last.1 = 0;
+    }
+}
+
+/// Returns to the start of the last `lines` lines and clears them.
+fn erase(lines: usize) -> String {
+    match lines {
+        0 => String::new(),
+        1 => "\r\x1b[J".to_owned(),
+        _ => format!("\r\x1b[{}A\x1b[J", lines - 1),
     }
 }
 
@@ -2428,8 +2439,8 @@ fn setup_history(
         strip_args,
         ..Default::default()
     };
-    let progress = TerminalImportProgress::new(!options.dry_run && std::io::stderr().is_terminal());
-    let progress_cb = progress.callback(None);
+    let progress = ImportProgressView::new(!options.dry_run);
+    let progress_cb = progress.callback(agent.name());
     let result = gentrail_local::saas::import_history_in_scope(
         home,
         agent,
@@ -2462,6 +2473,7 @@ fn setup_history(
             report.span_summary(),
             report.sessions_skipped_resumed,
         )?;
+        write_file_totals(&report)?;
         if report.spans_rejected > 0 {
             write_output(
                 b"The server rejected some history. Review the rejected spans before retrying.\n",

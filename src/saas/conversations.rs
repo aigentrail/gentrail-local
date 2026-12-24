@@ -1,9 +1,10 @@
 //! Import native Antigravity conversations through the same bounded uploader,
 //! redaction, event window and checkpoints as line-based transcripts.
 use super::{
-    CollectContext, CollectedImport, FileFingerprint, Outcome, SessionMeta, SubagentMeta,
-    ToolOutcome, attribution::project_attr, build_tool_observation_spans, build_usage_record_span,
-    clean_session_ref, fingerprint_matches, hash_file_head_tail, hex_id, timestamp_ns,
+    CollectContext, CollectedImport, FileFingerprint, HistoryCoverage, Outcome, SessionMeta,
+    SubagentMeta, ToolOutcome, attribution::project_attr, build_tool_observation_spans,
+    build_usage_record_span, clean_session_ref, fingerprint_matches, hash_file_head_tail, hex_id,
+    path_key, timestamp_ns,
 };
 use crate::{
     agy::{self, AgyExtractedSession, AgyImportAccumulator},
@@ -222,39 +223,41 @@ fn is_unknown_conversation(path: &Path) -> bool {
             .any(|ext| path.with_extension(ext).exists())
 }
 
+/// Conversations are immediate children. Subdirectories hold attachments and
+/// backups, whose copied usage records would be counted twice.
+pub(super) fn list(dir: &Path, coverage: &mut HistoryCoverage) -> Vec<PathBuf> {
+    let Ok(entries) = fs::read_dir(dir) else {
+        coverage.folders_not_read += 1;
+        return Vec::new();
+    };
+    let (mut paths, other): (Vec<PathBuf>, Vec<PathBuf>) = entries
+        .flatten()
+        .map(|entry| entry.path())
+        .filter(|path| fs::symlink_metadata(path).is_ok_and(|m| m.is_file()))
+        .partition(|path| {
+            matches!(
+                path.extension().and_then(|e| e.to_str()),
+                Some("db" | "sqlite" | "sqlite3" | "jsonl")
+            )
+        });
+    for _ in other.iter().filter(|path| is_unknown_conversation(path)) {
+        coverage.add(Outcome::Unsupported);
+    }
+    paths.sort();
+    paths
+}
+
 pub(super) fn collect(
     dir: &Path,
     ctx: &CollectContext<'_>,
     out: &mut CollectedImport,
 ) -> Result<(), String> {
-    let Ok(entries) = fs::read_dir(dir) else {
-        out.coverage.folders_not_read += 1;
-        return Ok(());
-    };
-    // Conversations are immediate children. Subdirectories hold attachments and
-    // backups, whose copied usage records would be counted twice.
-    let paths: Vec<PathBuf> = {
-        let (mut raw, other): (Vec<PathBuf>, Vec<PathBuf>) = entries
-            .flatten()
-            .map(|entry| entry.path())
-            .filter(|path| fs::symlink_metadata(path).is_ok_and(|m| m.is_file()))
-            .partition(|path| {
-                matches!(
-                    path.extension().and_then(|e| e.to_str()),
-                    Some("db" | "sqlite" | "sqlite3" | "jsonl")
-                )
-            });
-        for _ in other.iter().filter(|path| is_unknown_conversation(path)) {
-            out.coverage.add(Outcome::Unsupported);
-        }
-        raw.sort();
-        raw
-    };
+    let paths = list(dir, &mut out.coverage);
     // These records have no project directory. Never guess that a conversation
     // belongs to the selected repository.
     if !matches!(ctx.scope, Scope::User) {
-        for _ in &paths {
-            out.coverage.add(Outcome::Excluded);
+        for path in &paths {
+            out.count(Outcome::Excluded, &path_key(path));
         }
         return Ok(());
     }
@@ -290,7 +293,7 @@ pub(super) fn collect(
                         return;
                     };
                     let path_text = path.display().to_string();
-                    let path_key = hex_id(&path_text, 32);
+                    let path_key = path_key(path);
                     // Read the fingerprint first: rows appended during the scan then leave
                     // the checkpoint stale and are picked up by the next import.
                     let current = fingerprint(path);
@@ -299,8 +302,8 @@ pub(super) fn collect(
                         && fingerprint_matches(saved, fp)
                     {
                         if let Ok(mut guard) = out_lock.lock() {
-                            guard.sessions_skipped_resumed += 1;
-                            guard.coverage.add(Outcome::AlreadyImported);
+                            guard.skip(saved);
+                            guard.count(Outcome::AlreadyImported, &path_key);
                         }
                         continue;
                     }
@@ -309,7 +312,7 @@ pub(super) fn collect(
                     else {
                         if let Ok(mut guard) = out_lock.lock() {
                             guard.sessions_incomplete += 1;
-                            guard.coverage.add(Outcome::Failed);
+                            guard.count(Outcome::Failed, &path_key);
                         }
                         continue;
                     };
@@ -441,14 +444,15 @@ pub(super) fn collect(
                     guard.usage_records_found += usage_count;
                     guard.tool_calls_found += tool_count;
                     if usage_count + tool_count == 0 {
-                        guard.coverage.add(if session.incomplete {
+                        let outcome = if session.incomplete {
                             Outcome::Failed
                         } else {
                             Outcome::Excluded
-                        });
+                        };
+                        guard.count(outcome, &path_key);
                         continue;
                     }
-                    guard.coverage.add(Outcome::Imported);
+                    guard.count(Outcome::Imported, &path_key);
                     guard.sessions_found += 1;
                     if let Some(encoded_units) = units_opt
                         && let Err(err) = guard.add_session_iter(

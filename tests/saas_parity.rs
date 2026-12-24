@@ -5466,6 +5466,140 @@ fn import_coverage_accounts_for_every_history_file_once() {
     );
 }
 
+/// Span IDs that the server holds, whatever run sent them.
+fn stored_spans(server: &MockServer) -> BTreeSet<String> {
+    otlp_spans(&server.received_otlp.lock().unwrap())
+        .iter()
+        .map(|span| format!("{}{}", span["traceId"], span["spanId"]))
+        .collect()
+}
+
+#[test]
+fn totals_match_the_server_after_an_interrupted_import_is_resumed() {
+    let server = MockServer::start("resume-totals", "allow");
+    let temp = tempfile::tempdir().unwrap();
+    let home = temp.path();
+    let sessions = home.join(".omp/agent/sessions");
+    for i in 0..12 {
+        let id = format!("s{i:02}");
+        write_omp_session(&sessions, &format!("{id}.jsonl"), &id, "echo ok");
+    }
+    fs::write(sessions.join("old.jsonl.zst"), b"zstd").unwrap();
+    fs::write(sessions.join("bad.jsonl"), "not json\n").unwrap();
+    fs::write(sessions.join("empty.jsonl"), "{\"type\":\"session\"}\n").unwrap();
+    connect(&server, home, Agent::Omp, "resume-totals");
+    let run = || {
+        isolated_command(env!("CARGO_BIN_EXE_gentrail"), home)
+            .args(["history-import", "--agent", "omp", "--all"])
+            .args(["--concurrency", "1", "--batch-size", "3"])
+            .output()
+            .unwrap()
+    };
+    // Each session has three spans and fills a batch. The fifth one fails.
+    let accepted = &[("Gentrail-Accepted-Spans", "3")];
+    for _ in 0..4 {
+        server.queue_trace_response("200 OK", accepted, "{}");
+    }
+    server.queue_trace_response("400 Bad Request", &[], "{}");
+    let first = run();
+    assert_eq!(first.status.code(), Some(2), "{first:?}");
+    let before = stored_spans(&server).len();
+    assert_eq!(before, 12);
+
+    let second = run();
+    assert!(second.status.success(), "{second:?}");
+    let text = String::from_utf8(second.stdout).unwrap();
+    let stored = stored_spans(&server).len();
+    assert_eq!(stored, 36);
+    assert!(
+        text.contains(
+            "History files (omp): 15 found, 8 imported, 4 already imported, 1 excluded (no model usage or tool calls in this window and scope, or a duplicate), 1 unsupported (compressed or unknown format), 1 failed."
+        ),
+        "{text}"
+    );
+    assert!(
+        text.contains(&format!(
+            "All spans (omp): {stored}. This run submitted {}, and earlier runs uploaded {before} from the files already imported.\n",
+            stored - before,
+        )),
+        "{text}"
+    );
+
+    // Nothing is left to send, and the total stays the same.
+    let options = ImportOptions {
+        resume: true,
+        ..whole_history()
+    };
+    let third = import_history_with_options(home, Agent::Omp, &options, None).unwrap();
+    assert_eq!(third.spans_submitted, 0);
+    assert_eq!(third.spans_already_imported, stored);
+}
+
+#[test]
+fn progress_accounts_for_every_file_while_the_import_runs() {
+    let server = MockServer::start("progress-key", "allow");
+    let temp = tempfile::tempdir().unwrap();
+    let home = temp.path();
+    let sessions = home.join(".omp/agent/sessions");
+    let write = |range: std::ops::Range<usize>| {
+        for i in range {
+            let id = format!("s{i:02}");
+            write_omp_session(&sessions, &format!("{id}.jsonl"), &id, "echo ok");
+        }
+    };
+    write(0..5);
+    connect(&server, home, Agent::Omp, "progress-key");
+    let options = ImportOptions {
+        batch_spans: 3,
+        concurrency: 1,
+        resume: true,
+        ..whole_history()
+    };
+    import_history_with_options(home, Agent::Omp, &options, None).unwrap();
+    write(5..25);
+    fs::write(sessions.join("bad.jsonl"), "not json\n").unwrap();
+    server.queue_trace_response("429 Too Many Requests", &[("Retry-After", "1")], "{}");
+    server.queue_trace_response(
+        "200 OK",
+        &[("Gentrail-Accepted-Spans", "2")],
+        r#"{"partialSuccess":{"rejectedSpans":"1"}}"#,
+    );
+
+    let seen = Mutex::new(Vec::new());
+    let keep = |p: gentrail_local::saas::ImportProgress| seen.lock().unwrap().push(p);
+    let report = import_history_with_options(home, Agent::Omp, &options, Some(&keep)).unwrap();
+    let seen = seen.into_inner().unwrap();
+    assert!(
+        seen.windows(2)
+            .all(|w| w[0].files.done() <= w[1].files.done())
+    );
+    for p in &seen {
+        assert_eq!(p.files.found, 26, "the total is known from the start");
+        assert!(p.files.done() <= p.files.found);
+        assert_eq!(p.sessions_resumed, p.files.already_imported);
+        assert_eq!(
+            p.spans_submitted,
+            p.spans_accepted + p.spans_rejected + p.spans_unverified
+        );
+    }
+    // Files from the earlier run show up while there is still work to do.
+    assert!(
+        seen.iter()
+            .any(|p| p.files.already_imported == 5 && p.files.done() < p.files.found)
+    );
+    // The wait counts down, although the server sends nothing to report.
+    let waits: Vec<u64> = seen
+        .iter()
+        .map(|p| p.pause_ms)
+        .filter(|ms| *ms > 0)
+        .collect();
+    assert!(waits.first() > waits.last(), "{waits:?}");
+    let last = seen.last().unwrap();
+    assert_eq!(last.files, report.coverage);
+    assert_eq!(last.files.done(), 26);
+    assert_eq!((last.spans_rejected, report.spans_rejected), (1, 1));
+}
+
 #[test]
 fn an_agent_with_only_unsupported_history_is_still_reported() {
     let temp = tempfile::tempdir().unwrap();
