@@ -2746,7 +2746,9 @@ fn process_jsonl_file(
                     .map_or(lineage.is_subagent, |trigger| trigger == "task");
             let rec_subagent = !lineage.is_advisor
                 && (rec.subagent_flags() || delegated || rec_parent_call.is_some());
-            if rec.sidechain_or_session_header() {
+            // Other flags cover one record. A person's session can hold a
+            // subagent's records between those of the main agent.
+            if rec.is_session_header() {
                 file_is_subagent |= rec_subagent;
             }
             if rec_subagent && parent_session_id.is_none() {
@@ -2772,10 +2774,14 @@ fn process_jsonl_file(
                 child_session_id: child_session_id.clone(),
                 parent_tool_call_id: rec_parent_call.clone(),
             };
-            if rec
-                .message
-                .as_ref()
-                .is_some_and(fast_jsonl::FastMessage::has_user_prompt)
+            // Only a person starts a task. Messages that the app adds, or that
+            // the main agent sends to a subagent, belong to the current one.
+            if !rec.is_meta
+                && (file_is_subagent || !rec_subagent)
+                && rec
+                    .message
+                    .as_ref()
+                    .is_some_and(fast_jsonl::FastMessage::has_user_prompt)
             {
                 turn = Some(format!("prompt:{record_idx}"));
             }

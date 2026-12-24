@@ -55,6 +55,10 @@ and this project adheres to
   is sent, never its path, and only when the organization's settings allow it.
   Records without a name say whether the organization hides names, no folder was
   recorded, or the name was withheld because it could identify someone.
+- One request in imported history is one task. A message that Claude Code adds
+  itself no longer starts another, and an edited or forked `omp` session keeps
+  its request. When a Claude Code session file also holds a subagent's records,
+  the main agent's later calls are no longer attributed to the subagent.
 
 ## [0.8.11] - 2026-12-24
 

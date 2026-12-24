@@ -11,7 +11,7 @@ use gentrail_local::{
 };
 use serde_json::{Value, json};
 use std::{
-    collections::{BTreeMap, VecDeque},
+    collections::{BTreeMap, BTreeSet, VecDeque},
     fs,
     io::{Read, Write},
     net::TcpListener,
@@ -5224,4 +5224,131 @@ fn supporting_requests_are_matched_by_id_and_never_added_to_usage() {
             .get("supporting_requests")
             .is_none()
     );
+}
+
+/// Home opens one task for each turn that the main agent's usage names.
+fn main_turns_and_subagent_calls(spans: &[Value]) -> (usize, usize) {
+    let of = |span: &Value, key: &str| {
+        span["attributes"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|a| a["key"] == key)
+            .and_then(|a| a["value"]["stringValue"].as_str().map(str::to_owned))
+    };
+    let usage: Vec<_> = spans
+        .iter()
+        .filter(|span| of(span, "gentrail.usage.record").is_some())
+        .collect();
+    let by_subagent =
+        |span: &&&Value| of(span, "gentrail.usage.subagent").as_deref() == Some("true");
+    let turns: BTreeSet<_> = usage
+        .iter()
+        .filter(|span| !by_subagent(span))
+        .map(|span| of(span, "gentrail.usage.turn_id"))
+        .collect();
+    (turns.len(), usage.iter().filter(by_subagent).count())
+}
+
+#[test]
+fn one_request_from_a_person_is_one_home_task() {
+    let said = |text: &str, extra: Value| {
+        let mut line =
+            json!({"type": "user", "sessionId": "s", "message": {"role": "user", "content": text}});
+        line.as_object_mut()
+            .unwrap()
+            .extend(extra.as_object().unwrap().clone());
+        line
+    };
+    let called = |id: &str, sidechain: bool| {
+        json!({"type": "assistant", "sessionId": "s", "isSidechain": sidechain, "message": {
+            "id": id, "role": "assistant", "model": "demo", "usage": {"input_tokens": 9, "output_tokens": 1}, "content": []}})
+    };
+    let meta = json!({"isMeta": true});
+    let sidechain = json!({"isSidechain": true});
+    let omp = |header: Value| {
+        vec![
+            header,
+            json!({"type": "message", "id": "u", "message": {"role": "user", "content": [{"type": "text", "text": "go"}]}}),
+            json!({"type": "message", "id": "a", "message": {"role": "assistant", "model": "demo", "usage": {"input": 9, "output": 1}, "content": []}}),
+        ]
+    };
+    let mut wrong = Vec::new();
+    for (name, agent, lines, expected) in [
+        (
+            "a message the app adds stays in the request",
+            Agent::Claude,
+            vec![
+                said("go", json!({})),
+                called("m1", false),
+                said("added by the app", meta.clone()),
+                called("m2", false),
+            ],
+            (1, 0),
+        ),
+        (
+            "a subagent in the same file ends with its own records",
+            Agent::Claude,
+            vec![
+                said("go", json!({})),
+                called("m1", false),
+                said("look into it", sidechain),
+                called("m2", true),
+                called("m3", false),
+            ],
+            (1, 1),
+        ),
+        (
+            "two requests stay two tasks",
+            Agent::Claude,
+            vec![
+                said("go", json!({})),
+                said("added by the app", meta),
+                called("m1", false),
+                said("more", json!({})),
+                called("m2", false),
+            ],
+            (2, 0),
+        ),
+        (
+            "an edited omp session keeps its request",
+            Agent::Omp,
+            omp(json!({"type": "session", "id": "s", "parentSession": "before-edit"})),
+            (1, 0),
+        ),
+        (
+            "a forked omp session keeps its request",
+            Agent::Omp,
+            omp(
+                json!({"type": "session", "id": "s", "parentSession": "before-fork", "forkTrigger": "fork"}),
+            ),
+            (1, 0),
+        ),
+    ] {
+        let server = MockServer::start("task-key", "allow");
+        let temp = tempfile::tempdir().unwrap();
+        let home = temp.path();
+        let dir = home.join(match agent {
+            Agent::Omp => ".omp/agent/sessions/-demo-",
+            _ => ".claude/projects/-demo-",
+        });
+        fs::create_dir_all(&dir).unwrap();
+        let text: String = lines
+            .iter()
+            .enumerate()
+            .map(|(i, line)| {
+                let mut line = line.clone();
+                line["timestamp"] = json!(format!("2026-12-24T00:00:{i:02}Z"));
+                format!("{line}\n")
+            })
+            .collect();
+        fs::write(dir.join("s.jsonl"), text).unwrap();
+        connect(&server, home, agent, "task-key");
+        import_history_with_options(home, agent, &whole_history(), None).unwrap();
+        let got = main_turns_and_subagent_calls(&uploaded_spans(&server));
+        if got != expected {
+            wrong.push(format!("{name}: {got:?}, want {expected:?}"));
+        }
+    }
+    assert!(wrong.is_empty(), "{wrong:#?}");
 }

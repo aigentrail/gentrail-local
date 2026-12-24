@@ -17,6 +17,9 @@ pub(super) struct FastLine<'a> {
     pub id: Option<Cow<'a, str>>,
     #[serde(rename = "sessionId", default, borrow, deserialize_with = "de_opt_str")]
     pub session_id: Option<Cow<'a, str>>,
+    /// Claude Code marks user messages that it added itself.
+    #[serde(rename = "isMeta", default, deserialize_with = "de_lossy_bool")]
+    pub is_meta: bool,
     #[serde(rename = "isSidechain", default, deserialize_with = "de_lossy_bool")]
     pub is_sidechain: bool,
     #[serde(rename = "is_sidechain", default, deserialize_with = "de_lossy_bool")]
@@ -100,10 +103,8 @@ impl<'a> FastLine<'a> {
             || self.subagent
     }
 
-    pub fn sidechain_or_session_header(&self) -> bool {
+    pub fn is_session_header(&self) -> bool {
         matches!(self.kind.as_deref(), Some("session" | "session_meta"))
-            || self.is_sidechain
-            || self.is_sidechain_snake
     }
 
     pub fn parent_session(&self) -> Option<&str> {
