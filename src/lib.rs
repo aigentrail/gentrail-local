@@ -52,6 +52,10 @@ mod test_rule;
 pub mod tui;
 pub mod update;
 
+/// Version for people, with the exact build unless this is a release, such as
+/// `0.8.12 (nightly 0123456)`. Servers and update checks get the plain version.
+pub const VERSION: &str = env!("GENTRAIL_VERSION");
+
 #[cfg(test)]
 fn test_home() -> std::io::Result<tempfile::TempDir> {
     // The write guards reject symlinked ancestors, including macOS /var.

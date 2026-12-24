@@ -33,6 +33,7 @@ jobs:
       actions: read
     outputs:
       sha: ${{ steps.ci.outputs.sha }}
+      build: ${{ steps.ci.outputs.build }}
       ci: ${{ steps.ci.outputs.url }}
     steps:
       - name: Require a passing main CI run for this commit
@@ -48,8 +49,11 @@ jobs:
             echo "::error::No nightly for $SHA. Its main CI run is ${run%% *}. ${run#* }"
             exit 1
           fi
-          echo "sha=$SHA" >> "$GITHUB_OUTPUT"
-          echo "url=${run#* }" >> "$GITHUB_OUTPUT"
+          {
+            echo "sha=$SHA"
+            echo "build=nightly ${SHA:0:7}"
+            echo "url=${run#* }"
+          } >> "$GITHUB_OUTPUT"
 
   build-linux:
     needs: gate
@@ -68,6 +72,7 @@ jobs:
     env:
       TARGET: ${{ matrix.target }}
       ARTIFACT: ${{ matrix.artifact }}
+      GENTRAIL_BUILD: ${{ needs.gate.outputs.build }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -95,6 +100,7 @@ jobs:
             echo 'Linux executable is not static' >&2
             exit 1
           fi
+          "target/$TARGET/release/gentrail" --version | grep -F " ($GENTRAIL_BUILD)"
           mkdir -p dist
           tar --format=ustar -C "target/$TARGET/release" -czf "dist/$ARTIFACT.tar.gz" gentrail
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
@@ -108,6 +114,8 @@ jobs:
     needs: gate
     runs-on: ubuntu-24.04
     timeout-minutes: 30
+    env:
+      GENTRAIL_BUILD: ${{ needs.gate.outputs.build }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -135,6 +143,7 @@ jobs:
           nix develop .#darwin -c cargo zigbuild --release --locked --bin gentrail \
             --target aarch64-apple-darwin --target x86_64-apple-darwin
           for arch in aarch64 x86_64; do
+            grep -aqF " ($GENTRAIL_BUILD)" "target/zig-darwin/$arch-apple-darwin/release/gentrail"
             tar --format=ustar -C "target/zig-darwin/$arch-apple-darwin/release" \
               -czf "gentrail-darwin-${arch/aarch64/arm64}.tar.gz" gentrail
           done

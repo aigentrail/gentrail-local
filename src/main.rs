@@ -353,7 +353,7 @@ fn run(arguments: impl Iterator<Item = OsString>) -> Result<ExitCode, String> {
     match command {
         Command::Help => write_output(HELP.as_bytes())?,
         Command::Version => {
-            write_output(concat!("gentrail ", env!("CARGO_PKG_VERSION"), "\n").as_bytes())?
+            write_output(format!("gentrail {}\n", gentrail_local::VERSION).as_bytes())?
         }
         Command::Doctor {
             scope,
