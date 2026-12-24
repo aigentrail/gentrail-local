@@ -11,6 +11,7 @@ use sha2::{Digest, Sha256};
 
 use crate::fix::{Diagnostics, RiskPattern, ToolClass};
 use crate::report::{Counts, Coverage, Report, Source};
+use crate::usage::{Response, Tokens};
 
 use crate::scan::RECORD_BYTES_MAX;
 const PENDING_MAX: usize = 4096;
@@ -92,7 +93,16 @@ pub(crate) struct RecordState {
     last_ts: Option<DateTime<Utc>>,
     saw_sidechain: bool,
     session_metrics: crate::report::ProjectMetrics,
+    /// Codex reports usage as running totals.
+    rollout: crate::saas::Rollout,
+    /// The latest responses. More records can still add to them.
+    responses: std::collections::VecDeque<Response>,
 }
+
+/// Records of the same response are close together, even with parallel subagents.
+const RESPONSES_MAX: usize = 32;
+/// The model name on messages that Claude Code writes itself, without a request.
+const SYNTHETIC_MODEL: &str = "<synthetic>";
 
 impl Clone for ScanDetector {
     fn clone(&self) -> Self {
@@ -180,44 +190,34 @@ struct UsageCost {
     total: Option<f64>,
 }
 
-fn is_frontier_model(model: &str) -> bool {
-    let lower = model.to_ascii_lowercase();
-    lower.contains("opus")
-        || lower.contains("o1")
-        || lower.contains("o3-pro")
-        || lower.contains("gpt-5-pro")
-        || lower.contains("ultra")
-}
-
-fn is_routine_read_only_turn(content: Option<&Content>) -> bool {
+/// Whether every tool call only reads or searches. `None` without calls.
+fn only_routine_tools(content: Option<&Content>) -> Option<bool> {
     let Some(Content::Blocks(blocks)) = content else {
-        return false;
+        return None;
     };
-    let mut saw_tool = false;
+    let mut routine = None;
     for block in blocks.iter().flatten() {
-        if !matches!(block.kind.as_deref(), Some("tool_use" | "toolCall")) {
-            continue;
-        }
-        saw_tool = true;
-        let name = block
-            .name
-            .as_deref()
-            .unwrap_or_default()
-            .to_ascii_lowercase();
-        let routine = matches!(
-            name.as_str(),
-            "read" | "read_file" | "glob" | "grep" | "find" | "search" | "ls" | "list_dir"
-        );
-        if !routine {
-            return false;
+        if matches!(block.kind.as_deref(), Some("tool_use" | "toolCall")) {
+            let name = block.name.as_deref().unwrap_or_default();
+            let reads = matches!(
+                name.to_ascii_lowercase().as_str(),
+                "read" | "read_file" | "glob" | "grep" | "find" | "search" | "ls" | "list_dir"
+            );
+            routine = Some(routine.unwrap_or(true) && reads);
         }
     }
-    saw_tool
+    routine
 }
 
 #[derive(Default, Deserialize)]
 #[serde(default)]
-struct Usage {
+struct CacheCreation {
+    ephemeral_1h_input_tokens: Option<u64>,
+}
+
+#[derive(Default, Deserialize)]
+#[serde(default)]
+struct Usage<'a> {
     input: Option<u64>,
     input_tokens: Option<u64>,
     output: Option<u64>,
@@ -228,19 +228,54 @@ struct Usage {
     #[serde(rename = "cacheWrite")]
     cache_write: Option<u64>,
     cache_creation_input_tokens: Option<u64>,
+    #[serde(borrow)]
+    cache_creation: Option<&'a RawValue>,
     cost: Option<UsageCost>,
+}
+
+impl Usage<'_> {
+    fn tokens(&self) -> Tokens {
+        let hour = self
+            .cache_creation
+            .and_then(|raw| serde_json::from_str::<CacheCreation>(raw.get()).ok())
+            .and_then(|writes| writes.ephemeral_1h_input_tokens);
+        Tokens {
+            input: self.input.or(self.input_tokens).unwrap_or(0),
+            output: self.output.or(self.output_tokens).unwrap_or(0),
+            cache_read: self
+                .cache_read
+                .or(self.cache_read_input_tokens)
+                .unwrap_or(0),
+            cache_write: self
+                .cache_write
+                .or(self.cache_creation_input_tokens)
+                .unwrap_or(0),
+            cache_write_1h: hour.unwrap_or(0),
+        }
+    }
+
+    fn recorded_micros(&self) -> u64 {
+        self.cost
+            .as_ref()
+            .and_then(|cost| cost.total)
+            .filter(|usd| usd.is_finite() && *usd > 0.0)
+            .map_or(0, |usd| (usd * 1_000_000.0).round() as u64)
+    }
 }
 
 #[derive(Default, Deserialize)]
 #[serde(default)]
 struct Message<'a> {
     #[serde(borrow)]
+    id: Option<&'a RawValue>,
+    #[serde(borrow)]
     content: Option<&'a RawValue>,
     #[serde(borrow)]
     role: Option<Cow<'a, str>>,
     #[serde(borrow)]
     model: Option<Cow<'a, str>>,
-    usage: Option<Usage>,
+    #[serde(borrow)]
+    usage: Option<Usage<'a>>,
     #[serde(rename = "toolCallId", borrow)]
     tool_call_id: Option<Cow<'a, str>>,
     #[serde(rename = "isError")]
@@ -308,6 +343,19 @@ struct Entry<'a> {
     message: Option<Message<'a>>,
     #[serde(borrow)]
     payload: Option<Payload<'a>>,
+    // Only on the messages and `model_usage` records of pi and omp. They stay raw,
+    // so another agent's field with the same name can't make a record invalid.
+    #[serde(borrow)]
+    id: Option<&'a RawValue>,
+    #[serde(borrow)]
+    model: Option<&'a RawValue>,
+    #[serde(borrow)]
+    usage: Option<&'a RawValue>,
+}
+
+fn model_name(name: Option<&str>) -> Option<String> {
+    let name = name?.trim();
+    (!name.is_empty()).then(|| name.chars().take(48).collect())
 }
 
 impl RecordState {
@@ -377,13 +425,19 @@ impl RecordState {
     pub(crate) fn finish(&self, report: &mut Report) {
         report.coverage.unresolved_tool_calls += self.unresolved_calls();
         report.diagnostics.merge(self.diagnostics.clone());
-        if self.active
-            || self.session_metrics.tool_calls > 0
-            || self.session_metrics.input_tokens > 0
-            || self.session_metrics.output_tokens > 0
-        {
-            let mut metrics = self.session_metrics.clone();
+        let mut metrics = self.session_metrics.clone();
+        for response in &self.responses {
+            response.add_to(&mut metrics);
+        }
+        let counted = metrics.usage().tokens.is_some();
+        if self.active || metrics.tool_calls > 0 || counted {
             metrics.sessions = 1;
+            // Antigravity and old Codex versions leave out the counts altogether. The
+            // other agents have a record for each response.
+            let silent = !matches!(self.source, Some(Source::Claude | Source::Pi | Source::Omp));
+            if !counted && (silent || metrics.tool_calls > 0) {
+                metrics.sessions_without_usage = 1;
+            }
             if self.saw_sidechain {
                 metrics.sub_agents = metrics.sub_agents.max(1);
             }
@@ -485,7 +539,12 @@ impl RecordState {
             return Ok(());
         };
         self.timestamp = Some(timestamp);
-        if timestamp < report.window_start || timestamp >= report.window_end_exclusive {
+        let in_window = timestamp >= report.window_start && timestamp < report.window_end_exclusive;
+        // Running totals need the records before the window as their baseline.
+        if source == Source::Codex {
+            self.observe_rollout(raw, &entry, in_window);
+        }
+        if !in_window {
             self.frustration = Default::default();
             self.sequence.break_chain();
             return Ok(());
@@ -537,73 +596,7 @@ impl RecordState {
         {
             self.saw_sidechain = true;
         }
-        if let Some(msg) = &entry.message {
-            if let Some(model) = msg
-                .model
-                .as_deref()
-                .map(str::trim)
-                .filter(|m| !m.is_empty())
-                && self.session_metrics.models.len() < 8
-            {
-                self.session_metrics
-                    .models
-                    .insert(model.chars().take(48).collect());
-            }
-            if let Some(usage) = &msg.usage {
-                let input = usage.input.or(usage.input_tokens).unwrap_or(0);
-                let output = usage.output.or(usage.output_tokens).unwrap_or(0);
-                let cache = usage
-                    .cache_read
-                    .or(usage.cache_read_input_tokens)
-                    .unwrap_or(0);
-                let cache_write = usage
-                    .cache_write
-                    .or(usage.cache_creation_input_tokens)
-                    .unwrap_or(0);
-                self.session_metrics.input_tokens =
-                    self.session_metrics.input_tokens.saturating_add(input);
-                self.session_metrics.output_tokens =
-                    self.session_metrics.output_tokens.saturating_add(output);
-                self.session_metrics.cache_read_tokens =
-                    self.session_metrics.cache_read_tokens.saturating_add(cache);
-                self.session_metrics.cache_write_tokens = self
-                    .session_metrics
-                    .cache_write_tokens
-                    .saturating_add(cache_write);
-                let micros = usage
-                    .cost
-                    .as_ref()
-                    .and_then(|c| c.total)
-                    .filter(|v| v.is_finite() && *v >= 0.0)
-                    .map(|usd| (usd * 1_000_000.0).round() as u64)
-                    .unwrap_or_else(|| {
-                        crate::model_prices::estimate_cost_micros(
-                            msg.model.as_deref(),
-                            input,
-                            output,
-                            cache,
-                            cache_write,
-                        )
-                    });
-                self.session_metrics.estimated_cost_micros = self
-                    .session_metrics
-                    .estimated_cost_micros
-                    .saturating_add(micros);
-                if let Some(model) = msg.model.as_deref()
-                    && is_frontier_model(model)
-                    && is_routine_read_only_turn(content.as_ref())
-                {
-                    self.session_metrics.frontier_routine_turns = self
-                        .session_metrics
-                        .frontier_routine_turns
-                        .saturating_add(1);
-                    self.session_metrics.frontier_routine_cost_micros = self
-                        .session_metrics
-                        .frontier_routine_cost_micros
-                        .saturating_add(micros);
-                }
-            }
-        }
+        self.observe_response(&entry, content.as_ref(), source);
         let counts = match source {
             Source::Claude => &mut report.claude,
             Source::Codex => &mut report.codex,
@@ -720,6 +713,125 @@ impl RecordState {
             _ => {}
         }
         Ok(())
+    }
+
+    /// Adds the usage of a Claude, pi or omp record.
+    fn observe_response(&mut self, entry: &Entry, content: Option<&Content>, source: Source) {
+        let hash = |parts: &[&str]| {
+            let digest = Sha256::digest(parts.join("\n").as_bytes());
+            u64::from_le_bytes(std::array::from_fn(|index| digest[index]))
+        };
+        let native = matches!(source, Source::Pi | Source::Omp);
+        // A `model_usage` record repeats the ID and time of the message it belongs
+        // to. Others stand for a separate request, such as one for a title.
+        let entry_key = || {
+            let time = entry.timestamp?.to_rfc3339();
+            Some(hash(&[entry.id?.get(), &time]))
+        };
+        if native && entry.kind.as_deref() == Some("model_usage") {
+            let usage = entry
+                .usage
+                .and_then(|raw| serde_json::from_str::<Usage>(raw.get()).ok())
+                .unwrap_or_default();
+            // A model on this computer reports zero tokens.
+            if usage.tokens().total() > 0 {
+                let model = raw_value(entry.model);
+                self.respond(Response {
+                    key: entry_key(),
+                    model: model_name(model.as_ref().and_then(Value::as_str)),
+                    tokens: usage.tokens(),
+                    recorded_micros: usage.recorded_micros(),
+                    routine: None,
+                });
+            }
+            return;
+        }
+        let Some(message) = &entry.message else {
+            return;
+        };
+        let model = model_name(message.model.as_deref());
+        let response = entry.kind.as_deref() == Some("assistant")
+            || message.role.as_deref() == Some("assistant")
+            || message.usage.is_some();
+        if !response || model.as_deref() == Some(SYNTHETIC_MODEL) {
+            return;
+        }
+        let usage = message.usage.as_ref();
+        let tokens = usage.map(Usage::tokens).unwrap_or_default();
+        let failed = matches!(message.stop_reason.as_deref(), Some("aborted" | "error"));
+        // A request that failed before the first token has nothing to count.
+        if failed && tokens.total() == 0 {
+            return;
+        }
+        self.respond(Response {
+            key: if native {
+                entry_key()
+            } else {
+                message.id.map(|id| hash(&[id.get()]))
+            },
+            model,
+            tokens,
+            recorded_micros: usage.map_or(0, Usage::recorded_micros),
+            routine: only_routine_tools(content),
+        });
+    }
+
+    /// Adds the usage of a Codex record.
+    fn observe_rollout(&mut self, raw: &[u8], entry: &Entry, in_window: bool) {
+        let kind = entry
+            .payload
+            .as_ref()
+            .and_then(|payload| payload.kind.as_deref());
+        if !matches!(
+            (entry.kind.as_deref(), kind),
+            (Some("turn_context"), _) | (Some("event_msg"), Some("token_count"))
+        ) {
+            return;
+        }
+        let Some(message) = serde_json::from_slice::<Value>(raw)
+            .ok()
+            .and_then(|record| self.rollout.message(&record, in_window, false))
+        else {
+            return;
+        };
+        let count = |key: &str| message["usage"][key].as_u64().unwrap_or_default();
+        let tokens = Tokens {
+            // Codex counts cache writes as input too.
+            input: count("input").saturating_sub(count("cacheWrite")),
+            output: count("output"),
+            cache_read: count("cacheRead"),
+            cache_write: count("cacheWrite"),
+            cache_write_1h: 0,
+        };
+        if tokens.total() > 0 {
+            self.respond(Response {
+                model: model_name(message["model"].as_str()),
+                tokens,
+                ..Response::default()
+            });
+        }
+    }
+
+    fn respond(&mut self, response: Response) {
+        if let Some(model) = &response.model
+            && self.session_metrics.models.len() < 8
+        {
+            self.session_metrics.models.insert(model.clone());
+        }
+        let same = self
+            .responses
+            .iter_mut()
+            .find(|open| open.key.is_some() && open.key == response.key);
+        if let Some(open) = same {
+            open.update(response);
+            return;
+        }
+        if self.responses.len() == RESPONSES_MAX
+            && let Some(done) = self.responses.pop_front()
+        {
+            done.add_to(&mut self.session_metrics);
+        }
+        self.responses.push_back(response);
     }
 
     fn observe_frustration(

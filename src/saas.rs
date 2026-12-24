@@ -705,9 +705,10 @@ pub fn build_otlp_payload(report: &Report, conn: &Connection) -> Value {
     }
 
     for (project, m) in &report.projects {
+        let usage = m.usage();
         let span_id = hex_id(&format!("{trace_id}:project:{project}"), 8);
         let models = m.models.iter().cloned().collect::<Vec<_>>().join(",");
-        spans.push(json!({
+        let mut span = json!({
             "traceId": trace_id,
             "spanId": span_id,
             "name": format!("gentrail.project.{project}"),
@@ -725,16 +726,26 @@ pub fn build_otlp_payload(report: &Report, conn: &Connection) -> Value {
                 attr_int("gentrail.sessions", i64::from(m.sessions)),
                 attr_int("gentrail.tool_calls", m.tool_calls as i64),
                 attr_int("gentrail.failed_tool_calls", m.failed_tool_calls as i64),
-                attr_int("gen_ai.usage.input_tokens", m.input_tokens as i64),
-                attr_int("gen_ai.usage.output_tokens", m.output_tokens as i64),
-                attr_int("gen_ai.usage.cache_read_tokens", m.cache_read_tokens as i64),
-                attr_int("gentrail.estimated_cost_micros", m.estimated_cost_micros as i64),
                 attr_int("gentrail.duration_ms", m.duration_ms as i64),
                 attr_int("gentrail.sub_agents", i64::from(m.sub_agents)),
                 attr_str("gen_ai.request.model", &models),
             ],
             "status": { "code": 1 }
-        }));
+        });
+        // Leave out unknown totals. The server would read a zero as a known value.
+        if let Some(attributes) = span["attributes"].as_array_mut() {
+            if let Some(tokens) = usage.tokens {
+                attributes.extend([
+                    attr_int("gen_ai.usage.input_tokens", tokens.input as i64),
+                    attr_int("gen_ai.usage.output_tokens", tokens.output as i64),
+                    attr_int("gen_ai.usage.cache_read_tokens", tokens.cache_read as i64),
+                ]);
+            }
+            if let Some(micros) = usage.cost_micros {
+                attributes.push(attr_int("gentrail.estimated_cost_micros", micros as i64));
+            }
+        }
+        spans.push(span);
     }
 
     json!({
@@ -2584,6 +2595,7 @@ fn detect_record_subagent(val: &Value) -> (bool, Option<String>, Option<String>)
 
 #[path = "saas_rollout.rs"]
 mod rollout;
+pub(crate) use rollout::Rollout;
 
 fn timestamp_ns(time: SystemTime) -> u64 {
     time.duration_since(UNIX_EPOCH)

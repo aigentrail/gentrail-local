@@ -54,6 +54,13 @@ matching result. Coverage checks include whole files, while activity counts use
 the scan window. Don’t add these categories together or divide unknown outcomes
 by calls.
 
+**Spend is an estimate.** Gentrail reads token counts from the agent logs. It
+uses the cost that the agent recorded, or else the list price of the model.
+Discounts and subscriptions aren’t included. `unknown` means that the logs have
+no token counts or that the model has no list price. A `+` after a total marks a
+minimum, and a note says what is missing. Potential savings add up avoidable
+cache writes, simple reads on expensive models and failed tool calls.
+
 | Choice                                     | What happens                                                                                                                                                      |
 | ------------------------------------------ | ----------------------------------------------------------------------------------------------------------------------------------------------------------------- |
 | Local analysis (default)                   | Gentrail finds patterns such as repeated failed commands, recurring corrections and possible personal data in tool output. No AI provider is involved.            |

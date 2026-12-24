@@ -5,6 +5,7 @@ mod tests;
 
 use crate::report::Report;
 use crate::scope::Scope;
+use crate::usage::usd;
 use std::ffi::OsStr;
 use std::io::Write;
 use std::path::{Path, PathBuf};
@@ -595,10 +596,7 @@ fn append_evidence_sections(
         totals.frustration.correction_turns,
         totals.repeated_tool_approaches,
     ));
-    let mut by_project: Vec<_> = projects
-        .iter()
-        .filter(|(_, m)| m.input_tokens > 0 || m.output_tokens > 0 || m.duration_ms > 0)
-        .collect();
+    let mut by_project: Vec<_> = projects.iter().collect();
     if !by_project.is_empty() {
         by_project.sort_by(|a, b| {
             b.1.estimated_cost_micros
@@ -607,9 +605,8 @@ fn append_evidence_sections(
         });
         output.push_str("\nProject breakdown (tokens, estimated cost, duration, sub-agents):\n");
         for (name, m) in by_project.into_iter().take(10) {
-            let cost_usd = m.estimated_cost_micros as f64 / 1_000_000.0;
+            let usage = m.usage();
             let mins = m.duration_ms as f64 / 60_000.0;
-            let total_tokens = m.input_tokens + m.output_tokens + m.cache_read_tokens;
             let models = if m.models.is_empty() {
                 "unknown".to_owned()
             } else {
@@ -621,11 +618,12 @@ fn append_evidence_sections(
                     .join(", ")
             };
             output.push_str(&format!(
-                "- {name}: {} sessions · {} calls ({} failed) · {} tokens (~${cost_usd:.2}) · {mins:.1}m · {} sub-agents · models: {models}\n",
+                "- {name}: {} sessions · {} calls ({} failed) · {} tokens (spend {}) · {mins:.1}m · {} sub-agents · models: {models}\n",
                 m.sessions,
                 m.tool_calls,
                 m.failed_tool_calls,
-                total_tokens,
+                usage.tokens_text(),
+                usage.cost_text(),
                 m.sub_agents,
             ));
         }
@@ -1016,16 +1014,21 @@ impl Diagnostics {
 /// and the scope *kind* are included. Never call a transcript-to-text formatter here.
 pub fn prompt(report: &Report, scope: &Scope) -> String {
     let mut output = report.plain_text(scope);
-    let savings = report.cost_savings_summary();
-    if savings.total_cost_micros > 0 {
+    let usage = report.usage();
+    if !report.projects.is_empty() {
         output.push_str(&format!(
-            "\nEstimated cost & recoverable savings:\n- Estimated spend: ${:.2}\n- Potential savings: ${:.2} ({}% recoverable)\n- Prompt cache-write waste: ${:.2}\n- Over-provisioned frontier model turns: ${:.2}\n- Failed/retry tool call waste: ${:.2}\n",
-            savings.total_cost_micros as f64 / 1_000_000.0,
-            savings.total_savings_micros as f64 / 1_000_000.0,
+            "\nEstimated cost & recoverable savings:\n- Estimated spend: {}\n- Potential savings: {}\n",
+            usage.cost_text(),
+            usage.savings_text(),
+        ));
+    }
+    if let Some(savings) = usage.savings {
+        output.push_str(&format!(
+            "- Recoverable share of the known spend: {}%\n- Prompt cache-write waste: {}\n- Over-provisioned frontier model turns: {}\n- Failed/retry tool call waste: {}\n",
             savings.recoverable_pct,
-            savings.cache_write_waste_micros as f64 / 1_000_000.0,
-            savings.overprovisioned_savings_micros as f64 / 1_000_000.0,
-            savings.retry_waste_micros as f64 / 1_000_000.0,
+            usd(savings.cache_write_waste_micros),
+            usd(savings.overprovisioned_savings_micros),
+            usd(savings.retry_waste_micros),
         ));
     }
     for (heading, values) in [

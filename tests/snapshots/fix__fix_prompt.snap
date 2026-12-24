@@ -1,6 +1,5 @@
 ---
 source: tests/fix.rs
-assertion_line: 96
 expression: "prompts[0]"
 ---
 gentrail / local scan
@@ -17,6 +16,9 @@ Antigravity      0      0       0      0      0    0
 
 Total            0      8       7      1      8    8
 
+Tokens & spend: unknown
+  These logs have no token counts that Gentrail can read.
+
 Session friction
 Agent        Correction turns  Repeated prompts  Rapid aborts  Tool failure streaks
 Claude Code                 0                 0             0                     1
@@ -29,6 +31,10 @@ Total                       0                 0             0                   
 Coverage: 1 files · 13 missing roots · 0 unreadable · 0 unsupported files
 Records: 0 invalid · 0 unsupported · 0 undated
 Outcomes: 0 unmatched · 0 unknown · 0 unresolved
+
+Estimated cost & recoverable savings:
+- Estimated spend: unknown
+- Potential savings: unknown
 
 Top retry loops by tool category:
 - Shell: 1
@@ -57,7 +63,7 @@ Turn & behavioral signals:
 - Failure streaks: 1, Rapid aborts: 0, Repeated prompts: 0, Post-failure turns: 0, Repeated tool approaches: 0
 
 Project breakdown (tokens, estimated cost, duration, sub-agents):
-- other: 1 sessions · 8 calls (7 failed) · 0 tokens (~$0.00) · 0.0m · 0 sub-agents · models: unknown
+- other: 1 sessions · 8 calls (7 failed) · unknown tokens (spend unknown) · 0.0m · 0 sub-agents · models: unknown
 
 Only PII-redacted aggregates, normalized error signatures, and recurring cross-session prompt patterns are included, not raw transcripts or session IDs. Counts do not establish causes. Missing roots, unknown outcomes and scan bounds limit coverage.
 

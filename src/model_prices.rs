@@ -2,6 +2,7 @@
 //! `tools/sync-model-prices.sh` into `model_prices.tsv`. The table is parsed
 //! once into a sorted slice, so lookups are binary searches with no allocation.
 
+use crate::usage::Tokens;
 use std::sync::OnceLock;
 
 const SOURCE: &str = include_str!("model_prices.tsv");
@@ -13,9 +14,9 @@ pub struct ModelPrice {
     pub input: f64,
     /// USD per 1M output tokens.
     pub output: f64,
-    /// USD per 1M cache-read tokens (0.0 if provider has no cache-read rate).
+    /// USD per 1M cache-read tokens. Without a rate (0.0) they cost as much as input.
     pub cache_read: f64,
-    /// USD per 1M cache-write tokens (0.0 falls back to 1.25x input when writing).
+    /// USD per 1M cache-write tokens. Without a rate (0.0) they cost as much as input.
     pub cache_write: f64,
 }
 
@@ -152,40 +153,41 @@ pub fn lookup(model: &str) -> Option<ModelPrice> {
     None
 }
 
-/// Estimate turn cost in micro-dollars (1 USD = 1_000_000 micros). Uses the
-/// synced `models.dev` list price when the model is known, falling back to a
-/// conservative blended estimate only for truly unknown models.
-pub fn estimate_cost_micros(
-    model: Option<&str>,
-    input: u64,
-    output: u64,
-    cache_read: u64,
-    cache_write: u64,
-) -> u64 {
-    if let Some(price) = model.and_then(lookup) {
-        let cw_rate = if price.cache_write > 0.0 {
-            price.cache_write
-        } else {
-            price.input * 1.25
-        };
-        let cr_rate = if price.cache_read > 0.0 {
-            price.cache_read
-        } else {
-            price.input * 0.1
-        };
-        // Prices are USD per 1M tokens, which equals micro-USD per single token!
-        let micros = (input as f64) * price.input
-            + (output as f64) * price.output
-            + (cache_read as f64) * cr_rate
-            + (cache_write as f64) * cw_rate;
-        return micros.max(0.0).round() as u64;
+impl ModelPrice {
+    /// The list price in micro-dollars. A rate of USD per 1M tokens is the same as
+    /// micro-dollars per token.
+    pub fn cost_micros(&self, tokens: &Tokens) -> u64 {
+        let micros = tokens.input as f64 * self.input
+            + tokens.output as f64 * self.output
+            + tokens.cache_read as f64 * self.cache_read_rate()
+            + self.cache_write_micros(tokens);
+        micros.max(0.0).round() as u64
     }
-    // Fallback when model is absent or unknown.
-    input
-        .saturating_mul(3)
-        .saturating_add(output.saturating_mul(15))
-        .saturating_add(cache_read / 3)
-        .saturating_add(cache_write.saturating_mul(4))
+
+    /// What the cache writes cost beyond reading the same tokens from the cache.
+    pub(crate) fn cache_write_premium_micros(&self, tokens: &Tokens) -> u64 {
+        let reads = tokens.cache_write as f64 * self.cache_read_rate();
+        (self.cache_write_micros(tokens) - reads).max(0.0).round() as u64
+    }
+
+    fn cache_read_rate(&self) -> f64 {
+        if self.cache_read > 0.0 {
+            self.cache_read
+        } else {
+            self.input
+        }
+    }
+
+    fn cache_write_micros(&self, tokens: &Tokens) -> f64 {
+        let hour = tokens.cache_write_1h.min(tokens.cache_write);
+        let rate = if self.cache_write > 0.0 {
+            self.cache_write
+        } else {
+            self.input
+        };
+        // Anthropic bills writes to its one-hour cache at twice the input price.
+        (tokens.cache_write - hour) as f64 * rate + hour as f64 * self.input * 2.0
+    }
 }
 
 #[cfg(test)]
@@ -209,5 +211,28 @@ mod tests {
                 cache_write: 1.25,
             })
         );
+    }
+
+    // Regression: Unlisted models and cache rates had made-up prices.
+    #[test]
+    fn prices_come_from_the_table() {
+        let tokens = Tokens {
+            input: 100,
+            output: 10,
+            cache_read: 1000,
+            cache_write: 200,
+            cache_write_1h: 50,
+        };
+        assert_eq!(lookup("acme-coder-9"), None);
+        // 100 at $1, 10 at $5, 1000 at $0.10, 150 at $1.25 and 50 at $2 per 1M.
+        let haiku = lookup("claude-haiku-4-5").map(|price| price.cost_micros(&tokens));
+        assert_eq!(haiku, Some(538));
+        // Without cache rates, 1300 input tokens at $30 and 10 at $180 per 1M.
+        let writes = Tokens {
+            cache_write_1h: 0,
+            ..tokens
+        };
+        let pro = lookup("gpt-5.4-pro").map(|price| price.cost_micros(&writes));
+        assert_eq!(pro, Some(40_800));
     }
 }

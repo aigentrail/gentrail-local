@@ -14,7 +14,7 @@ use std::path::Path;
 use std::time::SystemTime;
 
 pub(crate) const RECORD_BYTES_MAX: usize = 16 << 20;
-const ANALYSIS_VERSION: &str = "analysis-v15";
+const ANALYSIS_VERSION: &str = "analysis-v16";
 const PREFIX_HASH_WINDOW: usize = 4096;
 const LINE_READER_CAPACITY: usize = 64 * 1024;
 const DEPTH_MAX: u32 = 32;

@@ -22,11 +22,23 @@ and this project adheres to
 
 ### Fixed
 
+- Token and spend totals match the agent logs, and they are the same in the
+  terminal, `scan --text`, `scan --json` and `fix`. Codex sessions used to show
+  no tokens. Claude Code repeats a response in its log while it streams, and
+  each copy was counted. Totals now include cache writes and the extra requests
+  that omp makes, such as for titles.
+- A total that Gentrail can't know says `unknown` with the reason, not 0. A `+`
+  marks a minimum, for example when one session has no token counts. Models
+  without a list price used to get a made-up price. They now show their tokens
+  with `unknown` spend. Potential savings use the price of each model.
+- `scan --json` has a new `usage` object with tokens, estimated spend and
+  potential savings. Unknown totals are `null`, and `notes` has the reasons. The
+  summary that `gentrail connect` uploads doesn't include it.
 - The See page always shows projects, estimated spend and potential savings. A
   scan used to drop these totals, so the section disappeared. Without token
   counts in the logs, the page says `unknown` and gives the reason. Smaller
-  terminals show the totals too, and `scan --json --recommendations` has the same
-  numbers, with `null` for unknown. Tool counts now leave out activity from
+  terminals show the totals too, and `scan --json --recommendations` has the
+  same numbers, with `null` for unknown. Tool counts now leave out activity from
   before the scan window, so they add up to the number of calls. For this, the
   local `history.db` now keeps each session's project folder name, without the
   path. The first scan after the update reads all history files again.

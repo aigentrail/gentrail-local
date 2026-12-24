@@ -2781,7 +2781,7 @@ fn draw_overview_dashboard(
         7 + scored.len().min(4) as u16
     };
     let single_stats_row = area.width >= 150;
-    let note_height = u16::from(usage.note.is_some());
+    let note_height = usage.notes.len() as u16;
     let stats_height = if single_stats_row { 2 } else { 3 };
     // List as many projects as fit beside the other sections. When none fit, SEE
     // gives up its spare tool rows.
@@ -2904,7 +2904,12 @@ fn draw_overview_dashboard(
         [tokens, vec![Span::styled("  ·  ", muted)], spend].concat(),
     ));
     if hidden {
-        stats_lines.extend(usage.note.clone().map(|note| Line::styled(note, muted)));
+        stats_lines.extend(
+            usage
+                .notes
+                .iter()
+                .map(|note| Line::styled(note.clone(), muted)),
+        );
     }
     frame.render_widget(Paragraph::new(stats_lines), stats_row);
 
@@ -3193,7 +3198,12 @@ fn draw_overview_dashboard(
                 Span::styled(models, muted),
             ]));
         }
-        p_lines.extend(usage.note.clone().map(|note| Line::styled(note, muted)));
+        p_lines.extend(
+            usage
+                .notes
+                .iter()
+                .map(|note| Line::styled(note.clone(), muted)),
+        );
         frame.render_widget(Paragraph::new(p_lines), p_inner);
     }
 
@@ -3322,7 +3332,12 @@ fn scan_details(
     let usage = analysis.report.usage();
     if sessions > 0 {
         lines.extend(usage_totals(palette, analysis, &usage).map(Line::from));
-        lines.extend(usage.note.clone().map(|note| Line::styled(note, muted)));
+        lines.extend(
+            usage
+                .notes
+                .iter()
+                .map(|note| Line::styled(note.clone(), muted)),
+        );
     }
     if !coverage.by_source.is_empty() {
         lines.push(Line::styled(result_title(analysis), bold));

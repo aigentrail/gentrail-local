@@ -1,6 +1,12 @@
 #![allow(clippy::unwrap_used)]
 
-use gentrail_local::{analysis, report::Report, scan, scope::Scope};
+use gentrail_local::{
+    analysis,
+    report::Report,
+    saas::{Connection, WhenUnreachable, build_otlp_payload},
+    scan,
+    scope::Scope,
+};
 use serde_json::{Value, json};
 use std::{collections::BTreeMap, fs, io::Write, path::Path};
 
@@ -127,4 +133,255 @@ fn antigravity_sessions_follow_the_scan_window() {
         assert!(report.projects.is_empty(), "{name}");
         assert!(report.agy.tool_stats.is_empty(), "{name}");
     }
+}
+
+fn omp(second: u32, id: &str, record: Value) -> Value {
+    let mut record = record;
+    record["id"] = json!(id);
+    record["timestamp"] = json!(format!("2026-01-10T10:00:{second:02}Z"));
+    record
+}
+
+fn omp_answer(second: u32, id: &str, model: &str, usage: Value) -> Value {
+    let message = json!({"role":"assistant","model":model,"content":[],"usage":usage});
+    omp(second, id, json!({"type":"message","message":message}))
+}
+
+fn codex(at: &str, kind: &str, payload: Value) -> Value {
+    json!({"timestamp":at,"type":kind,"payload":payload})
+}
+
+/// Codex counts cached reads as input.
+fn codex_count(at: &str, total: [u64; 3], last: Option<[u64; 3]>) -> Value {
+    let counts = |[input, cached, output]: [u64; 3]| {
+        json!({"input_tokens":input,"cached_input_tokens":cached,
+            "output_tokens":output,"total_tokens":input + output})
+    };
+    let info = json!({"total_token_usage":counts(total),"last_token_usage":last.map(counts)});
+    codex(at, "event_msg", json!({"type":"token_count","info":info}))
+}
+
+#[test]
+fn totals_match_the_source_records() {
+    const CLAUDE: &str = ".claude/projects/shop/session.jsonl";
+    const CODEX: &str = ".codex/sessions/2026/01/rollout-api.jsonl";
+    const OMP: &str = ".omp/agent/sessions/shop/session.jsonl";
+    let day = "2026-01-10T10:00:00Z";
+    let sonnet = "claude-sonnet-4-6";
+    let claude = |id, output| {
+        let usage = json!({"input_tokens":1000,"output_tokens":output,
+            "cache_read_input_tokens":8000,"cache_creation_input_tokens":2000,
+            "cache_creation":{"ephemeral_1h_input_tokens":2000}});
+        claude_turn(day, id, sonnet, Some(usage)).to_vec()
+    };
+    let cases: [(&str, &str, Vec<Value>, [Value; 3]); 7] = [
+        (
+            // Claude repeats a response for each block. One-hour cache writes cost
+            // twice the input price.
+            "streamed response",
+            CLAUDE,
+            [claude("1", 1), claude("1", 100)].concat(),
+            [json!(11_100), json!(0.0189), json!(true)],
+        ),
+        (
+            // The first count is before the window. The last one has no delta.
+            "running totals",
+            CODEX,
+            vec![
+                codex(
+                    "2025-12-01T10:00:00Z",
+                    "turn_context",
+                    json!({"model":"gpt-5.4"}),
+                ),
+                codex_count("2025-12-01T10:00:01Z", [900, 0, 90], Some([900, 0, 90])),
+                codex(
+                    day,
+                    "event_msg",
+                    json!({"type":"user_message","message":"hi"}),
+                ),
+                codex_count(day, [5900, 4000, 340], Some([5000, 4000, 250])),
+                codex_count(day, [5900, 4000, 340], Some([5000, 4000, 250])),
+                codex_count(day, [12_900, 10_000, 740], None),
+            ],
+            [json!(12_650), json!(0.01725), json!(true)],
+        ),
+        (
+            // A recorded cost wins over the list price, but a recorded zero doesn't.
+            // The title is a separate request. The last record repeats an answer.
+            "recorded costs",
+            OMP,
+            vec![
+                omp_answer(
+                    1,
+                    "a",
+                    sonnet,
+                    json!({"input":2000,"output":500,"cost":{"total":0.02}}),
+                ),
+                omp_answer(
+                    2,
+                    "b",
+                    "claude-haiku-4-5",
+                    json!({"input":3000,"output":100,"cost":{"total":0}}),
+                ),
+                omp(
+                    3,
+                    "c",
+                    json!({"type":"model_usage","model":"small","usage":{"input":90,"output":10,"cost":{"total":0.001}}}),
+                ),
+                omp(
+                    2,
+                    "b",
+                    json!({"type":"model_usage","model":"claude-haiku-4-5","usage":{"input":3000,"output":100}}),
+                ),
+            ],
+            [json!(5700), json!(0.0245), json!(true)],
+        ),
+        (
+            "no list price",
+            OMP,
+            vec![omp_answer(
+                1,
+                "a",
+                "acme-coder-9",
+                json!({"input":4000,"output":600,"cost":{"total":0}}),
+            )],
+            [json!(4600), Value::Null, json!(true)],
+        ),
+        (
+            "no counts",
+            CLAUDE,
+            claude_turn(day, "1", sonnet, None).to_vec(),
+            [Value::Null, Value::Null, json!(false)],
+        ),
+        (
+            "zero counts",
+            OMP,
+            vec![omp_answer(
+                1,
+                "a",
+                "local",
+                json!({"input":0,"output":0,"cost":{"total":0}}),
+            )],
+            [Value::Null, Value::Null, json!(false)],
+        ),
+        (
+            "some counts",
+            CLAUDE,
+            [
+                claude("1", 100),
+                claude_turn(day, "2", sonnet, None).to_vec(),
+            ]
+            .concat(),
+            [json!(11_100), json!(0.0189), json!(false)],
+        ),
+    ];
+    for (name, path, records, expected) in cases {
+        let home = tempfile::tempdir().unwrap();
+        write(home.path(), path, &records);
+        let usage = scan_all_ways(home.path(), END).usage_json();
+        let keys = ["tokens", "estimated_cost_usd", "tokens_complete"];
+        assert_eq!(
+            keys.map(|key| usage[key].clone()),
+            expected,
+            "{name}: {usage}"
+        );
+        // Every total that is missing or a minimum has a reason.
+        let complete = usage["cost_complete"] == true;
+        assert_eq!(
+            usage["notes"].as_array().unwrap().is_empty(),
+            complete,
+            "{name}"
+        );
+    }
+}
+
+#[test]
+fn a_response_split_between_two_scans_counts_once() {
+    let home = tempfile::tempdir().unwrap();
+    let path = ".claude/projects/shop/session.jsonl";
+    let usage = |output| Some(json!({"input_tokens":1000,"output_tokens":output}));
+    let turn = |output| {
+        claude_turn(
+            "2026-01-10T10:00:00Z",
+            "1",
+            "claude-sonnet-4-6",
+            usage(output),
+        )
+    };
+    write(home.path(), path, &turn(1));
+    assert_eq!(scan_all_ways(home.path(), END).usage_json()["tokens"], 1001);
+    write(home.path(), path, &turn(100)[1..]);
+    assert_eq!(scan_all_ways(home.path(), END).usage_json()["tokens"], 1100);
+}
+
+#[test]
+fn unknown_totals_are_never_reported_as_zero() {
+    let home = tempfile::tempdir().unwrap();
+    let day = "2026-01-10T10:00:00Z";
+    let usage = json!({"input_tokens":4000,"output_tokens":600});
+    let known = claude_turn(day, "1", "claude-sonnet-4-6", Some(usage.clone()));
+    let mut unpriced = claude_turn(day, "2", "acme-coder-9", Some(usage));
+    let mut uncounted = claude_turn(day, "3", "claude-sonnet-4-6", None);
+    unpriced[0]["cwd"] = json!("/work/lab");
+    uncounted[0]["cwd"] = json!("/work/old");
+    for (name, turn) in [
+        ("known", known),
+        ("unpriced", unpriced),
+        ("uncounted", uncounted),
+    ] {
+        write(
+            home.path(),
+            &format!(".claude/projects/{name}/session.jsonl"),
+            &turn,
+        );
+    }
+    let report = scan_all_ways(home.path(), END);
+
+    let text = report.plain_text(&Scope::User);
+    assert!(text.contains("Tokens & spend: 9,200+ tokens"), "{text}");
+    assert!(text.contains("spend $0.02+"), "{text}");
+    assert!(text.contains("missing in 1 of 3 sessions"), "{text}");
+    assert!(
+        text.contains("4,600 tokens: no list price for acme-coder-9"),
+        "{text}"
+    );
+
+    let prompt = gentrail_local::fix::prompt(&report, &Scope::User);
+    assert!(
+        prompt.contains("- shop: 1 sessions · 1 calls (0 failed) · 4,600 tokens (spend $0.02)")
+    );
+    assert!(
+        prompt.contains("- lab: 1 sessions · 1 calls (0 failed) · 4,600 tokens (spend unknown)")
+    );
+    assert!(
+        prompt.contains("- old: 1 sessions · 1 calls (0 failed) · unknown tokens (spend unknown)")
+    );
+
+    let connection = Connection {
+        client: "claude".into(),
+        agent_id: "synthetic".into(),
+        org_id: None,
+        endpoint: "http://127.0.0.1:9".into(),
+        ingest_endpoint: None,
+        api_key: "synthetic".into(),
+        when_unreachable: WhenUnreachable::default(),
+        approval_wait_seconds: 0,
+    };
+    let payload = build_otlp_payload(&report, &connection);
+    let spans = &payload["resourceSpans"][0]["scopeSpans"][0]["spans"];
+    let sent = |project: &str| {
+        let name = format!("gentrail.project.{project}");
+        let spans = spans.as_array().unwrap();
+        let span = spans.iter().find(|span| span["name"] == *name).unwrap();
+        let keys = span["attributes"].as_array().unwrap().iter();
+        let keys: Vec<_> = keys.map(|item| item["key"].as_str().unwrap()).collect();
+        [
+            "gen_ai.usage.input_tokens",
+            "gentrail.estimated_cost_micros",
+        ]
+        .map(|key| keys.contains(&key))
+    };
+    assert_eq!(sent("shop"), [true, true]);
+    assert_eq!(sent("lab"), [true, false]);
+    assert_eq!(sent("old"), [false, false]);
 }

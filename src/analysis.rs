@@ -169,7 +169,7 @@ impl Analysis {
             "failed_tool_calls": total.failed_tool_calls,
             "outcomes_classified": classified,
             "outcomes_unknown": unknown,
-            "tokens": usage.tokens,
+            "tokens": usage.tokens.map(|tokens| tokens.total()),
             "estimated_cost_usd": usage.cost_micros.map(|micros| micros as f64 / 1_000_000.0),
             "risky_commands": total.potentially_risky_actions,
             "pii_matches": total.potential_pii_outputs,

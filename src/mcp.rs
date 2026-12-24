@@ -376,6 +376,7 @@ fn tool_run_scan(home: &Path, default_scope: &Scope, args: &Value) -> Result<Val
     Ok(json!({
         "scope": scan_scope.name(),
         "report": analysis.report,
+        "usage": analysis.report.usage_json(),
         "evidence_packet": evidence_packet,
         "recommendations": recommendations,
     }))
