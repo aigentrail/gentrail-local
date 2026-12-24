@@ -10,6 +10,7 @@ mod fast_jsonl;
 pub(crate) mod live;
 mod multi;
 mod otlp_proto;
+mod progress;
 mod receipts;
 mod upload;
 
@@ -20,6 +21,7 @@ pub use multi::{
     sync_all_sessions_with_options, zero_session_hint,
 };
 pub use otlp_proto::OtlpWireFormat;
+pub use progress::ImportProgress;
 
 use crate::{fix::Agent, report::Report, scope::Scope};
 use attribution::{ProjectNames, project_attr};
@@ -831,39 +833,6 @@ impl Default for ImportOptions {
     }
 }
 
-/// Live progress snapshot emitted during bulk history upload.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize)]
-pub struct ImportProgress {
-    pub batches_completed: usize,
-    pub batches_total: usize,
-    pub spans_submitted: usize,
-    pub spans_accepted: usize,
-    pub spans_total: usize,
-    pub sessions_completed: usize,
-    pub sessions_resumed: usize,
-    pub sessions_total: usize,
-    pub retries: usize,
-    pub throttled: bool,
-    pub elapsed_ms: u64,
-}
-
-impl ImportProgress {
-    /// The uploader starts sending while the scanner is still finding sessions.
-    pub fn counts(&self) -> String {
-        if self.batches_total == 0 {
-            format!(
-                "{} batches, {} spans submitted (scanning)",
-                self.batches_completed, self.spans_submitted
-            )
-        } else {
-            format!(
-                "{}/{} batches, {}/{} spans submitted",
-                self.batches_completed, self.batches_total, self.spans_submitted, self.spans_total
-            )
-        }
-    }
-}
-
 /// Backfills individual historical tool-call observations and per-turn model
 /// usage records for `agent` to SaaS (default last 30 days) and refreshes the
 /// cached `PolicyBundle` (best-effort, ETag).
@@ -942,6 +911,9 @@ pub struct HistoryImportReport {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub project_names: Option<&'static str>,
     pub sessions_skipped_resumed: usize,
+    /// Spans that earlier runs uploaded from the files skipped by this one.
+    /// With `spans_submitted`, this covers every file with usage.
+    pub spans_already_imported: usize,
     /// Session files that could not be read in full. Never checkpointed.
     #[serde(skip_serializing_if = "is_zero")]
     pub sessions_incomplete: usize,
@@ -1718,6 +1690,11 @@ fn epoch_scope_key(scope_base: &str, epoch: u64) -> String {
     format!("v3:{scope_base}:e{epoch}")
 }
 
+/// Identifies a history file in checkpoints without storing its path.
+fn path_key(path: &Path) -> String {
+    hex_id(&path.display().to_string(), 32)
+}
+
 /// Fast bounded content fingerprint (first 4 KiB + last 4 KiB) so same-size
 /// in-place edits within a single filesystem timestamp tick cannot silently skip.
 fn hash_file_head_tail(path: &Path, byte_len: u64) -> Option<String> {
@@ -2103,6 +2080,7 @@ fn import_target_in_scope(
     report.tool_calls_found = collected.tool_calls_found;
     report.usage_records_found = collected.usage_records_found;
     report.sessions_skipped_resumed = collected.sessions_skipped_resumed;
+    report.spans_already_imported = collected.spans_already_imported;
     report.sessions_incomplete = collected.sessions_incomplete;
     report.coverage = collected.coverage;
     report.supporting_requests = matches!(target, CollectTarget::Builtin(Agent::Omp))
@@ -2130,6 +2108,7 @@ fn collect(
             .collect(),
         CollectTarget::Custom(spec) => vec![spec],
     };
+    let mut roots = Vec::new();
     for spec in specs {
         // Some installations link their session root to another directory
         // under HOME. Never follow that link outside the selected home.
@@ -2145,18 +2124,42 @@ fn collect(
                 collected.coverage.folders_not_read += 1;
                 continue;
             }
-            match spec.sessions.format {
+            roots.push((root, &spec.sessions.format));
+        }
+    }
+    if let Some(writer) = &collected.writer {
+        // Uploads hold back the reader, so only a listing made in advance can
+        // tell how much is left.
+        let (mut paths, mut files) = (Vec::new(), HistoryCoverage::default());
+        for (root, format) in &roots {
+            match format {
                 crate::harness::SessionFormat::Jsonl => {
-                    collect_session_records(&root, ctx, &mut collected, 0)?;
+                    collect_jsonl_paths(root, 0, &mut paths, &mut files);
                 }
                 crate::harness::SessionFormat::Sqlite => {
-                    conversations::collect(&root, ctx, &mut collected)?;
+                    paths.extend(conversations::list(root, &mut files));
                 }
+            }
+        }
+        writer.expect_files(
+            files.found + paths.len(),
+            paths
+                .iter()
+                .map(|path| (path_key(path), ctx.bytes_to_send(path))),
+        );
+    }
+    for (root, format) in &roots {
+        match format {
+            crate::harness::SessionFormat::Jsonl => {
+                collect_session_records(root, ctx, &mut collected, 0)?;
+            }
+            crate::harness::SessionFormat::Sqlite => {
+                conversations::collect(root, ctx, &mut collected)?;
             }
         }
     }
     if let Some(writer) = collected.writer.take() {
-        writer.finish()?;
+        writer.finish(collected.coverage)?;
     }
     Ok(collected)
 }
@@ -2176,8 +2179,12 @@ impl ThrottleState {
         }
     }
 
+    fn pause_until(&self) -> Instant {
+        *self.pause_until.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
     fn is_throttled(&self) -> bool {
-        *self.pause_until.lock().unwrap_or_else(|e| e.into_inner()) > Instant::now()
+        self.pause_until() > Instant::now()
     }
 
     fn advance_pause(&self, delay: Duration) {
@@ -2394,6 +2401,7 @@ struct SessionMeta {
 struct CollectedImport {
     sessions_found: usize,
     sessions_skipped_resumed: usize,
+    spans_already_imported: usize,
     sessions_incomplete: usize,
     tool_calls_found: usize,
     usage_records_found: usize,
@@ -2403,6 +2411,20 @@ struct CollectedImport {
 }
 
 impl CollectedImport {
+    /// Records what happened to one listed file.
+    fn count(&mut self, outcome: Outcome, path_key: &str) {
+        self.coverage.add(outcome);
+        if let Some(writer) = &self.writer {
+            writer.file_done(self.coverage, path_key);
+        }
+    }
+
+    /// An earlier run uploaded this file, and the server confirmed it.
+    fn skip(&mut self, checkpoint: &FileFingerprint) {
+        self.sessions_skipped_resumed += 1;
+        self.spans_already_imported += checkpoint.spans_accepted;
+    }
+
     fn add_session_iter<I>(
         &mut self,
         meta: SessionMeta,
@@ -2447,6 +2469,28 @@ struct CollectContext<'a> {
     strip_args: bool,
     collect_spans: bool,
     resume_scope: Option<&'a BTreeMap<String, FileFingerprint>>,
+}
+
+impl CollectContext<'_> {
+    /// Size of a file that this import probably has to upload, from its
+    /// metadata alone. Zero for a file that is unchanged since an earlier
+    /// import, or older than the selected window.
+    fn bytes_to_send(&self, path: &Path) -> u64 {
+        let (Ok(meta), Some(modified)) = (fs::metadata(path), conversations::modified(path)) else {
+            return 0;
+        };
+        let at = modified.duration_since(UNIX_EPOCH).unwrap_or_default();
+        let unchanged = self
+            .resume_scope
+            .and_then(|scope| scope.get(&path_key(path)))
+            .is_some_and(|saved| {
+                (saved.mtime_secs, saved.mtime_nanos) == (at.as_secs(), at.subsec_nanos())
+            });
+        if unchanged || self.cutoff.is_some_and(|cutoff| modified < cutoff) {
+            return 0;
+        }
+        meta.len()
+    }
 }
 
 struct ParsedToolCall {
@@ -2676,8 +2720,7 @@ fn collect_session_records(
                         Ok(outcome) => out_lock
                             .lock()
                             .unwrap_or_else(|e| e.into_inner())
-                            .coverage
-                            .add(outcome),
+                            .count(outcome, &path_key(path)),
                         Err(err) => {
                             if let Ok(mut slot) = first_err.lock() {
                                 slot.get_or_insert(err);
@@ -2723,14 +2766,14 @@ impl SessionFile {
             return Err(Outcome::Excluded);
         }
         let path_text = path.display().to_string();
-        let path_key = hex_id(&path_text, 32);
+        let path_key = path_key(path);
         let fingerprint = file_fingerprint(path, &meta, 0);
         if let Some(fp) = &fingerprint
             && let Some(existing) = ctx.resume_scope.and_then(|scope| scope.get(&path_key))
             && fingerprint_matches(existing, fp)
         {
             if let Ok(mut guard) = out_lock.lock() {
-                guard.sessions_skipped_resumed += 1;
+                guard.skip(existing);
             }
             return Err(Outcome::AlreadyImported);
         }
@@ -2903,7 +2946,7 @@ fn process_jsonl_file(
     // mtime is only a fallback for undated events: appending one call
     // must not import the entire lifetime of a long-running session.
     let mtime = meta.modified().ok();
-    let path_key = hex_id(&path.display().to_string(), 32);
+    let path_key = path_key(path);
     let path_text = first_location
         .as_deref()
         .unwrap_or(path)
@@ -2917,7 +2960,7 @@ fn process_jsonl_file(
         && fingerprint_matches(existing, fp)
     {
         if let Ok(mut guard) = out_lock.lock() {
-            guard.sessions_skipped_resumed += 1;
+            guard.skip(existing);
         }
         return Ok(Outcome::AlreadyImported);
     }

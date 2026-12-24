@@ -1372,23 +1372,13 @@ impl Screen {
                             ..crate::saas::ImportOptions::default()
                         };
                         let on_progress = |agent: fix::Agent, p: crate::saas::ImportProgress| {
-                            let throttle = if p.throttled { " · throttled, backing off" } else { "" };
-                            let rate = if p.elapsed_ms > 0 {
-                                (p.spans_submitted as u128 * 1000) / u128::from(p.elapsed_ms)
-                            } else {
-                                0
-                            };
-                            let _ = sender.try_send(TaskEvent::Progress(format!(
-                                "Importing {} ({}, {}): {} ({} spans/s) · {} sessions done, {} resumed{}",
+                            let label = format!(
+                                "{} ({}, {})",
                                 agent.name(),
                                 window.label(),
                                 tool_args.label(),
-                                p.counts(),
-                                rate,
-                                p.sessions_completed,
-                                p.sessions_resumed,
-                                throttle,
-                            )));
+                            );
+                            let _ = sender.try_send(TaskEvent::Progress(p.lines(&label).join("\n")));
                         };
                         let end = std::time::SystemTime::now();
                         let failed = |e: String| {

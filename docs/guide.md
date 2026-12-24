@@ -261,7 +261,21 @@ selected window and scope, or duplicate another file. Failed files could not be
 opened or parsed. Compressed Codex sessions are found but can’t be read yet. Run
 `gentrail history-import --agent all --all --dry-run` to compare all agents
 without uploading. On upload, the span line shows how many records were new and
-how many the server already had.
+how many the server already had. A model usage record is one span, and a tool
+call is two.
+
+While an upload runs, the terminal shows how far it is:
+
+```text
+Importing codex: 1240 of 5000 files done, about 3 min left
+  Files: 900 imported, 300 already imported, 40 excluded
+  Spans: 38400 accepted (26400 new, 12000 already stored)
+```
+
+The time left appears after 10 seconds of steady uploads. It is hidden while the
+import waits, and a `Waiting:` line says if the server asked to slow down. When
+the output goes to a log instead of a terminal, the same counts appear on
+standard error every 30 seconds. `--json` shows no progress.
 
 For `omp`, the report also compares supporting requests with the usage in the
 import. These are model calls outside the conversation, such as session titles,
@@ -281,7 +295,14 @@ setting can’t be checked, nothing is uploaded.
 If an upload stops partway through, `history-import --json` reports
 `status: interrupted` and the counts confirmed so far. An unacknowledged batch
 may already be stored. Repeat the import with the same window and scope without
-`--reset-cursor` or `--no-resume` to use the saved progress.
+`--reset-cursor` or `--no-resume` to use the saved progress. The report then
+adds up both parts:
+
+```text
+All spans (codex): 58558. This run submitted 49624, and earlier runs uploaded 8934 from the files already imported.
+```
+
+The JSON report has them as `spans_submitted` and `spans_already_imported`.
 
 When a server rejects spans, both commands print the report and exit with code
 `2`. A legacy server may return no storage receipt. Both commands label these
