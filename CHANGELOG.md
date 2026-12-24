@@ -26,6 +26,13 @@ and this project adheres to
   hooks by itself.
 - Kept the installed observe or enforce mode when `gentrail setup` runs again
   without `--mode`. It used to switch an observe hook to enforce.
+- Subagent attribution for `omp` history follows the session folder layout, so
+  subagent and advisor sessions join the session that started them. Rewound,
+  forked and cloned `omp` and `pi` sessions no longer count as subagents. Every
+  imported model usage record now states whether a subagent made the call.
+- Imports keep the trace IDs used up to 0.8.10 when a subagent joins its parent
+  session. In 0.8.11 the ID changed with the parent, so importing the same Codex
+  subagent history again could count it twice.
 
 ## [0.8.11] - 2026-12-24
 

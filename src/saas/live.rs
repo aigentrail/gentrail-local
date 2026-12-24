@@ -138,12 +138,12 @@ impl Event<'_> {
         let parent_call = native_id(self.parent_tool_call_id.as_deref()).map(str::to_owned);
         let subagent = SubagentMeta {
             is_subagent: self.is_subagent || parent_session.is_some() || parent_call.is_some(),
+            is_advisor: false,
             child_session_id: parent_session.as_ref().map(|_| session.to_owned()),
             parent_session_id: parent_session,
             parent_tool_call_id: parent_call,
         };
         let effective_session = subagent.parent_session_id.as_deref().unwrap_or(session);
-        let extra = subagent.extra_attrs();
         let spans = build_tool_observation_spans(
             &conn.agent_id,
             &conn.client,
@@ -153,7 +153,7 @@ impl Event<'_> {
             &self.args(conn),
             super::ToolOutcome::result(is_error),
             now_ns(),
-            &extra,
+            &subagent,
         );
         send(conn, &spans);
     }

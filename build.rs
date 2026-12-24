@@ -15,6 +15,7 @@ const COLLECTOR_FILES: &[&str] = &[
     "src/records.rs",
     "src/saas.rs",
     "src/saas/admission.rs",
+    "src/saas/attribution.rs",
     "src/saas/conversations.rs",
     "src/saas/fast_jsonl.rs",
     "src/saas/live.rs",

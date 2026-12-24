@@ -11,7 +11,7 @@ use gentrail_local::{
 };
 use serde_json::{Value, json};
 use std::{
-    collections::VecDeque,
+    collections::{BTreeMap, VecDeque},
     fs,
     io::{Read, Write},
     net::TcpListener,
@@ -4422,7 +4422,7 @@ fn subagent_attribution_covers_codex_omp_claude_and_agy_usage_and_tools() {
         .iter()
         .find(|s| {
             span_attr(s, "gentrail.usage.record") == Some("true")
-                && span_attr(s, "gentrail.usage.subagent").is_none()
+                && span_attr(s, "gentrail.usage.subagent") == Some("false")
         })
         .unwrap();
     assert_eq!(span_attr(parent_usage, "session.id"), Some("traj-parent-1"));
@@ -4548,4 +4548,232 @@ fn subagent_attribution_covers_codex_omp_claude_and_agy_usage_and_tools() {
         schema_json["live_hook_contract"]["stdin_event"]["parent_session_id"],
         "optional-parent-session-id-for-subagents"
     );
+}
+
+fn span_text<'a>(span: &'a Value, key: &str) -> Option<&'a str> {
+    span["attributes"]
+        .as_array()?
+        .iter()
+        .find(|a| a["key"].as_str() == Some(key))
+        .and_then(|a| a["value"]["stringValue"].as_str())
+}
+
+fn uploaded_spans(server: &MockServer) -> Vec<Value> {
+    server
+        .take_otlp()
+        .iter()
+        .flat_map(|batch| {
+            batch["resourceSpans"][0]["scopeSpans"][0]["spans"]
+                .as_array()
+                .cloned()
+                .unwrap_or_default()
+        })
+        .collect()
+}
+
+fn connect(server: &MockServer, home: &std::path::Path, agent: Agent, key: &'static str) {
+    Connection::new(agent, &server.addr, key, None, WhenUnreachable::Allow)
+        .unwrap()
+        .save(home)
+        .unwrap();
+}
+
+fn whole_history() -> ImportOptions {
+    ImportOptions {
+        window_days: None,
+        resume: false,
+        retry_base_ms: 0,
+        ..ImportOptions::default()
+    }
+}
+
+// One session file whose model name identifies its usage record.
+fn write_transcript(path: &std::path::Path, header: &Value, model: &str) {
+    fs::create_dir_all(path.parent().unwrap()).unwrap();
+    let call = json!({
+        "type": "message", "id": format!("entry-{model}"),
+        "timestamp": "2026-12-24T00:00:01Z",
+        "message": {
+            "role": "assistant", "model": model,
+            "usage": {"input": 100, "output": 20, "cacheRead": 0, "cacheWrite": 0},
+            "content": [{"type": "toolCall", "id": format!("call-{model}"),
+                "name": "bash", "arguments": {"command": "echo ok"}}]
+        }
+    });
+    fs::write(path, format!("{header}\n{call}\n")).unwrap();
+}
+
+#[test]
+fn omp_layout_and_fork_reason_decide_who_made_each_model_call() {
+    let server = MockServer::start("lineage-key", "allow");
+    let temp = tempfile::tempdir().unwrap();
+    let home = temp.path();
+    let project = home.join(".omp/agent/sessions/-demo-");
+    let header = |id: &str| json!({"type": "session", "id": id, "cwd": "/work/demo"});
+    let main = project.join("2026-12-24_main-1.jsonl");
+    write_transcript(&main, &header("main-1"), "main-model");
+    // A title slot comes before the header in newer files.
+    let body = fs::read_to_string(&main).unwrap();
+    fs::write(
+        &main,
+        format!("{}\n{body}", json!({"type": "title", "title": "x"})),
+    )
+    .unwrap();
+
+    let nested = project.join("2026-12-24_main-1");
+    write_transcript(&nested.join("Scout.jsonl"), &header("scout"), "scout-model");
+    write_transcript(
+        &nested.join("Scout/Deep.jsonl"),
+        &header("deep"),
+        "deep-model",
+    );
+    write_transcript(
+        &nested.join("__advisor.jsonl"),
+        &header("adv"),
+        "advisor-model",
+    );
+    write_transcript(
+        &nested.join("Scout/__advisor.review.jsonl"),
+        &header("adv-2"),
+        "advisor-two-model",
+    );
+    // Rewinds, forks and older branches also name a parent session.
+    for (id, trigger) in [("rewound", Some("rewind")), ("branched", None)] {
+        let mut fork = header(id);
+        fork["parentSession"] = json!("main-1");
+        if let Some(trigger) = trigger {
+            fork["forkTrigger"] = json!(trigger);
+        }
+        write_transcript(
+            &project.join(format!("{id}.jsonl")),
+            &fork,
+            &format!("{id}-model"),
+        );
+    }
+    connect(&server, home, Agent::Omp, "lineage-key");
+    let report = import_history_with_options(home, Agent::Omp, &whole_history(), None).unwrap();
+    assert_eq!(report.usage_records_found, 7);
+
+    let spans = uploaded_spans(&server);
+    let rows: BTreeMap<_, _> = spans
+        .iter()
+        .filter(|s| span_text(s, "gentrail.usage.record") == Some("true"))
+        .map(|s| {
+            (
+                span_text(s, "gen_ai.request.model").unwrap(),
+                [
+                    "session.id",
+                    "gentrail.usage.subagent",
+                    "gentrail.advisor",
+                    "gentrail.parent_session_id",
+                    "gentrail.child_session_id",
+                ]
+                .map(|key| span_text(s, key)),
+            )
+        })
+        .collect();
+    let main = Some("main-1");
+    let (yes, no) = (Some("true"), Some("false"));
+    let expected = BTreeMap::from([
+        ("main-model", [main, no, None, None, None]),
+        ("scout-model", [main, yes, None, main, Some("scout")]),
+        ("deep-model", [main, yes, None, main, Some("deep")]),
+        ("advisor-model", [main, no, yes, main, Some("adv")]),
+        ("advisor-two-model", [main, no, yes, main, Some("adv-2")]),
+        ("rewound-model", [Some("rewound"), no, None, None, None]),
+        ("branched-model", [Some("branched"), no, None, None, None]),
+    ]);
+    assert_eq!(rows, expected);
+}
+
+// Releases before subagent attribution keyed every record on the session that
+// wrote it. The server keeps one row per trace ID, so a different key would
+// count the same model call twice after an upgrade.
+#[test]
+fn attributing_a_subagent_keeps_the_trace_ids_of_earlier_imports() {
+    let server = MockServer::start("stable-key", "allow");
+    let temp = tempfile::tempdir().unwrap();
+    let home = temp.path();
+    let omp = home.join(".omp/agent/sessions/-demo-/main-1/Scout.jsonl");
+    write_transcript(
+        &home.join(".omp/agent/sessions/-demo-/main-1.jsonl"),
+        &json!({"type": "session", "id": "main-1"}),
+        "main-model",
+    );
+    write_transcript(
+        &omp,
+        &json!({"type": "session", "id": "scout", "parentSession": "main-1", "forkTrigger": "task"}),
+        "scout-model",
+    );
+    let codex = home.join(".codex/sessions/2026/12/24/rollout-child.jsonl");
+    fs::create_dir_all(codex.parent().unwrap()).unwrap();
+    fs::write(
+        &codex,
+        concat!(
+            r#"{"timestamp":"2026-12-24T00:00:00Z","type":"session_meta","payload":{"id":"child","source":{"subagent":{"thread_spawn":{"parent_thread_id":"parent"}}}}}"#, "\n",
+            r#"{"timestamp":"2026-12-24T00:00:01Z","type":"turn_context","payload":{"model":"gpt-5.4","turn_id":"t1"}}"#, "\n",
+            r#"{"timestamp":"2026-12-24T00:00:02Z","type":"response_item","payload":{"type":"function_call","name":"exec_command","call_id":"call-codex","arguments":"{}"}}"#, "\n",
+            r#"{"timestamp":"2026-12-24T00:00:04Z","type":"event_msg","payload":{"type":"token_count","info":{"last_token_usage":{"input_tokens":500,"output_tokens":80},"total_token_usage":{"input_tokens":500,"output_tokens":80,"total_tokens":580}}}}"#, "\n",
+        ),
+    )
+    .unwrap();
+    let id = |seed: String| {
+        use sha2::Digest as _;
+        sha2::Sha256::digest(seed.as_bytes())[..16]
+            .iter()
+            .map(|b| format!("{b:02x}"))
+            .collect::<String>()
+    };
+    for (agent, name, path, session, model, call, record) in [
+        (
+            Agent::Omp,
+            "omp",
+            &omp,
+            "scout",
+            "scout-model",
+            "call-scout-model",
+            1,
+        ),
+        (
+            Agent::Codex,
+            "codex",
+            &codex,
+            "child",
+            "gpt-5.4",
+            "call-codex",
+            3,
+        ),
+    ] {
+        connect(&server, home, agent, "stable-key");
+        import_history_with_options(home, agent, &whole_history(), None).unwrap();
+        let spans = uploaded_spans(&server);
+        let usage = spans
+            .iter()
+            .find(|s| {
+                span_text(s, "gentrail.usage.record") == Some("true")
+                    && span_text(s, "gen_ai.request.model") == Some(model)
+            })
+            .unwrap();
+        assert_eq!(span_text(usage, "gentrail.usage.subagent"), Some("true"));
+        assert_eq!(
+            usage["traceId"].as_str().unwrap(),
+            id(format!(
+                "usage\0{name}\0history-import\0gentrail-{name}\0{session}\0import:{}#{record}\0{model}",
+                path.display()
+            ))
+        );
+        let tool = spans
+            .iter()
+            .find(|s| {
+                span_text(s, "openinference.span.kind") == Some("TOOL")
+                    && span_text(s, "gen_ai.tool.call.id") == Some(call)
+            })
+            .unwrap();
+        assert_eq!(
+            tool["traceId"].as_str().unwrap(),
+            id(format!(
+                "execution\0{name}\0history-import\0gentrail-{name}\0{session}\0{call}"
+            ))
+        );
+    }
 }

@@ -335,11 +335,11 @@ pub(super) fn collect(
                             };
                         let subagent_meta = SubagentMeta {
                             is_subagent,
+                            is_advisor: false,
                             parent_session_id: resolved_parent.clone(),
                             child_session_id,
                             parent_tool_call_id: None,
                         };
-                        let tool_extra = subagent_meta.extra_attrs();
                         let mut encoded_units = Vec::with_capacity(usage_count + tool_count);
                         let mut encode_err = None;
                         for usage in session
@@ -356,7 +356,7 @@ pub(super) fn collect(
                                 ctx.client_name,
                                 effective_session_id,
                                 &key,
-                                &hex_id(&format!("{effective_session_id}\0{group}"), 16),
+                                &hex_id(&format!("{}\0{group}", session.session_id), 16),
                                 &usage.model,
                                 usage.input_tokens,
                                 usage.output_tokens,
@@ -390,7 +390,7 @@ pub(super) fn collect(
                                     call.failed
                                         .map_or(ToolOutcome::Unknown, ToolOutcome::result),
                                     call.at_ns,
-                                    &tool_extra,
+                                    &subagent_meta,
                                 );
                                 match (encode(&root), encode(&tool)) {
                                     (Ok(r), Ok(t)) => encoded_units.push(vec![r, t]),
