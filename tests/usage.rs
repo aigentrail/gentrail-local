@@ -174,7 +174,7 @@ fn totals_match_the_source_records() {
             "cache_creation":{"ephemeral_1h_input_tokens":2000}});
         claude_turn(day, id, sonnet, Some(usage)).to_vec()
     };
-    let cases: [(&str, &str, Vec<Value>, [Value; 3]); 7] = [
+    let cases: [(&str, &str, Vec<Value>, [Value; 3]); 9] = [
         (
             // Claude repeats a response for each block. One-hour cache writes cost
             // twice the input price.
@@ -246,6 +246,29 @@ fn totals_match_the_source_records() {
                 json!({"input":4000,"output":600,"cost":{"total":0}}),
             )],
             [json!(4600), Value::Null, json!(true)],
+        ),
+        (
+            // The whole name counts, however long the route makes it.
+            "routed name",
+            OMP,
+            vec![omp_answer(
+                1,
+                "a",
+                "bedrock/global.anthropic.claude-haiku-4-5-20251001-v1:0",
+                json!({"input":3000,"output":100}),
+            )],
+            [json!(3100), json!(0.0035), json!(true)],
+        ),
+        (
+            "routed free variant",
+            OMP,
+            vec![omp_answer(
+                1,
+                "a",
+                "openrouter/deepseek/deepseek-v4-flash-vision-exp:free",
+                json!({"input":3000,"output":100}),
+            )],
+            [json!(3100), Value::Null, json!(true)],
         ),
         (
             "no counts",

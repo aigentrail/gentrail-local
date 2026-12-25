@@ -19,6 +19,14 @@ and this project adheres to
 - `doctor` no longer says enforcement is on when it has only checked that the
   hook is in enforce mode. It now reports the hook mode, the number of local
   rules and each agent's sensitive-data protection separately.
+- A model used through Amazon Bedrock, Google Vertex AI, OpenRouter, Azure or a
+  coding agent's provider prefix now has the list price of that same model. Most
+  of these names had no price. Sessions already scanned are scanned again, so
+  their spend is corrected too. The list price doesn't include what a route adds
+  or takes off, such as the higher price of a Bedrock region.
+- Free, fast and other variants with their own price don't get the price of the
+  plain model. A model that only its own vendor offers for free now shows no
+  list price instead of $0, because other hosts charge for it.
 
 ## [0.8.13] - 2026-12-24
 

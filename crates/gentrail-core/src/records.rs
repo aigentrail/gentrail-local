@@ -353,9 +353,13 @@ struct Entry<'a> {
     usage: Option<&'a RawValue>,
 }
 
+/// Leaves room for a model name with every route prefix. A name cut before its end
+/// could lose `:free` or `-fast` and get the price of another model.
+const MODEL_NAME_CHARS_MAX: usize = 80;
+
 fn model_name(name: Option<&str>) -> Option<String> {
     let name = name?.trim();
-    (!name.is_empty()).then(|| name.chars().take(48).collect())
+    (!name.is_empty()).then(|| name.chars().take(MODEL_NAME_CHARS_MAX).collect())
 }
 
 impl RecordState {

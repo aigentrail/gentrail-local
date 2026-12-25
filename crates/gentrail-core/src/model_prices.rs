@@ -65,51 +65,96 @@ pub fn as_of() -> &'static str {
     table().as_of
 }
 
-/// Normalize a raw harness model string into a canonical `models.dev` key
-/// (strips provider prefixes like `anthropic/`, `openai/`, `google/`,
-/// `openrouter/`, `[1m]` context tags, `:long-prompt`, `-v1:0`, and trailing
-/// `-20YYYYMMDD` date stamps).
+/// A route puts these around a model name. What is left after removing them must
+/// be in the table exactly. Never list a part that changes the model or its
+/// price, such as `:free`, `-fast` or `:thinking`.
+const ROUTE_PREFIXES: &[&str] = &[
+    // Routes and coding-agent providers.
+    "openrouter/",
+    "bedrock/",
+    "amazon-bedrock/",
+    "vertex/",
+    "vertex_ai/",
+    "google-vertex/",
+    "google-vertex-anthropic/",
+    "azure/",
+    "github-copilot/",
+    "openai-codex/",
+    "google-ai-ultra/",
+    "cursor/",
+    // Bedrock regions. Some cost more than the list price.
+    "global.",
+    "us.",
+    "eu.",
+    "au.",
+    "ca.",
+    "in.",
+    "jp.",
+    // Vendors. Z.AI is not one of them: its price outside China is higher than
+    // the zhipuai price in the table.
+    "anthropic/",
+    "anthropic.",
+    "openai/",
+    "openai.",
+    "google/",
+    "deepseek/",
+    "deepseek-ai/",
+    "xai/",
+    "xai.",
+    "x-ai/",
+    "mistral/",
+    "mistralai/",
+    "moonshotai/",
+    "moonshotai.",
+    "alibaba/",
+    "qwen/",
+    "zhipuai/",
+];
+const ROUTE_SUFFIXES: &[&str] = &["-v1:0", "-v1", "@default", "-maas", ":long-prompt"];
+
+/// The first GPT-4o cost twice as much as the later `gpt-4o`, so its date must stay.
+const FIRST_GPT_4O: &str = "gpt-4o-2024-05-13";
+
+/// Maps a model name as agents and routes write it (`claude-opus-4-8[1m]`,
+/// `openrouter/x-ai/grok-4.7`, `us.anthropic.claude-haiku-4-5-20251001-v1:0`,
+/// `claude-opus-5-6@default`) to the key in the price table.
 pub fn normalize(raw: &str) -> String {
-    let mut s = raw.trim().to_ascii_lowercase();
-    if let Some(idx) = s.find('[') {
-        s.truncate(idx);
+    let lower = raw.trim().to_ascii_lowercase();
+    let mut name = lower.split('[').next().unwrap_or_default();
+    while let Some(inner) = unwrap_route(name) {
+        name = inner;
     }
-    for prefix in [
-        "openrouter/",
-        "anthropic/",
-        "anthropic.",
-        "openai/",
-        "google/",
-        "bedrock/",
-        "vertex/",
-        "deepseek/",
-        "xai/",
-        "mistral/",
-        "moonshotai/",
-        "alibaba/",
-        "zhipuai/",
-    ] {
-        if let Some(rest) = s.strip_prefix(prefix) {
-            s = rest.to_owned();
-        }
+    name.to_owned()
+}
+
+/// The name without one route part or date, or `None` when nothing is left to remove.
+fn unwrap_route(name: &str) -> Option<&str> {
+    let mut prefixes = ROUTE_PREFIXES.iter();
+    let mut suffixes = ROUTE_SUFFIXES.iter();
+    prefixes
+        .find_map(|prefix| name.strip_prefix(prefix))
+        .or_else(|| suffixes.find_map(|suffix| name.strip_suffix(suffix)))
+        .or_else(|| strip_date(name))
+}
+
+/// Removes a date after `-` or `@`. Only Anthropic and OpenAI date a model without
+/// changing its price. A dated Qwen or `DeepSeek` name can have a price of its own.
+fn strip_date(name: &str) -> Option<&str> {
+    let same_price = name.starts_with("claude-") || name.starts_with("gpt-");
+    if !same_price || name == FIRST_GPT_4O {
+        return None;
     }
-    if let Some(rest) = s.strip_suffix("-v1:0") {
-        s = rest.to_owned();
-    }
-    if let Some(rest) = s.strip_suffix(":long-prompt") {
-        s = rest.to_owned();
-    }
-    // Strip trailing `-20YYYYMMDD` date suffix (9 bytes: '-' + 8 digits).
-    if s.len() > 9 {
-        let split = s.len() - 9;
-        if s.is_char_boundary(split) {
-            let tail = &s[split..];
-            if tail.starts_with("-20") && tail[1..].bytes().all(|b| b.is_ascii_digit()) {
-                s.truncate(split);
-            }
-        }
-    }
-    s
+    ["20dddddd", "20dd-dd-dd"].iter().find_map(|shape| {
+        let (model, date) = name.split_at_checked(name.len().checked_sub(shape.len())?)?;
+        let fits = date
+            .bytes()
+            .zip(shape.bytes())
+            .all(|(byte, want)| match want {
+                b'd' => byte.is_ascii_digit(),
+                _ => byte == want,
+            });
+        fits.then_some(model)?.strip_suffix(['-', '@'])
+    })
 }
 
 fn find_exact(key: &str) -> Option<ModelPrice> {
@@ -118,6 +163,9 @@ fn find_exact(key: &str) -> Option<ModelPrice> {
         .binary_search_by_key(&key, |(k, _)| *k)
         .ok()
         .map(|idx| prices[idx].1)
+        // A row of zeros is the vendor's own free offer. Other hosts charge for the
+        // same model, so its cost is unknown, not zero.
+        .filter(|price| price.input > 0.0 || price.output > 0.0)
 }
 
 /// Look up list pricing for `model`, trying exact normalized key first and then
@@ -234,5 +282,105 @@ mod tests {
         };
         let pro = lookup("gpt-5.4-pro").map(|price| price.cost_micros(&writes));
         assert_eq!(pro, Some(40_800));
+    }
+
+    // Exhaustive: No listed name turns into another one with a different price.
+    #[test]
+    fn listed_names_keep_their_own_price() {
+        for (key, price) in &table().prices {
+            let paid = price.input > 0.0 || price.output > 0.0;
+            assert_eq!(lookup(key), paid.then_some(*price), "{key}");
+        }
+    }
+
+    // Regression: The same model had no price behind Bedrock, Vertex or a provider prefix.
+    #[test]
+    fn a_routed_name_has_the_price_of_the_plain_name() {
+        for (routed, plain) in [
+            // Bedrock.
+            ("us.anthropic.claude-opus-5-6", "claude-opus-5-6"),
+            ("global.anthropic.claude-opus-4-6-v1", "claude-opus-4-6"),
+            ("us.anthropic.claude-opus-4-6-v1[1m]", "claude-opus-4-6"),
+            (
+                "eu.anthropic.claude-haiku-4-5-20251001-v1:0",
+                "claude-haiku-4-5",
+            ),
+            ("openai.gpt-6.2-sol", "gpt-6.2-sol"),
+            ("us.xai.grok-4.7", "grok-4.7"),
+            ("global.zai.glm-5.4", "zai.glm-5.4"),
+            ("in.moonshotai.kimi-k3", "kimi-k3"),
+            ("bedrock/anthropic.claude-opus-5-6", "claude-opus-5-6"),
+            (
+                "amazon-bedrock/global.anthropic.claude-haiku-4-5-20251001-v1:0",
+                "claude-haiku-4-5",
+            ),
+            // Vertex.
+            ("claude-opus-5-6@default", "claude-opus-5-6"),
+            ("claude-opus-4-5@20251101", "claude-opus-4-5"),
+            ("vertex/google/gemini-4-neon", "gemini-4-neon"),
+            ("vertex_ai/claude-opus-5-6@default", "claude-opus-5-6"),
+            (
+                "deepseek-ai/deepseek-v4.1-flash-1017-maas",
+                "deepseek-v4.1-flash-1017",
+            ),
+            // OpenRouter.
+            ("x-ai/grok-4.7", "grok-4.7"),
+            ("zhipuai/glm-5.1", "glm-5.1"),
+            ("qwen/qwen3.7-max", "qwen3.7-max"),
+            ("mistralai/mistral-large-2512", "mistral-large-2512"),
+            ("openrouter/x-ai/grok-4.7", "grok-4.7"),
+            ("openrouter/anthropic/claude-opus-5.6", "claude-opus-5.6"),
+            // Azure and coding agents.
+            ("azure/gpt-6.2-sol", "gpt-6.2-sol"),
+            ("github-copilot/claude-opus-5.6", "claude-opus-5.6"),
+            ("openai-codex/gpt-6.2-sol", "gpt-6.2-sol"),
+            ("google-ai-ultra/gemini-4-neon", "gemini-4-neon"),
+            ("cursor/claude-opus-5.6", "claude-opus-5.6"),
+            // Dates in both spellings.
+            ("openai/gpt-5.5-2026-04-01", "gpt-5.5"),
+            ("openai/gpt-5.5-20260401", "gpt-5.5"),
+        ] {
+            assert_eq!(normalize(routed), plain);
+            assert!(lookup(plain).is_some(), "{plain} has no price");
+            assert_eq!(lookup(routed), lookup(plain), "{routed}");
+        }
+    }
+
+    // Regression: A name for something else must have no price, not a similar model's.
+    #[test]
+    fn a_name_with_its_own_price_does_not_match() {
+        for name in [
+            // Variants with a price of their own, or none.
+            "z-ai/glm-5.3:free",
+            "openrouter/z-ai/glm-5.3:free",
+            "z-ai/glm-5.1:tee",
+            "anthropic/claude-opus-5.6:thinking",
+            "anthropic/claude-opus-5.6:extended",
+            "claude-opus-5-5-fast",
+            "azure/claude-fable-5-2-fast",
+            "us.anthropic.claude-opus-5-6-fast",
+            "openai/gpt-5.6-sol-pro",
+            // Aliases that a route points at a model of its choice.
+            "~google/gemini-pro-latest",
+            "global.moonshotai.kimi-k3.1",
+            // Dated names with a price of their own.
+            "openai/gpt-4o-2024-05-13",
+            "gpt-4o-2024-05-13-v1:0",
+            "qwen/qwen3.5-plus-20260420",
+            // Z.AI prices are higher than the zhipuai prices in the table.
+            "z-ai/glm-5.1",
+            "us.zai.glm-5",
+            "zai-org/glm-5.2-maas",
+            // Free only from the vendor itself.
+            "zhipuai/glm-4.7-flash",
+            "google/gemma-4-31b-it",
+            // Other versions, unknown routes and nothing at all.
+            "us.anthropic.claude-opus-5-6-v2:0",
+            "deepseek/deepseek-v4.1-flash",
+            "unknown-provider/gemini-4-neon",
+            "openrouter/",
+        ] {
+            assert_eq!(lookup(name), None, "{name}");
+        }
     }
 }
