@@ -369,6 +369,7 @@ mod tests {
                 coverage: Coverage::default(),
                 diagnostics: Default::default(),
                 projects: Default::default(),
+                by_agent: Default::default(),
             })
         };
 
@@ -472,6 +473,7 @@ mod tests {
             coverage: Coverage::default(),
             diagnostics: Default::default(),
             projects: Default::default(),
+            by_agent: Default::default(),
         });
         let findings = score_analysis(&analysis, &config);
         let expected = (failures * 100 / calls) >= u64::from(min_rate_pct) && failures >= threshold;

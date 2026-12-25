@@ -433,6 +433,7 @@ fn workflow_prompt_synthesizes_from_scored_telemetry_without_hardcoded_patterns(
         coverage: gentrail_core::report::Coverage::default(),
         diagnostics: Default::default(),
         projects: Default::default(),
+        by_agent: Default::default(),
     });
     assert!(analysis.recommendations.is_empty());
     let prompt = crate::fix::workflow_prompt(&analysis, &gentrail_core::scope::Scope::User);

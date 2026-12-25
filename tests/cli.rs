@@ -52,6 +52,29 @@ fn scan_matches_go_fixture_and_never_exposes_transcript_data()
         assert_eq!(usage[total], Value::Null, "{total}");
     }
     assert!(usage["notes"][0].as_str().is_some());
+    let agents = actual["coverage"]["by_agent"].take();
+    assert_eq!(agents["claude"]["files"], 1);
+    let mut parts = Vec::new();
+    for agent in ["claude", "codex", "pi", "omp", "agy"] {
+        for name in [
+            "risky_action_categories",
+            "risky_action_tools",
+            "pii_output_categories",
+        ] {
+            let part = actual[agent]
+                .as_object_mut()
+                .and_then(|agent| agent.remove(name));
+            parts.push(part.ok_or(name)?);
+        }
+    }
+    assert_eq!(
+        parts[..3],
+        [
+            serde_json::json!({"file_removal":3}),
+            serde_json::json!({"shell":3}),
+            serde_json::json!({"email":1, "ssn":1}),
+        ]
+    );
     let mut go_reference: Value =
         serde_json::from_str(include_str!("fixtures/scan_extended.json"))?;
     // Preserve every Go field, with the additive Rust counters expected explicitly.
@@ -63,6 +86,7 @@ fn scan_matches_go_fixture_and_never_exposes_transcript_data()
         go_reference[agent]["repeated_tool_approaches"] = serde_json::json!(0);
     }
     go_reference["usage"] = Value::Null;
+    go_reference["coverage"]["by_agent"] = Value::Null;
     assert_eq!(actual, go_reference);
     let json = succeeded(
         gentrail()
@@ -131,6 +155,173 @@ fn scan_json_counts_repeated_approaches_apart_from_retry_loops()
         assert_eq!(report["claude"]["repeated_tool_approaches"], 1, "{extra:?}");
         for agent in ["codex", "pi", "omp", "agy"] {
             assert_eq!(report[agent]["repeated_tool_approaches"], 0, "{agent}");
+        }
+    }
+    Ok(())
+}
+
+/// Runs `scan --json` in each way that can produce it. The second plain scan
+/// reads the saved history instead of the logs.
+fn scans(home: &std::path::Path) -> Result<Vec<Value>, Box<dyn std::error::Error>> {
+    [&[][..], &[], &["--recommendations"]]
+        .into_iter()
+        .map(|extra| {
+            let output = succeeded(
+                gentrail()
+                    .args(["scan", "--json", "--home"])
+                    .arg(home)
+                    .args(["--as-of", "2026-02-01T00:00:00Z"])
+                    .args(extra)
+                    .output()?,
+            );
+            Ok(serde_json::from_slice(&output)?)
+        })
+        .collect()
+}
+
+#[test]
+fn scan_json_splits_coverage_gaps_by_agent() -> Result<(), Box<dyn std::error::Error>> {
+    let home = TempDir::new()?;
+    let write = |path: &str, text: &str| -> std::io::Result<()> {
+        let path = home.path().join(path);
+        fs::create_dir_all(path.parent().ok_or(std::io::ErrorKind::InvalidInput)?)?;
+        fs::write(path, text)
+    };
+    let undated = "{\"type\":\"summary\"}\n";
+    write(".claude/projects/project/session.jsonl", undated)?;
+    write(".omp/agent/sessions/a.jsonl", &undated.repeat(2))?;
+    write(".omp/agent/sessions/b.jsonl", "not json\n")?;
+    write(
+        ".gemini/antigravity/conversations/unknown.db",
+        "not a database",
+    )?;
+    for report in scans(home.path())? {
+        let coverage = &report["coverage"];
+        let agents = coverage["by_agent"].as_object().ok_or("no agents")?;
+        assert_eq!(
+            agents.keys().collect::<Vec<_>>(),
+            ["agy", "claude", "codex", "omp", "pi"]
+        );
+        for (total, value) in coverage.as_object().ok_or("no coverage")? {
+            if let Some(value) = value.as_u64() {
+                let sum: u64 = agents.values().filter_map(|a| a[total].as_u64()).sum();
+                assert_eq!(sum, value, "{total}");
+            }
+        }
+        assert_eq!(agents["claude"]["undated_records"], 1);
+        assert_eq!(agents["omp"]["undated_records"], 2);
+        assert_eq!(agents["omp"]["invalid_records"], 1);
+        assert_eq!(agents["omp"]["missing_roots"], 2);
+        assert_eq!(agents["pi"]["missing_roots"], 3);
+    }
+
+    // An agent that the scan leaves out isn't reported as free of gaps.
+    let output = succeeded(
+        gentrail()
+            .args(["scan", "--json", "--agent", "omp", "--home"])
+            .arg(home.path())
+            .args(["--as-of", "2026-02-01T00:00:00Z"])
+            .output()?,
+    );
+    let report: Value = serde_json::from_slice(&output)?;
+    let agents = report["coverage"]["by_agent"]
+        .as_object()
+        .ok_or("no agents")?;
+    assert_eq!(agents.keys().collect::<Vec<_>>(), ["omp"]);
+
+    // A custom harness counts files only.
+    write(
+        ".config/gentrail/harnesses.json",
+        r#"{"demo":{"label":"Demo","executable":"demo","sessions":{"roots":[".demo"],"format":"jsonl"}}}"#,
+    )?;
+    write(".demo/session.jsonl", undated)?;
+    for report in scans(home.path())? {
+        assert_eq!(
+            report["coverage"]["by_agent"]["custom"],
+            serde_json::json!({"files": 1})
+        );
+    }
+    Ok(())
+}
+
+#[test]
+fn scan_json_splits_risky_actions_and_personal_data_matches()
+-> Result<(), Box<dyn std::error::Error>> {
+    use serde_json::json;
+    let home = TempDir::new()?;
+    let path = home.path().join(".claude/projects/project/session.jsonl");
+    fs::create_dir_all(path.parent().ok_or("no parent")?)?;
+    let mut lines = String::new();
+    let remove = "rm -rf /synthetic-private";
+    for (id, (day, tool, input, output)) in [
+        // Before the report window.
+        ("2025-12-01", "Bash", json!({"command": remove}), "[PHONE]"),
+        (
+            "2026-01-03",
+            "Bash",
+            json!({"command": remove}),
+            "jane@example.com",
+        ),
+        // Only quotes the command, and nothing ran it.
+        (
+            "2026-01-03",
+            "Write",
+            json!({"content": remove}),
+            "jane@example.com [PHONE]",
+        ),
+        (
+            "2026-01-03",
+            "Bash",
+            json!({"command":"git reset --hard"}),
+            "[PHONE]",
+        ),
+        (
+            "2026-01-03",
+            "deploy",
+            json!({"run":"chmod 777 x"}),
+            "clean",
+        ),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        for (kind, block) in [
+            (
+                "assistant",
+                json!({"type":"tool_use","id":id.to_string(),"name":tool,"input":input}),
+            ),
+            (
+                "user",
+                json!({"type":"tool_result","tool_use_id":id.to_string(),"content":output}),
+            ),
+        ] {
+            let record = json!({"timestamp":format!("{day}T00:00:00Z"),"type":kind,
+                "message":{"content":[block]}});
+            lines.push_str(&format!("{record}\n"));
+        }
+    }
+    fs::write(path, lines)?;
+    let categories = json!({"file_removal":2, "git_history":1, "permissions":1});
+    let tools = json!({"shell":2, "file_write":1, "unknown":1});
+    let kinds = json!({"email":1, "mixed":1, "placeholder":1});
+    for report in scans(home.path())? {
+        let claude = &report["claude"];
+        assert_eq!(claude["potentially_risky_actions"], 4);
+        assert_eq!(claude["risky_action_categories"], categories);
+        assert_eq!(claude["risky_action_tools"], tools);
+        assert_eq!(claude["potential_pii_outputs"], 3);
+        assert_eq!(claude["pii_output_categories"], kinds);
+        assert_eq!(report["omp"]["risky_action_categories"], json!({}));
+        if let Some(summary) = report.get("summary") {
+            assert_eq!(summary["risky_commands"], 4);
+            assert_eq!(summary["risky_command_categories"], categories);
+            assert_eq!(summary["risky_command_tools"], tools);
+            assert_eq!(summary["pii_matches"], 3);
+            assert_eq!(summary["pii_match_categories"], kinds);
+        }
+        let text = report.to_string();
+        for private in ["synthetic-private", "jane@", "chmod", "deploy"] {
+            assert!(!text.contains(private), "{private}");
         }
     }
     Ok(())

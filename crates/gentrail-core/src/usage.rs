@@ -1,10 +1,14 @@
 //! Token and spend totals. Every page and the JSON output read them here. A total
 //! that the logs don't support is `None` with a reason, never zero.
+use crate::agent::{Diagnostics, RiskPattern, ToolClass};
 use crate::model_prices::{self, ModelPrice};
-use crate::report::{CostSavingsSummary, Counts, Coverage, ProjectMetrics, Report, format_count};
+use crate::report::{
+    CostSavingsSummary, Counts, Coverage, ProjectMetrics, Report, Source, SupportingUsage,
+    format_count,
+};
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
-use serde_json::{Value, json};
+use serde_json::{Map, Value, json};
 
 /// Token counts of one or more model responses. `cache_write_1h` is a part of
 /// `cache_write`. The other counts don't overlap.
@@ -47,6 +51,26 @@ pub(crate) struct Response {
     pub recorded_micros: u64,
     /// Whether every tool call only reads or searches. `None` without calls.
     pub routine: Option<bool>,
+    /// Set only for a request beside the conversation. See `supporting_purpose`.
+    pub purpose: Option<String>,
+}
+
+/// A purpose that the log leaves out or that isn't a plain label.
+const UNKNOWN_PURPOSE: &str = "unknown";
+const PURPOSES_MAX: usize = 32;
+
+/// The label of a request beside the conversation. Text from the log only passes
+/// if it can't be more than a label.
+pub(crate) fn supporting_purpose(label: Option<&str>) -> String {
+    label
+        .filter(|label| (1..=40).contains(&label.len()))
+        .filter(|label| {
+            label
+                .bytes()
+                .all(|byte| byte.is_ascii_lowercase() || matches!(byte, b'-' | b'_'))
+        })
+        .unwrap_or(UNKNOWN_PURPOSE)
+        .to_owned()
 }
 
 impl Response {
@@ -55,6 +79,8 @@ impl Response {
         self.tokens = self.tokens.combine(other.tokens, u64::max);
         self.recorded_micros = self.recorded_micros.max(other.recorded_micros);
         self.model = self.model.take().or(other.model);
+        // A usage record can repeat an answer. It is still part of the conversation.
+        self.purpose = self.purpose.take().filter(|_| other.purpose.is_some());
         self.routine = match (self.routine, other.routine) {
             (Some(a), Some(b)) => Some(a && b),
             (a, b) => a.or(b),
@@ -82,6 +108,23 @@ impl Response {
         let cost = Some(self.recorded_micros)
             .filter(|micros| *micros > 0)
             .or_else(|| price.map(|price| price.cost_micros(&self.tokens)));
+        if let Some(purpose) = &self.purpose {
+            let known = &mut session.supporting;
+            let purpose = if known.len() < PURPOSES_MAX || known.contains_key(purpose) {
+                purpose
+            } else {
+                UNKNOWN_PURPOSE
+            };
+            known
+                .entry(purpose.to_owned())
+                .or_default()
+                .merge(&SupportingUsage {
+                    requests: 1,
+                    tokens,
+                    cost_micros: cost.unwrap_or(0),
+                    unpriced_tokens: if cost.is_none() { tokens } else { 0 },
+                });
+        }
         let Some(cost) = cost else {
             session.unpriced_tokens = session.unpriced_tokens.saturating_add(tokens);
             if session.unpriced_models.len() < 8 {
@@ -177,7 +220,42 @@ pub fn usd(micros: u64) -> String {
     }
 }
 
+impl SupportingUsage {
+    fn json(&self) -> Map<String, Value> {
+        let priced = self.tokens > self.unpriced_tokens;
+        let mut json = Map::new();
+        json.insert("requests".to_owned(), self.requests.into());
+        json.insert("tokens".to_owned(), self.tokens.into());
+        json.insert(
+            "estimated_cost_usd".to_owned(),
+            json!(priced.then_some(self.cost_micros as f64 / 1_000_000.0)),
+        );
+        json.insert(
+            "cost_complete".to_owned(),
+            (self.unpriced_tokens == 0).into(),
+        );
+        json
+    }
+}
+
 impl ProjectMetrics {
+    /// The part of the usage that wasn't spent on the conversation. Null when the
+    /// logs have no such records, because not every agent writes them.
+    fn supporting_json(&self) -> Value {
+        if self.supporting.is_empty() {
+            return Value::Null;
+        }
+        let mut total = SupportingUsage::default();
+        let mut purposes = Map::new();
+        for (purpose, usage) in &self.supporting {
+            total.merge(usage);
+            purposes.insert(purpose.clone(), usage.json().into());
+        }
+        let mut json = total.json();
+        json.insert("by_purpose".to_owned(), purposes.into());
+        json.into()
+    }
+
     pub fn usage(&self) -> Usage {
         let tokens = Tokens {
             input: self.input_tokens,
@@ -248,31 +326,115 @@ impl ProjectMetrics {
     }
 }
 
-/// `Counts` leaves `repeated_tool_approaches` out of its own serialized form
-/// because `connect` uploads that form. Local scan output adds it back.
+/// `Counts` leaves some totals out of its own serialized form because `connect`
+/// uploads that form. Local scan output adds them back.
 #[derive(Serialize)]
 struct LocalCounts<'a> {
     #[serde(flatten)]
     counts: &'a Counts,
-    repeated_tool_approaches: u64,
+    #[serde(flatten)]
+    local: Map<String, Value>,
 }
 
-impl<'a> From<&'a Counts> for LocalCounts<'a> {
-    fn from(counts: &'a Counts) -> Self {
-        Self {
-            counts,
-            repeated_tool_approaches: counts.repeated_tool_approaches,
+/// The parts of a total. What no part explains is `unknown`, so they always add up.
+fn parts(total: u64, known: impl IntoIterator<Item = (Option<&'static str>, u64)>) -> Value {
+    let mut parts = Map::new();
+    let mut rest = total;
+    for (name, count) in known {
+        if let Some(name) = name
+            && count > 0
+        {
+            debug_assert!(count <= rest);
+            rest = rest.saturating_sub(count);
+            parts.insert(name.to_owned(), count.into());
         }
     }
+    if rest > 0 {
+        parts.insert("unknown".to_owned(), rest.into());
+    }
+    parts.into()
+}
+
+/// The categories of risky actions, the tools they were found in, and the kinds
+/// of personal data matches.
+fn match_parts(counts: &Counts, diagnostics: &Diagnostics) -> [Value; 3] {
+    let risky = counts.potentially_risky_actions;
+    [
+        parts(
+            risky,
+            RiskPattern::ALL.map(|risk| (Some(risk.id()), diagnostics.risks[risk as usize])),
+        ),
+        parts(
+            risky,
+            ToolClass::ALL.map(|tool| (tool.id(), diagnostics.risk_tools[tool as usize])),
+        ),
+        parts(
+            counts.potential_pii_outputs,
+            diagnostics
+                .pii
+                .iter()
+                .map(|(kind, count)| (Some(kind.id()), *count)),
+        ),
+    ]
+}
+
+/// `Coverage` leaves the agents out of its own serialized form for the same reason.
+#[derive(Serialize)]
+struct LocalCoverage<'a> {
+    #[serde(flatten)]
+    totals: &'a Coverage,
+    by_agent: Value,
 }
 
 impl Report {
-    pub fn usage(&self) -> Usage {
+    fn local_counts(&self, source: Source, counts: &Counts) -> Map<String, Value> {
+        let none = Diagnostics::default();
+        let detail = self.by_agent.get(&source);
+        let [categories, tools, pii] =
+            match_parts(counts, detail.map_or(&none, |detail| &detail.diagnostics));
+        let mut local = Map::new();
+        local.insert(
+            "repeated_tool_approaches".to_owned(),
+            counts.repeated_tool_approaches.into(),
+        );
+        local.insert("risky_action_categories".to_owned(), categories);
+        local.insert("risky_action_tools".to_owned(), tools);
+        local.insert("pii_output_categories".to_owned(), pii);
+        local
+    }
+
+    /// The coverage of each scanned agent, with the field names of the totals.
+    /// The entries add up to the totals.
+    fn coverage_by_agent(&self) -> Value {
+        let mut agents: Map<String, Value> = self
+            .by_agent
+            .iter()
+            .map(|(source, detail)| (source.identity().0.to_owned(), json!(detail.coverage)))
+            .collect();
+        // Custom harnesses count files only. Their other gaps are unknown, so they
+        // have no such fields.
+        let listed: u32 = self
+            .by_agent
+            .values()
+            .map(|detail| detail.coverage.files)
+            .sum();
+        let custom = self.coverage.files.saturating_sub(listed);
+        if custom > 0 {
+            agents.insert("custom".into(), json!({ "files": custom }));
+        }
+        agents.into()
+    }
+
+    fn metrics(&self) -> ProjectMetrics {
         let mut total = ProjectMetrics::default();
         for metrics in self.projects.values() {
             total.merge(metrics);
         }
-        let mut usage = total.usage();
+        total
+    }
+
+    pub fn usage(&self) -> Usage {
+        let mut usage = self.metrics().usage();
         if self.projects.is_empty() {
             usage.notes = vec!["This report has no project data. Rescan to update it.".into()];
         }
@@ -280,7 +442,9 @@ impl Report {
     }
 
     pub fn usage_json(&self) -> Value {
-        self.usage().json()
+        let mut json = self.usage().json();
+        json["supporting_requests"] = self.metrics().supporting_json();
+        json
     }
 
     /// The report with its usage totals, for JSON output.
@@ -297,7 +461,7 @@ impl Report {
             pi: LocalCounts<'a>,
             omp: LocalCounts<'a>,
             agy: LocalCounts<'a>,
-            coverage: &'a Coverage,
+            coverage: LocalCoverage<'a>,
             usage: Value,
         }
         // Naming every field makes a new one a compile error here.
@@ -313,32 +477,46 @@ impl Report {
             coverage,
             diagnostics: _,
             projects: _,
+            by_agent: _,
         } = self;
+        let local = |source, counts| LocalCounts {
+            counts,
+            local: self.local_counts(source, counts),
+        };
         ScanOutput {
             schema_version: *schema_version,
             window_start: *window_start,
             window_end_exclusive: *window_end_exclusive,
-            claude: claude.into(),
-            codex: codex.into(),
-            pi: pi.into(),
-            omp: omp.into(),
-            agy: agy.into(),
-            coverage,
+            claude: local(Source::Claude, claude),
+            codex: local(Source::Codex, codex),
+            pi: local(Source::Pi, pi),
+            omp: local(Source::Omp, omp),
+            agy: local(Source::Agy, agy),
+            coverage: LocalCoverage {
+                totals: coverage,
+                by_agent: self.coverage_by_agent(),
+            },
             usage: self.usage_json(),
         }
     }
 
     /// Adds the local-only counts to a report that was serialized as is.
     pub fn add_local_counts(&self, value: &mut Value) {
+        if let Some(coverage) = value.get_mut("coverage").and_then(Value::as_object_mut) {
+            coverage.insert("by_agent".to_owned(), self.coverage_by_agent());
+        }
+        if let Some(summary) = value.get_mut("summary").and_then(Value::as_object_mut) {
+            let [categories, tools, pii] = match_parts(&self.totals(), &self.diagnostics);
+            summary.insert("risky_command_categories".to_owned(), categories);
+            summary.insert("risky_command_tools".to_owned(), tools);
+            summary.insert("pii_match_categories".to_owned(), pii);
+        }
         for (source, counts) in self.sources() {
             if let Some(agent) = value
                 .get_mut(source.identity().0)
                 .and_then(Value::as_object_mut)
             {
-                agent.insert(
-                    "repeated_tool_approaches".to_owned(),
-                    counts.repeated_tool_approaches.into(),
-                );
+                agent.extend(self.local_counts(source, counts));
             }
         }
     }

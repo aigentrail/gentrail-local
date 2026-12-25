@@ -139,6 +139,18 @@ impl ToolClass {
         }
     }
 
+    /// The key in JSON output. `None` for a tool that Gentrail doesn't recognize.
+    pub fn id(self) -> Option<&'static str> {
+        match self {
+            Self::Shell => Some("shell"),
+            Self::Read => Some("file_read"),
+            Self::Write => Some("file_write"),
+            Self::Search => Some("search"),
+            Self::Web => Some("web"),
+            Self::Other => None,
+        }
+    }
+
     pub fn name(self) -> &'static str {
         match self {
             Self::Shell => "Shell",
@@ -192,6 +204,17 @@ impl RiskPattern {
             .find_map(|(category, matched)| matched.map(|_| category))
     }
 
+    /// The key in JSON output.
+    pub fn id(self) -> &'static str {
+        match self {
+            Self::FileRemoval => "file_removal",
+            Self::GitHistory => "git_history",
+            Self::Permissions => "permissions",
+            Self::DiskWrite => "disk_write",
+            Self::RemoteShell => "remote_shell",
+        }
+    }
+
     pub fn name(self) -> &'static str {
         match self {
             Self::FileRemoval => "Recursive or forced file removal",
@@ -209,6 +232,12 @@ pub struct Diagnostics {
     pub failed: [u64; 6],
     pub loops: [u64; 6],
     pub risks: [u64; 5],
+    /// The same risks by the tool whose input had the match.
+    #[serde(default)]
+    pub risk_tools: [u64; 6],
+    /// Outputs with a personal data match of a known kind.
+    #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
+    pub pii: std::collections::BTreeMap<crate::pii::Kind, u64>,
     #[serde(default)]
     pub missing_commands: u64,
     #[serde(default)]
@@ -219,15 +248,18 @@ pub struct Diagnostics {
 }
 
 impl Diagnostics {
-    pub fn risk_add(&mut self, risk: Option<RiskPattern>) {
+    pub fn risk_add(&mut self, risk: Option<RiskPattern>, tool: ToolClass) {
         if let Some(risk) = risk {
             self.risks[risk as usize] += 1;
+            self.risk_tools[tool as usize] += 1;
         }
     }
-    pub fn risk_remove(&mut self, risk: Option<RiskPattern>) {
+    pub fn risk_remove(&mut self, risk: Option<RiskPattern>, tool: ToolClass) {
         if let Some(risk) = risk {
             debug_assert!(self.risks[risk as usize] > 0);
+            debug_assert!(self.risk_tools[tool as usize] > 0);
             self.risks[risk as usize] -= 1;
+            self.risk_tools[tool as usize] -= 1;
         }
     }
     pub fn failure(&mut self, tool: ToolClass, output: &str) {
@@ -257,6 +289,18 @@ impl Diagnostics {
         }
         for (target, value) in self.risks.iter_mut().zip(other.risks) {
             *target += value;
+        }
+        for (target, value) in self.risk_tools.iter_mut().zip(other.risk_tools) {
+            *target += value;
+        }
+        for (kind, value) in other.pii {
+            *self.pii.entry(kind).or_default() += value;
+        }
+        for (date, days) in other.replay_days {
+            let day = self.replay_days.entry(date).or_default();
+            for (total, sample) in day.iter_mut().zip(days) {
+                total.merge(sample);
+            }
         }
     }
 }

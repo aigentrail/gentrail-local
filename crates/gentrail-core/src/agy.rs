@@ -104,7 +104,7 @@ fn stream_command_output(output: Option<&StreamCommandOutput>) -> Option<ByteRan
 fn count_stream_range<S: BlobSource + ?Sized>(
     source: &S,
     range: ByteRange,
-    state: &RecordState,
+    state: &mut RecordState,
     counts: &mut Counts,
 ) -> Result<(), String> {
     let presidio_preview = if state.detector.is_some() && !range.is_empty() {
@@ -1020,6 +1020,7 @@ mod tests {
             coverage: Coverage::default(),
             diagnostics: crate::agent::Diagnostics::default(),
             projects: Default::default(),
+            by_agent: Default::default(),
         }
     }
 

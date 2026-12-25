@@ -14,7 +14,7 @@ use std::path::Path;
 use std::time::SystemTime;
 
 pub(crate) const RECORD_BYTES_MAX: usize = crate::pii::RECORD_BYTES_MAX;
-const ANALYSIS_VERSION: &str = "analysis-v17";
+const ANALYSIS_VERSION: &str = "analysis-v19";
 const PREFIX_HASH_WINDOW: usize = 4096;
 const LINE_READER_CAPACITY: usize = 64 * 1024;
 const DEPTH_MAX: u32 = 32;
@@ -205,6 +205,7 @@ fn scan_impl(
         coverage: Coverage::default(),
         diagnostics: crate::agent::Diagnostics::default(),
         projects: Default::default(),
+        by_agent: Default::default(),
     };
     // The explicitly selected home is the authority root, as with Go OpenRoot.
     // Resolve user-selected home aliases once, then deny symlinks while opening
@@ -259,6 +260,7 @@ fn scan_impl(
         ..Default::default()
     };
     let mut total = Coverage::default();
+    let mut diagnostics = crate::agent::Diagnostics::default();
     let mut all_sources = true;
     for source in Source::ALL {
         if allowed_sources.is_some_and(|s| !s.contains(&source)) {
@@ -314,6 +316,14 @@ fn scan_impl(
         }
         let c = std::mem::take(&mut report.coverage);
         crate::history::merge_coverage(&mut total, &c);
+        report.by_agent.insert(
+            source,
+            crate::report::AgentDetail {
+                coverage: c.clone(),
+                diagnostics: report.diagnostics.clone(),
+            },
+        );
+        diagnostics.merge(std::mem::take(&mut report.diagnostics));
         if selection.is_some() {
             total.by_source.insert(
                 source,
@@ -342,6 +352,7 @@ fn scan_impl(
     }
     budget.check()?;
     report.coverage = total;
+    report.diagnostics = diagnostics;
     if let Some(history) = &cache.history {
         history.commit_scan()?;
     }
@@ -558,6 +569,7 @@ fn empty_file_report(template: &Report, cached: bool) -> Report {
         coverage: Coverage::default(),
         diagnostics: crate::agent::Diagnostics::default(),
         projects: Default::default(),
+        by_agent: Default::default(),
     }
 }
 

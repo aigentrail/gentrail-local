@@ -206,6 +206,24 @@ CLI scans default to user-wide logs, unlike the terminal interface.
 | Check installed rule hooks                            | `gentrail hooks status`             |
 | Test configured protection hooks                      | `gentrail verify`                   |
 
+In the JSON report, `coverage.by_agent` splits the coverage gaps by agent. Each
+agent also has:
+
+- `risky_action_categories`: what the matched text does, such as `file_removal`.
+- `risky_action_tools`: the tool whose input had the match. A match under
+  `file_write` or `search` is text that the agent wrote or looked for, not a
+  command it ran. A match under `shell` was sent to a shell, but it can still be
+  quoted inside the command, and the call may have been denied.
+- `pii_output_categories`: the kind of personal data. `mixed` is an output with
+  more than one kind. `placeholder` is a value that was already masked.
+
+Only parts with a match are listed. They add up to the total, and `unknown` is
+the part that the history doesn't explain.
+
+`usage.supporting_requests` is the part of the tokens and spend that omp used
+beside the conversation, split by purpose. It is `null` when the logs have no
+such records. Requests to a model that reports zero tokens aren't counted.
+
 Rule hooks observe Claude Code, Codex, pi, omp and Antigravity (agy) tool calls
 locally. Choose one agent or use `--agent all` for all five:
 

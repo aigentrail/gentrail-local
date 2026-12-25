@@ -27,6 +27,24 @@ and this project adheres to
 - Free, fast and other variants with their own price don't get the price of the
   plain model. A model that only its own vendor offers for free now shows no
   list price instead of $0, because other hosts charge for it.
+- Gemini image and Live models no longer show a list price that is too low. They
+  bill image or audio output at several times the text rate, and Gentrail
+  records only one output count, so their tokens now count as having no list price.
+  `gemini-3-pro-preview` now has the price of `gemini-3.1-pro-preview`, the model
+  that Google says it points to.
+
+### Added
+
+- `scan --json` now has `coverage.by_agent`, with the coverage gaps of each
+  scanned agent. Files of custom harnesses are under `custom`. The `connect`
+  upload is unchanged.
+- `scan --json` now splits risky actions by category and by the tool whose input
+  had the match, and personal data matches by kind. The parts add up to the
+  totals, with `unknown` for what the history doesn't show. Sessions already
+  scanned are scanned again.
+- `scan --json` now has `usage.supporting_requests`, the part of the tokens and
+  spend that omp used beside the conversation, such as for titles and recaps. It
+  is split by the purpose that omp recorded and was already in the totals.
 
 ## [0.8.13] - 2026-12-24
 

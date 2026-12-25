@@ -319,6 +319,82 @@ fn totals_match_the_source_records() {
 }
 
 #[test]
+fn supporting_requests_are_split_by_purpose_inside_the_totals() {
+    let home = tempfile::tempdir().unwrap();
+    let path = ".omp/agent/sessions/shop/session.jsonl";
+    let support = |at: &str, id: &str, purpose: Value, model: &str, usage: Value| {
+        json!({"type":"model_usage","id":id,"timestamp":at,"purpose":purpose,
+            "model":model,"usage":usage})
+    };
+    let paid = |input: u64, usd: f64| json!({"input":input,"output":10,"cost":{"total":usd}});
+    let answer = |id: &str| {
+        json!({"type":"message","id":id,"timestamp":"2026-01-10T10:00:00Z","message":{
+            "role":"assistant","model":"chat","content":[],"usage":paid(990, 0.5)}})
+    };
+    let day = "2026-01-10T10:00:00Z";
+    let old = "2025-12-20T10:00:00Z";
+    let records = [
+        // Before the report window.
+        support(old, "old", json!("title"), "small", paid(5000, 0.9)),
+        support(day, "a", json!("title"), "small", paid(90, 0.001)),
+        support(day, "b", json!("title"), "small", paid(190, 0.002)),
+        support(
+            day,
+            "c",
+            json!("composer-prediction"),
+            "small",
+            paid(40, 0.004),
+        ),
+        // No recorded cost and no list price, so the cost is unknown.
+        support(
+            day,
+            "d",
+            json!("recap"),
+            "acme-9",
+            json!({"input":20,"output":5}),
+        ),
+        // Not a label, so the text stays out of the report.
+        support(
+            day,
+            "e",
+            json!("private canary 1"),
+            "small",
+            paid(10, 0.001),
+        ),
+        support(day, "f", Value::Null, "small", paid(10, 0.001)),
+        // These repeat an answer, before and after it.
+        support(day, "g", json!("chat"), "chat", paid(990, 0.5)),
+        answer("g"),
+        answer("h"),
+        support(day, "h", json!("chat"), "chat", paid(990, 0.5)),
+    ];
+    write(home.path(), path, &records[..5]);
+    scan_all_ways(home.path(), END);
+    // The next scan reads only the new part of the file.
+    write(home.path(), path, &records[5..]);
+    let usage = scan_all_ways(home.path(), END).usage_json();
+    assert_eq!(usage["tokens"], 2415);
+    let part = |requests: u64, tokens: u64, usd: Option<f64>, complete: bool| {
+        json!({"requests":requests,"tokens":tokens,"estimated_cost_usd":usd,
+            "cost_complete":complete})
+    };
+    let mut expected = part(6, 415, Some(0.009), false);
+    expected["by_purpose"] = json!({
+        "composer-prediction": part(1, 50, Some(0.004), true),
+        "recap": part(1, 25, None, false),
+        "title": part(2, 300, Some(0.003), true),
+        "unknown": part(2, 40, Some(0.002), true),
+    });
+    assert_eq!(usage["supporting_requests"], expected);
+
+    // Without such records the part is unknown, not zero.
+    let home = tempfile::tempdir().unwrap();
+    write(home.path(), path, &[answer("g")]);
+    let usage = scan_all_ways(home.path(), END).usage_json();
+    assert_eq!(usage["supporting_requests"], Value::Null);
+}
+
+#[test]
 fn a_response_split_between_two_scans_counts_once() {
     let home = tempfile::tempdir().unwrap();
     let path = ".claude/projects/shop/session.jsonl";

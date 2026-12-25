@@ -69,9 +69,31 @@ pub struct ProjectMetrics {
     pub duration_ms: u64,
     pub sub_agents: u32,
     pub models: std::collections::BTreeSet<String>,
+    /// Requests beside the conversation, by the purpose that omp recorded. The
+    /// totals above include them.
+    #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
+    pub supporting: std::collections::BTreeMap<String, SupportingUsage>,
     /// Times of the first and last record that these totals include.
     #[serde(default)]
     pub span: Option<(DateTime<Utc>, DateTime<Utc>)>,
+}
+
+#[derive(Clone, Copy, Default, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SupportingUsage {
+    pub requests: u64,
+    pub tokens: u64,
+    pub cost_micros: u64,
+    /// Tokens of requests without a recorded cost or a list price.
+    pub unpriced_tokens: u64,
+}
+
+impl SupportingUsage {
+    pub(crate) fn merge(&mut self, other: &Self) {
+        self.requests = self.requests.saturating_add(other.requests);
+        self.tokens = self.tokens.saturating_add(other.tokens);
+        self.cost_micros = self.cost_micros.saturating_add(other.cost_micros);
+        self.unpriced_tokens = self.unpriced_tokens.saturating_add(other.unpriced_tokens);
+    }
 }
 
 pub(crate) type Projects = std::collections::BTreeMap<String, ProjectMetrics>;
@@ -122,6 +144,12 @@ impl ProjectMetrics {
         self.duration_ms = self.duration_ms.saturating_add(other.duration_ms);
         self.sub_agents = self.sub_agents.saturating_add(other.sub_agents);
         self.models.extend(other.models.iter().cloned());
+        for (purpose, usage) in &other.supporting {
+            self.supporting
+                .entry(purpose.clone())
+                .or_default()
+                .merge(usage);
+        }
         self.span = match (self.span, other.span) {
             (Some(a), Some(b)) => Some((a.0.min(b.0), a.1.max(b.1))),
             (a, b) => a.or(b),
@@ -318,6 +346,16 @@ pub struct Report {
     pub diagnostics: crate::agent::Diagnostics,
     #[serde(skip)]
     pub projects: Projects,
+    /// The parts of the shared totals that belong to each scanned agent. An agent
+    /// that the scan left out has no entry. Only local scan output shows it.
+    #[serde(skip)]
+    pub by_agent: std::collections::BTreeMap<Source, AgentDetail>,
+}
+
+#[derive(Clone, Default, Debug, PartialEq, Eq)]
+pub struct AgentDetail {
+    pub coverage: Coverage,
+    pub diagnostics: crate::agent::Diagnostics,
 }
 
 impl PartialEq for Report {
