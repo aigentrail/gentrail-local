@@ -1,12 +1,26 @@
 //! The operation_v1 decision may require two same-origin exchanges. Only a
 //! matching, unexpired consumption receipt authorizes that execution attempt.
-use super::{Connection, DecideRequest, DecideResponse, Decision};
+//! If an exchange gets no answer, `WhenUnreachable` decides, as for the decision.
+use super::{
+    Connection, DecideRequest, DecideResponse, Decision, WhenUnreachable, unreachable_response,
+};
 use aws_lc_rs::hmac;
 use serde::Deserialize;
 use serde_json::{Value, json};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 const PROTOCOL: &str = "operation_v1";
+/// The server's word for a step that it could not look up. It names every
+/// refusal, such as a used-up quota, with another outcome.
+const NOT_LOOKED_UP: &str = "quota_unavailable";
+
+/// Why a later step did not authorize the attempt.
+enum Failure {
+    /// No usable answer came back, so nothing is known about the attempt.
+    Unavailable(String),
+    /// The server refused, or its answer does not fit this attempt.
+    Refused,
+}
 
 pub(super) fn proposal(
     conn: &Connection,
@@ -104,35 +118,57 @@ fn exchange(
     path: &str,
     link: &str,
     hash: &str,
-) -> Option<Receipt> {
-    let uri: ureq::http::Uri = conn.endpoint.parse().ok()?;
-    let target = format!("{}://{}{path}", uri.scheme_str()?, uri.authority()?);
+) -> Result<Receipt, Failure> {
+    let target = conn
+        .endpoint
+        .parse::<ureq::http::Uri>()
+        .ok()
+        .and_then(|uri| {
+            Some(format!(
+                "{}://{}{path}",
+                uri.scheme_str()?,
+                uri.authority()?
+            ))
+        })
+        .ok_or(Failure::Refused)?;
     // The response cannot choose another host, path or request ID.
     if link != path && link != target {
-        return None;
+        return Err(Failure::Refused);
     }
     let mut response = http
         .post(&target)
         .header("Authorization", &format!("Bearer {}", conn.api_key))
         .header("Content-Type", "application/json")
         .send(json!({"proposal_hash": hash}).to_string().as_bytes())
-        .ok()?;
-    if response.status().as_u16() != 200 {
-        return None;
+        .map_err(|error| Failure::Unavailable(error.to_string()))?;
+    match response.status().as_u16() {
+        200 => {}
+        status @ (429 | 500..) => return Err(Failure::Unavailable(format!("HTTP {status}"))),
+        _ => return Err(Failure::Refused),
     }
     let bytes = response
         .body_mut()
         .with_config()
         .limit(64 * 1024)
         .read_to_vec()
-        .ok()?;
-    serde_json::from_slice(&bytes).ok()
+        .map_err(|error| match error {
+            ureq::Error::BodyExceedsLimit(_) => Failure::Refused,
+            error => Failure::Unavailable(error.to_string()),
+        })?;
+    let answer: Value = serde_json::from_slice(&bytes).map_err(|_| Failure::Refused)?;
+    if answer["outcome"] == NOT_LOOKED_UP {
+        return Err(Failure::Unavailable("the server could not check it".into()));
+    }
+    serde_json::from_value(answer).map_err(|_| Failure::Refused)
 }
 
-fn authorize(http: &ureq::Agent, conn: &Connection, request: &str, resource: &Value) -> bool {
-    let Ok(link) = serde_json::from_value::<Link>(resource.clone()) else {
-        return false;
-    };
+fn authorize(
+    http: &ureq::Agent,
+    conn: &Connection,
+    request: &str,
+    resource: &Value,
+) -> Result<(), Failure> {
+    let link: Link = serde_json::from_value(resource.clone()).map_err(|_| Failure::Refused)?;
     if !link.required
         || link.protocol != PROTOCOL
         || !digest(&link.proposal_hash)
@@ -140,29 +176,30 @@ fn authorize(http: &ureq::Agent, conn: &Connection, request: &str, resource: &Va
             .bytes()
             .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
     {
-        return false;
+        return Err(Failure::Refused);
     }
     let path = format!("/api/v1/decisions/{request}/admission");
-    let Some(reserved) = exchange(http, conn, &path, &link.reserve_url, &link.proposal_hash) else {
-        return false;
-    };
+    let reserved = exchange(http, conn, &path, &link.reserve_url, &link.proposal_hash)?;
     if !reserved.valid(request, "reserved") || reserved.execution_authorized {
-        return false;
+        return Err(Failure::Refused);
     }
     // Never retry consumption. An interrupted response has an unknown outcome.
-    let Some(consumed) = exchange(
+    let consumed = exchange(
         http,
         conn,
         &format!("{path}/consume"),
         &reserved.consume_url,
         &link.proposal_hash,
-    ) else {
-        return false;
-    };
-    consumed.valid(request, "consumed")
+    )?;
+    if consumed.valid(request, "consumed")
         && consumed.execution_authorized
         && consumed.reservation.expires_at <= reserved.reservation.expires_at
         && consumed.reservation.policy_digest == reserved.reservation.policy_digest
+    {
+        Ok(())
+    } else {
+        Err(Failure::Refused)
+    }
 }
 
 pub(super) fn decision(
@@ -181,18 +218,44 @@ pub(super) fn decision(
     // Older servers return a bare decision. If the server speaks the new
     // protocol, never treat missing admission information as legacy success.
     let legacy = raw.get("admission").is_none() && raw.get("outcome").is_none();
-    if raw
+    let other_request = raw
         .get("request_id")
-        .is_some_and(|id| id != &req.request_id)
-        || (!legacy
-            && (raw["outcome"] != "verified"
-                || raw["request_id"] != req.request_id
-                || !authorize(http, conn, &req.request_id, &raw["admission"])))
+        .is_some_and(|id| id != &req.request_id);
+    let confirmed = if other_request {
+        Err(Failure::Refused)
+    } else if legacy {
+        Ok(())
+    } else if raw["outcome"] != "verified" || raw["request_id"] != req.request_id {
+        Err(Failure::Refused)
+    } else {
+        authorize(http, conn, &req.request_id, &raw["admission"])
+    };
+    let Err(failure) = confirmed else {
+        return Ok(response);
+    };
+    // The policy already let this call through. Without an answer to a later
+    // step, the setting for an unreachable server decides, as in the first step.
+    if let Failure::Unavailable(detail) = failure
+        && conn.when_unreachable == WhenUnreachable::Allow
     {
-        response.decision = "BLOCK".into();
-        response.rule = "admission-unconfirmed".into();
-        response.outcome = "unavailable".into();
-        response.message = "Gentrail could not confirm authorization for this attempt. Check its status before trying again.".into();
+        match decision {
+            Decision::Allow => {
+                return Ok(unreachable_response(
+                    conn.when_unreachable,
+                    &format!("could not confirm the decision: {detail}"),
+                ));
+            }
+            Decision::Warn => {
+                response.outcome = "unavailable".into();
+                return Ok(response);
+            }
+            // An approval is never assumed.
+            Decision::Ask | Decision::Block => {}
+        }
     }
+    response.decision = "BLOCK".into();
+    response.rule = "admission-unconfirmed".into();
+    response.outcome = "unavailable".into();
+    response.message = "Gentrail could not confirm authorization for this attempt. Check its status before trying again.".into();
     Ok(response)
 }
