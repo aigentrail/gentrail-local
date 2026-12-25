@@ -29,6 +29,8 @@ use std::{
 
 /// What the pi and omp extension sends after each model response.
 pub(crate) const EVENT: &str = "MessageEnd";
+/// Where the extension puts that event. The extension names it in its own code.
+pub(crate) const EVENT_VARIABLE: &str = "GENTRAIL_HOOK_EVENT";
 
 // The extension runs before the agent has written the response to its file.
 const WAIT: Duration = Duration::from_secs(10);
