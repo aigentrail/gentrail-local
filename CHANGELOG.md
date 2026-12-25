@@ -33,6 +33,10 @@ and this project adheres to
 - `scan --json` now has `coverage.by_agent`, with the coverage gaps of each
   scanned agent. Files of custom harnesses are under `custom`. The `connect`
   upload is unchanged.
+- `scan --json` now splits risky actions by category and by the tool whose input
+  had the match, and personal data matches by kind. The parts add up to the
+  totals, with `unknown` for what the history doesn't show. Sessions already
+  scanned are scanned again.
 
 ## [0.8.13] - 2026-12-24
 

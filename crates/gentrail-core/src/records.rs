@@ -10,6 +10,7 @@ use serde_json::value::RawValue;
 use sha2::{Digest, Sha256};
 
 use crate::agent::{Diagnostics, RiskPattern, ToolClass};
+use crate::pii::Match;
 use crate::report::{Counts, Coverage, Report, Source};
 use crate::usage::{Response, Tokens};
 
@@ -363,10 +364,10 @@ fn model_name(name: Option<&str>) -> Option<String> {
 }
 
 impl RecordState {
-    pub(crate) fn count_output(&self, text: &str, counts: &mut Counts) -> Result<(), String> {
+    pub(crate) fn count_output(&mut self, text: &str, counts: &mut Counts) -> Result<(), String> {
         // A local match already accounts for this output. Never send it twice.
-        let mut detected = crate::pii::contains_pii(text)?;
-        if !detected
+        let mut matched = crate::pii::match_text(text)?;
+        if matched == Match::None
             && !text.trim().is_empty()
             && let Some(detector) = &self.detector
         {
@@ -379,26 +380,34 @@ impl RecordState {
                     .store(true, std::sync::atomic::Ordering::Relaxed);
                 return Ok(());
             }
-            detected = !detector
-                .client
-                .detect(text)
-                .map_err(|error| format!("Presidio scan incomplete: {error}"))?
-                .is_empty();
+            matched = Match::of(
+                &detector
+                    .client
+                    .detect(text)
+                    .map_err(|error| format!("Presidio scan incomplete: {error}"))?,
+            );
         }
-        counts.potential_pii_outputs += u64::from(detected);
+        self.count_match(matched, counts);
         Ok(())
+    }
+
+    fn count_match(&mut self, matched: Match, counts: &mut Counts) {
+        counts.potential_pii_outputs += u64::from(matched != Match::None);
+        if let Match::Kind(kind) = matched {
+            *self.diagnostics.pii.entry(kind).or_default() += 1;
+        }
     }
 
     /// Stream-scan an arbitrarily large output payload for PII in fixed windows
     /// without allocating the full text in RAM.
     pub(crate) fn count_output_reader(
-        &self,
+        &mut self,
         reader: &mut impl std::io::Read,
         presidio_preview: Option<&str>,
         counts: &mut Counts,
     ) -> Result<(), String> {
-        let mut detected = crate::pii::contains_pii_reader(reader)?;
-        if !detected
+        let mut matched = crate::pii::match_reader(reader)?;
+        if matched == Match::None
             && let Some(detector) = &self.detector
             && let Some(text) = presidio_preview
             && !text.trim().is_empty()
@@ -412,13 +421,14 @@ impl RecordState {
                     .store(true, std::sync::atomic::Ordering::Relaxed);
                 return Ok(());
             }
-            detected = !detector
-                .client
-                .detect(text)
-                .map_err(|error| format!("Presidio scan incomplete: {error}"))?
-                .is_empty();
+            matched = Match::of(
+                &detector
+                    .client
+                    .detect(text)
+                    .map_err(|error| format!("Presidio scan incomplete: {error}"))?,
+            );
         }
-        counts.potential_pii_outputs += u64::from(detected);
+        self.count_match(matched, counts);
         Ok(())
     }
 
@@ -1047,13 +1057,13 @@ impl RecordState {
             // Executed arguments may differ from the planner's proposal.
             debug_assert!(counts.potentially_risky_actions >= u64::from(previous.risk.is_some()));
             counts.potentially_risky_actions -= u64::from(previous.risk.is_some());
-            diagnostics.risk_remove(previous.risk);
+            diagnostics.risk_remove(previous.risk, previous.tool);
         } else {
             counts.tool_calls += 1;
         }
         counts.potentially_risky_actions += u64::from(risk.is_some());
-        diagnostics.risk_add(risk);
         let tool_class = ToolClass::from_name(name);
+        diagnostics.risk_add(risk, tool_class);
         let operation = crate::analysis::Operation::detect(tool_class, input);
         use crate::test_signal::{self, Tool};
         let tool = Tool::for_call(self.source, name);

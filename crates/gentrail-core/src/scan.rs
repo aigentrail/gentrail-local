@@ -14,7 +14,7 @@ use std::path::Path;
 use std::time::SystemTime;
 
 pub(crate) const RECORD_BYTES_MAX: usize = crate::pii::RECORD_BYTES_MAX;
-const ANALYSIS_VERSION: &str = "analysis-v17";
+const ANALYSIS_VERSION: &str = "analysis-v18";
 const PREFIX_HASH_WINDOW: usize = 4096;
 const LINE_READER_CAPACITY: usize = 64 * 1024;
 const DEPTH_MAX: u32 = 32;
@@ -260,6 +260,7 @@ fn scan_impl(
         ..Default::default()
     };
     let mut total = Coverage::default();
+    let mut diagnostics = crate::agent::Diagnostics::default();
     let mut all_sources = true;
     for source in Source::ALL {
         if allowed_sources.is_some_and(|s| !s.contains(&source)) {
@@ -319,8 +320,10 @@ fn scan_impl(
             source,
             crate::report::AgentDetail {
                 coverage: c.clone(),
+                diagnostics: report.diagnostics.clone(),
             },
         );
+        diagnostics.merge(std::mem::take(&mut report.diagnostics));
         if selection.is_some() {
             total.by_source.insert(
                 source,
@@ -349,6 +352,7 @@ fn scan_impl(
     }
     budget.check()?;
     report.coverage = total;
+    report.diagnostics = diagnostics;
     if let Some(history) = &cache.history {
         history.commit_scan()?;
     }

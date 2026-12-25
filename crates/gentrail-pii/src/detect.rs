@@ -42,6 +42,28 @@ pub enum Kind {
     Entity,
 }
 
+impl Kind {
+    /// The key in JSON output, the same as the serialized form.
+    pub fn id(self) -> &'static str {
+        match self {
+            Self::AwsKey => "aws_key",
+            Self::Secret => "secret",
+            Self::Email => "email",
+            Self::Ssn => "ssn",
+            Self::CreditCard => "credit_card",
+            Self::Phone => "phone",
+            Self::Iban => "iban",
+            Self::Placeholder => "placeholder",
+            Self::Mixed => "mixed",
+            Self::Person => "person",
+            Self::Location => "location",
+            Self::DateTime => "date_time",
+            Self::Organization => "organization",
+            Self::Entity => "entity",
+        }
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Eq, serde::Serialize)]
 pub struct Finding {
     pub kind: Kind,
@@ -49,22 +71,49 @@ pub struct Finding {
     pub end_byte: u32,
 }
 
+/// Whether a text has a match, and of which kind. Never the matched text.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Match {
+    None,
+    /// `Kind::Mixed` when the matches are of more than one kind.
+    Kind(Kind),
+    /// There is a match, but its kind isn't known.
+    Unknown,
+}
+
+impl Match {
+    pub fn of(findings: &[Finding]) -> Self {
+        let Some(first) = findings.first() else {
+            return Self::None;
+        };
+        let same = findings.iter().all(|finding| finding.kind == first.kind);
+        Self::Kind(if same { first.kind } else { Kind::Mixed })
+    }
+}
+
 pub fn contains_pii(text: &str) -> Result<bool, String> {
+    Ok(match_text(text)? != Match::None)
+}
+
+pub fn match_text(text: &str) -> Result<Match, String> {
     // Transcript parsers admit larger outputs than the interactive text tools.
     if text.len() > crate::RECORD_BYTES_MAX {
         return Err("local PII analysis limit exceeded".into());
     }
-    Ok(!detect_text(text)?.is_empty())
+    Ok(Match::of(&detect_text(text)?))
 }
 
 /// Stream-scan arbitrarily large UTF-8 text for PII in fixed overlapping
-/// windows without loading the full payload into RAM.
-pub fn contains_pii_reader(reader: &mut impl std::io::Read) -> Result<bool, String> {
+/// windows without loading the full payload into RAM. It stops at the first
+/// match, and a window can cut a value short, so the kind is known only when the
+/// first window holds the whole text.
+pub fn match_reader(reader: &mut impl std::io::Read) -> Result<Match, String> {
     const WINDOW_BYTES: usize = 65_536;
     const OVERLAP_BYTES: usize = 4_096;
 
     let mut buf = Vec::with_capacity(WINDOW_BYTES);
     let mut scratch = [0_u8; 8192];
+    let mut first = true;
     loop {
         let mut eof = false;
         while buf.len() < WINDOW_BYTES {
@@ -81,7 +130,7 @@ pub fn contains_pii_reader(reader: &mut impl std::io::Read) -> Result<bool, Stri
             buf.extend_from_slice(&scratch[..n]);
         }
         if buf.is_empty() {
-            return Ok(false);
+            return Ok(Match::None);
         }
         let valid_len = match std::str::from_utf8(&buf) {
             Ok(s) => s.len(),
@@ -92,14 +141,15 @@ pub fn contains_pii_reader(reader: &mut impl std::io::Read) -> Result<bool, Stri
             let text = std::str::from_utf8(&buf[..valid_len])
                 .map_err(|_| "invalid UTF-8 in local PII stream".to_owned())?;
             match detect_text(text) {
-                Ok(findings) if !findings.is_empty() => return Ok(true),
-                Ok(_) => {}
-                Err(_) => return Ok(true),
+                Ok(findings) if findings.is_empty() => {}
+                Ok(findings) if first && eof => return Ok(Match::of(&findings)),
+                Ok(_) | Err(_) => return Ok(Match::Unknown),
             }
         }
         if eof {
-            return Ok(false);
+            return Ok(Match::None);
         }
+        first = false;
         let mut keep_from = valid_len.saturating_sub(OVERLAP_BYTES);
         while keep_from < valid_len && (buf[keep_from] & 0xc0) == 0x80 {
             keep_from += 1;
@@ -411,5 +461,27 @@ fn streaming_pii_reader_handles_window_and_utf8_boundaries(tc: hegel::TestCase) 
     }
     payload.push_str(&"y".repeat(4096));
     let mut cursor = std::io::Cursor::new(payload.as_bytes());
-    assert_eq!(contains_pii_reader(&mut cursor).unwrap(), has_pii);
+    let expected = if has_pii { Match::Unknown } else { Match::None };
+    assert_eq!(match_reader(&mut cursor).unwrap(), expected);
+}
+
+#[cfg(test)]
+#[hegel::test]
+fn a_match_has_one_kind_or_is_mixed(tc: hegel::TestCase) {
+    use hegel::generators as gs;
+    let parts = [
+        ("jane@example.com", Kind::Email),
+        ("[PHONE]", Kind::Placeholder),
+        ("4111 1111 1111 1111", Kind::CreditCard),
+    ];
+    let picks = tc.draw(gs::vecs(gs::integers::<usize>().max_value(2)).max_size(4));
+    let text: Vec<_> = picks.iter().map(|&pick| parts[pick].0).collect();
+    let text = text.join(" and then ");
+    let expected = match picks.first() {
+        None => Match::None,
+        Some(&first) if picks.iter().all(|&pick| pick == first) => Match::Kind(parts[first].1),
+        Some(_) => Match::Kind(Kind::Mixed),
+    };
+    assert_eq!(match_text(&text), Ok(expected));
+    assert_eq!(match_reader(&mut text.as_bytes()), Ok(expected));
 }

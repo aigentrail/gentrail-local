@@ -1,10 +1,13 @@
 //! Token and spend totals. Every page and the JSON output read them here. A total
 //! that the logs don't support is `None` with a reason, never zero.
+use crate::agent::{Diagnostics, RiskPattern, ToolClass};
 use crate::model_prices::{self, ModelPrice};
-use crate::report::{CostSavingsSummary, Counts, Coverage, ProjectMetrics, Report, format_count};
+use crate::report::{
+    CostSavingsSummary, Counts, Coverage, ProjectMetrics, Report, Source, format_count,
+};
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
-use serde_json::{Value, json};
+use serde_json::{Map, Value, json};
 
 /// Token counts of one or more model responses. `cache_write_1h` is a part of
 /// `cache_write`. The other counts don't overlap.
@@ -248,22 +251,56 @@ impl ProjectMetrics {
     }
 }
 
-/// `Counts` leaves `repeated_tool_approaches` out of its own serialized form
-/// because `connect` uploads that form. Local scan output adds it back.
+/// `Counts` leaves some totals out of its own serialized form because `connect`
+/// uploads that form. Local scan output adds them back.
 #[derive(Serialize)]
 struct LocalCounts<'a> {
     #[serde(flatten)]
     counts: &'a Counts,
-    repeated_tool_approaches: u64,
+    #[serde(flatten)]
+    local: Map<String, Value>,
 }
 
-impl<'a> From<&'a Counts> for LocalCounts<'a> {
-    fn from(counts: &'a Counts) -> Self {
-        Self {
-            counts,
-            repeated_tool_approaches: counts.repeated_tool_approaches,
+/// The parts of a total. What no part explains is `unknown`, so they always add up.
+fn parts(total: u64, known: impl IntoIterator<Item = (Option<&'static str>, u64)>) -> Value {
+    let mut parts = Map::new();
+    let mut rest = total;
+    for (name, count) in known {
+        if let Some(name) = name
+            && count > 0
+        {
+            debug_assert!(count <= rest);
+            rest = rest.saturating_sub(count);
+            parts.insert(name.to_owned(), count.into());
         }
     }
+    if rest > 0 {
+        parts.insert("unknown".to_owned(), rest.into());
+    }
+    parts.into()
+}
+
+/// The categories of risky actions, the tools they were found in, and the kinds
+/// of personal data matches.
+fn match_parts(counts: &Counts, diagnostics: &Diagnostics) -> [Value; 3] {
+    let risky = counts.potentially_risky_actions;
+    [
+        parts(
+            risky,
+            RiskPattern::ALL.map(|risk| (Some(risk.id()), diagnostics.risks[risk as usize])),
+        ),
+        parts(
+            risky,
+            ToolClass::ALL.map(|tool| (tool.id(), diagnostics.risk_tools[tool as usize])),
+        ),
+        parts(
+            counts.potential_pii_outputs,
+            diagnostics
+                .pii
+                .iter()
+                .map(|(kind, count)| (Some(kind.id()), *count)),
+        ),
+    ]
 }
 
 /// `Coverage` leaves the agents out of its own serialized form for the same reason.
@@ -275,10 +312,26 @@ struct LocalCoverage<'a> {
 }
 
 impl Report {
+    fn local_counts(&self, source: Source, counts: &Counts) -> Map<String, Value> {
+        let none = Diagnostics::default();
+        let detail = self.by_agent.get(&source);
+        let [categories, tools, pii] =
+            match_parts(counts, detail.map_or(&none, |detail| &detail.diagnostics));
+        let mut local = Map::new();
+        local.insert(
+            "repeated_tool_approaches".to_owned(),
+            counts.repeated_tool_approaches.into(),
+        );
+        local.insert("risky_action_categories".to_owned(), categories);
+        local.insert("risky_action_tools".to_owned(), tools);
+        local.insert("pii_output_categories".to_owned(), pii);
+        local
+    }
+
     /// The coverage of each scanned agent, with the field names of the totals.
     /// The entries add up to the totals.
     fn coverage_by_agent(&self) -> Value {
-        let mut agents: serde_json::Map<String, Value> = self
+        let mut agents: Map<String, Value> = self
             .by_agent
             .iter()
             .map(|(source, detail)| (source.identity().0.to_owned(), json!(detail.coverage)))
@@ -345,15 +398,19 @@ impl Report {
             projects: _,
             by_agent: _,
         } = self;
+        let local = |source, counts| LocalCounts {
+            counts,
+            local: self.local_counts(source, counts),
+        };
         ScanOutput {
             schema_version: *schema_version,
             window_start: *window_start,
             window_end_exclusive: *window_end_exclusive,
-            claude: claude.into(),
-            codex: codex.into(),
-            pi: pi.into(),
-            omp: omp.into(),
-            agy: agy.into(),
+            claude: local(Source::Claude, claude),
+            codex: local(Source::Codex, codex),
+            pi: local(Source::Pi, pi),
+            omp: local(Source::Omp, omp),
+            agy: local(Source::Agy, agy),
             coverage: LocalCoverage {
                 totals: coverage,
                 by_agent: self.coverage_by_agent(),
@@ -367,15 +424,18 @@ impl Report {
         if let Some(coverage) = value.get_mut("coverage").and_then(Value::as_object_mut) {
             coverage.insert("by_agent".to_owned(), self.coverage_by_agent());
         }
+        if let Some(summary) = value.get_mut("summary").and_then(Value::as_object_mut) {
+            let [categories, tools, pii] = match_parts(&self.totals(), &self.diagnostics);
+            summary.insert("risky_command_categories".to_owned(), categories);
+            summary.insert("risky_command_tools".to_owned(), tools);
+            summary.insert("pii_match_categories".to_owned(), pii);
+        }
         for (source, counts) in self.sources() {
             if let Some(agent) = value
                 .get_mut(source.identity().0)
                 .and_then(Value::as_object_mut)
             {
-                agent.insert(
-                    "repeated_tool_approaches".to_owned(),
-                    counts.repeated_tool_approaches.into(),
-                );
+                agent.extend(self.local_counts(source, counts));
             }
         }
     }

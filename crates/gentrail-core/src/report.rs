@@ -327,6 +327,7 @@ pub struct Report {
 #[derive(Clone, Default, Debug, PartialEq, Eq)]
 pub struct AgentDetail {
     pub coverage: Coverage,
+    pub diagnostics: crate::agent::Diagnostics,
 }
 
 impl PartialEq for Report {

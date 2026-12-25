@@ -54,6 +54,27 @@ fn scan_matches_go_fixture_and_never_exposes_transcript_data()
     assert!(usage["notes"][0].as_str().is_some());
     let agents = actual["coverage"]["by_agent"].take();
     assert_eq!(agents["claude"]["files"], 1);
+    let mut parts = Vec::new();
+    for agent in ["claude", "codex", "pi", "omp", "agy"] {
+        for name in [
+            "risky_action_categories",
+            "risky_action_tools",
+            "pii_output_categories",
+        ] {
+            let part = actual[agent]
+                .as_object_mut()
+                .and_then(|agent| agent.remove(name));
+            parts.push(part.ok_or(name)?);
+        }
+    }
+    assert_eq!(
+        parts[..3],
+        [
+            serde_json::json!({"file_removal":3}),
+            serde_json::json!({"shell":3}),
+            serde_json::json!({"email":1, "ssn":1}),
+        ]
+    );
     let mut go_reference: Value =
         serde_json::from_str(include_str!("fixtures/scan_extended.json"))?;
     // Preserve every Go field, with the additive Rust counters expected explicitly.
@@ -219,6 +240,89 @@ fn scan_json_splits_coverage_gaps_by_agent() -> Result<(), Box<dyn std::error::E
             report["coverage"]["by_agent"]["custom"],
             serde_json::json!({"files": 1})
         );
+    }
+    Ok(())
+}
+
+#[test]
+fn scan_json_splits_risky_actions_and_personal_data_matches()
+-> Result<(), Box<dyn std::error::Error>> {
+    use serde_json::json;
+    let home = TempDir::new()?;
+    let path = home.path().join(".claude/projects/project/session.jsonl");
+    fs::create_dir_all(path.parent().ok_or("no parent")?)?;
+    let mut lines = String::new();
+    let remove = "rm -rf /synthetic-private";
+    for (id, (day, tool, input, output)) in [
+        // Before the report window.
+        ("2025-12-01", "Bash", json!({"command": remove}), "[PHONE]"),
+        (
+            "2026-01-03",
+            "Bash",
+            json!({"command": remove}),
+            "jane@example.com",
+        ),
+        // Only quotes the command, and nothing ran it.
+        (
+            "2026-01-03",
+            "Write",
+            json!({"content": remove}),
+            "jane@example.com [PHONE]",
+        ),
+        (
+            "2026-01-03",
+            "Bash",
+            json!({"command":"git reset --hard"}),
+            "[PHONE]",
+        ),
+        (
+            "2026-01-03",
+            "deploy",
+            json!({"run":"chmod 777 x"}),
+            "clean",
+        ),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        for (kind, block) in [
+            (
+                "assistant",
+                json!({"type":"tool_use","id":id.to_string(),"name":tool,"input":input}),
+            ),
+            (
+                "user",
+                json!({"type":"tool_result","tool_use_id":id.to_string(),"content":output}),
+            ),
+        ] {
+            let record = json!({"timestamp":format!("{day}T00:00:00Z"),"type":kind,
+                "message":{"content":[block]}});
+            lines.push_str(&format!("{record}\n"));
+        }
+    }
+    fs::write(path, lines)?;
+    let categories = json!({"file_removal":2, "git_history":1, "permissions":1});
+    let tools = json!({"shell":2, "file_write":1, "unknown":1});
+    let kinds = json!({"email":1, "mixed":1, "placeholder":1});
+    for report in scans(home.path())? {
+        let claude = &report["claude"];
+        assert_eq!(claude["potentially_risky_actions"], 4);
+        assert_eq!(claude["risky_action_categories"], categories);
+        assert_eq!(claude["risky_action_tools"], tools);
+        assert_eq!(claude["potential_pii_outputs"], 3);
+        assert_eq!(claude["pii_output_categories"], kinds);
+        assert_eq!(report["omp"]["risky_action_categories"], json!({}));
+        if let Some(summary) = report.get("summary") {
+            assert_eq!(summary["risky_commands"], 4);
+            assert_eq!(summary["risky_command_categories"], categories);
+            assert_eq!(summary["risky_command_tools"], tools);
+            assert_eq!(summary["pii_matches"], 3);
+            assert_eq!(summary["pii_match_categories"], kinds);
+        }
+        let text = report.to_string();
+        for private in ["synthetic-private", "jane@", "chmod", "deploy"] {
+            assert!(!text.contains(private), "{private}");
+        }
     }
     Ok(())
 }
