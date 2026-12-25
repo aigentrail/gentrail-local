@@ -5469,6 +5469,28 @@ fn imports_send_a_folder_name_only_when_the_organization_allows_it() {
     assert!(error.contains("folder names"), "{error}");
     assert!(uploaded_spans(&server).is_empty());
 
+    // With nothing to send, no name is needed, so the import still succeeds.
+    let empty = tempfile::tempdir().unwrap();
+    connect(&server, empty.path(), Agent::Omp, "project-key");
+    let idle = import_history_with_options(empty.path(), Agent::Omp, &whole_history(), None);
+    assert_eq!(idle.unwrap().project_names, None);
+    let resume = || {
+        let options = ImportOptions {
+            resume: true,
+            ..whole_history()
+        };
+        import_history_with_options(home, Agent::Omp, &options, None).unwrap()
+    };
+    server.set_controls("200 OK", json!({"controls": {}}));
+    let sessions = resume().sessions_found;
+    assert!(sessions > 0);
+    uploaded_spans(&server);
+    server.set_controls("503 Service Unavailable", json!({}));
+    let unchanged = resume();
+    assert_eq!(unchanged.sessions_skipped_resumed, sessions);
+    assert_eq!(unchanged.project_names, None);
+    assert!(uploaded_spans(&server).is_empty());
+
     // A server without the setting gets neither a name nor a reason.
     server.controls.lock().unwrap().take();
     assert_eq!(import().unwrap().project_names, Some("unsupported"));

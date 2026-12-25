@@ -8,6 +8,12 @@ and this project adheres to
 
 ## [Unreleased]
 
+### Fixed
+
+- `history-import` and `saas sync` no longer fail when there is nothing to send
+  and Gentrail can't say whether your organization allows folder names. If there
+  is something to send, they still stop before uploading anything.
+
 ## [0.8.13] - 2026-12-24
 
 ### Added
