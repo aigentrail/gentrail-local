@@ -57,56 +57,52 @@ jobs:
 
   build-linux:
     needs: gate
-    strategy:
-      fail-fast: false
-      matrix:
-        include:
-          - os: ubuntu-24.04
-            target: x86_64-unknown-linux-musl
-            artifact: gentrail-linux-x86_64
-          - os: ubuntu-24.04-arm
-            target: aarch64-unknown-linux-musl
-            artifact: gentrail-linux-aarch64
-    runs-on: ${{ matrix.os }}
+    runs-on: ubuntu-24.04
     timeout-minutes: 30
     env:
-      TARGET: ${{ matrix.target }}
-      ARTIFACT: ${{ matrix.artifact }}
       GENTRAIL_BUILD: ${{ needs.gate.outputs.build }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           ref: ${{ needs.gate.outputs.sha }}
           persist-credentials: false
-      - name: Rust toolchain
-        run: rustup toolchain install 1.99.1 --profile minimal --target "$TARGET" --no-self-update
-      - name: Native musl toolchain
-        run: |
-          sudo apt-get update
-          sudo apt-get install --yes musl-tools build-essential cmake ninja-build perl pkg-config
-          echo 'CC=musl-gcc' >> "$GITHUB_ENV"
-          echo 'RUSTFLAGS=-C linker=musl-gcc -C target-feature=+crt-static' >> "$GITHUB_ENV"
-      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+      - uses: bazel-contrib/setup-bazel@f34d6a05eae3c24acab7fa54587492daeaeffdab # 0.19.2
         with:
-          cache-bin: false
-          key: candidate-${{ matrix.target }}
-      - name: Build and package static Linux executable
+          bazelisk-cache: true
+          repository-cache: true
+          disk-cache: release-linux
+          cache-save: true
+      - name: Build and package static Linux executables
         run: |
           set -euo pipefail
-          cargo +1.99.1 build --release --locked --target "$TARGET" --bin gentrail
-          readelf -l "target/$TARGET/release/gentrail" > program-headers.txt
-          readelf -d "target/$TARGET/release/gentrail" > dynamic-section.txt
-          if grep -q INTERP program-headers.txt || grep -q NEEDED dynamic-section.txt; then
-            echo 'Linux executable is not static' >&2
-            exit 1
-          fi
-          "target/$TARGET/release/gentrail" --version | grep -F " ($GENTRAIL_BUILD)"
           mkdir -p dist
-          tar --format=ustar -C "target/$TARGET/release" -czf "dist/$ARTIFACT.tar.gz" gentrail
+          for spec in \
+            "release-linux-x86_64:gentrail-linux-x86_64:Advanced Micro Devices X86-64" \
+            "release-linux-arm64:gentrail-linux-aarch64:AArch64"
+          do
+            IFS=: read -r config artifact machine <<< "$spec"
+            bazel build --config=ci --config="$config" //:gentrail
+            stage=$(mktemp -d)
+            install -m 755 bazel-bin/gentrail "$stage/gentrail"
+            readelf -h "$stage/gentrail" | grep -Fq "$machine"
+            readelf -l "$stage/gentrail" > program-headers.txt
+            readelf -d "$stage/gentrail" > dynamic-section.txt
+            if grep -q INTERP program-headers.txt || grep -q NEEDED dynamic-section.txt; then
+              echo "Linux executable $artifact is not static" >&2
+              exit 1
+            fi
+            if [[ "$artifact" == gentrail-linux-x86_64 ]]; then
+              "$stage/gentrail" --version | grep -F " ($GENTRAIL_BUILD)"
+            else
+              grep -aqF " ($GENTRAIL_BUILD)" "$stage/gentrail"
+            fi
+            tar --format=ustar -C "$stage" -czf "dist/$artifact.tar.gz" gentrail
+            rm -rf "$stage"
+          done
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
-          name: nightly-${{ matrix.artifact }}
-          path: dist/${{ matrix.artifact }}.tar.gz
+          name: nightly-linux
+          path: dist/gentrail-linux-*.tar.gz
           if-no-files-found: error
           retention-days: 7
 
