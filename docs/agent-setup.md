@@ -87,11 +87,16 @@ Setup prints how to restart the agent and the command that checks the result:
 gentrail doctor --online --scope repo
 ```
 
-- The `live_reporting` line says whether live reporting and enforcement are on
-  for each connected agent. `--online` also asks the server to accept the saved
-  credentials for policy checks and live reports. It sends no activity. The
-  check reads the hook configuration. It cannot see whether a running agent has
-  loaded the hook.
+- The `live_reporting` line says whether live reporting is on for each
+  connected agent, and whether its hook is in enforce or observe mode. Enforce
+  mode applies policies only when there are any. `--online` also asks the server
+  to accept the saved credentials for policy checks and live reports. It sends
+  no activity. The check reads the hook configuration. It cannot see whether a
+  running agent has loaded the hook.
+- The `local_rules` line counts the rules on this machine in the checked scope.
+  It doesn't list policies from the web app. Each `protection` line says whether
+  sensitive-data protection is set up for an agent, with or without rules.
+  Having no local rules, or protection off, is not an error.
 - Choose `claude` (also `claude-code`), `codex`, `pi`, `omp` or `agy`. Restart
   the agent and review its trust prompt. In Codex, type `/hooks` and trust the
   Gentrail hooks before restarting. Setup can start browser approval if there
@@ -151,7 +156,8 @@ Report back to the user with:
 
 1. Installed `gentrail --version` and binary path (`command -v gentrail`).
 2. Scan summary (sessions, tool calls, failed calls, and top 3 recommendations).
-3. If a workspace connection was requested, report the `live_reporting` and
-   `saas` lines of `gentrail doctor --online` for the selected scope. Include
+3. If a workspace connection was requested, report the `live_reporting`,
+   `local_rules`, `protection` and `saas` lines of `gentrail doctor --online`
+   for the selected scope. Include
    the final setup status and import counts if applicable.
 4. Any errors, with credentials and approval links removed.

@@ -2,7 +2,9 @@
 //! shared by `gentrail doctor` (CLI / agent) and the TUI `3 Control` view.
 
 use crate::fix::Agent;
+use crate::guard::{self, Health};
 use crate::hooks;
+use crate::session_guard;
 use gentrail_core::diagnostics::ConfigDiagnostics;
 use gentrail_core::harness::HarnessRegistry;
 use gentrail_core::scan;
@@ -15,6 +17,8 @@ use std::path::Path;
 #[serde(rename_all = "snake_case")]
 pub enum CheckStatus {
     Ok,
+    /// A fact about the setup that is a normal choice either way.
+    Info,
     Warn,
     Error,
 }
@@ -42,6 +46,7 @@ impl DoctorReport {
         for c in &self.checks {
             let badge = match c.status {
                 CheckStatus::Ok => "[OK]  ",
+                CheckStatus::Info => "[INFO]",
                 CheckStatus::Warn => "[WARN]",
                 CheckStatus::Error => "[ERR] ",
             };
@@ -88,15 +93,17 @@ fn live_reporting(home: &Path, scope: &Scope, explicit_home: bool) -> Vec<Doctor
             .filter_map(|scope| hooks::status(agent, scope, hook_home))
             .collect();
         for row in rows.iter().filter(|row| row.saas && !row.outdated) {
-            let enforcement = match row.mode {
-                Some(Mode::Enforce) => "on",
-                _ => "off (observe mode)",
+            let mode = match row.mode {
+                Some(Mode::Enforce) => {
+                    "in enforce mode, so it applies your policies if you have any"
+                }
+                _ => "in observe mode, so it does not enforce policies",
             };
             checks.push(DoctorCheck {
                 id: "live_reporting",
                 status: CheckStatus::Ok,
                 summary: format!(
-                    "{label}: live reporting is on and enforcement is {enforcement} in the {} hook. Just installed? {}",
+                    "{label}: live reporting is on. The {} hook is {mode}. Just installed? {}",
                     row.scope,
                     hooks::reload_step(agent)
                 ),
@@ -137,6 +144,133 @@ fn live_reporting(home: &Path, scope: &Scope, explicit_home: bool) -> Vec<Doctor
         });
     }
     checks
+}
+
+/// The mode of each rule hook that has no account to report to. Connected
+/// agents have it in their `live_reporting` line.
+fn hook_modes(home: &Path, scope: &Scope, explicit_home: bool) -> Vec<DoctorCheck> {
+    let mut scopes = vec![scope];
+    if *scope != Scope::User {
+        scopes.push(&Scope::User);
+    }
+    let mut checks = Vec::new();
+    for agent in hooks::Agent::ALL {
+        if Connection::saved(home, agent.name()) {
+            continue;
+        }
+        for scope in &scopes {
+            let Some(row) = hooks::status(agent, scope, explicit_home.then_some(home)) else {
+                continue;
+            };
+            if row.state != hooks::State::Configured {
+                continue;
+            }
+            let mode = match row.mode {
+                Some(Mode::Enforce) => {
+                    "in enforce mode, so it applies your local rules if you have any"
+                }
+                Some(Mode::Observe) => "in observe mode, so it does not enforce rules",
+                None => continue,
+            };
+            checks.push(DoctorCheck {
+                id: "hook_mode",
+                status: CheckStatus::Info,
+                summary: format!("{}: the {} hook is {mode}.", agent.label(), row.scope),
+                fix_command: None,
+            });
+        }
+    }
+    checks
+}
+
+/// Counts the rules on this machine. An unreadable file is never counted as empty.
+fn local_rules(home: &Path, scope: &Scope, explicit_home: bool) -> DoctorCheck {
+    let name = scope.name();
+    let (status, summary, fix_command) = match session_guard::list_rules(home, scope) {
+        Ok((_, rules)) => {
+            let enabled = rules.iter().filter(|rule| rule.enabled).count();
+            let disabled = rules.len() - enabled;
+            let count = match (enabled, disabled) {
+                (0, 0) => "none".to_owned(),
+                (0, _) => format!("none enabled ({disabled} disabled)"),
+                (_, 0) => format!("{enabled} enabled"),
+                _ => format!("{enabled} enabled ({disabled} disabled)"),
+            };
+            (
+                CheckStatus::Info,
+                format!(
+                    "Local rules: {count} in the {name} scope. Policies from the web app aren't listed here."
+                ),
+                None,
+            )
+        }
+        Err(error) => {
+            let explicit = explicit_home.then(|| hooks::quote(home).ok()).flatten();
+            let explicit = explicit.map_or_else(String::new, |home| format!(" --home {home}"));
+            (
+                CheckStatus::Warn,
+                format!("Local rules: could not read the {name} rules file ({error})."),
+                Some(format!("gentrail rules list --scope {name}{explicit}")),
+            )
+        }
+    };
+    DoctorCheck {
+        id: "local_rules",
+        status,
+        summary,
+        fix_command,
+    }
+}
+
+/// Sensitive-data protection hooks are user-wide and work with or without rules.
+fn protection(home: &Path, explicit_home: bool) -> Vec<DoctorCheck> {
+    let hook_home = explicit_home.then_some(home);
+    let explicit = hook_home.and_then(|home| hooks::quote(home).ok());
+    let explicit = explicit.map_or_else(String::new, |home| format!(" --home {home}"));
+    hooks::Agent::ALL
+        .into_iter()
+        .map(|agent| {
+            let on = |mode: &str| (CheckStatus::Info, format!("is on ({mode} mode)"), None);
+            let verify = format!("gentrail verify --agent {}{explicit}", agent.name());
+            let (status, state, fix_command) = match guard::health(agent, hook_home) {
+                Ok(Health::Off) => (CheckStatus::Info, "is off".to_owned(), None),
+                Ok(Health::Block) => on("block"),
+                Ok(Health::Ask) => on("ask"),
+                Ok(Health::Warn) => on("warn"),
+                Ok(Health::Redact) => on("redact"),
+                Ok(Health::Tokenize) => on("tokenize"),
+                Ok(Health::Legacy) => (
+                    CheckStatus::Info,
+                    "is set up with an older hook".to_owned(),
+                    None,
+                ),
+                Ok(Health::Stale) => (
+                    CheckStatus::Warn,
+                    "points to another gentrail executable and may not run".to_owned(),
+                    Some(format!(
+                        "gentrail verify --repair --agent {}{explicit}",
+                        agent.name()
+                    )),
+                ),
+                Ok(Health::Review) => (
+                    CheckStatus::Warn,
+                    "has a changed or disabled hook and cannot be confirmed".to_owned(),
+                    Some(verify),
+                ),
+                Err(_) => (
+                    CheckStatus::Warn,
+                    "could not be checked".to_owned(),
+                    Some(verify),
+                ),
+            };
+            DoctorCheck {
+                id: "protection",
+                status,
+                summary: format!("{}: sensitive-data protection {state}.", agent.label()),
+                fix_command,
+            }
+        })
+        .collect()
 }
 
 fn saas_check(home: &Path, online: bool) -> DoctorCheck {
@@ -306,6 +440,9 @@ pub fn run(home: &Path, scope: &Scope, online: bool) -> DoctorReport {
         });
     }
     checks.extend(live_reporting(home, scope, !native));
+    checks.extend(hook_modes(home, scope, !native));
+    checks.push(local_rules(home, scope, !native));
+    checks.extend(protection(home, !native));
 
     // 4. Instruction files check.
     let instr_count = diag.instruction_files.len();

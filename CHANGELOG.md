@@ -16,6 +16,9 @@ and this project adheres to
 - `scan --json` now shows `repeated_tool_approaches` next to `retry_loops`. It
   counts the same tool failing three times in a row with different input, which
   `retry_loops` leaves out. The `connect` upload is unchanged.
+- `doctor` no longer says enforcement is on when it has only checked that the
+  hook is in enforce mode. It now reports the hook mode, the number of local
+  rules and each agent's sensitive-data protection separately.
 
 ## [0.8.13] - 2026-12-24
 

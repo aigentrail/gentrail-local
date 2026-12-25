@@ -2336,7 +2336,7 @@ fn every_connection_step_leads_to_a_check_that_shows_reporting_and_enforcement()
     assert_eq!(observed["status"], "ok");
     let text = observed["summary"].as_str().unwrap();
     assert!(
-        text.contains("live reporting is on and enforcement is off (observe mode)"),
+        text.contains("live reporting is on. The user hook is in observe mode, so it does not enforce policies."),
         "{text}"
     );
     assert!(text.contains("Restart omp"), "{text}");
@@ -2346,7 +2346,9 @@ fn every_connection_step_leads_to_a_check_that_shows_reporting_and_enforcement()
     let enforced = doctor(&["--online"], "live_reporting");
     let text = enforced["summary"].as_str().unwrap();
     assert!(
-        text.contains("live reporting is on and enforcement is on"),
+        text.contains(
+            "The user hook is in enforce mode, so it applies your policies if you have any."
+        ),
         "{text}"
     );
     assert_eq!(doctor(&["--online"], "saas")["status"], "ok");

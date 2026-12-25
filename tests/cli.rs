@@ -137,6 +137,98 @@ fn scan_json_counts_repeated_approaches_apart_from_retry_loops()
 }
 
 #[test]
+fn doctor_tells_hook_mode_local_rules_and_protection_apart()
+-> Result<(), Box<dyn std::error::Error>> {
+    let temp = TempDir::new()?;
+    let home = temp.path().canonicalize()?;
+    let run = |args: &[&str]| {
+        gentrail()
+            .env("GENTRAIL_CREDSTORE", "file")
+            .args(args)
+            .arg("--home")
+            .arg(&home)
+            .output()
+    };
+    let doctor = || -> Result<Value, Box<dyn std::error::Error>> {
+        let report = succeeded(run(&["doctor", "--json"])?);
+        Ok(serde_json::from_slice(&report)?)
+    };
+    let find = |report: &Value, id: &str, label: &str| -> Value {
+        let mut checks = report["checks"].as_array().into_iter().flatten();
+        checks
+            .find(|check| {
+                check["id"] == id
+                    && check["summary"]
+                        .as_str()
+                        .is_some_and(|summary| summary.starts_with(label))
+            })
+            .cloned()
+            .unwrap_or_default()
+    };
+
+    succeeded(run(&[
+        "hooks", "install", "--agent", "claude", "--mode", "enforce",
+    ])?);
+    let report = doctor()?;
+    let mode = find(&report, "hook_mode", "Claude Code");
+    assert_eq!(mode["status"], "info");
+    assert_eq!(
+        mode["summary"],
+        "Claude Code: the user hook is in enforce mode, so it applies your local rules if you have any."
+    );
+    let rules = find(&report, "local_rules", "Local rules");
+    assert_eq!(rules["status"], "info");
+    assert_eq!(
+        rules["summary"],
+        "Local rules: none in the user scope. Policies from the web app aren't listed here."
+    );
+    let off = find(&report, "protection", "Claude Code");
+    assert_eq!(off["status"], "info");
+    assert_eq!(
+        off["summary"],
+        "Claude Code: sensitive-data protection is off."
+    );
+
+    let rules_file = home.join(".config/gentrail/rules.json");
+    fs::create_dir_all(home.join(".config/gentrail"))?;
+    fs::write(
+        &rules_file,
+        r#"{"rules":[{"name":"one","action":"BLOCK","condition":{"cel":"false"}},
+{"name":"two","action":"BLOCK","condition":{"cel":"false"},"enabled":false}]}"#,
+    )?;
+    succeeded(run(&[
+        "hooks",
+        "install",
+        "--agent",
+        "claude",
+        "--protection",
+    ])?);
+    let report = doctor()?;
+    assert_eq!(
+        find(&report, "local_rules", "Local rules")["summary"],
+        "Local rules: 1 enabled (1 disabled) in the user scope. Policies from the web app aren't listed here."
+    );
+    assert_eq!(
+        find(&report, "protection", "Claude Code")["summary"],
+        "Claude Code: sensitive-data protection is on (block mode)."
+    );
+    assert_eq!(
+        find(&report, "protection", "Codex")["summary"],
+        "Codex: sensitive-data protection is off."
+    );
+
+    fs::write(&rules_file, "{")?;
+    let report = doctor()?;
+    let invalid = find(&report, "local_rules", "Local rules");
+    assert_eq!(invalid["status"], "warn");
+    let text = invalid["summary"].as_str().unwrap_or_default();
+    assert!(text.contains("could not read"), "{text}");
+    assert!(!text.contains("none"), "{text}");
+    assert_eq!(fs::read_to_string(&rules_file)?, "{");
+    Ok(())
+}
+
+#[test]
 fn eval_uses_e_and_keeps_errors_and_output_private() -> Result<(), Box<dyn std::error::Error>> {
     let directory = TempDir::new()?;
     let rule = directory.path().join("rule.json");
