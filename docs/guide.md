@@ -367,8 +367,9 @@ work only on your machine, even with saved credentials. `gentrail doctor`,
 `gentrail hooks status` and `gentrail saas status` name each connected agent
 with such a hook and print the command that updates it in its current mode. They
 do the same for connected `omp` and `pi` hooks from v0.8.12 and earlier, which
-work but don't report token usage. Restart the agent afterwards. An omp or pi
-session that is already open keeps the old extension.
+work but don't report token usage, and for hooks from an earlier nightly build
+that can miss the last response of a one-shot run. Restart the agent afterwards.
+An omp or pi session that is already open keeps the old extension.
 
 In enforce mode, the hook uses current rules for the selected agent and
 workspace. Empty, expired or unreadable rules trigger a remote check, as do

@@ -152,6 +152,15 @@ pub fn run_for_agent(
     run_checked(scope, home, mode, agent, input).unwrap_or(Outcome::Allow)
 }
 
+/// The extension hands over a finished response in a variable, because an agent
+/// that exits at once never writes to the pipe. Anyone who starts the agent can
+/// set a variable, so it is never taken as a tool call or a tool result.
+fn usage_event_from_environment() -> Option<Vec<u8>> {
+    let event = std::env::var(crate::saas::live_usage::EVENT_VARIABLE).ok()?;
+    let parsed: Value = serde_json::from_str(&event).ok()?;
+    (parsed["hook_event_name"] == crate::saas::live_usage::EVENT).then(|| event.into_bytes())
+}
+
 fn run_checked(
     scope: &Scope,
     home: Option<&Path>,
@@ -159,7 +168,13 @@ fn run_checked(
     agent: Option<crate::fix::Agent>,
     input: &mut impl Read,
 ) -> Result<Outcome, String> {
-    let raw_input = read_bounded(input)?;
+    let mut raw_input = read_bounded(input)?;
+    // Only a hook that was given nothing to check looks at the environment.
+    if raw_input.is_empty()
+        && let Some(event) = usage_event_from_environment()
+    {
+        raw_input = event;
+    }
     let raw_json = serde_json::from_slice::<Value>(&raw_input).unwrap_or_default();
     let event_name = raw_json["hook_event_name"].as_str();
     // A finished response is not a tool call, so no rule applies to it.

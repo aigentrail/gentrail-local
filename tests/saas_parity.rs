@@ -2099,6 +2099,7 @@ fn hooks_left_by_an_older_release_name_the_command_that_restores_reporting() {
     let local = extension("0.8.5");
     let connected = extension("0.8.10");
     let without_usage = extension("0.8.12");
+    let misses_last = extension("b658e85");
     let observing = local
         .replace("\"enforce\",\"--home\"", "\"observe\",\"--home\"")
         .replace("\"enforce\":true", "\"enforce\":false");
@@ -2107,7 +2108,9 @@ fn hooks_left_by_an_older_release_name_the_command_that_restores_reporting() {
         (observing, "observe", false),
         (connected, "observe", true),
         (without_usage, "enforce", true),
+        (misses_last, "enforce", true),
     ] {
+        let has_usage = released.contains("message_end");
         let temp = tempfile::tempdir().unwrap();
         let home = temp.path().canonicalize().unwrap();
         let run = |args: &[&str]| {
@@ -2168,7 +2171,8 @@ fn hooks_left_by_an_older_release_name_the_command_that_restores_reporting() {
         assert!(warning.contains("Restart omp"), "{warning}");
         assert_eq!(warning.contains("does not report live"), !reports);
         assert_eq!(warning.contains("works, but"), reports);
-        assert_eq!(warning.contains("not token usage"), reports);
+        assert_eq!(warning.contains("not token usage"), reports && !has_usage);
+        assert_eq!(warning.contains("can miss the last response"), has_usage);
         assert_eq!(
             status(&["--home", home.to_str().unwrap()])["fix_command"],
             format!("{fix} --home '{}'", home.display())
@@ -2180,6 +2184,19 @@ fn hooks_left_by_an_older_release_name_the_command_that_restores_reporting() {
         assert_eq!(checks[0]["fix_command"], fix.as_str());
         // Looking never changes the hook.
         assert_eq!(fs::read_to_string(&extension).unwrap(), installed);
+
+        // A person's own changes are never replaced.
+        let edited = installed.replace("Blocked by Gentrail policy", "Blocked by my policy");
+        assert_ne!(edited, installed);
+        fs::write(&extension, &edited).unwrap();
+        assert_eq!(status(&[])["state"], "modified");
+        let refused = isolated_command(env!("CARGO_BIN_EXE_gentrail"), &home)
+            .args(["setup", "--agent", "omp", "--import", "no"])
+            .output()
+            .unwrap();
+        assert!(!refused.status.success(), "{refused:?}");
+        assert_eq!(fs::read_to_string(&extension).unwrap(), edited);
+        fs::write(&extension, &installed).unwrap();
 
         // Leaving out the mode keeps the installed one.
         let setup = run(&["setup", "--agent", "omp", "--import", "no"]);
@@ -6555,9 +6572,17 @@ mod live_usage {
         // omp creates the file only after it has told the extension.
         let script = r#"
         import {appendFileSync, readFileSync} from "node:fs";
-        const [file, text, timestamp, executable] = process.argv.slice(1);
+        const [file, text, timestamp, executable, stdin] = process.argv.slice(1);
         let source = readFileSync(".omp/agent/extensions/gentrail-local-user.js", "utf8");
         if (executable) source = source.replace(/"executable":"[^"]*"/, '"executable":' + JSON.stringify(executable));
+        // As when the agent exits before a pending write: the pipe closes with nothing in it.
+        if (stdin === "cut") source = source.replace('import { spawn } from "node:child_process";', `
+          import { spawn as start } from "node:child_process";
+          const spawn = (...args) => {
+            const child = start(...args);
+            if (child.stdin) child.stdin.end = () => child.stdin.destroy();
+            return child;
+          };`);
         const extension = await import("data:text/javascript;base64," + Buffer.from(source).toString("base64"));
         const handlers = {};
         extension.default({on(name, handler) { handlers[name] = handler; }});
@@ -6581,11 +6606,11 @@ mod live_usage {
         let usage = json!({"input": 100, "output": 20, "cacheRead": 0, "cacheWrite": 0});
         let text = header + &response_line(1, usage);
         let timestamp = (RESPONSE_AT + 60_000).to_string();
-        let run = |text: &str, executable: &str| {
+        let run = |text: &str, executable: &str, stdin: &str| {
             let started = std::time::Instant::now();
             let output = isolated_command("node", &home)
                 .args(["--input-type=module", "-e", script])
-                .args([main.to_str().unwrap(), text, &timestamp, executable])
+                .args([main.to_str().unwrap(), text, &timestamp, executable, stdin])
                 .output()
                 .unwrap();
             assert!(output.status.success(), "{output:?}");
@@ -6601,14 +6626,20 @@ mod live_usage {
             panic!("nothing arrived");
         };
 
-        run(&text, "");
-        wait_for(&|| !server.received_otlp.lock().unwrap().is_empty());
-        let spans = uploaded_spans(&server);
-        assert_eq!(spans.len(), 1);
-        assert_eq!(
-            number_attribute(&spans[0], "gen_ai.usage.total_tokens"),
-            Some(120)
-        );
+        let reported = || {
+            wait_for(&|| !server.received_otlp.lock().unwrap().is_empty());
+            let spans = otlp_spans(&server.take_otlp());
+            assert_eq!(spans.len(), 1);
+            assert_eq!(
+                number_attribute(&spans[0], "gen_ai.usage.total_tokens"),
+                Some(120)
+            );
+        };
+        run(&text, "", "");
+        reported();
+        // An agent that exits at once, as after a one-shot run, still reports.
+        run("", "", "cut");
+        reported();
 
         // A slow or missing program changes nothing for the agent, and what it is
         // told has no message content in it.
@@ -6617,20 +6648,98 @@ mod live_usage {
         fs::write(
             &slow,
             format!(
-                "#!/bin/sh\ncat > '{}.part'\nmv '{0}.part' '{0}'\nsleep 10\n",
+                "#!/bin/sh\n{{ cat; printf %s \"$GENTRAIL_HOOK_EVENT\"; }} > '{}.part'\necho \"$@\" > '{0}.args'\nmv '{0}.part' '{0}'\nsleep 10\n",
                 seen.display()
             ),
         )
         .unwrap();
         use std::os::unix::fs::PermissionsExt as _;
         fs::set_permissions(&slow, fs::Permissions::from_mode(0o700)).unwrap();
-        assert!(run("", slow.to_str().unwrap()) < std::time::Duration::from_secs(10));
+        assert!(run("", slow.to_str().unwrap(), "") < std::time::Duration::from_secs(10));
         wait_for(&|| seen.exists());
         let told: Value = serde_json::from_slice(&fs::read(&seen).unwrap()).unwrap();
         assert_eq!(
             told,
             json!({"hook_event_name": "MessageEnd", "session_file": main, "timestamp": RESPONSE_AT + 60_000})
         );
-        run("", "/nonexistent/gentrail");
+        // Other users of the machine can see arguments.
+        let args = fs::read_to_string(home.join("seen.json.args")).unwrap();
+        assert!(!args.contains("main-1"), "{args}");
+        run("", "/nonexistent/gentrail", "");
+    }
+
+    #[test]
+    fn an_event_in_the_environment_reports_usage_but_never_decides_a_tool_call() {
+        let server = MockServer::start("live-environment", "allow");
+        let temp = tempfile::tempdir().unwrap();
+        let home = temp.path().canonicalize().unwrap();
+        let rules = home.join(".config/gentrail/rules.json");
+        fs::create_dir_all(rules.parent().unwrap()).unwrap();
+        fs::write(
+            &rules,
+            r#"{"rules":[{"name":"no-forbidden","action":"BLOCK","condition":{"cel":"e.tool_name == 'forbidden'"}}]}"#,
+        )
+        .unwrap();
+        let hook = |variable: &str, stdin: &str| {
+            let mut child = isolated_command(env!("CARGO_BIN_EXE_gentrail"), &home)
+                .args(["hook", "--scope", "user", "--mode", "enforce", "--home"])
+                .arg(&home)
+                .args(["--agent", "omp"])
+                .env("GENTRAIL_HOOK_EVENT", variable)
+                .stdin(std::process::Stdio::piped())
+                .stdout(std::process::Stdio::piped())
+                .stderr(std::process::Stdio::piped())
+                .spawn()
+                .unwrap();
+            let mut pipe = child.stdin.take().unwrap();
+            pipe.write_all(stdin.as_bytes()).unwrap();
+            drop(pipe);
+            child.wait_with_output().unwrap().status.code()
+        };
+        let call = |tool: &str| {
+            json!({"hook_event_name": "PreToolUse", "tool_name": tool, "tool_input": {}})
+                .to_string()
+        };
+        let main = home.join(".omp/agent/sessions/-demo-/main-1.jsonl");
+        append(
+            &main,
+            &session_line(json!({"type": "session", "id": "main-1", "cwd": "/work/demo"})),
+        );
+        append(
+            &main,
+            &response_line(1, json!({"input": 100, "output": 20})),
+        );
+        let response = json!({
+            "hook_event_name": "MessageEnd", "session_file": main,
+            "timestamp": RESPONSE_AT + 60_000
+        })
+        .to_string();
+
+        // Whatever the variable holds, a tool call is decided from stdin.
+        for variable in [response.as_str(), &call("read"), "not json", ""] {
+            assert_eq!(hook(variable, &call("forbidden")), Some(2), "{variable}");
+            assert_eq!(hook(variable, &call("read")), Some(0), "{variable}");
+        }
+        // A tool call in the variable is never checked, with or without stdin.
+        assert_eq!(hook(&call("forbidden"), &call("read")), Some(0));
+        assert_eq!(hook(&call("forbidden"), ""), Some(0));
+
+        connect(&server, &home, Agent::Omp, "live-environment");
+        server.set_controls("200 OK", json!({"controls": {}}));
+        // A call on stdin doesn't also send what the variable holds.
+        assert_eq!(hook(&response, &call("forbidden")), Some(2));
+        assert!(
+            uploaded_spans(&server)
+                .iter()
+                .all(|span| span_text(span, "gentrail.usage.record") != Some("true"))
+        );
+        server.take_otlp();
+        assert_eq!(hook(&response, ""), Some(0));
+        let spans = otlp_spans(&server.take_otlp());
+        assert_eq!(spans.len(), 1);
+        assert_eq!(
+            number_attribute(&spans[0], "gen_ai.usage.total_tokens"),
+            Some(120)
+        );
     }
 }
