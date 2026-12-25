@@ -27,6 +27,11 @@ and this project adheres to
 - Free, fast and other variants with their own price don't get the price of the
   plain model. A model that only its own vendor offers for free now shows no
   list price instead of $0, because other hosts charge for it.
+- Gemini image and Live models no longer show a list price that is too low. They
+  bill image or audio output at several times the text rate, and Gentrail
+  records only one output count, so their tokens now count as having no list price.
+  `gemini-3-pro-preview` now has the price of `gemini-3.1-pro-preview`, the model
+  that Google says it points to.
 
 ### Added
 

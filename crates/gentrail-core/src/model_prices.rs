@@ -157,6 +157,24 @@ fn strip_date(name: &str) -> Option<&str> {
     })
 }
 
+/// Old model names and the ones their vendor serves them as now. Add a name only
+/// when the vendor says so.
+const RENAMED: &[(&str, &str)] = &[
+    // https://ai.google.dev/gemini-api/docs/changelog, March 9, 2026.
+    ("gemini-3-pro-preview", "gemini-3.1-pro-preview"),
+];
+
+/// Whether a model bills image or audio output at another rate than text output.
+/// `Tokens` has one output count and the table only the text rate, which can be
+/// 20 times too low, so such a model has no price. See
+/// <https://ai.google.dev/gemini-api/docs/pricing> (read 2026-12-25). Live
+/// Translate and the text-to-speech models only put out audio, at one rate.
+fn has_mixed_output(name: &str) -> bool {
+    name.contains("image")
+        || name.contains("nano-banana")
+        || (name.contains("-live") && !name.contains("-live-translate"))
+}
+
 fn find_exact(key: &str) -> Option<ModelPrice> {
     let prices = &table().prices;
     prices
@@ -170,8 +188,15 @@ fn find_exact(key: &str) -> Option<ModelPrice> {
 
 /// Look up list pricing for `model`, trying exact normalized key first and then
 /// dot/dash version alternates (e.g. `claude-sonnet-4.6` <-> `claude-sonnet-4-6`).
+/// `None` for a model whose output has several rates.
 pub fn lookup(model: &str) -> Option<ModelPrice> {
-    let norm = normalize(model);
+    let mut norm = normalize(model);
+    if has_mixed_output(&norm) {
+        return None;
+    }
+    if let Some((_, name)) = RENAMED.iter().find(|(old, _)| *old == norm) {
+        norm = (*name).to_owned();
+    }
     if let Some(p) = find_exact(&norm) {
         return Some(p);
     }
@@ -288,7 +313,7 @@ mod tests {
     #[test]
     fn listed_names_keep_their_own_price() {
         for (key, price) in &table().prices {
-            let paid = price.input > 0.0 || price.output > 0.0;
+            let paid = (price.input > 0.0 || price.output > 0.0) && !has_mixed_output(key);
             assert_eq!(lookup(key), paid.then_some(*price), "{key}");
         }
     }
@@ -374,6 +399,24 @@ mod tests {
             // Free only from the vendor itself.
             "zhipuai/glm-4.7-flash",
             "google/gemma-4-31b-it",
+            // Image output has its own rate, which the usage doesn't show.
+            "gemini-2.5-flash-image",
+            "gemini-3-pro-image",
+            "gemini-3-pro-image-preview",
+            "gemini-3.1-flash-image",
+            "gemini-3.1-flash-image-preview",
+            "google/gemini-3.1-flash-image-preview",
+            "gemini-3.1-flash-lite-image",
+            "gemini-nano-banana-2.1",
+            "gemini-nano-banana-3",
+            "openrouter/google/gemini-nano-banana-3",
+            "openai/gpt-image-2",
+            // So does audio output.
+            "gemini-3.1-flash-live-preview",
+            "gemini-3.8-live",
+            // Names that Google doesn't say stand for a listed model.
+            "nano-banana",
+            "gemini-3.1-flash-lite-preview",
             // Other versions, unknown routes and nothing at all.
             "us.anthropic.claude-opus-5-6-v2:0",
             "deepseek/deepseek-v4.1-flash",
@@ -382,5 +425,18 @@ mod tests {
         ] {
             assert_eq!(lookup(name), None, "{name}");
         }
+    }
+
+    // Regression: Google's old name for a model had no price.
+    #[test]
+    fn a_renamed_model_has_the_price_of_the_new_name() {
+        let price = lookup("gemini-3.1-pro-preview");
+        assert!(price.is_some());
+        for name in ["gemini-3-pro-preview", "google/gemini-3-pro-preview"] {
+            assert_eq!(lookup(name), price, "{name}");
+        }
+        // One kind of output has one rate, so audio alone keeps its price.
+        assert!(lookup("gemini-3.5-live-translate-preview").is_some());
+        assert!(lookup("gemini-3.1-flash-tts-preview").is_some());
     }
 }
