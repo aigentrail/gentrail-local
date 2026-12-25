@@ -33,54 +33,81 @@ jobs:
             echo "version=$version" >> "$GITHUB_OUTPUT"
           fi
 
-  linux:
+  linux-build:
     needs: version
+    if: needs.version.outputs.version != ''
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: bazel-contrib/setup-bazel@f34d6a05eae3c24acab7fa54587492daeaeffdab # 0.19.2
+        with:
+          bazelisk-cache: true
+          repository-cache: true
+          disk-cache: release-linux
+          cache-save: ${{ github.event_name == 'push' }}
+      - name: Build and package static Linux executables
+        run: |
+          set -euo pipefail
+          mkdir -p dist
+          for spec in \
+            "release-linux-x86_64:gentrail-linux-x86_64:Advanced Micro Devices X86-64" \
+            "release-linux-arm64:gentrail-linux-aarch64:AArch64"
+          do
+            IFS=: read -r config artifact machine <<< "$spec"
+            bazel build --config=ci --config="$config" //:gentrail
+            stage=$(mktemp -d)
+            install -m 755 bazel-bin/gentrail "$stage/gentrail"
+            readelf -h "$stage/gentrail" | grep -Fq "$machine"
+            readelf -l "$stage/gentrail" > program-headers.txt
+            readelf -d "$stage/gentrail" > dynamic-section.txt
+            if grep -q INTERP program-headers.txt || grep -q NEEDED dynamic-section.txt; then
+              echo "Linux executable $artifact is not static" >&2
+              exit 1
+            fi
+            tar --format=ustar -C "$stage" -czf "dist/$artifact.tar.gz" gentrail
+            rm -rf "$stage"
+          done
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: unverified-linux
+          path: dist/gentrail-linux-*.tar.gz
+          if-no-files-found: error
+          retention-days: 14
+
+  linux:
+    needs: [version, linux-build]
     if: needs.version.outputs.version != ''
     strategy:
       fail-fast: false
       matrix:
         include:
           - os: ubuntu-24.04
-            target: x86_64-unknown-linux-musl
             artifact: gentrail-linux-x86_64
           - os: ubuntu-24.04-arm
-            target: aarch64-unknown-linux-musl
             artifact: gentrail-linux-aarch64
     runs-on: ${{ matrix.os }}
-    timeout-minutes: 30
+    timeout-minutes: 15
     env:
-      TARGET: ${{ matrix.target }}
       ARTIFACT: ${{ matrix.artifact }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-      - name: Rust toolchain
-        run: rustup toolchain install 1.99.1 --profile minimal --target '${{ matrix.target }}' --no-self-update
-      - name: Native musl toolchain
+      - name: Install smoke test tools
         run: |
           sudo apt-get update
-          sudo apt-get install --yes musl-tools build-essential cmake ninja-build perl pkg-config sqlite3 tmux
-          echo 'CC=musl-gcc' >> "$GITHUB_ENV"
-          echo 'RUSTFLAGS=-C linker=musl-gcc -C target-feature=+crt-static' >> "$GITHUB_ENV"
-      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+          sudo apt-get install --yes sqlite3 tmux
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
-          cache-bin: false
-          save-if: ${{ github.ref == 'refs/heads/main' && github.event_name == 'push' }}
-          key: candidate-${{ matrix.target }}
-      - name: Build and package static Linux executable
-        run: |
-          set -euo pipefail
-          cargo +1.99.1 build --release --locked --target "$TARGET" --bin gentrail
-          readelf -l "target/$TARGET/release/gentrail" > program-headers.txt
-          readelf -d "target/$TARGET/release/gentrail" > dynamic-section.txt
-          if grep -q INTERP program-headers.txt || grep -q NEEDED dynamic-section.txt; then
-            echo 'Linux executable is not static' >&2
-            exit 1
-          fi
-          mkdir dist
-          tar --format=ustar -C "target/$TARGET/release" -czf "dist/$ARTIFACT.tar.gz" gentrail
-          if [[ $ARTIFACT == gentrail-linux-x86_64 ]]; then cp LICENSE dist/; fi
+          name: unverified-linux
+          pattern: ${{ matrix.artifact }}.tar.gz
+          path: dist
+      - name: Include license with x86_64 candidate
+        if: matrix.artifact == 'gentrail-linux-x86_64'
+        run: cp LICENSE dist/
       - &unpack
         name: Check and extract the candidate archive
         run: |

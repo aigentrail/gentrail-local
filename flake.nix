@@ -33,6 +33,34 @@
             inherit pkgs;
             craneLib = inputs.crane.mkLib pkgs;
           };
+          bazelFhs = pkgs.lib.optionalAttrs pkgs.stdenv.hostPlatform.isLinux (
+            pkgs.buildFHSEnv {
+              name = "bazel";
+              targetPkgs = p: [
+                p.bazel_9
+                p.bash
+                p.cacert
+                p.cmake
+                p.coreutils
+                p.diffutils
+                p.findutils
+                p.git
+                p.glibc
+                p.gnugrep
+                p.gnumake
+                p.gnused
+                p.mold
+                p.nodejs
+                p.openssl
+                p.perl
+                p.python3
+                p.stdenv.cc.cc.lib
+                p.which
+                p.zlib
+              ];
+              runScript = "bazel";
+            }
+          );
         in
         {
           formatter = pkgs.nixfmt;
@@ -132,20 +160,29 @@
             };
           };
           devshells.default = {
-            packages = with pkgs; [
-              ast-grep
-              cargo
-              clippy
-              cmake
-              jq
-              (mdformat.withPlugins (plugins: [ plugins.mdformat-gfm ]))
-              nixfmt
-              perl
-              rustc
-              rustfmt
-              sqlite
-              tmux
-            ];
+            packages =
+              with pkgs;
+              [
+                ast-grep
+                cargo
+                clippy
+                cmake
+                jq
+                (mdformat.withPlugins (plugins: [ plugins.mdformat-gfm ]))
+                nixfmt
+                perl
+                rustc
+                rustfmt
+                sqlite
+                tmux
+              ]
+              ++ pkgs.lib.optionals pkgs.stdenv.hostPlatform.isLinux [
+                bazelFhs
+                pkgs.mold
+              ]
+              ++ pkgs.lib.optionals pkgs.stdenv.hostPlatform.isDarwin [
+                pkgs.bazel_9
+              ];
             commands = [
               {
                 name = "check-policy";
@@ -153,8 +190,8 @@
                   set -eu
                   nixfmt --check flake.nix package.nix
                   mdformat --check --wrap 80 --number *.md docs/*.md tests/fixtures/*.md
-                  ast-grep test --skip-snapshot-tests
-                  ast-grep scan src
+                  ast-grep test -c .ast-grep/sgconfig.yml --skip-snapshot-tests
+                  ast-grep scan -c .ast-grep/sgconfig.yml src crates
                 '';
               }
               {
@@ -163,13 +200,13 @@
                   set -eu
                   check-policy
                   cargo fmt --all --check
-                  cargo clippy --locked --all-targets -- -D warnings
+                  cargo clippy --workspace --locked --all-targets -- -D warnings
                   # Mirror macOS /var -> /private/var symlinked TMPDIR locally.
                   real_tmp=$(mktemp -d)
                   trap 'rm -rf "$real_tmp"' EXIT
                   mkdir -p "$real_tmp/private/tmp"
                   ln -s "$real_tmp/private/tmp" "$real_tmp/var-tmp"
-                  TMPDIR="$real_tmp/var-tmp" GENTRAIL_CREDSTORE=file cargo test --locked --all-targets
+                  TMPDIR="$real_tmp/var-tmp" GENTRAIL_CREDSTORE=file cargo test --workspace --locked --all-targets
                   bash tools/smoke-onboarding.sh target/debug/gentrail
                 '';
               }

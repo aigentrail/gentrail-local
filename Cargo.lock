@@ -545,27 +545,55 @@ dependencies = [
 ]
 
 [[package]]
-name = "gentrail-local"
+name = "gentrail-cel"
 version = "0.8.12"
 dependencies = [
- "aho-corasick",
- "aws-lc-rs",
+ "cel",
+ "regex",
+ "regex-syntax",
+ "serde",
+ "serde_json",
+]
+
+[[package]]
+name = "gentrail-core"
+version = "0.8.12"
+dependencies = [
  "cap-fs-ext",
  "cap-std",
- "cel",
  "chrono",
- "crossterm",
- "flate2",
- "getrandom 0.4.4",
+ "gentrail-cel",
+ "gentrail-pii",
  "hegeltest",
  "insta",
  "libc",
  "memchr",
  "prost",
- "pulldown-cmark",
- "ratatui",
  "regex",
- "regex-syntax",
+ "rusqlite",
+ "serde",
+ "serde_json",
+ "sha2",
+ "tempfile",
+ "ureq",
+]
+
+[[package]]
+name = "gentrail-guard"
+version = "0.8.12"
+dependencies = [
+ "cap-fs-ext",
+ "cap-std",
+ "chrono",
+ "flate2",
+ "gentrail-cel",
+ "gentrail-core",
+ "gentrail-pii",
+ "gentrail-saas",
+ "hegeltest",
+ "insta",
+ "libc",
+ "regex",
  "rusqlite",
  "rustix 1.1.6",
  "semver",
@@ -574,8 +602,92 @@ dependencies = [
  "sha2",
  "tar",
  "tempfile",
- "unicode-normalization",
  "ureq",
+]
+
+[[package]]
+name = "gentrail-local"
+version = "0.8.12"
+dependencies = [
+ "cap-fs-ext",
+ "cap-std",
+ "chrono",
+ "crossterm",
+ "flate2",
+ "gentrail-cel",
+ "gentrail-core",
+ "gentrail-guard",
+ "gentrail-pii",
+ "gentrail-saas",
+ "gentrail-tui",
+ "getrandom 0.4.4",
+ "hegeltest",
+ "insta",
+ "libc",
+ "prost",
+ "rusqlite",
+ "rustix 1.1.6",
+ "serde",
+ "serde_json",
+ "sha2",
+ "tar",
+ "tempfile",
+ "ureq",
+]
+
+[[package]]
+name = "gentrail-pii"
+version = "0.8.12"
+dependencies = [
+ "aho-corasick",
+ "hegeltest",
+ "memchr",
+ "regex",
+ "serde",
+ "serde_json",
+ "unicode-normalization",
+]
+
+[[package]]
+name = "gentrail-saas"
+version = "0.8.12"
+dependencies = [
+ "aws-lc-rs",
+ "chrono",
+ "flate2",
+ "gentrail-core",
+ "gentrail-pii",
+ "getrandom 0.4.4",
+ "hegeltest",
+ "insta",
+ "libc",
+ "memchr",
+ "prost",
+ "regex",
+ "serde",
+ "serde_json",
+ "sha2",
+ "tempfile",
+ "ureq",
+]
+
+[[package]]
+name = "gentrail-tui"
+version = "0.8.12"
+dependencies = [
+ "chrono",
+ "crossterm",
+ "gentrail-core",
+ "gentrail-guard",
+ "gentrail-saas",
+ "hegeltest",
+ "insta",
+ "pulldown-cmark",
+ "ratatui",
+ "rusqlite",
+ "serde",
+ "serde_json",
+ "tempfile",
 ]
 
 [[package]]

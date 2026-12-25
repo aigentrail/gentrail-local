@@ -1,39 +1,63 @@
 *
 !*/
+
+# Repository metadata
 !/.gitignore
+!/CHANGELOG.md
+!/CONTRIBUTING.md
+!/INSTALL.md
+!/LICENSE
+!/README.md
+!/SECURITY.md
+
+# Policy and CI
+!/.ast-grep/sgconfig.yml
+!/.ast-grep/rules/*.yml
+!/.ast-grep/tests/*.yml
 !/.github/workflows/*.yml
+
+# Rust workspace
 !/Cargo.toml
 !/Cargo.lock
-!/build.rs
+!/rustfmt.toml
+!/src/*.rs
+!/crates/*/Cargo.toml
+!/crates/*/build.rs
+!/crates/*/src/**/*.rs
+!/crates/*/src/gitleaks_rules.json
+!/crates/*/src/model_prices.tsv
+!/crates/*/src/snapshots/*.snap
+
+# Bazel
+!/.bazelignore
+!/.bazelrc
+!/.bazelversion
+!/BUILD.bazel
+!/MODULE.bazel
+!/MODULE.bazel.lock
+!/bazel/*
+!/crates/*/BUILD.bazel
+
+# Nix
 !/flake.nix
 !/flake.lock
-!/rustfmt.toml
-!/sgconfig.yml
-!/rules/*.yml
-!/rule-tests/*.yml
-!/CHANGELOG.md
-!/LICENSE
-!/SECURITY.md
-!/CONTRIBUTING.md
-!/README.md
-!/INSTALL.md
-!/install.sh
+!/package.nix
+
+# Installers, packaging, and docs
 !/install.ps1
+!/install.sh
 !/packaging/launch
 !/packaging/package.json
-!/docs/gentrail.gif
-!/docs/banner.svg
 !/docs/agent-setup.md
+!/docs/banner.svg
 !/docs/custom-harnesses.md
+!/docs/gentrail.gif
 !/docs/guide.md
 !/docs/protection.md
-!/package.nix
-!/src/*.rs
-!/src/saas/*.rs
-!/src/gitleaks_rules.json
-!/src/model_prices.tsv
-!/src/snapshots/*.snap
+
+# Integration tests and tooling
 !/tests/*.rs
+!/tests/support/mod.rs
 !/tests/snapshots/*.snap
 !/tests/fixtures/*.json
 !/tests/fixtures/*.jsonl
@@ -42,4 +66,3 @@
 !/tools/dst-query.sh
 !/tools/smoke-onboarding.sh
 !/tools/sync-model-prices.sh
-/target/

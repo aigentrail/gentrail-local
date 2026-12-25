@@ -1,0 +1,33 @@
+load("@crates//gentrail-tui:data.bzl", "aliases", "all_crate_deps")
+load("@rules_rs//rs:rust_library.bzl", "rust_library")
+load("@rules_rs//rs:rust_test.bzl", "rust_test")
+
+VERSION = module_version()
+
+rust_library(
+    name = "gentrail-tui",
+    srcs = glob(["src/**/*.rs"]),
+    aliases = aliases(),
+    crate_name = "gentrail_tui",
+    crate_root = "src/lib.rs",
+    edition = "2024",
+    rustc_flags = ["-Funsafe-code"],
+    version = VERSION,
+    visibility = ["//visibility:public"],
+    deps = all_crate_deps(normal = True),
+)
+
+rust_test(
+    name = "gentrail_tui_test",
+    aliases = aliases(),
+    compile_data = ["//:test_fixtures"],
+    crate = ":gentrail-tui",
+    data = ["//:test_fixtures"] + glob(["src/snapshots/*.snap"]),
+    env = {
+        "INSTA_WORKSPACE_ROOT": ".",
+    },
+    rustc_env = {
+        "CARGO_MANIFEST_DIR": "crates/gentrail-tui",
+    },
+    deps = all_crate_deps(normal_dev = True),
+)

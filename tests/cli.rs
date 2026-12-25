@@ -1,10 +1,11 @@
+mod support;
 use serde_json::Value;
 use std::fs;
 use std::process::{Command, Output};
 use tempfile::TempDir;
 
 fn gentrail() -> Command {
-    Command::new(env!("CARGO_BIN_EXE_gentrail"))
+    Command::new(support::gentrail_bin())
 }
 
 fn succeeded(output: Output) -> Vec<u8> {

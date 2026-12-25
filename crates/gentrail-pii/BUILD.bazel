@@ -1,0 +1,47 @@
+load("@crates//gentrail-pii:data.bzl", "aliases", "all_crate_deps")
+load("@rules_rs//rs:rust_library.bzl", "rust_library")
+load("@rules_rs//rs:rust_test.bzl", "rust_test")
+load("@rules_rust//cargo:defs.bzl", "cargo_build_script")
+
+VERSION = module_version()
+
+filegroup(
+    name = "collector_sources",
+    srcs = [
+        "src/detect.rs",
+        "src/gitleaks_rules.json",
+        "src/lib.rs",
+        "src/sanitize.rs",
+        "src/secrets.rs",
+    ],
+    visibility = ["//crates/gentrail-saas:__pkg__"],
+)
+
+cargo_build_script(
+    name = "build_script",
+    srcs = ["build.rs"],
+    data = ["src/gitleaks_rules.json"],
+    edition = "2024",
+    version = VERSION,
+)
+
+rust_library(
+    name = "gentrail-pii",
+    srcs = glob(["src/*.rs"]),
+    aliases = aliases(),
+    compile_data = ["src/gitleaks_rules.json"],
+    crate_name = "gentrail_pii",
+    crate_root = "src/lib.rs",
+    edition = "2024",
+    rustc_flags = ["-Funsafe-code"],
+    version = VERSION,
+    visibility = ["//visibility:public"],
+    deps = all_crate_deps(normal = True) + [":build_script"],
+)
+
+rust_test(
+    name = "gentrail_pii_test",
+    aliases = aliases(),
+    crate = ":gentrail-pii",
+    deps = all_crate_deps(normal_dev = True),
+)

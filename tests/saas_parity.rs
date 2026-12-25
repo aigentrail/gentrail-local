@@ -1,4 +1,5 @@
 #![allow(clippy::unwrap_used)]
+mod support;
 
 use flate2::read::GzDecoder;
 use gentrail_local::{
@@ -993,7 +994,7 @@ fn login_leaves_hooks_alone_and_cache_is_bound_to_the_current_workspace() {
     let temp = tempfile::tempdir().unwrap();
     let home = temp.path().canonicalize().unwrap();
     let server = MockServer::start("synthetic-login", "login");
-    let out = Command::new(env!("CARGO_BIN_EXE_gentrail"))
+    let out = Command::new(support::gentrail_bin())
         .env("HOME", &home)
         .env("GENTRAIL_CREDSTORE", "file")
         .current_dir(&home)
@@ -1689,7 +1690,7 @@ fn cli_history_import_and_saas_sync_support_bulk_flags_over_16_args() {
 
     // 17 arguments after argv[0], verifying the bumped 24-argument cap and all new flags.
     let home_str = home.path().to_string_lossy().into_owned();
-    let out = Command::new(env!("CARGO_BIN_EXE_gentrail"))
+    let out = Command::new(support::gentrail_bin())
         .env("HOME", home.path())
         .env("GENTRAIL_CREDSTORE", "file")
         .args([
@@ -1730,7 +1731,7 @@ fn cli_history_import_and_saas_sync_support_bulk_flags_over_16_args() {
     );
 
     // Verify `saas sync` accepts all the new flags too.
-    let sync_out = Command::new(env!("CARGO_BIN_EXE_gentrail"))
+    let sync_out = Command::new(support::gentrail_bin())
         .env("HOME", home.path())
         .env("GENTRAIL_CREDSTORE", "file")
         .args([
@@ -2074,7 +2075,7 @@ fn hosted_hooks_respect_custom_agent_directories_unless_home_is_explicit() {
         let home = temp.path().canonicalize().unwrap();
         let custom = home.join("custom");
         let run = |args: &[&str], explicit: bool| {
-            let mut cmd = isolated_command(env!("CARGO_BIN_EXE_gentrail"), &home);
+            let mut cmd = isolated_command(support::gentrail_bin(), &home);
             cmd.env(variable, &custom)
                 .args(args)
                 .args(["--agent", agent.name()]);
@@ -2149,7 +2150,7 @@ fn hooks_left_by_an_older_release_name_the_command_that_restores_reporting() {
         let temp = tempfile::tempdir().unwrap();
         let home = temp.path().canonicalize().unwrap();
         let run = |args: &[&str]| {
-            let output = isolated_command(env!("CARGO_BIN_EXE_gentrail"), &home)
+            let output = isolated_command(support::gentrail_bin(), &home)
                 .args(args)
                 .output()
                 .unwrap();
@@ -2173,7 +2174,7 @@ fn hooks_left_by_an_older_release_name_the_command_that_restores_reporting() {
         fs::create_dir_all(extension.parent().unwrap()).unwrap();
         let installed = released
             .replace("{HOME}", home.to_str().unwrap())
-            .replace("{EXECUTABLE}", env!("CARGO_BIN_EXE_gentrail"));
+            .replace("{EXECUTABLE}", support::gentrail_bin());
         fs::write(&extension, &installed).unwrap();
         let rules = home.join(".config/gentrail/rules.json");
         fs::create_dir_all(rules.parent().unwrap()).unwrap();
@@ -2225,7 +2226,7 @@ fn hooks_left_by_an_older_release_name_the_command_that_restores_reporting() {
         assert_ne!(edited, installed);
         fs::write(&extension, &edited).unwrap();
         assert_eq!(status(&[])["state"], "modified");
-        let refused = isolated_command(env!("CARGO_BIN_EXE_gentrail"), &home)
+        let refused = isolated_command(support::gentrail_bin(), &home)
             .args(["setup", "--agent", "omp", "--import", "no"])
             .output()
             .unwrap();
@@ -2280,7 +2281,7 @@ fn every_connection_step_leads_to_a_check_that_shows_reporting_and_enforcement()
     let home = temp.path().canonicalize().unwrap();
     let server = MockServer::start("synthetic-login", "login");
     let run = |args: &[&str]| {
-        let output = isolated_command(env!("CARGO_BIN_EXE_gentrail"), &home)
+        let output = isolated_command(support::gentrail_bin(), &home)
             .args(args)
             .output()
             .unwrap();
@@ -2403,7 +2404,7 @@ fn setup_opts_in_per_harness_and_never_claims_an_uninstalled_hook() {
         let temp = tempfile::tempdir().unwrap();
         let home = temp.path().canonicalize().unwrap();
         let run = |args: &[&str]| {
-            Command::new(env!("CARGO_BIN_EXE_gentrail"))
+            Command::new(support::gentrail_bin())
                 .env("HOME", &home)
                 .env("GENTRAIL_CREDSTORE", "file")
                 .current_dir(&home)
@@ -2504,7 +2505,7 @@ fn hooks_install_keeps_a_connection_until_the_hook_is_removed() {
         let temp = tempfile::tempdir().unwrap();
         let home = temp.path().canonicalize().unwrap();
         let run = |args: &[&str]| {
-            let output = isolated_command(env!("CARGO_BIN_EXE_gentrail"), &home)
+            let output = isolated_command(support::gentrail_bin(), &home)
                 .args(args)
                 .output()
                 .unwrap();
@@ -2611,7 +2612,7 @@ fn setup_keeps_history_opt_in_and_scoped_and_reports_the_servers_receipt() {
     .save(&home)
     .unwrap();
     let run = |args: &[&str]| {
-        Command::new(env!("CARGO_BIN_EXE_gentrail"))
+        Command::new(support::gentrail_bin())
             .env("HOME", &home)
             .env("GENTRAIL_CREDSTORE", "file")
             .current_dir(&project)
@@ -2719,7 +2720,7 @@ fn observed_project_hook_only_reports_results_and_never_enforces() {
     .save(&home)
     .unwrap();
     let run = |args: &[&str]| {
-        Command::new(env!("CARGO_BIN_EXE_gentrail"))
+        Command::new(support::gentrail_bin())
             .env("HOME", &home)
             .env("GENTRAIL_CREDSTORE", "file")
             .current_dir(&project)
@@ -3057,7 +3058,7 @@ fn installed_omp_extension_correlates_real_results_and_keeps_distinct_calls_sepa
         vec!["saas", "connect", "--api-key", "synthetic-native"],
         vec!["setup", "--mode", "enforce", "--import", "no"],
     ] {
-        let out = Command::new(env!("CARGO_BIN_EXE_gentrail"))
+        let out = Command::new(support::gentrail_bin())
             .env("HOME", &home)
             .env("GENTRAIL_CREDSTORE", "file")
             .current_dir(&home)
@@ -3506,7 +3507,7 @@ fn cli_reports_partial_receipts_before_exiting_nonzero_and_keeps_legacy_compatib
     .save(&home)
     .unwrap();
     let run = |args: &[&str]| {
-        isolated_command(env!("CARGO_BIN_EXE_gentrail"), &home)
+        isolated_command(support::gentrail_bin(), &home)
             .args(args)
             .args(["--agent", "omp", "--all", "--home"])
             .arg(&home)
@@ -3594,7 +3595,7 @@ fn interrupted_json_reports_only_confirmed_work_and_resumes_the_rest() {
     .save(&home)
     .unwrap();
     let run = || {
-        isolated_command(env!("CARGO_BIN_EXE_gentrail"), &home)
+        isolated_command(support::gentrail_bin(), &home)
             .args([
                 "history-import",
                 "--json",
@@ -3794,7 +3795,7 @@ fn history_import_supports_agy_sqlite_wal_codex_jsonl_and_all_agents() {
     assert!(!codex_otlp.contains("user@example.com"));
 
     // CLI `--agent omp --dry-run` prints the cross-agent hint, and `--agent all --dry-run --json` works.
-    let bin = env!("CARGO_BIN_EXE_gentrail");
+    let bin = support::gentrail_bin();
     let omp_out = std::process::Command::new(bin)
         .env("HOME", home.path())
         .env("GENTRAIL_CREDSTORE", "file")
@@ -4001,7 +4002,7 @@ fn one_interrupted_agent_neither_hides_nor_blocks_the_others() {
     assert_eq!(rows, [("codex", 0, 1), ("omp", 1, 0)]);
 
     let run = |command: &[&str]| {
-        isolated_command(env!("CARGO_BIN_EXE_gentrail"), &home)
+        isolated_command(support::gentrail_bin(), &home)
             .args(command)
             .args(["--agent", "all", "--all", "--home"])
             .arg(&home)
@@ -4523,7 +4524,7 @@ fn setup_resumes_pending_browser_login_without_minting_duplicate_device_codes() 
     let temp = tempfile::tempdir().unwrap();
     let home = temp.path().canonicalize().unwrap();
     let run_setup = |extra: &[&str]| {
-        Command::new(env!("CARGO_BIN_EXE_gentrail"))
+        Command::new(support::gentrail_bin())
             .env("HOME", &home)
             .env("GENTRAIL_CREDSTORE", "file")
             .current_dir(&home)
@@ -4623,7 +4624,7 @@ fn setup_all_discovers_agents_and_strip_args_uploads_metadata_only() {
         .unwrap();
     }
 
-    let out = Command::new(env!("CARGO_BIN_EXE_gentrail"))
+    let out = Command::new(support::gentrail_bin())
         .env("HOME", &home)
         .env("PATH", "")
         .env("GENTRAIL_CREDSTORE", "file")
@@ -5121,7 +5122,7 @@ fn subagent_attribution_covers_codex_omp_claude_and_agy_usage_and_tools() {
     );
 
     // 7. CLI harnesses discovery & schema output expose all 5 built-ins + custom template.
-    let list_out = std::process::Command::new(env!("CARGO_BIN_EXE_gentrail"))
+    let list_out = std::process::Command::new(support::gentrail_bin())
         .args(["harnesses", "list", "--json", "--home"])
         .arg(home)
         .output()
@@ -5137,7 +5138,7 @@ fn subagent_attribution_covers_codex_omp_claude_and_agy_usage_and_tools() {
     for expected in ["agy", "claude", "codex", "omp", "pi"] {
         assert!(ids.contains(&expected), "missing harness {expected}");
     }
-    let schema_out = std::process::Command::new(env!("CARGO_BIN_EXE_gentrail"))
+    let schema_out = std::process::Command::new(support::gentrail_bin())
         .args(["harnesses", "schema"])
         .output()
         .unwrap();
@@ -5625,7 +5626,7 @@ fn import_coverage_accounts_for_every_history_file_once() {
     let after = usage_trace_ids(&server);
     assert_eq!(after.get("moved-model"), before.get("moved-model"));
 
-    let output = isolated_command(env!("CARGO_BIN_EXE_gentrail"), home)
+    let output = isolated_command(support::gentrail_bin(), home)
         .args(["history-import", "--agent", "codex", "--all", "--dry-run"])
         .output()
         .unwrap();
@@ -5661,7 +5662,7 @@ fn totals_match_the_server_after_an_interrupted_import_is_resumed() {
     fs::write(sessions.join("empty.jsonl"), "{\"type\":\"session\"}\n").unwrap();
     connect(&server, home, Agent::Omp, "resume-totals");
     let run = || {
-        isolated_command(env!("CARGO_BIN_EXE_gentrail"), home)
+        isolated_command(support::gentrail_bin(), home)
             .args(["history-import", "--agent", "omp", "--all"])
             .args(["--concurrency", "1", "--batch-size", "3"])
             .output()
@@ -5783,7 +5784,7 @@ fn an_agent_with_only_unsupported_history_is_still_reported() {
     fs::write(codex.join("rollout-1.jsonl.zst"), b"zstd").unwrap();
     fs::write(agy.join("one.other"), b"unknown").unwrap();
     fs::write(agy.join("two.db-wal"), b"log").unwrap();
-    let output = isolated_command(env!("CARGO_BIN_EXE_gentrail"), home)
+    let output = isolated_command(support::gentrail_bin(), home)
         .args([
             "history-import",
             "--agent",
@@ -5889,7 +5890,7 @@ fn supporting_requests_are_matched_by_id_and_never_added_to_usage() {
     assert_eq!(report.usage_records_found, 3);
 
     let run = |extra: &[&str]| {
-        let output = isolated_command(env!("CARGO_BIN_EXE_gentrail"), home)
+        let output = isolated_command(support::gentrail_bin(), home)
             .args(["history-import", "--agent", "omp", "--all"])
             .args(extra)
             .output()
@@ -6406,7 +6407,7 @@ fn protobuf_wire_format_uploads_gzipped_spans_identical_to_json() {
     );
 
     let proto_before = server.protobuf_count();
-    let cli = isolated_command(env!("CARGO_BIN_EXE_gentrail"), home)
+    let cli = isolated_command(support::gentrail_bin(), home)
         .args([
             "history-import",
             "--agent",
@@ -6441,7 +6442,7 @@ mod live_usage {
         file: &std::path::Path,
         timestamp: u64,
     ) {
-        let mut hook = isolated_command(env!("CARGO_BIN_EXE_gentrail"), home)
+        let mut hook = isolated_command(support::gentrail_bin(), home)
             .args(["hook", "--scope", "user", "--mode", "enforce", "--home"])
             .arg(home)
             .args(["--agent", agent])
@@ -6701,7 +6702,7 @@ mod live_usage {
         }
         let server = MockServer::start("live-extension", "allow");
         let gentrail = |args: &[&str]| {
-            let output = isolated_command(env!("CARGO_BIN_EXE_gentrail"), &home)
+            let output = isolated_command(support::gentrail_bin(), &home)
                 .args(args)
                 .args(["--agent", "omp"])
                 .output()
@@ -6831,7 +6832,7 @@ mod live_usage {
         )
         .unwrap();
         let hook = |variable: &str, stdin: &str| {
-            let mut child = isolated_command(env!("CARGO_BIN_EXE_gentrail"), &home)
+            let mut child = isolated_command(support::gentrail_bin(), &home)
                 .args(["hook", "--scope", "user", "--mode", "enforce", "--home"])
                 .arg(&home)
                 .args(["--agent", "omp"])

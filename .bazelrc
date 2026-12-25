@@ -1,0 +1,73 @@
+common --enable_platform_specific_config
+common --repo_env=BAZEL_DO_NOT_DETECT_CPP_TOOLCHAIN=1
+common --repo_env=BAZEL_NO_APPLE_CPP_TOOLCHAIN=1
+common --check_direct_dependencies=off
+build --action_env=GENTRAIL_BUILD
+
+# Keep integration and unit tests isolated from the host keychain.
+test --test_env=GENTRAIL_CREDSTORE=file
+test --test_env=SHELL=/bin/bash
+
+# CI defaults: bounded disk cache, deterministic logs, full test error output.
+common:ci --color=yes
+common:ci --curses=no
+common:ci --show_progress_rate_limit=5
+common:ci --experimental_repository_cache_hardlinks
+common:ci --experimental_disk_cache_gc_max_size=4G
+test:ci --test_output=errors
+
+# Match Cargo release profile defaults in opt builds (-O3, panic=abort).
+build:opt --compilation_mode=opt
+build:opt --copt=-O3
+build:opt --@rules_rust//rust/settings:extra_rustc_flags=-Cpanic=abort
+
+# Distributed ThinLTO: rustc emits LLVM bitcode (-Clinker-plugin-lto), lld
+# indexes across Rust + C crates (aws-lc + sqlite3), and Clang runs parallel
+# CcLtoBackendCompile actions at -O3 before final linking.
+build:opt-thinlto --config=opt
+build:opt-thinlto --features=thin_lto
+build:opt-thinlto --@rules_rust//rust/settings:lto=thin
+build:opt-thinlto --ltobackendopt=-O3
+
+# Unoptimized frontend IR -> distributed -O3 ThinLTO backend (the @corentinanjuna
+# pattern adapted to Rust): rustc emits unoptimized bitcode (-Copt-level=0
+# -Clinker-plugin-lto) with release semantics (-Cdebug-assertions=no
+# -Coverflow-checks=no) and hands -O3 optimization + codegen to Clang's parallel
+# CcLtoBackendCompile actions.
+build:opt-ir-thinlto --config=opt-thinlto
+build:opt-ir-thinlto --@rules_rust//rust/settings:extra_rustc_flags=-Copt-level=0
+build:opt-ir-thinlto --@rules_rust//rust/settings:extra_rustc_flags=-Cdebug-assertions=no
+build:opt-ir-thinlto --@rules_rust//rust/settings:extra_rustc_flags=-Coverflow-checks=no
+
+# Reuse shared non-LTO backends for rust_test under ThinLTO.
+build:thinlto-tests --config=opt-thinlto
+build:thinlto-tests --features=thin_lto_linkstatic_tests_use_shared_nonlto_backends
+build:thinlto-tests --force_pic
+
+# Clippy parity via rules_rust aspect.
+build:clippy --aspects=@rules_rust//rust:defs.bzl%rust_clippy_aspect
+build:clippy --output_groups=+clippy_checks
+build:clippy --@rules_rust//rust/settings:clippy_flags=-Dwarnings,-Dclippy::unwrap_used,-Dclippy::expect_used
+
+# Zero-sysroot cross-compilation platforms via rules_rs + hermetic-llvm.
+build:linux-x86_64 --platforms=@rules_rs//rs/platforms:x86_64-unknown-linux-gnu
+build:linux-arm64 --platforms=@rules_rs//rs/platforms:aarch64-unknown-linux-gnu
+build:linux-x86_64-musl --platforms=@rules_rs//rs/platforms:x86_64-unknown-linux-musl
+build:linux-arm64-musl --platforms=@rules_rs//rs/platforms:aarch64-unknown-linux-musl
+build:macos-arm64 --platforms=@rules_rs//rs/platforms:aarch64-apple-darwin
+build:windows-x86_64 --platforms=@rules_rs//rs/platforms:x86_64-pc-windows-msvc
+
+# Static stripped Linux musl release artifacts (matching release.yml).
+build:release-linux-x86_64 --config=opt-thinlto
+build:release-linux-x86_64 --config=linux-x86_64-musl
+build:release-linux-x86_64 --strip=always
+build:release-linux-x86_64 --linkopt=-Wl,--strip-all
+build:release-linux-x86_64 --@rules_rust//rust/settings:extra_rustc_flags=-Ctarget-feature=+crt-static
+build:release-linux-x86_64 --@rules_rust//rust/settings:extra_rustc_flags=-Cstrip=symbols
+
+build:release-linux-arm64 --config=opt-thinlto
+build:release-linux-arm64 --config=linux-arm64-musl
+build:release-linux-arm64 --strip=always
+build:release-linux-arm64 --linkopt=-Wl,--strip-all
+build:release-linux-arm64 --@rules_rust//rust/settings:extra_rustc_flags=-Ctarget-feature=+crt-static
+build:release-linux-arm64 --@rules_rust//rust/settings:extra_rustc_flags=-Cstrip=symbols

@@ -1,5 +1,6 @@
 //! Per-harness hook contract tests (Tier 1) and JS extension runtime tests
 //! (Tier 2) covering claude, codex, pi, omp, and agy.
+mod support;
 
 use serde_json::json;
 use std::fs;
@@ -13,7 +14,7 @@ type TestResult = Result<(), Box<dyn std::error::Error>>;
 const HARNESSES: [&str; 5] = ["claude", "codex", "pi", "omp", "agy"];
 
 fn run_gentrail(home: &Path, args: &[&str], stdin_bytes: Option<&[u8]>) -> Result<Output, String> {
-    let mut cmd = Command::new(env!("CARGO_BIN_EXE_gentrail"));
+    let mut cmd = Command::new(support::gentrail_bin());
     cmd.env("HOME", home)
         .env_remove("XDG_CONFIG_HOME")
         .args(args)

@@ -1,3 +1,4 @@
+mod support;
 use serde_json::{Value, json};
 use std::fs;
 use std::io::Write;
@@ -48,7 +49,7 @@ impl Fixture {
     }
 
     fn run(&self, arguments: &[&str], input: &[u8]) -> Result<Output, Box<dyn std::error::Error>> {
-        let mut child = Command::new(env!("CARGO_BIN_EXE_gentrail"))
+        let mut child = Command::new(support::gentrail_bin())
             .current_dir(&self.child)
             .env("HOME", &self.home)
             .env("PATH", "")
@@ -382,7 +383,7 @@ fn trust_rule_pack_enforces_verification_before_ship_and_breaks_retry_loops() ->
 
     // Preserve any existing user rule when installing/removing a pack.
     fixture.write_policy("user", &json!({"rules": [rule("LOG")]}))?;
-    let install = Command::new(env!("CARGO_BIN_EXE_gentrail"))
+    let install = Command::new(support::gentrail_bin())
         .env("HOME", &fixture.home)
         .args([
             "rules",
@@ -405,7 +406,7 @@ fn trust_rule_pack_enforces_verification_before_ship_and_breaks_retry_loops() ->
     assert_eq!(report["installed"].as_array().map(Vec::len), Some(3));
     assert_eq!(report["total_rules"], 4);
 
-    let list = Command::new(env!("CARGO_BIN_EXE_gentrail"))
+    let list = Command::new(support::gentrail_bin())
         .env("HOME", &fixture.home)
         .args([
             "rules", "list", "--scope", "user", "--json", "--home", home_str,
@@ -520,7 +521,7 @@ fn trust_rule_pack_enforces_verification_before_ship_and_breaks_retry_loops() ->
     }
 
     // 7. Removing the pack preserves the custom rule.
-    let remove = Command::new(env!("CARGO_BIN_EXE_gentrail"))
+    let remove = Command::new(support::gentrail_bin())
         .env("HOME", &fixture.home)
         .args([
             "rules",
@@ -543,7 +544,7 @@ fn trust_rule_pack_enforces_verification_before_ship_and_breaks_retry_loops() ->
     // while verifying a symlinked rules.json itself is still rejected.
     let via_symlink = fixture._directory.path().join("var_alias");
     symlink(&fixture.home, &via_symlink)?;
-    let alias_install = Command::new(env!("CARGO_BIN_EXE_gentrail"))
+    let alias_install = Command::new(support::gentrail_bin())
         .env("HOME", &via_symlink)
         .args([
             "rules",

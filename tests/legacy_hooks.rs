@@ -1,6 +1,7 @@
 //! Settings written by the earlier `gentrail-cli`, whose binary this one
 //! replaces at the same path.
 #![cfg(unix)]
+mod support;
 use serde_json::{Value, json};
 use std::error::Error;
 use std::fs;
@@ -9,7 +10,9 @@ use std::path::Path;
 use std::process::{Command, Output, Stdio};
 use tempfile::TempDir;
 
-const GENTRAIL: &str = env!("CARGO_BIN_EXE_gentrail");
+fn gentrail() -> &'static str {
+    support::gentrail_bin()
+}
 
 /// The command line `gentrail-cli` saved, with its own apostrophe quoting.
 fn legacy_command(executable: &Path, config: &Path) -> String {
@@ -59,7 +62,7 @@ fn event(name: &str, session: &str) -> String {
 }
 
 fn hooks(home: &Path, action: &str, agent: &str) -> Result<Value, Box<dyn Error>> {
-    let output = Command::new(GENTRAIL)
+    let output = Command::new(gentrail())
         .args(["hooks", action, "--agent", agent, "--home"])
         .arg(home)
         .env("HOME", home)
@@ -78,7 +81,7 @@ fn replaced_binary_does_not_block_tool_calls_from_earlier_hooks() -> Result<(), 
     let home = temp.path().join("home with ' quote");
     fs::create_dir_all(&home)?;
     let config = home.join("connection.json");
-    let command = legacy_command(Path::new(GENTRAIL), &config);
+    let command = legacy_command(Path::new(gentrail()), &config);
     let connection = |policy: &str| {
         json!({"client":"codex","endpoint":"https://dev.gentrail.ai/api/v1/decide","api_key":"synthetic-key","when_unreachable":policy,"outage_policy_version":2})
             .to_string()
@@ -149,7 +152,7 @@ fn installing_or_removing_hooks_clears_earlier_hooks_for_this_binary() -> Result
 
         // Reached through a link, as a second command name would be.
         let link = home.join("it's gentrail");
-        std::os::unix::fs::symlink(GENTRAIL, &link)?;
+        std::os::unix::fs::symlink(gentrail(), &link)?;
         let before = legacy_settings(&legacy_command(&link, config));
         let third_party = before["hooks"]["PreToolUse"][0].clone();
         fs::write(&settings, before.to_string())?;

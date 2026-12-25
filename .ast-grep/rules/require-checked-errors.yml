@@ -1,0 +1,27 @@
+id: require-checked-errors
+language: Rust
+severity: error
+message: >-
+  Handle errors explicitly. Only test code may allow unwrap or expect.
+  For a static invariant use a narrow #[expect(clippy::expect_used, reason = "...")].
+files:
+  - src/**/*.rs
+  - crates/*/src/**/*.rs
+rule:
+  any:
+    - kind: attribute_item
+    - kind: inner_attribute_item
+  has:
+    kind: attribute
+    regex: '^(allow|expect)\s*\([^)]*\bclippy\s*::\s*(unwrap|expect)_used\b'
+  not:
+    any:
+      - follows:
+          kind: attribute_item
+          any:
+            - pattern: '#[cfg(test)]'
+            - pattern: '#[cfg(all(test, unix))]'
+            - pattern: '#[hegel::test]'
+      - has:
+          kind: attribute
+          regex: '^expect\(\s*clippy::expect_used,\s*reason\s*=\s*"[^"\s][^"]*"\s*,?\s*\)$'

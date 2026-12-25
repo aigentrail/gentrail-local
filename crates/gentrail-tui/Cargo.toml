@@ -1,0 +1,27 @@
+[package]
+name = "gentrail-tui"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+publish.workspace = true
+
+[dependencies]
+chrono.workspace = true
+crossterm.workspace = true
+gentrail-core.workspace = true
+gentrail-guard.workspace = true
+gentrail-saas.workspace = true
+pulldown-cmark.workspace = true
+ratatui.workspace = true
+rusqlite.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+tempfile.workspace = true
+
+[dev-dependencies]
+hegeltest.workspace = true
+insta.workspace = true
+
+[lints]
+workspace = true

@@ -1,3 +1,4 @@
+mod support;
 use std::process::{Command, Stdio};
 
 #[test]
@@ -6,7 +7,7 @@ fn non_tty_defaults_to_help_and_explicit_tui_fails_without_scanning()
     let home = tempfile::tempdir()?;
     let missing_home = home.path().join("not-created");
     let invoke = |arguments: &[&str]| {
-        Command::new(env!("CARGO_BIN_EXE_gentrail"))
+        Command::new(support::gentrail_bin())
             .args(arguments)
             .stdin(Stdio::null())
             .env("HOME", &missing_home)

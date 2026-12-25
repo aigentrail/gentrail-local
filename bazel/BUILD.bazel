@@ -1,0 +1,4 @@
+exports_files([
+    "libsqlite3_sys.bzl",
+    "libsqlite3_sys.BUILD.bazel",
+])

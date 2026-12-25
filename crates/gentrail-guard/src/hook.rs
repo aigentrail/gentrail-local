@@ -1,0 +1,650 @@
+//! PreToolUse decisions. Hook errors fail open, including audit I/O.
+use gentrail_cel::{Condition, MatchResult, Matcher};
+use gentrail_core::scope::{Mode, Scope};
+use serde::{Deserialize, Serialize};
+use serde_json::{Value, json};
+use std::io::Read;
+use std::path::Path;
+
+const INPUT_MAX: u64 = 1 << 20;
+const RULES_MAX: usize = 64;
+const AUDIT_MAX: u64 = 8 << 20;
+
+#[derive(Clone, Copy, Default, PartialEq, Eq, PartialOrd, Ord, Deserialize, Serialize)]
+#[serde(rename_all = "UPPERCASE")]
+enum Action {
+    #[default]
+    Allow,
+    Log,
+    Warn,
+    Block,
+}
+
+pub enum Outcome {
+    Allow,
+    Warn(String),
+    Block(String),
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Rules {
+    rules: Vec<Rule>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Rule {
+    #[serde(default)]
+    name: String,
+    #[serde(default)]
+    message: String,
+    action: Action,
+    condition: Value,
+    #[serde(default = "enabled")]
+    enabled: bool,
+}
+
+fn enabled() -> bool {
+    true
+}
+
+#[derive(Deserialize)]
+struct Input {
+    session_id: Option<Value>,
+    hook_event_name: String,
+    tool_name: String,
+    tool_input: Value,
+}
+
+#[derive(Serialize)]
+struct Record {
+    schema_version: u32,
+    mode: Mode,
+    action: Action,
+    pii_detected: bool,
+    error: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    nix_test: Option<crate::test_rule::Decision>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    python3: Option<crate::test_rule::Decision>,
+}
+
+struct Evaluation {
+    python3: Option<crate::test_rule::Decision>,
+    nix_test: Option<crate::test_rule::Decision>,
+    action: Action,
+    reason: String,
+    pii_detected: bool,
+}
+
+// stdin is one bounded JSON document, terminated by the agent closing its pipe.
+// No input-supplied cwd, path or identity selects a policy or an audit target.
+pub fn agy(scope: &Scope, home: Option<&Path>, mode: Mode, input: &mut impl Read) -> Value {
+    agy_for_agent(scope, home, mode, None, input)
+}
+
+pub fn agy_for_agent(
+    scope: &Scope,
+    home: Option<&Path>,
+    mode: Mode,
+    agent: Option<crate::fix::Agent>,
+    input: &mut impl Read,
+) -> Value {
+    let Some(payload) = read_bounded(input)
+        .ok()
+        .and_then(|bytes| serde_json::from_slice::<Value>(&bytes).ok())
+    else {
+        return json!({});
+    };
+    let name = payload["hookEventName"].as_str().unwrap_or_default();
+    if !matches!(name, "PreToolUse" | "PostToolUse" | "PostToolUseFailure") {
+        return json!({});
+    }
+    let call = &payload["toolCall"];
+    let mut event = json!({
+        "hook_event_name":name,"tool_name":call["name"],"tool_input":call["args"],
+        "session_id":payload["conversationId"],"tool_response":payload["result"],
+        "tool_use_id":call.get("id").or_else(|| payload.get("toolCallId"))
+    });
+    if let Some(obj) = event.as_object_mut() {
+        if let Some(parent_session) = payload
+            .get("parentConversationId")
+            .or_else(|| payload.get("parentSessionId"))
+            .filter(|v| !v.is_null())
+        {
+            obj.insert("parent_session_id".to_owned(), parent_session.clone());
+        }
+        if let Some(parent_call) = call
+            .get("parentToolCallId")
+            .or_else(|| payload.get("parentToolCallId"))
+            .filter(|v| !v.is_null())
+        {
+            obj.insert("parent_tool_call_id".to_owned(), parent_call.clone());
+        }
+        if payload
+            .get("isSubagent")
+            .or_else(|| payload.get("subagent"))
+            .and_then(Value::as_bool)
+            == Some(true)
+        {
+            obj.insert("is_subagent".to_owned(), json!(true));
+        }
+    }
+    match run_for_agent(scope, home, mode, agent, &mut event.to_string().as_bytes()) {
+        Outcome::Block(reason) => json!({"decision":"deny","reason":reason}),
+        Outcome::Warn(reason) => json!({"decision":"ask","reason":reason}),
+        Outcome::Allow => json!({}),
+    }
+}
+
+pub fn run(scope: &Scope, home: Option<&Path>, mode: Mode, input: &mut impl Read) -> Outcome {
+    run_for_agent(scope, home, mode, None, input)
+}
+
+pub fn run_for_agent(
+    scope: &Scope,
+    home: Option<&Path>,
+    mode: Mode,
+    agent: Option<crate::fix::Agent>,
+    input: &mut impl Read,
+) -> Outcome {
+    run_checked(scope, home, mode, agent, input).unwrap_or(Outcome::Allow)
+}
+
+/// The extension hands over a finished response in a variable, because an agent
+/// that exits at once never writes to the pipe. Anyone who starts the agent can
+/// set a variable, so it is never taken as a tool call or a tool result.
+fn usage_event_from_environment() -> Option<Vec<u8>> {
+    let event = std::env::var(gentrail_saas::saas::live_usage::EVENT_VARIABLE).ok()?;
+    let parsed: Value = serde_json::from_str(&event).ok()?;
+    (parsed["hook_event_name"] == gentrail_saas::saas::live_usage::EVENT)
+        .then(|| event.into_bytes())
+}
+
+fn run_checked(
+    scope: &Scope,
+    home: Option<&Path>,
+    mode: Mode,
+    agent: Option<crate::fix::Agent>,
+    input: &mut impl Read,
+) -> Result<Outcome, String> {
+    let mut raw_input = read_bounded(input)?;
+    // Only a hook that was given nothing to check looks at the environment.
+    if raw_input.is_empty()
+        && let Some(event) = usage_event_from_environment()
+    {
+        raw_input = event;
+    }
+    let raw_json = serde_json::from_slice::<Value>(&raw_input).unwrap_or_default();
+    let event_name = raw_json["hook_event_name"].as_str();
+    // A finished response is not a tool call, so no rule applies to it.
+    if event_name == Some(gentrail_saas::saas::live_usage::EVENT)
+        && let (Some(home), Some(agent)) = (home, agent)
+    {
+        let _ = gentrail_saas::saas::live_usage::report(home, agent, &raw_input);
+        return Ok(Outcome::Allow);
+    }
+    let connected = match (home, agent) {
+        (Some(home), Some(agent)) => {
+            serde_json::from_slice::<gentrail_saas::saas::live::Event<'_>>(&raw_input)
+                .ok()
+                .map(|event| (home, agent, event))
+        }
+        _ => None,
+    };
+    if let Some(event_name @ ("PostToolUse" | "PostToolUseFailure")) = event_name {
+        if let Some(tool_name) = raw_json["tool_name"].as_str() {
+            let session_id = raw_json["session_id"].as_str();
+            let tool_input = raw_json.get("tool_input").unwrap_or(&Value::Null);
+            let tool_response = raw_json.get("tool_response").unwrap_or(&Value::Null);
+            let failed = event_name == "PostToolUseFailure"
+                || gentrail_saas::saas::tool_failed(tool_response);
+            crate::session_guard::observe_post(home, session_id, tool_name, tool_input, failed);
+        }
+        if let Some((home, agent, event)) = &connected
+            && let Ok(Some(conn)) = gentrail_saas::saas::Connection::load(home, *agent)
+        {
+            event.report_result(&conn);
+        }
+        return Ok(Outcome::Allow);
+    }
+    let session_snapshot = serde_json::from_slice::<Input>(&raw_input)
+        .ok()
+        .filter(|parsed| parsed.hook_event_name == "PreToolUse")
+        .map(|parsed| {
+            crate::session_guard::observe_pre(
+                home,
+                parsed.session_id.as_ref().and_then(Value::as_str),
+                &parsed.tool_name,
+                &parsed.tool_input,
+            )
+        });
+    let directory = storage(scope, home)?;
+    let evaluation = (|| {
+        let rules = match open_file(&directory, "rules.json", false) {
+            Ok(mut file) => read_bounded(&mut file)?,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                b"{\"rules\":[]}".to_vec()
+            }
+            Err(_) => return Err("cannot open hook rules".into()),
+        };
+        evaluate(&raw_input, &rules, mode, home, session_snapshot)
+    })();
+    let (evaluation, error) = match evaluation {
+        Ok(evaluation) => (evaluation, false),
+        Err(_) => (
+            Evaluation {
+                nix_test: None,
+                python3: None,
+                action: Action::Allow,
+                reason: String::new(),
+                pii_detected: false,
+            },
+            true,
+        ),
+    };
+    record(
+        &directory,
+        &Record {
+            schema_version: 1,
+            mode,
+            action: evaluation.action,
+            pii_detected: evaluation.pii_detected,
+            error,
+            nix_test: evaluation.nix_test,
+            python3: evaluation.python3,
+        },
+    )?;
+    let local_outcome = match (mode, evaluation.action) {
+        (Mode::Observe, _) | (_, Action::Allow | Action::Log) => Outcome::Allow,
+        (Mode::Enforce, Action::Warn) => Outcome::Warn(evaluation.reason),
+        (Mode::Enforce, Action::Block) => {
+            if let Some(home) = home {
+                crate::activity::rule_block(home);
+            }
+            return Ok(Outcome::Block(evaluation.reason));
+        }
+    };
+    let Some((home, agent, event)) = connected else {
+        return Ok(local_outcome);
+    };
+    if mode != Mode::Enforce || event.hook_event_name != "PreToolUse" {
+        return Ok(local_outcome);
+    }
+    let mut combined = local_outcome;
+    let mut remote = true;
+    let connection = gentrail_saas::saas::Connection::load(home, agent)
+        .ok()
+        .flatten();
+    if let Ok(Some(bundle)) =
+        gentrail_saas::saas::PolicyBundle::load_for(home, agent, connection.as_ref())
+    {
+        let mut parsed = serde_json::from_slice::<Value>(&raw_input).unwrap_or_else(|_| json!({}));
+        if let Some(snapshot) = session_snapshot
+            && let Some(obj) = parsed.as_object_mut()
+        {
+            obj.insert("session".into(), snapshot.to_json());
+        }
+        let (action, reason, escalate) = evaluate_policy_bundle(&bundle, &parsed);
+        remote = escalate;
+        match action {
+            gentrail_saas::saas::PolicyAction::Block => {
+                crate::activity::rule_block(home);
+                combined = Outcome::Block(reason);
+                remote = false;
+            }
+            gentrail_saas::saas::PolicyAction::Warn | gentrail_saas::saas::PolicyAction::Ask => {
+                if matches!(combined, Outcome::Allow) {
+                    combined = Outcome::Warn(reason);
+                }
+            }
+            _ => {}
+        }
+    }
+    let Some(conn) = connection else {
+        return Ok(combined);
+    };
+    let Some(check) = event.check(&conn) else {
+        return Ok(combined);
+    };
+    if !remote {
+        let decision = match combined {
+            Outcome::Block(_) => "BLOCK",
+            Outcome::Warn(_) => "WARN",
+            Outcome::Allow => "ALLOW",
+        };
+        check.report(&conn, decision, "cached-policy", "local");
+        return Ok(combined);
+    }
+    let resp = check.decide(&conn);
+    if resp.rule == "account-inactive" {
+        return Ok(combined);
+    }
+    let decision = resp.parsed_decision();
+    let label = match decision {
+        gentrail_saas::saas::Decision::Block | gentrail_saas::saas::Decision::Ask => "BLOCK",
+        gentrail_saas::saas::Decision::Warn => "WARN",
+        gentrail_saas::saas::Decision::Allow => "ALLOW",
+    };
+    let outcome = if resp.outcome.is_empty() {
+        "unavailable"
+    } else {
+        &resp.outcome
+    };
+    check.report(&conn, label, &resp.rule, outcome);
+    let reason = if resp.message.is_empty() {
+        "Gentrail policy requires review of this tool call".to_owned()
+    } else {
+        resp.message
+    };
+    Ok(match decision {
+        gentrail_saas::saas::Decision::Block => {
+            crate::activity::rule_block(home);
+            Outcome::Block(reason)
+        }
+        // A hook cannot complete an interactive approval by displaying a warning.
+        gentrail_saas::saas::Decision::Ask => {
+            crate::activity::rule_block(home);
+            Outcome::Block("Gentrail requires approval before running this tool.".into())
+        }
+        gentrail_saas::saas::Decision::Warn => Outcome::Warn(reason),
+        gentrail_saas::saas::Decision::Allow => {
+            if resp.rule == "unreachable-allow"
+                && gentrail_saas::saas::should_warn_unreachable_once(home, &check.session)
+            {
+                Outcome::Warn(reason)
+            } else {
+                combined
+            }
+        }
+    })
+}
+
+fn evaluate_policy_bundle(
+    bundle: &gentrail_saas::saas::PolicyBundle,
+    event: &Value,
+) -> (gentrail_saas::saas::PolicyAction, String, bool) {
+    let mut best_action = gentrail_saas::saas::PolicyAction::Allow;
+    let mut best_reason = String::new();
+    let mut escalate = !bundle.is_current();
+    let mut enabled = false;
+    for rule in &bundle.rules {
+        if !rule.enabled {
+            continue;
+        }
+        enabled = true;
+        let matcher = match &rule.condition {
+            Value::String(expr) => Matcher::from_expression(expr).ok(),
+            other => serde_json::from_value::<Condition>(other.clone())
+                .ok()
+                .and_then(|c| Matcher::new(&c).ok()),
+        };
+        match matcher.and_then(|matcher| matcher.evaluate(event).ok()) {
+            Some(MatchResult::NotMatched) => continue,
+            Some(MatchResult::Matched) => {}
+            Some(MatchResult::EvaluationError) | None => {
+                escalate = true;
+                continue;
+            }
+        }
+        match (rule.execution, rule.action) {
+            (gentrail_saas::saas::PolicyExecution::EscalateRemote, _)
+            | (_, gentrail_saas::saas::PolicyAction::Ask) => {
+                escalate = true;
+            }
+            (gentrail_saas::saas::PolicyExecution::Local, _) => {
+                if rule.action > best_action {
+                    best_action = rule.action;
+                    best_reason = if rule.message.is_empty() {
+                        rule.name.clone()
+                    } else {
+                        rule.message.clone()
+                    };
+                }
+            }
+        }
+    }
+    (best_action, best_reason, escalate || !enabled)
+}
+
+pub(crate) fn read_bounded(input: &mut impl Read) -> Result<Vec<u8>, String> {
+    let mut bytes = Vec::new();
+    input
+        .take(INPUT_MAX + 1)
+        .read_to_end(&mut bytes)
+        .map_err(|_| "cannot read hook input")?;
+    if bytes.len() as u64 > INPUT_MAX {
+        return Err("hook input limit exceeded".into());
+    }
+    Ok(bytes)
+}
+
+fn check_presidio(home: &Path, text: &str) -> Result<bool, String> {
+    let settings = gentrail_core::presidio::Settings::read(home)?;
+    if !settings.hooks {
+        return Ok(false);
+    }
+    let client = gentrail_core::presidio::Client::with_timeout(
+        &settings.origin,
+        std::time::Duration::from_millis(250),
+    )?;
+    Ok(!client.detect(text)?.is_empty())
+}
+
+fn evaluate(
+    input: &[u8],
+    rules: &[u8],
+    mode: Mode,
+    home: Option<&Path>,
+    session: Option<crate::session_guard::SessionSnapshot>,
+) -> Result<Evaluation, String> {
+    let input: Input = serde_json::from_slice(input).map_err(|_| "invalid hook input")?;
+    if input.hook_event_name != "PreToolUse"
+        || input.tool_name.is_empty()
+        || input.tool_name.len() > 256
+        || !input.tool_input.is_object()
+    {
+        return Err("unsupported hook event".into());
+    }
+    let text = serde_json::to_string(&input.tool_input).map_err(|_| "cannot analyze tool input")?;
+    let pii_detected = gentrail_pii::contains_pii(&text)?
+        || match home.map(|root| check_presidio(root, &text)).transpose() {
+            Ok(detected) => detected.unwrap_or(false),
+            Err(_) => {
+                let _ = std::io::Write::write_all(
+                    &mut std::io::stderr().lock(),
+                    b"gentrail: Presidio unavailable. Hook used built-in PII detection only.\n",
+                );
+                false
+            }
+        };
+    let operation = gentrail_core::analysis::Operation::detect(
+        crate::fix::ToolClass::from_name(&input.tool_name),
+        Some(&input.tool_input),
+    );
+    let direct_test = crate::test_rule::direct(operation);
+    let exact = crate::test_rule::ExactTest::detect(operation, Some(&input.tool_input));
+    let mut event = json!({
+        "direct_python3": crate::test_rule::python3(Some(&input.tool_input)),
+        "direct_test": direct_test, "event_type":"tool_call", "tool_name":input.tool_name,
+        "tool_args":input.tool_input, "pii_detected":pii_detected,
+        "session": session.unwrap_or_default().to_json()
+    });
+    for test in crate::test_rule::ExactTest::ALL {
+        event[test.field()] = json!(exact == Some(test));
+    }
+    let compiled = compile(rules)?;
+    let mut result = Evaluation {
+        nix_test: None,
+        python3: None,
+        action: Action::Allow,
+        reason: String::new(),
+        pii_detected,
+    };
+    for (action, reason, matcher, tag) in compiled {
+        let matched = match matcher.evaluate(&event)? {
+            MatchResult::EvaluationError => return Err("hook CEL runtime error".into()),
+            MatchResult::Matched => true,
+            MatchResult::NotMatched => false,
+        };
+        if let Some(tag) = tag
+            && tag.tool.name() == input.tool_name
+        {
+            let decision = if tag.tool == crate::test_rule::Tool::PiPython {
+                &mut result.python3
+            } else {
+                &mut result.nix_test
+            };
+            *decision = Some(crate::test_rule::Decision {
+                revision: tag.revision,
+                warned: mode == Mode::Enforce
+                    && matched
+                    && action == Action::Warn
+                    && action > result.action,
+                attempt: if mode == Mode::Enforce && action == Action::Warn {
+                    tag.attempt(
+                        input.session_id.as_ref().and_then(Value::as_str),
+                        operation,
+                        &input.tool_input,
+                    )
+                } else {
+                    None
+                },
+                matched,
+            });
+        }
+        if matched && action > result.action {
+            result.action = action;
+            result.reason = reason;
+        }
+    }
+    if result.action == Action::Block {
+        for decision in [&mut result.nix_test, &mut result.python3]
+            .into_iter()
+            .flatten()
+        {
+            decision.warned = false;
+        }
+    }
+    Ok(result)
+}
+
+pub(crate) fn validate(rules: &[u8]) -> Result<(), String> {
+    compile(rules).map(drop)
+}
+type Compiled = (Action, String, Matcher, Option<crate::test_rule::Tag>);
+fn compile(rules: &[u8]) -> Result<Vec<Compiled>, String> {
+    let rules: Rules = serde_json::from_slice(rules).map_err(|_| "invalid hook rules")?;
+    if rules.rules.len() > RULES_MAX {
+        return Err("hook rule limit exceeded".into());
+    }
+    // Admit the entire enabled policy before accepting any decision. A malformed
+    // later rule must not accidentally turn a partial evaluation into a block.
+    let mut compiled = Vec::new();
+    for rule in rules.rules {
+        if rule.name.len() > 128
+            || rule.message.len() > 512
+            || rule
+                .name
+                .chars()
+                .chain(rule.message.chars())
+                .any(char::is_control)
+        {
+            return Err("invalid hook rule explanation".into());
+        }
+        let condition = rule.condition.as_object().ok_or("invalid hook condition")?;
+        if condition.keys().any(|key| {
+            !matches!(
+                key.as_str(),
+                "cel" | "event_type" | "operator" | "field_checks" | "quota"
+            )
+        }) {
+            return Err("unknown hook condition field".into());
+        }
+        let condition: Condition =
+            serde_json::from_value(rule.condition).map_err(|_| "invalid hook condition")?;
+        if !condition.operator.is_empty()
+            && !condition.operator.eq_ignore_ascii_case("AND")
+            && !condition.operator.eq_ignore_ascii_case("OR")
+        {
+            return Err("invalid hook condition operator".into());
+        }
+        if !rule.enabled {
+            continue;
+        }
+        let tag = crate::test_rule::Tag::parse(&rule.name);
+        let matcher = Matcher::new(&condition)?;
+        let reason = if !rule.message.trim().is_empty() {
+            rule.message
+        } else if !rule.name.trim().is_empty() {
+            rule.name
+        } else {
+            "Review the proposed tool call against the configured safety policy.".into()
+        };
+        compiled.push((rule.action, reason, matcher, tag));
+    }
+    Ok(compiled)
+}
+
+fn storage(scope: &Scope, home: Option<&Path>) -> Result<cap_std::fs::Dir, String> {
+    let root = match scope {
+        Scope::User => home.ok_or("missing hook home")?,
+        Scope::Repo(root) | Scope::Dir(root) => root,
+    };
+    if !root.is_absolute() || root.as_os_str().len() > 4096 {
+        return Err("invalid hook root".into());
+    }
+    let root = root
+        .canonicalize()
+        .map_err(|_| "cannot resolve hook root")?;
+    let directory = match scope {
+        Scope::User => root.join(".config").join("gentrail"),
+        Scope::Repo(_) | Scope::Dir(_) => root.join(".gentrail"),
+    };
+    gentrail_core::hook_files::open_directory(&directory, true)?
+        .ok_or_else(|| "cannot open hook directory".into())
+}
+
+fn open_file(
+    directory: &cap_std::fs::Dir,
+    name: &str,
+    append: bool,
+) -> std::io::Result<cap_std::fs::File> {
+    let mut options = gentrail_core::hook_files::private_options();
+    options.read(!append).append(append).create(append);
+    let file = directory.open_with(name, &options)?;
+    let metadata = file.metadata()?;
+    if !metadata.is_file() || (!append && metadata.len() > INPUT_MAX) {
+        return Err(std::io::Error::other("invalid hook file"));
+    }
+    Ok(file)
+}
+
+fn record(directory: &cap_std::fs::Dir, record: &Record) -> Result<(), String> {
+    use cap_fs_ext::MetadataExt;
+    use std::io::Write;
+    let file = open_file(directory, "hook-events.jsonl", true)
+        .map_err(|_| "cannot open hook audit")?
+        .into_std();
+    file.try_lock().map_err(|_| "hook audit is busy")?;
+    // Metadata from the capability handle carries the link count on Windows too.
+    let file = cap_std::fs::File::from_std(file);
+    let metadata = file.metadata().map_err(|_| "cannot inspect hook audit")?;
+    let mut file = file.into_std();
+    let mut line = serde_json::to_vec(record).map_err(|_| "cannot encode hook audit")?;
+    line.push(b'\n');
+    #[cfg(unix)]
+    let private = cap_std::fs::PermissionsExt::mode(&metadata.permissions()) & 0o077 == 0;
+    // Windows files inherit the profile's owner-only ACL rather than mode bits.
+    #[cfg(not(unix))]
+    let private = true;
+    if metadata.nlink() != 1
+        || !private
+        || metadata.len().saturating_add(line.len() as u64) > AUDIT_MAX
+    {
+        return Err("hook audit unavailable".into());
+    }
+    file.write_all(&line)
+        .map_err(|_| "cannot record hook audit".into())
+}

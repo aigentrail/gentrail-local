@@ -1,4 +1,5 @@
 #![cfg(unix)]
+mod support;
 use gentrail_local::pii;
 use serde_json::{Value, json};
 use std::fs;
@@ -9,7 +10,7 @@ use std::process::{Command, Output, Stdio};
 use tempfile::TempDir;
 
 fn cli(home: &Path, cwd: &Path) -> Command {
-    let mut command = Command::new(env!("CARGO_BIN_EXE_gentrail"));
+    let mut command = Command::new(support::gentrail_bin());
     command.env("HOME", home).current_dir(cwd);
     command
 }
@@ -70,10 +71,32 @@ fn moved_executable_repairs_only_intact_protection_for_the_selected_agent()
     let home = temp.path().canonicalize()?;
     // Give the same executable a removable path without opening it for writing.
     // A concurrent fork can inherit a copy's writer and cause ETXTBSY on Linux.
-    let binary = Path::new(env!("CARGO_BIN_EXE_gentrail"));
-    let old_install = TempDir::new_in(binary.parent().ok_or("missing binary directory")?)?;
-    let previous = old_install.path().join("old Gentrail's binary");
-    fs::hard_link(binary, &previous)?;
+    let binary = Path::new(support::gentrail_bin());
+    let (_old_install, previous) = match binary.parent().and_then(|dir| TempDir::new_in(dir).ok()) {
+        Some(dir) => {
+            let path = dir.path().join("old Gentrail's binary");
+            fs::hard_link(binary, &path)?;
+            (dir, path)
+        }
+        None => {
+            let dir = TempDir::new()?;
+            let path = dir.path().join("old Gentrail's binary");
+            if fs::hard_link(binary, &path).is_err() {
+                #[cfg(unix)]
+                {
+                    let status = Command::new("cp").arg(binary).arg(&path).status()?;
+                    assert!(status.success(), "copy binary failed: {status}");
+                }
+                #[cfg(not(unix))]
+                {
+                    let staged = dir.path().join("staged");
+                    fs::copy(binary, &staged)?;
+                    fs::rename(&staged, &path)?;
+                }
+            }
+            (dir, path)
+        }
+    };
     let agents = [
         ("claude", "ask"),
         ("agy", "ask"),
