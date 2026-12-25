@@ -8,17 +8,30 @@ and this project adheres to
 
 ## [Unreleased]
 
+## [0.8.13] - 2026-12-24
+
 ### Added
+
+- Native Windows support (`x86_64-pc-windows-msvc`), including local SQLite
+  history storage and a PowerShell installer (`install.ps1`).
+
+- Custom harness OTLP history import, binary protobuf wire format for faster
+  uploads, zero-DOM JSONL parsing with incremental tail cursors, and a fast hook
+  PII skip path.
+
+- Local guardrails and replay-verified fix rules in the terminal UI.
 
 - Progress for `history-import`, `saas sync` and `setup --import yes` shows how
   many history files were found and how many are done, with the same outcomes as
   the final report. It also counts new, already stored and rejected spans. The
   time left appears only after enough steady uploads to measure it. When the
   output goes to a log, the same counts appear every 30 seconds.
+
 - After a resumed import, the report adds the spans from earlier runs to those
   of this run, so the total matches what the server stored. The JSON report has
   the earlier part as `spans_already_imported`. `setup --import yes` also
   accounts for every history file.
+
 - Live reporting for omp and pi includes token usage. A few seconds after a
   model response finishes, the hook sends the same usage record that a history
   import would send, so a later import doesn't count it twice. Until now, live
