@@ -18,6 +18,7 @@ cargo_build_script(
         "src/saas.rs",
         "src/saas/admission.rs",
         "src/saas/attribution.rs",
+        "src/saas/call_outcomes.rs",
         "src/saas/conversations.rs",
         "src/saas/coverage.rs",
         "src/saas/fast_jsonl.rs",

@@ -777,9 +777,18 @@ impl RecordState {
         }
         let usage = message.usage.as_ref();
         let tokens = usage.map(Usage::tokens).unwrap_or_default();
-        let failed = matches!(message.stop_reason.as_deref(), Some("aborted" | "error"));
-        // A request that failed before the first token has nothing to count.
-        if failed && tokens.total() == 0 {
+        let reason = message.stop_reason.as_deref();
+        let empty = tokens.total() == 0;
+        // The user stops a call with `aborted`. The model didn't fail then.
+        if native
+            && let Some(reason) = reason
+            && !(empty && reason == "aborted")
+        {
+            self.session_metrics
+                .count_call(model.as_deref(), reason == "error");
+        }
+        // A request that failed before the first token has no usage to count.
+        if empty && matches!(reason, Some("aborted" | "error")) {
             return;
         }
         self.respond(Response {

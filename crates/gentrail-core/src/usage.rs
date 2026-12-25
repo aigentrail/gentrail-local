@@ -3,8 +3,8 @@
 use crate::agent::{Diagnostics, RiskPattern, ToolClass};
 use crate::model_prices::{self, ModelPrice};
 use crate::report::{
-    CostSavingsSummary, Counts, Coverage, ProjectMetrics, Report, Source, SupportingUsage,
-    format_count,
+    CallOutcomes, CostSavingsSummary, Counts, Coverage, ProjectMetrics, Report, Source,
+    SupportingUsage, format_count,
 };
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
@@ -54,6 +54,10 @@ pub(crate) struct Response {
     /// Set only for a request beside the conversation. See `supporting_purpose`.
     pub purpose: Option<String>,
 }
+
+/// A model that the log leaves out, or one of too many.
+const UNKNOWN_MODEL: &str = "unknown";
+const MODELS_MAX: usize = 32;
 
 /// A purpose that the log leaves out or that isn't a plain label.
 const UNKNOWN_PURPOSE: &str = "unknown";
@@ -239,6 +243,35 @@ impl SupportingUsage {
 }
 
 impl ProjectMetrics {
+    pub(crate) fn count_call(&mut self, model: Option<&str>, failed: bool) {
+        let known = &mut self.call_outcomes;
+        let model = model
+            .filter(|model| known.len() < MODELS_MAX || known.contains_key(*model))
+            .unwrap_or(UNKNOWN_MODEL);
+        known
+            .entry(model.to_owned())
+            .or_default()
+            .merge(&CallOutcomes {
+                calls: 1,
+                failed: failed.into(),
+            });
+    }
+
+    /// Null when no agent recorded how its calls ended, because zero would claim
+    /// that none failed.
+    fn failed_calls_json(&self) -> Value {
+        if self.call_outcomes.is_empty() {
+            return Value::Null;
+        }
+        let mut total = CallOutcomes::default();
+        for calls in self.call_outcomes.values() {
+            total.merge(calls);
+        }
+        let mut json = json!(total);
+        json["by_model"] = json!(self.call_outcomes);
+        json
+    }
+
     /// The part of the usage that wasn't spent on the conversation. Null when the
     /// logs have no such records, because not every agent writes them.
     fn supporting_json(&self) -> Value {
@@ -443,7 +476,9 @@ impl Report {
 
     pub fn usage_json(&self) -> Value {
         let mut json = self.usage().json();
-        json["supporting_requests"] = self.metrics().supporting_json();
+        let metrics = self.metrics();
+        json["supporting_requests"] = metrics.supporting_json();
+        json["failed_model_calls"] = metrics.failed_calls_json();
         json
     }
 

@@ -4,6 +4,7 @@
 
 mod admission;
 mod attribution;
+mod call_outcomes;
 mod conversations;
 mod coverage;
 mod fast_jsonl;
@@ -2659,6 +2660,7 @@ fn process_jsonl_file(
     let mut requests: Vec<coverage::Request> = Vec::new();
     let mut session_usage_count = 0usize;
     let mut noted = live_usage::Noted::default();
+    let mut call_outcomes = call_outcomes::CallOutcomes::default();
 
     let use_fast = agent != Agent::Codex;
     let parse_args = ctx.collect_spans && !ctx.strip_args;
@@ -2736,6 +2738,9 @@ fn process_jsonl_file(
             let at_ns = rec.timestamp_ns(fallback_ns);
             let selected = at_ns >= start_ns && at_ns <= end_ns;
             contains_future |= at_ns > end_ns;
+            let outcome_attrs = rec.message.as_ref().map_or_else(Vec::new, |msg| {
+                call_outcomes.observe(agent, rec.model_of(msg), msg)
+            });
             if !selected {
                 continue;
             }
@@ -2818,12 +2823,7 @@ fn process_jsonl_file(
                     }
                 }
                 if let Some(u) = &msg.usage {
-                    let model = msg
-                        .model
-                        .as_deref()
-                        .or(rec.model.as_deref())
-                        .unwrap_or("")
-                        .trim();
+                    let model = rec.model_of(msg);
                     let tokens = u.counts();
                     if !model.is_empty() && tokens.total().is_some_and(|n| n > 0) {
                         if agent == Agent::Claude
@@ -2851,6 +2851,9 @@ fn process_jsonl_file(
                                 &record_subagent_meta,
                                 project.clone(),
                             );
+                            if let Some(attrs) = span["attributes"].as_array_mut() {
+                                attrs.extend(outcome_attrs);
+                            }
                             if live_usage::supports(agent)
                                 && let Some(entry) = rec.id.as_deref().filter(|id| !id.is_empty())
                             {

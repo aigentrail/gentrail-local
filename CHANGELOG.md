@@ -29,9 +29,9 @@ and this project adheres to
   list price instead of $0, because other hosts charge for it.
 - Gemini image and Live models no longer show a list price that is too low. They
   bill image or audio output at several times the text rate, and Gentrail
-  records only one output count, so their tokens now count as having no list price.
-  `gemini-3-pro-preview` now has the price of `gemini-3.1-pro-preview`, the model
-  that Google says it points to.
+  records only one output count, so their tokens now count as having no list
+  price. `gemini-3-pro-preview` now has the price of `gemini-3.1-pro-preview`,
+  the model that Google says it points to.
 
 ### Added
 
@@ -45,6 +45,15 @@ and this project adheres to
 - `scan --json` now has `usage.supporting_requests`, the part of the tokens and
   spend that omp used beside the conversation, such as for titles and recaps. It
   is split by the purpose that omp recorded and was already in the totals.
+- `scan --json` now has `usage.failed_model_calls`, the model calls of pi and
+  omp that ended in an error, by model. It is `null` for agents that don't
+  record how a call ended. The other totals are unchanged. Sessions already
+  scanned are scanned again.
+- `history-import` and the usage reports of the pi and omp extension now also
+  say how many model calls failed. Only the model name and the counts are sent,
+  never the error. The next usage record of the session carries them, so
+  failures after the last answer are sent once the session goes on. Importing
+  again fills in sessions that were already imported and counts nothing twice.
 
 ## [0.8.13] - 2026-12-24
 

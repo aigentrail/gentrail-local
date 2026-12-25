@@ -5543,6 +5543,8 @@ fn claude_and_codex_imports_name_the_first_recorded_folder() {
         import_history_with_options(home, agent, &whole_history(), None).unwrap();
         for span in uploaded_spans(&server) {
             if span_text(&span, "gentrail.usage.record") == Some("true") {
+                // The history of these agents doesn't show failed calls.
+                assert!(!span.to_string().contains("gentrail.usage.failed_calls"));
                 rows.push((
                     agent.name(),
                     span_text(&span, "gentrail.session.project").map(str::to_owned),
@@ -6643,6 +6645,122 @@ mod live_usage {
         }
     }
 
+    /// A model call as pi and omp save it, with the reason it ended.
+    fn ended_call(at: u64, model: &str, reason: &str, tokens: u64) -> String {
+        let saved = chrono::DateTime::from_timestamp_millis(at as i64).unwrap();
+        session_line(json!({
+            "type": "message", "id": format!("entry-{at}"), "timestamp": saved.to_rfc3339(),
+            "message": {
+                "role": "assistant", "model": model, "timestamp": at, "stopReason": reason,
+                "errorMessage": "PRIVATE_ERROR",
+                "usage": {"input": tokens, "output": 0, "cacheRead": 0, "cacheWrite": 0},
+                "content": []
+            }
+        }))
+    }
+
+    /// Failed calls of one usage record: its own, then those that recorded no tokens.
+    fn failed_calls(span: &Value) -> (Option<i64>, Vec<(String, i64, i64)>) {
+        let list = |key: &str| -> Vec<Value> {
+            let attributes = span["attributes"].as_array().unwrap();
+            let found = attributes.iter().find(|a| a["key"] == key);
+            found.map_or_else(Vec::new, |a| {
+                a["value"]["arrayValue"]["values"]
+                    .as_array()
+                    .unwrap()
+                    .clone()
+            })
+        };
+        let number = |value: &Value| {
+            let value = &value["intValue"];
+            value
+                .as_i64()
+                .or_else(|| value.as_str()?.parse().ok())
+                .unwrap()
+        };
+        let models = list("gentrail.usage.tokenless.models");
+        let calls = list("gentrail.usage.tokenless.calls");
+        let failed = list("gentrail.usage.tokenless.failed");
+        assert!(models.len() == calls.len() && models.len() == failed.len());
+        let tokenless = models.iter().zip(calls.iter().zip(&failed));
+        (
+            number_attribute(span, "gentrail.usage.failed_calls"),
+            tokenless
+                .map(|(model, (calls, failed))| {
+                    let model = model["stringValue"].as_str().unwrap().to_owned();
+                    (model, number(calls), number(failed))
+                })
+                .collect(),
+        )
+    }
+
+    #[test]
+    fn failed_calls_are_reported_with_the_next_usage_record_and_never_as_usage() {
+        const DAY: u64 = 86_400_000;
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_millis() as u64;
+        let server = MockServer::start("failed-calls", "allow");
+        server.set_controls("200 OK", json!({"controls": {}, "session_project": "on"}));
+        for agent in [Agent::Omp, Agent::Pi] {
+            let temp = tempfile::tempdir().unwrap();
+            let home = temp.path().canonicalize().unwrap();
+            let name = agent.name();
+            connect(&server, &home, agent, "failed-calls");
+            let main = home.join(format!(".{name}/agent/sessions/-demo-/main-1.jsonl"));
+            append(
+                &main,
+                &session_line(json!({"type": "session", "id": "main-1", "cwd": "/work/acme-api"})),
+            );
+            for (at, model, reason, tokens) in [
+                (now - 20 * DAY, "demo-model", "stop", 100),
+                (now - 19 * DAY, "demo-neon", "error", 0),
+                (now - 18 * DAY, "demo-neon", "error", 0),
+                // The user stopped this one, so the model didn't fail.
+                (now - 17 * DAY, "demo-neon", "aborted", 0),
+                // A model on this computer reports no tokens.
+                (now - 16 * DAY, "demo-local", "stop", 0),
+                (now - DAY, "demo-neon", "error", 40),
+            ] {
+                append(&main, &ended_call(at, model, reason, tokens));
+            }
+            let first = (Some(0), vec![]);
+            let second = (
+                Some(1),
+                vec![
+                    ("demo-local".to_owned(), 1, 0),
+                    ("demo-neon".to_owned(), 2, 2),
+                ],
+            );
+            let mut stored = StoredUsage::default();
+            report_response(&home, name, &main, now - DAY);
+            assert_eq!(stored.receive(&server), (1, 1));
+            assert_eq!(failed_calls(stored.0.values().next().unwrap()), second);
+
+            // The window leaves out the failed calls but not the record that
+            // reports them, so every import sends the same record.
+            let recent = ImportOptions {
+                window_days: Some(7),
+                ..whole_history()
+            };
+            import_history_with_options(&home, agent, &recent, None).unwrap();
+            assert_eq!(stored.receive(&server), (1, 0));
+
+            // The last failure has no usage record after it yet.
+            append(&main, &ended_call(now - 1_000, "demo-neon", "error", 0));
+            let import = import_history_with_options(&home, agent, &whole_history(), None).unwrap();
+            assert_eq!(import.usage_records_found, 2);
+            let batches = server.take_otlp();
+            assert!(!serde_json::to_string(&batches).unwrap().contains("PRIVATE"));
+            let found: BTreeSet<_> = otlp_spans(&batches).iter().map(failed_calls).collect();
+            assert_eq!(found, BTreeSet::from([first, second]));
+            import_history_with_options(&home, agent, &whole_history(), None).unwrap();
+            assert_eq!(stored.receive(&server), (2, 1));
+            assert_eq!(stored.tokens(), 140);
+        }
+    }
+
     #[test]
     fn a_live_usage_report_sends_no_more_than_an_import_and_only_known_counts() {
         let server = MockServer::start("live-private", "allow");
@@ -6701,6 +6819,8 @@ mod live_usage {
             "gen_ai.usage.cache_creation.input_tokens",
             "gentrail.usage.cache_write_5m_tokens",
             "gentrail.usage.cache_write_1h_tokens",
+            // This record doesn't say how the call ended.
+            "gentrail.usage.failed_calls",
         ] {
             assert_eq!(count(unknown), None, "{unknown}");
         }

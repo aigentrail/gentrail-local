@@ -147,6 +147,15 @@ impl<'a> FastLine<'a> {
         .filter(|s| !s.is_empty())
     }
 
+    pub fn model_of<'r>(&'r self, message: &'r FastMessage<'_>) -> &'r str {
+        message
+            .model
+            .as_deref()
+            .or(self.model.as_deref())
+            .unwrap_or("")
+            .trim()
+    }
+
     /// Tokens of a call that omp made outside the conversation, such as a
     /// session title, a web search or a compaction.
     pub fn supporting_usage(&self) -> Option<FastUsage> {
@@ -228,6 +237,14 @@ pub(super) struct FastMessage<'a> {
     pub error: FastErrorPresent,
     #[serde(default)]
     pub usage: Option<FastUsage>,
+    /// Why the response ended. pi and omp write it for every model call.
+    #[serde(
+        rename = "stopReason",
+        default,
+        borrow,
+        deserialize_with = "de_opt_str"
+    )]
+    pub stop_reason: Option<Cow<'a, str>>,
     #[serde(default, borrow)]
     pub content: Option<FastContent<'a>>,
 }
