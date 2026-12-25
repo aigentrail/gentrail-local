@@ -3,7 +3,8 @@
 use crate::agent::{Diagnostics, RiskPattern, ToolClass};
 use crate::model_prices::{self, ModelPrice};
 use crate::report::{
-    CostSavingsSummary, Counts, Coverage, ProjectMetrics, Report, Source, format_count,
+    CostSavingsSummary, Counts, Coverage, ProjectMetrics, Report, Source, SupportingUsage,
+    format_count,
 };
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
@@ -50,6 +51,26 @@ pub(crate) struct Response {
     pub recorded_micros: u64,
     /// Whether every tool call only reads or searches. `None` without calls.
     pub routine: Option<bool>,
+    /// Set only for a request beside the conversation. See `supporting_purpose`.
+    pub purpose: Option<String>,
+}
+
+/// A purpose that the log leaves out or that isn't a plain label.
+const UNKNOWN_PURPOSE: &str = "unknown";
+const PURPOSES_MAX: usize = 32;
+
+/// The label of a request beside the conversation. Text from the log only passes
+/// if it can't be more than a label.
+pub(crate) fn supporting_purpose(label: Option<&str>) -> String {
+    label
+        .filter(|label| (1..=40).contains(&label.len()))
+        .filter(|label| {
+            label
+                .bytes()
+                .all(|byte| byte.is_ascii_lowercase() || matches!(byte, b'-' | b'_'))
+        })
+        .unwrap_or(UNKNOWN_PURPOSE)
+        .to_owned()
 }
 
 impl Response {
@@ -58,6 +79,8 @@ impl Response {
         self.tokens = self.tokens.combine(other.tokens, u64::max);
         self.recorded_micros = self.recorded_micros.max(other.recorded_micros);
         self.model = self.model.take().or(other.model);
+        // A usage record can repeat an answer. It is still part of the conversation.
+        self.purpose = self.purpose.take().filter(|_| other.purpose.is_some());
         self.routine = match (self.routine, other.routine) {
             (Some(a), Some(b)) => Some(a && b),
             (a, b) => a.or(b),
@@ -85,6 +108,23 @@ impl Response {
         let cost = Some(self.recorded_micros)
             .filter(|micros| *micros > 0)
             .or_else(|| price.map(|price| price.cost_micros(&self.tokens)));
+        if let Some(purpose) = &self.purpose {
+            let known = &mut session.supporting;
+            let purpose = if known.len() < PURPOSES_MAX || known.contains_key(purpose) {
+                purpose
+            } else {
+                UNKNOWN_PURPOSE
+            };
+            known
+                .entry(purpose.to_owned())
+                .or_default()
+                .merge(&SupportingUsage {
+                    requests: 1,
+                    tokens,
+                    cost_micros: cost.unwrap_or(0),
+                    unpriced_tokens: if cost.is_none() { tokens } else { 0 },
+                });
+        }
         let Some(cost) = cost else {
             session.unpriced_tokens = session.unpriced_tokens.saturating_add(tokens);
             if session.unpriced_models.len() < 8 {
@@ -180,7 +220,42 @@ pub fn usd(micros: u64) -> String {
     }
 }
 
+impl SupportingUsage {
+    fn json(&self) -> Map<String, Value> {
+        let priced = self.tokens > self.unpriced_tokens;
+        let mut json = Map::new();
+        json.insert("requests".to_owned(), self.requests.into());
+        json.insert("tokens".to_owned(), self.tokens.into());
+        json.insert(
+            "estimated_cost_usd".to_owned(),
+            json!(priced.then_some(self.cost_micros as f64 / 1_000_000.0)),
+        );
+        json.insert(
+            "cost_complete".to_owned(),
+            (self.unpriced_tokens == 0).into(),
+        );
+        json
+    }
+}
+
 impl ProjectMetrics {
+    /// The part of the usage that wasn't spent on the conversation. Null when the
+    /// logs have no such records, because not every agent writes them.
+    fn supporting_json(&self) -> Value {
+        if self.supporting.is_empty() {
+            return Value::Null;
+        }
+        let mut total = SupportingUsage::default();
+        let mut purposes = Map::new();
+        for (purpose, usage) in &self.supporting {
+            total.merge(usage);
+            purposes.insert(purpose.clone(), usage.json().into());
+        }
+        let mut json = total.json();
+        json.insert("by_purpose".to_owned(), purposes.into());
+        json.into()
+    }
+
     pub fn usage(&self) -> Usage {
         let tokens = Tokens {
             input: self.input_tokens,
@@ -350,12 +425,16 @@ impl Report {
         agents.into()
     }
 
-    pub fn usage(&self) -> Usage {
+    fn metrics(&self) -> ProjectMetrics {
         let mut total = ProjectMetrics::default();
         for metrics in self.projects.values() {
             total.merge(metrics);
         }
-        let mut usage = total.usage();
+        total
+    }
+
+    pub fn usage(&self) -> Usage {
+        let mut usage = self.metrics().usage();
         if self.projects.is_empty() {
             usage.notes = vec!["This report has no project data. Rescan to update it.".into()];
         }
@@ -363,7 +442,9 @@ impl Report {
     }
 
     pub fn usage_json(&self) -> Value {
-        self.usage().json()
+        let mut json = self.usage().json();
+        json["supporting_requests"] = self.metrics().supporting_json();
+        json
     }
 
     /// The report with its usage totals, for JSON output.

@@ -352,6 +352,8 @@ struct Entry<'a> {
     model: Option<&'a RawValue>,
     #[serde(borrow)]
     usage: Option<&'a RawValue>,
+    #[serde(borrow)]
+    purpose: Option<&'a RawValue>,
 }
 
 /// Leaves room for a model name with every route prefix. A name cut before its end
@@ -756,6 +758,9 @@ impl RecordState {
                     tokens: usage.tokens(),
                     recorded_micros: usage.recorded_micros(),
                     routine: None,
+                    purpose: Some(crate::usage::supporting_purpose(
+                        raw_value(entry.purpose).as_ref().and_then(Value::as_str),
+                    )),
                 });
             }
             return;
@@ -787,6 +792,7 @@ impl RecordState {
             tokens,
             recorded_micros: usage.map_or(0, Usage::recorded_micros),
             routine: only_routine_tools(content),
+            purpose: None,
         });
     }
 

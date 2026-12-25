@@ -37,6 +37,9 @@ and this project adheres to
   had the match, and personal data matches by kind. The parts add up to the
   totals, with `unknown` for what the history doesn't show. Sessions already
   scanned are scanned again.
+- `scan --json` now has `usage.supporting_requests`, the part of the tokens and
+  spend that omp used beside the conversation, such as for titles and recaps. It
+  is split by the purpose that omp recorded and was already in the totals.
 
 ## [0.8.13] - 2026-12-24
 

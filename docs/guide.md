@@ -220,6 +220,10 @@ agent also has:
 Only parts with a match are listed. They add up to the total, and `unknown` is
 the part that the history doesn't explain.
 
+`usage.supporting_requests` is the part of the tokens and spend that omp used
+beside the conversation, split by purpose. It is `null` when the logs have no
+such records. Requests to a model that reports zero tokens aren't counted.
+
 Rule hooks observe Claude Code, Codex, pi, omp and Antigravity (agy) tool calls
 locally. Choose one agent or use `--agent all` for all five:
 
