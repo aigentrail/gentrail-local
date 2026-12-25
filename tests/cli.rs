@@ -60,6 +60,7 @@ fn scan_matches_go_fixture_and_never_exposes_transcript_data()
             "correction_turns":0, "repeated_prompts":0, "rapid_aborts":0,
             "tool_failure_streaks":u64::from(agent == "claude")
         });
+        go_reference[agent]["repeated_tool_approaches"] = serde_json::json!(0);
     }
     go_reference["usage"] = Value::Null;
     assert_eq!(actual, go_reference);
@@ -93,6 +94,137 @@ fn scan_matches_go_fixture_and_never_exposes_transcript_data()
         assert!(!text.contains(private));
     }
     assert!(!text.contains(home.path().to_string_lossy().as_ref()));
+    Ok(())
+}
+
+#[test]
+fn scan_json_counts_repeated_approaches_apart_from_retry_loops()
+-> Result<(), Box<dyn std::error::Error>> {
+    let home = TempDir::new()?;
+    let project = home.path().join(".claude/projects/project");
+    fs::create_dir_all(&project)?;
+    let mut lines = String::from(
+        r#"{"timestamp":"2026-01-02T00:00:00Z","type":"user","message":{"content":"synthetic task"}}
+"#,
+    );
+    for attempt in 1..=3 {
+        lines.push_str(&format!(
+            r#"{{"timestamp":"2026-01-03T00:00:0{attempt}Z","type":"assistant","message":{{"content":[{{"type":"tool_use","id":"call-{attempt}","name":"Bash","input":{{"command":"false {attempt}"}}}}]}}}}
+{{"timestamp":"2026-01-03T00:00:0{attempt}Z","type":"user","message":{{"content":[{{"type":"tool_result","tool_use_id":"call-{attempt}","is_error":true,"content":"failed"}}]}}}}
+"#
+        ));
+    }
+    fs::write(project.join("session.jsonl"), lines)?;
+    // The second plain scan reads the saved history instead of the log.
+    for extra in [&[][..], &[], &["--recommendations"]] {
+        let output = succeeded(
+            gentrail()
+                .args(["scan", "--json", "--home"])
+                .arg(home.path())
+                .args(["--as-of", "2026-02-01T00:00:00Z"])
+                .args(extra)
+                .output()?,
+        );
+        let report: Value = serde_json::from_slice(&output)?;
+        assert_eq!(report["claude"]["failed_tool_calls"], 3, "{extra:?}");
+        assert_eq!(report["claude"]["retry_loops"], 0, "{extra:?}");
+        assert_eq!(report["claude"]["repeated_tool_approaches"], 1, "{extra:?}");
+        for agent in ["codex", "pi", "omp", "agy"] {
+            assert_eq!(report[agent]["repeated_tool_approaches"], 0, "{agent}");
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn doctor_tells_hook_mode_local_rules_and_protection_apart()
+-> Result<(), Box<dyn std::error::Error>> {
+    let temp = TempDir::new()?;
+    let home = temp.path().canonicalize()?;
+    let run = |args: &[&str]| {
+        gentrail()
+            .env("GENTRAIL_CREDSTORE", "file")
+            .args(args)
+            .arg("--home")
+            .arg(&home)
+            .output()
+    };
+    let doctor = || -> Result<Value, Box<dyn std::error::Error>> {
+        let report = succeeded(run(&["doctor", "--json"])?);
+        Ok(serde_json::from_slice(&report)?)
+    };
+    let find = |report: &Value, id: &str, label: &str| -> Value {
+        let mut checks = report["checks"].as_array().into_iter().flatten();
+        checks
+            .find(|check| {
+                check["id"] == id
+                    && check["summary"]
+                        .as_str()
+                        .is_some_and(|summary| summary.starts_with(label))
+            })
+            .cloned()
+            .unwrap_or_default()
+    };
+
+    succeeded(run(&[
+        "hooks", "install", "--agent", "claude", "--mode", "enforce",
+    ])?);
+    let report = doctor()?;
+    let mode = find(&report, "hook_mode", "Claude Code");
+    assert_eq!(mode["status"], "info");
+    assert_eq!(
+        mode["summary"],
+        "Claude Code: the user hook is in enforce mode, so it applies your local rules if you have any."
+    );
+    let rules = find(&report, "local_rules", "Local rules");
+    assert_eq!(rules["status"], "info");
+    assert_eq!(
+        rules["summary"],
+        "Local rules: none in the user scope. Policies from the web app aren't listed here."
+    );
+    let off = find(&report, "protection", "Claude Code");
+    assert_eq!(off["status"], "info");
+    assert_eq!(
+        off["summary"],
+        "Claude Code: sensitive-data protection is off."
+    );
+
+    let rules_file = home.join(".config/gentrail/rules.json");
+    fs::create_dir_all(home.join(".config/gentrail"))?;
+    fs::write(
+        &rules_file,
+        r#"{"rules":[{"name":"one","action":"BLOCK","condition":{"cel":"false"}},
+{"name":"two","action":"BLOCK","condition":{"cel":"false"},"enabled":false}]}"#,
+    )?;
+    succeeded(run(&[
+        "hooks",
+        "install",
+        "--agent",
+        "claude",
+        "--protection",
+    ])?);
+    let report = doctor()?;
+    assert_eq!(
+        find(&report, "local_rules", "Local rules")["summary"],
+        "Local rules: 1 enabled (1 disabled) in the user scope. Policies from the web app aren't listed here."
+    );
+    assert_eq!(
+        find(&report, "protection", "Claude Code")["summary"],
+        "Claude Code: sensitive-data protection is on (block mode)."
+    );
+    assert_eq!(
+        find(&report, "protection", "Codex")["summary"],
+        "Codex: sensitive-data protection is off."
+    );
+
+    fs::write(&rules_file, "{")?;
+    let report = doctor()?;
+    let invalid = find(&report, "local_rules", "Local rules");
+    assert_eq!(invalid["status"], "warn");
+    let text = invalid["summary"].as_str().unwrap_or_default();
+    assert!(text.contains("could not read"), "{text}");
+    assert!(!text.contains("none"), "{text}");
+    assert_eq!(fs::read_to_string(&rules_file)?, "{");
     Ok(())
 }
 

@@ -1,7 +1,8 @@
 //! Token and spend totals. Every page and the JSON output read them here. A total
 //! that the logs don't support is `None` with a reason, never zero.
 use crate::model_prices::{self, ModelPrice};
-use crate::report::{CostSavingsSummary, ProjectMetrics, Report, format_count};
+use crate::report::{CostSavingsSummary, Counts, Coverage, ProjectMetrics, Report, format_count};
+use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
@@ -247,6 +248,24 @@ impl ProjectMetrics {
     }
 }
 
+/// `Counts` leaves `repeated_tool_approaches` out of its own serialized form
+/// because `connect` uploads that form. Local scan output adds it back.
+#[derive(Serialize)]
+struct LocalCounts<'a> {
+    #[serde(flatten)]
+    counts: &'a Counts,
+    repeated_tool_approaches: u64,
+}
+
+impl<'a> From<&'a Counts> for LocalCounts<'a> {
+    fn from(counts: &'a Counts) -> Self {
+        Self {
+            counts,
+            repeated_tool_approaches: counts.repeated_tool_approaches,
+        }
+    }
+}
+
 impl Report {
     pub fn usage(&self) -> Usage {
         let mut total = ProjectMetrics::default();
@@ -267,14 +286,60 @@ impl Report {
     /// The report with its usage totals, for JSON output.
     pub fn with_usage(&self) -> impl Serialize {
         #[derive(Serialize)]
-        struct WithUsage<'a> {
-            #[serde(flatten)]
-            report: &'a Report,
+        struct ScanOutput<'a> {
+            schema_version: u32,
+            #[serde(serialize_with = "crate::report::serialize_timestamp")]
+            window_start: DateTime<Utc>,
+            #[serde(serialize_with = "crate::report::serialize_timestamp")]
+            window_end_exclusive: DateTime<Utc>,
+            claude: LocalCounts<'a>,
+            codex: LocalCounts<'a>,
+            pi: LocalCounts<'a>,
+            omp: LocalCounts<'a>,
+            agy: LocalCounts<'a>,
+            coverage: &'a Coverage,
             usage: Value,
         }
-        WithUsage {
-            report: self,
+        // Naming every field makes a new one a compile error here.
+        let Report {
+            schema_version,
+            window_start,
+            window_end_exclusive,
+            claude,
+            codex,
+            pi,
+            omp,
+            agy,
+            coverage,
+            diagnostics: _,
+            projects: _,
+        } = self;
+        ScanOutput {
+            schema_version: *schema_version,
+            window_start: *window_start,
+            window_end_exclusive: *window_end_exclusive,
+            claude: claude.into(),
+            codex: codex.into(),
+            pi: pi.into(),
+            omp: omp.into(),
+            agy: agy.into(),
+            coverage,
             usage: self.usage_json(),
+        }
+    }
+
+    /// Adds the local-only counts to a report that was serialized as is.
+    pub fn add_local_counts(&self, value: &mut Value) {
+        for (source, counts) in self.sources() {
+            if let Some(agent) = value
+                .get_mut(source.identity().0)
+                .and_then(Value::as_object_mut)
+            {
+                agent.insert(
+                    "repeated_tool_approaches".to_owned(),
+                    counts.repeated_tool_approaches.into(),
+                );
+            }
         }
     }
 }

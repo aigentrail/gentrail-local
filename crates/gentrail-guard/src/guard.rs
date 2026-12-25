@@ -139,7 +139,8 @@ pub fn weekly_activity(home: Option<&Path>) -> Result<WeeklyActivity, String> {
         checks,
     })
 }
-fn health(agent: Agent, home: Option<&Path>) -> Result<Health, String> {
+/// The state `activity` reports, read without changing anything.
+pub(crate) fn health(agent: Agent, home: Option<&Path>) -> Result<Health, String> {
     let (root, path) = paths(agent, home)?;
     let Some(target) = Target::open(&path, false, false)? else {
         return Ok(Health::Off);
