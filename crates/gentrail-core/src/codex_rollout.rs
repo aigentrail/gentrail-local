@@ -1,5 +1,7 @@
 //! Convert native Codex rollout events into the same tool/usage records as
 //! message-based harnesses. Never forward prompts, tool output or patch text.
+use crate::report::{LimitWindow, PlanLimit};
+use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
@@ -40,6 +42,46 @@ impl Tokens {
 }
 
 pub use crate::pii::CODEX_ARG_KEYS as ARG_KEYS;
+
+/// The plan and its limits in a `token_count` event. Credit balances and spending
+/// limits stay out.
+pub(crate) fn plan_limit(payload: &Value, recorded_at: DateTime<Utc>) -> Option<PlanLimit> {
+    let limits = payload["rate_limits"].as_object()?;
+    let label = |key: &str| {
+        let label = limits.get(key)?.as_str()?;
+        let plain = |c: char| c.is_ascii_alphanumeric() || matches!(c, '_' | '-' | '.');
+        (!label.is_empty() && label.len() <= 40 && label.chars().all(plain))
+            .then(|| label.to_owned())
+    };
+    // Codex decides which window is the primary one, so only the length says
+    // whether it is the 5-hour or the weekly one.
+    let windows = ["primary", "secondary"].into_iter().filter_map(|key| {
+        let window = limits.get(key)?;
+        let used = window["used_percent"]
+            .as_f64()
+            .filter(|used| *used >= 0.0)?;
+        Some(LimitWindow {
+            window_minutes: window["window_minutes"].as_u64(),
+            used_basis_points: (used * 100.0).round() as u64,
+            resets_at: window["resets_at"]
+                .as_i64()
+                .and_then(|seconds| DateTime::from_timestamp(seconds, 0)),
+        })
+    });
+    let limit = PlanLimit {
+        plan: label("plan_type"),
+        limit: label("limit_id"),
+        recorded_at,
+        windows: windows.collect(),
+    };
+    // An event that repeats an old state with a new time must not hide a newer one.
+    let outdated = limit
+        .windows
+        .iter()
+        .any(|window| window.resets_at.is_some_and(|reset| reset <= recorded_at));
+    let empty = limit.plan.is_none() && limit.windows.is_empty();
+    (!outdated && !empty).then_some(limit)
+}
 
 fn args(payload: &Value) -> Value {
     let args = payload.get("arguments").or_else(|| payload.get("action"));

@@ -80,6 +80,9 @@ pub struct ProjectMetrics {
     /// Sizes of the tool outputs with a known size, by `ToolClass::id`.
     #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
     pub output_sizes: std::collections::BTreeMap<String, OutputSizes>,
+    /// The newest state of each plan limit that Codex recorded, by its limit ID.
+    #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
+    pub plan_limits: std::collections::BTreeMap<String, PlanLimit>,
     /// Times of the first and last record that these totals include.
     #[serde(default)]
     pub span: Option<(DateTime<Utc>, DateTime<Utc>)>,
@@ -134,6 +137,22 @@ impl OutputSizes {
             .over_20000_characters
             .saturating_add(other.over_20000_characters);
     }
+}
+
+/// What an agent recorded about a plan limit at one moment.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PlanLimit {
+    pub plan: Option<String>,
+    pub limit: Option<String>,
+    pub recorded_at: DateTime<Utc>,
+    pub windows: Vec<LimitWindow>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct LimitWindow {
+    pub window_minutes: Option<u64>,
+    pub used_basis_points: u64,
+    pub resets_at: Option<DateTime<Utc>>,
 }
 
 pub(crate) type Projects = std::collections::BTreeMap<String, ProjectMetrics>;
@@ -201,6 +220,9 @@ impl ProjectMetrics {
                 .entry(tool.clone())
                 .or_default()
                 .merge(sizes);
+        }
+        for limit in other.plan_limits.values() {
+            self.record_limit(limit.clone());
         }
         self.span = match (self.span, other.span) {
             (Some(a), Some(b)) => Some((a.0.min(b.0), a.1.max(b.1))),
