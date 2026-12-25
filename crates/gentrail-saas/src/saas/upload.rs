@@ -79,6 +79,7 @@ pub(super) struct Writer {
     max_bytes: usize,
     batch: Batch,
     totals: Arc<Totals>,
+    refusal: Option<String>,
 }
 
 impl Writer {
@@ -106,6 +107,9 @@ impl Writer {
     {
         if total_spans == 0 {
             return Ok(());
+        }
+        if let Some(reason) = &self.refusal {
+            return Err(reason.clone());
         }
         self.totals.files().read(&meta.path_key);
         let session = Arc::new(Session {
@@ -189,6 +193,8 @@ pub(super) struct Upload<'a> {
     pub initial_epoch: Option<u64>,
     pub window_start: Option<Duration>,
     pub started: Instant,
+    /// Why no session may be uploaded. An import with nothing to send succeeds.
+    pub refusal: Option<String>,
 }
 
 impl Upload<'_> {
@@ -399,6 +405,7 @@ impl Upload<'_> {
             max_bytes: max_bytes.saturating_sub(encoder.overhead_bytes()),
             batch: Batch::default(),
             totals: Arc::clone(&totals),
+            refusal: self.refusal.clone(),
         };
         let lock = || state.lock().unwrap_or_else(|err| err.into_inner());
         let worker = |receiver: Arc<Mutex<mpsc::Receiver<Batch>>>| -> Result<(), String> {

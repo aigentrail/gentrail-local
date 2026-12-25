@@ -919,7 +919,8 @@ pub struct HistoryImportReport {
     pub batches_sent: usize,
     pub strip_args: bool,
     /// `sent`, `hidden` by the organization, or `unsupported` by the server.
-    /// Absent from a dry run, which doesn't contact the server.
+    /// Absent from a dry run, which doesn't contact the server, and when the
+    /// setting couldn't be read but there was nothing to send.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub project_names: Option<&'static str>,
     pub sessions_skipped_resumed: usize,
@@ -1659,8 +1660,8 @@ fn import_target_in_scope(
         None
     };
     let project_names = match conn.as_ref().filter(|_| !options.dry_run) {
-        Some(c) => ProjectNames::fetch(c, options.max_retries, options.retry_base_ms)?,
-        None => ProjectNames::Unsupported,
+        Some(c) => ProjectNames::fetch(c, options.max_retries, options.retry_base_ms),
+        None => Ok(ProjectNames::Unsupported),
     };
     let window_start = cutoff.map(|t| t.duration_since(UNIX_EPOCH).unwrap_or_default());
     let mut state = if options.resume || options.reset_cursor {
@@ -1693,7 +1694,8 @@ fn import_target_in_scope(
     };
     let ctx = CollectContext {
         home,
-        project_names,
+        // Without the setting, the writer refuses the first session.
+        project_names: project_names.clone().unwrap_or(ProjectNames::Unsupported),
         target,
         end,
         scope,
@@ -1718,6 +1720,7 @@ fn import_target_in_scope(
             initial_epoch: trace_epoch,
             window_start,
             started,
+            refusal: project_names.as_ref().err().cloned(),
         }
         .run(&ctx, state, dirty)?
     };
@@ -1734,7 +1737,10 @@ fn import_target_in_scope(
     report.supporting_requests = matches!(target, CollectTarget::Builtin(Agent::Omp))
         .then(|| SupportingRequests::reconcile(&collected.requests));
     report.strip_args = options.strip_args;
-    report.project_names = (!options.dry_run).then(|| project_names.as_str());
+    report.project_names = project_names
+        .ok()
+        .filter(|_| !options.dry_run)
+        .map(ProjectNames::as_str);
     report.elapsed_ms = started.elapsed().as_millis() as u64;
     Ok(report)
 }

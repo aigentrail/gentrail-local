@@ -106,7 +106,7 @@ impl ProjectNames {
 
     /// The server keeps the first copy of each usage record, so a name left
     /// out of this import can't be added by a later one. A setting that can't
-    /// be read therefore stops the import instead of counting as "off".
+    /// be read therefore stops the upload instead of counting as "off".
     pub fn fetch(conn: &Connection, retries: u32, base_ms: u64) -> Result<Self, String> {
         let http = super::http_agent();
         let mut attempt = 0;
@@ -130,7 +130,7 @@ impl ProjectNames {
             }
             if attempt >= retries.min(3) {
                 return Err(
-                    "could not check whether your organization allows folder names. Nothing was uploaded. Try again later"
+                    "could not check whether your organization allows folder names, so nothing was uploaded"
                         .into(),
                 );
             }
