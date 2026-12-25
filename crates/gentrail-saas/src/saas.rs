@@ -4,6 +4,7 @@
 
 mod admission;
 mod attribution;
+mod call_outcomes;
 mod conversations;
 mod coverage;
 mod fast_jsonl;
@@ -27,7 +28,7 @@ pub use progress::ImportProgress;
 use attribution::{ProjectNames, project_attr};
 use chrono::{DateTime, Utc};
 use coverage::Outcome;
-use gentrail_core::{agent::Agent, report::Report, scope::Scope};
+use gentrail_core::{agent::Agent, report::Report, result_size::result_characters, scope::Scope};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
@@ -1023,18 +1024,35 @@ impl ToolOutcome {
         }
     }
 
-    fn record(outcomes: &mut BTreeMap<String, Self>, call: &str, result: &Value) {
-        let current = outcomes.entry(call.to_owned()).or_default();
-        // Duplicate result notifications must not erase a recorded failure.
-        *current = (*current).max(Self::result(tool_failed(result)));
-    }
-
     fn status(self) -> (&'static str, u8, &'static str) {
         match self {
             Self::Unknown => ("unknown", 0, "No tool result was recorded."),
             Self::Succeeded => ("ok", 1, "Tool produced a result."),
             Self::Failed => ("error", 2, "Tool reported a failure."),
         }
+    }
+}
+
+/// What the history or a hook says about the result of a call.
+#[derive(Clone, Copy, Debug, Default)]
+struct ToolResult {
+    outcome: ToolOutcome,
+    /// Characters of text, or `None` if the size is unknown.
+    characters: Option<u64>,
+}
+
+impl ToolResult {
+    fn new(failed: bool, characters: Option<u64>) -> Self {
+        Self {
+            outcome: ToolOutcome::result(failed),
+            characters,
+        }
+    }
+
+    /// Duplicate result notifications must not erase a recorded failure or size.
+    fn add(&mut self, other: Self) {
+        self.outcome = self.outcome.max(other.outcome);
+        self.characters = other.characters.or(self.characters);
     }
 }
 
@@ -1115,7 +1133,7 @@ fn build_tool_observation_spans(
     call_id: &str,
     tool_name: &str,
     sanitized_args: &Value,
-    outcome: ToolOutcome,
+    result: ToolResult,
     at_ns: u64,
     subagent: &SubagentMeta,
 ) -> [Value; 2] {
@@ -1124,7 +1142,7 @@ fn build_tool_observation_spans(
     let extra_attrs = subagent.extra_attrs();
     let root_span_id = hex_id(&format!("{trace_id}:Tool observation"), 8);
     let tool_span_id = hex_id(&format!("{trace_id}\0tool"), 8);
-    let (status_str, status_code, output_text) = outcome.status();
+    let (status_str, status_code, output_text) = result.outcome.status();
     let args_json = serde_json::to_string(sanitized_args).unwrap_or_else(|_| "{}".to_owned());
     let at_str = at_ns.to_string();
 
@@ -1157,6 +1175,9 @@ fn build_tool_observation_spans(
         attr_str("input.value", &args_json),
         attr_str("output.value", output_text),
     ];
+    // Leave an unknown size out, because zero would claim an empty result.
+    let characters = result.characters.and_then(|size| i64::try_from(size).ok());
+    tool_attrs.extend(characters.map(|size| attr_int("gentrail.tool.result.characters", size)));
     tool_attrs.extend(extra_attrs);
 
     let root = json!({
@@ -2490,7 +2511,7 @@ struct ParsedSession {
     usage_units: Vec<Vec<Vec<u8>>>,
     usage_count: usize,
     tool_calls: Vec<ParsedToolCall>,
-    outcomes: BTreeMap<String, ToolOutcome>,
+    results: BTreeMap<String, ToolResult>,
     contains_future: bool,
 }
 
@@ -2501,7 +2522,7 @@ impl ParsedSession {
             usage_units: Vec::new(),
             usage_count: 0,
             tool_calls: Vec::new(),
-            outcomes: BTreeMap::new(),
+            results: BTreeMap::new(),
             contains_future: false,
         }
     }
@@ -2523,7 +2544,7 @@ impl ParsedSession {
             let mut all_units = Vec::with_capacity(self.usage_units.len() + tool_count);
             all_units.extend(self.usage_units);
             for tc in self.tool_calls {
-                let outcome = self.outcomes.get(&tc.call_id).copied().unwrap_or_default();
+                let result = self.results.get(&tc.call_id).copied().unwrap_or_default();
                 let pair = build_tool_observation_spans(
                     ctx.agent_id,
                     ctx.client_name,
@@ -2531,7 +2552,7 @@ impl ParsedSession {
                     &tc.call_id,
                     &tc.tool_name,
                     &tc.args,
-                    outcome,
+                    result,
                     tc.at_ns,
                     &tc.subagent,
                 );
@@ -2652,13 +2673,14 @@ fn process_jsonl_file(
     let mut assistant_ids = BTreeSet::new();
     let mut seen_tools = BTreeSet::new();
     let mut tool_calls: Vec<ParsedToolCall> = Vec::new();
-    let mut outcomes: BTreeMap<String, ToolOutcome> = BTreeMap::new();
+    let mut results: BTreeMap<String, ToolResult> = BTreeMap::new();
     let mut session_units: Vec<Vec<Vec<u8>>> = Vec::new();
     let mut turn_idx = 0usize;
     let mut lines_not_read = 0usize;
     let mut requests: Vec<coverage::Request> = Vec::new();
     let mut session_usage_count = 0usize;
     let mut noted = live_usage::Noted::default();
+    let mut call_outcomes = call_outcomes::CallOutcomes::default();
 
     let use_fast = agent != Agent::Codex;
     let parse_args = ctx.collect_spans && !ctx.strip_args;
@@ -2736,6 +2758,9 @@ fn process_jsonl_file(
             let at_ns = rec.timestamp_ns(fallback_ns);
             let selected = at_ns >= start_ns && at_ns <= end_ns;
             contains_future |= at_ns > end_ns;
+            let outcome_attrs = rec.message.as_ref().map_or_else(Vec::new, |msg| {
+                call_outcomes.observe(agent, rec.model_of(msg), msg)
+            });
             if !selected {
                 continue;
             }
@@ -2763,10 +2788,11 @@ fn process_jsonl_file(
                 if msg.role.as_deref() == Some("toolResult")
                     && let Some(cid) = msg.result_call_id()
                 {
-                    let current = outcomes.entry(cid.to_owned()).or_default();
-                    *current = (*current).max(ToolOutcome::result(msg.failed()));
+                    let characters = msg.content.as_ref().and_then(fast_jsonl::Content::size);
+                    let result = ToolResult::new(msg.failed(), characters);
+                    results.entry(cid.to_owned()).or_default().add(result);
                 }
-                if let Some(fast_jsonl::FastContent::Blocks { blocks, .. }) = &msg.content {
+                if let Some(fast_jsonl::FastContent::Blocks { blocks, .. }) = msg.content() {
                     for (bidx, b) in blocks {
                         let k = b.kind.as_deref().unwrap_or("");
                         if matches!(k, "tool_use" | "toolCall")
@@ -2812,18 +2838,14 @@ fn process_jsonl_file(
                         } else if k == "tool_result"
                             && let Some(cid) = b.tool_use_id.as_deref()
                         {
-                            let current = outcomes.entry(cid.to_owned()).or_default();
-                            *current = (*current).max(ToolOutcome::result(b.failed()));
+                            let characters = b.content.and_then(|raw| result_characters(raw.get()));
+                            let result = ToolResult::new(b.failed(), characters);
+                            results.entry(cid.to_owned()).or_default().add(result);
                         }
                     }
                 }
                 if let Some(u) = &msg.usage {
-                    let model = msg
-                        .model
-                        .as_deref()
-                        .or(rec.model.as_deref())
-                        .unwrap_or("")
-                        .trim();
+                    let model = rec.model_of(msg);
                     let tokens = u.counts();
                     if !model.is_empty() && tokens.total().is_some_and(|n| n > 0) {
                         if agent == Agent::Claude
@@ -2851,6 +2873,9 @@ fn process_jsonl_file(
                                 &record_subagent_meta,
                                 project.clone(),
                             );
+                            if let Some(attrs) = span["attributes"].as_array_mut() {
+                                attrs.extend(outcome_attrs);
+                            }
                             if live_usage::supports(agent)
                                 && let Some(entry) = rec.id.as_deref().filter(|id| !id.is_empty())
                             {
@@ -2947,7 +2972,8 @@ fn process_jsonl_file(
                     .or_else(|| msg.get("tool_call_id"))
                     .and_then(Value::as_str)
             {
-                ToolOutcome::record(&mut outcomes, cid, msg);
+                let result = ToolResult::new(tool_failed(msg), msg["resultCharacters"].as_u64());
+                results.entry(cid.to_owned()).or_default().add(result);
             }
             if let Some(blocks) = msg.get("content").and_then(Value::as_array) {
                 for (bidx, b) in blocks.iter().enumerate() {
@@ -2998,7 +3024,8 @@ fn process_jsonl_file(
                     } else if k == "tool_result"
                         && let Some(cid) = b.get("tool_use_id").and_then(Value::as_str)
                     {
-                        ToolOutcome::record(&mut outcomes, cid, b);
+                        let result = ToolResult::new(tool_failed(b), None);
+                        results.entry(cid.to_owned()).or_default().add(result);
                     }
                 }
             }
@@ -3099,7 +3126,7 @@ fn process_jsonl_file(
         all_units.extend(session_units);
         let child_session_id = (raw_session_id != session_id).then_some(raw_session_id);
         for mut tc in tool_calls {
-            let outcome = outcomes.get(&tc.call_id).copied().unwrap_or_default();
+            let result = results.get(&tc.call_id).copied().unwrap_or_default();
             tc.subagent.child_session_id = child_session_id.clone();
             let pair = build_tool_observation_spans(
                 ctx.agent_id,
@@ -3108,7 +3135,7 @@ fn process_jsonl_file(
                 &tc.call_id,
                 &tc.tool_name,
                 &tc.args,
-                outcome,
+                result,
                 tc.at_ns,
                 &tc.subagent,
             );
@@ -3256,8 +3283,9 @@ fn process_custom_jsonl_file(
                     .map(str::to_owned)
                     .unwrap_or_else(|| format!("call-{record_index}"));
                 if let Some(failed) = failed {
-                    let current = session.outcomes.entry(call_id.clone()).or_default();
-                    *current = (*current).max(ToolOutcome::result(failed));
+                    let result = ToolResult::new(failed, None);
+                    let current = session.results.entry(call_id.clone());
+                    current.or_default().add(result);
                 }
                 if seen_tools.insert(call_id.clone()) {
                     let args = match record.tool_input {
@@ -3281,8 +3309,9 @@ fn process_custom_jsonl_file(
             }
             // A result record names the call it completes.
             (None, Some(call_id), Some(failed)) => {
-                let current = session.outcomes.entry(call_id.to_owned()).or_default();
-                *current = (*current).max(ToolOutcome::result(failed));
+                let result = ToolResult::new(failed, None);
+                let current = session.results.entry(call_id.to_owned());
+                current.or_default().add(result);
             }
             (None, _, _) => {}
         }

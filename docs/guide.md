@@ -224,6 +224,18 @@ the part that the history doesn't explain.
 beside the conversation, split by purpose. It is `null` when the logs have no
 such records. Requests to a model that reports zero tokens aren't counted.
 
+`usage.failed_model_calls` has the model calls that ended in an error, by model,
+next to all calls whose outcome is known. Calls that the user stopped don't
+count as failed. Most failed calls record no tokens, so the other totals leave
+them out. Only pi and omp record how a call ended. For other agents the number
+is `null`, which means unknown and not zero.
+
+`usage.tool_output_sizes` has the number of tool outputs, their characters of
+text and how many had more than 20,000 characters, in total and by the kind of
+tool, as in `risky_action_tools`. A tool that Gentrail doesn't recognize is
+`unknown`. It leaves out outputs of unknown size, such as images and output that
+Antigravity cut off. It is `null` if no size is known.
+
 Rule hooks observe Claude Code, Codex, pi, omp and Antigravity (agy) tool calls
 locally. Choose one agent or use `--agent all` for all five:
 
@@ -318,6 +330,15 @@ characters is withheld, and your home folder never counts as a project. The JSON
 report shows `project_names` as `sent`, `hidden` or `unsupported`. If the
 setting can’t be checked, nothing is uploaded.
 
+For pi and omp, a usage record also says how many model calls failed. Most
+failed calls record no tokens and have no record of their own, so the next usage
+record of the same session carries them, by model. Failures after the last
+answer are sent once the session goes on. The error itself is never sent.
+
+A tool call also says how many characters of text its output had, but never the
+text. The number is left out if the history doesn't show the whole text, for
+example because the output is an image or was cut off.
+
 If an upload stops partway through, `history-import --json` reports
 `status: interrupted` and the counts confirmed so far. An unacknowledged batch
 may already be stored. Repeat the import with the same window and scope without
@@ -351,15 +372,21 @@ credentials for policy checks and live reports, without sending activity. The
 check reads the hook configuration. It cannot see whether a running agent has
 loaded the hook.
 
+A live report of a finished tool call has the number of characters of its output
+if the agent gives the hook the text that the model got. Claude Code gives its
+built-in tools a result of another shape, so their size is known only after a
+history import. The output itself is never sent.
+
 Connected hooks for `omp` and `pi` also report the token usage of each model
 response a few seconds after it finishes. This runs in a separate process, so
 the agent doesn't wait for it. The report is the record that a history import
 would send for the same response, so a later import doesn't count it twice. It
-has the model, token counts, time, session IDs and, if your organization allows
-it, the project folder name. It never has prompts, replies or paths. Counts that
-the agent didn't record are left out. To recognize the response later, Gentrail
-notes hashed IDs in `~/.gentrail/live-usage`. If a report fails, the next import
-sends the record. Other agents report token usage only through history imports.
+has the model, token counts, failed calls, time, session IDs and, if your
+organization allows it, the project folder name. It never has prompts, replies
+or paths. Counts that the agent didn't record are left out. To recognize the
+response later, Gentrail notes hashed IDs in `~/.gentrail/live-usage`. If a
+report fails, the next import sends the record. Other agents report token usage
+only through history imports.
 
 User-level hook setup and status honor `CLAUDE_CONFIG_DIR`, `CODEX_HOME` and
 `PI_CODING_AGENT_DIR`. An explicit `--home` takes priority. These hook locations
@@ -519,13 +546,14 @@ Gentrail runs offline by default. These actions have separate opt-in boundaries:
   provider. Inline discussion uses the native CLI with restricted permissions
   instead.
 - **Workspace sync.** A connected hook can send identifiers, tool names,
-  shortened and masked arguments, policy checks and outcomes. For omp and pi it
-  also sends the model name, token counts and time of each response. History
-  imports may include these for every agent. Command text and paths can still
-  contain sensitive data. Use `--strip-args` on `history-import` or `saas sync`
-  to omit arguments. Hosted setup installs hooks. History upload during setup
-  requires `--import yes`. Use `--import no` to skip the history scan. Omitting
-  the flag previews history locally.
+  shortened and masked arguments, policy checks, outcomes and the number of
+  characters of each tool's output, but not the output. For omp and pi it also
+  sends the model name, token counts and time of each response, and how many
+  model calls failed. History imports may include these for every agent. Command
+  text and paths can still contain sensitive data. Use `--strip-args` on
+  `history-import` or `saas sync` to omit arguments. Hosted setup installs
+  hooks. History upload during setup requires `--import yes`. Use `--import no`
+  to skip the history scan. Omitting the flag previews history locally.
 - **Summary upload:** `gentrail connect` saves and previews aggregate JSON
   locally. Upload requires an explicit HTTPS endpoint and confirmation, or
   `--yes`. `gentrail connect --dry-run --output summary.json` writes a preview

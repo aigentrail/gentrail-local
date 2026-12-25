@@ -2,9 +2,9 @@
 //! redaction, event window and checkpoints as line-based transcripts.
 use super::{
     CollectContext, CollectedImport, FileFingerprint, HistoryCoverage, Outcome, SessionMeta,
-    SubagentMeta, TokenCounts, ToolOutcome, attribution::project_attr,
-    build_tool_observation_spans, build_usage_record_span, clean_session_ref, fingerprint_matches,
-    hash_file_head_tail, hex_id, path_key, timestamp_ns,
+    SubagentMeta, TokenCounts, ToolResult, attribution::project_attr, build_tool_observation_spans,
+    build_usage_record_span, clean_session_ref, fingerprint_matches, hash_file_head_tail, hex_id,
+    path_key, timestamp_ns,
 };
 use gentrail_core::{
     agy::{AgyExtractedSession, AgyImportAccumulator},
@@ -415,8 +415,9 @@ pub(super) fn collect(
                                     &call.call_id,
                                     &call.tool_name,
                                     &call.args,
-                                    call.failed
-                                        .map_or(ToolOutcome::Unknown, ToolOutcome::result),
+                                    call.failed.map_or_else(ToolResult::default, |failed| {
+                                        ToolResult::new(failed, call.characters)
+                                    }),
                                     call.at_ns,
                                     &subagent_meta,
                                 );

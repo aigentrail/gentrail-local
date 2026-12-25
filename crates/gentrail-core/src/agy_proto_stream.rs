@@ -534,27 +534,14 @@ pub(crate) struct StreamMetadata {
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
-pub(crate) struct StreamImportRunCommand {
-    pub exit_code: Option<i32>,
-    pub user_rejected: bool,
-    pub timed_out: bool,
-}
-
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
-pub(crate) struct StreamImportMcpTool {
-    pub tool_call: Option<StreamToolCall>,
-    pub user_rejected: bool,
-}
-
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub(crate) enum StreamImportBody {
     #[default]
     None,
     UserInput,
     PlannerResponse(Vec<StreamToolCall>),
-    RunCommand(StreamImportRunCommand),
-    McpTool(StreamImportMcpTool),
-    Generic,
+    RunCommand(StreamScanRunCommand),
+    McpTool(StreamScanMcpTool),
+    Generic(StreamScanGeneric),
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -566,7 +553,8 @@ pub(crate) struct StreamImportStep {
 }
 
 /// Stream-decode a `steps.step_payload` row for SaaS history import.
-/// Skips all prompt, response, stdout/stderr, and tool-output blobs on disk.
+/// Skips all prompt and response blobs on disk, and keeps only the byte ranges of
+/// tool outputs, so that their characters can be counted.
 pub(crate) fn decode_import_step_stream<S: BlobSource + ?Sized>(
     source: &S,
 ) -> Result<StreamImportStep, WireError> {
@@ -600,25 +588,29 @@ pub(crate) fn decode_import_step_stream<S: BlobSource + ?Sized>(
             (28, 2) => {
                 let range = reader.read_len_range(limit)?;
                 if !matches!(step.body, StreamImportBody::RunCommand(_)) {
-                    step.body = StreamImportBody::RunCommand(StreamImportRunCommand::default());
+                    step.body = StreamImportBody::RunCommand(StreamScanRunCommand::default());
                 }
                 if let StreamImportBody::RunCommand(cmd) = &mut step.body {
-                    decode_import_run_command_into(&mut reader, range.end, 1, cmd)?;
+                    decode_scan_run_command_into(&mut reader, range.end, 1, cmd)?;
                 }
             }
             (47, 2) => {
                 let range = reader.read_len_range(limit)?;
                 if !matches!(step.body, StreamImportBody::McpTool(_)) {
-                    step.body = StreamImportBody::McpTool(StreamImportMcpTool::default());
+                    step.body = StreamImportBody::McpTool(StreamScanMcpTool::default());
                 }
                 if let StreamImportBody::McpTool(mcp) = &mut step.body {
-                    decode_import_mcp_into(&mut reader, range.end, 1, mcp)?;
+                    decode_scan_mcp_into(&mut reader, range.end, 1, mcp, false)?;
                 }
             }
             (140, 2) => {
                 let range = reader.read_len_range(limit)?;
-                reader.pos = range.end;
-                step.body = StreamImportBody::Generic;
+                if !matches!(step.body, StreamImportBody::Generic(_)) {
+                    step.body = StreamImportBody::Generic(StreamScanGeneric::default());
+                }
+                if let StreamImportBody::Generic(generic) = &mut step.body {
+                    decode_scan_generic_into(&mut reader, range.end, 1, generic)?;
+                }
             }
             (1 | 4 | 5 | 19 | 20 | 28 | 47 | 140, _) => return Err(WireError::InvalidWireType),
             (f, wt) => reader.skip_field(f, wt, limit, 0)?,
@@ -745,7 +737,7 @@ pub(crate) fn decode_scan_step_stream<S: BlobSource + ?Sized>(
                     step.body = StreamScanBody::McpTool(StreamScanMcpTool::default());
                 }
                 if let StreamScanBody::McpTool(mcp) = &mut step.body {
-                    decode_scan_mcp_into(&mut reader, range.end, 1, mcp)?;
+                    decode_scan_mcp_into(&mut reader, range.end, 1, mcp, true)?;
                 }
             }
             (140, 2) => {
@@ -887,51 +879,6 @@ fn decode_import_planner_into<S: BlobSource + ?Sized>(
                 calls.push(tc);
             }
             (7, _) => return Err(WireError::InvalidWireType),
-            (f, wt) => reader.skip_field(f, wt, limit, depth)?,
-        }
-    }
-    Ok(())
-}
-
-fn decode_import_run_command_into<S: BlobSource + ?Sized>(
-    reader: &mut WireReader<'_, S>,
-    limit: u64,
-    depth: u8,
-    out: &mut StreamImportRunCommand,
-) -> Result<(), WireError> {
-    if depth >= DEPTH_MAX {
-        return Err(WireError::DepthExceeded);
-    }
-    while let Some((field, wire_type)) = reader.read_tag(limit)? {
-        match (field, wire_type) {
-            (6, 0) => out.exit_code = Some(reader.read_varint(limit)? as i32),
-            (14, 0) => out.user_rejected = reader.read_varint(limit)? != 0,
-            (37, 0) => out.timed_out = reader.read_varint(limit)? != 0,
-            (6 | 14 | 37, _) => return Err(WireError::InvalidWireType),
-            (f, wt) => reader.skip_field(f, wt, limit, depth)?,
-        }
-    }
-    Ok(())
-}
-
-fn decode_import_mcp_into<S: BlobSource + ?Sized>(
-    reader: &mut WireReader<'_, S>,
-    limit: u64,
-    depth: u8,
-    out: &mut StreamImportMcpTool,
-) -> Result<(), WireError> {
-    if depth >= DEPTH_MAX {
-        return Err(WireError::DepthExceeded);
-    }
-    while let Some((field, wire_type)) = reader.read_tag(limit)? {
-        match (field, wire_type) {
-            (2, 2) => {
-                let range = reader.read_len_range(limit)?;
-                let tc = out.tool_call.get_or_insert_with(StreamToolCall::default);
-                decode_tool_call_into(reader, range.end, depth + 1, tc, false)?;
-            }
-            (7, 0) => out.user_rejected = reader.read_varint(limit)? != 0,
-            (2 | 7, _) => return Err(WireError::InvalidWireType),
             (f, wt) => reader.skip_field(f, wt, limit, depth)?,
         }
     }
@@ -1090,6 +1037,7 @@ fn decode_scan_mcp_into<S: BlobSource + ?Sized>(
     limit: u64,
     depth: u8,
     out: &mut StreamScanMcpTool,
+    validate: bool,
 ) -> Result<(), WireError> {
     if depth >= DEPTH_MAX {
         return Err(WireError::DepthExceeded);
@@ -1099,7 +1047,7 @@ fn decode_scan_mcp_into<S: BlobSource + ?Sized>(
             (2, 2) => {
                 let range = reader.read_len_range(limit)?;
                 let tc = out.tool_call.get_or_insert_with(StreamToolCall::default);
-                decode_tool_call_into(reader, range.end, depth + 1, tc, true)?;
+                decode_tool_call_into(reader, range.end, depth + 1, tc, validate)?;
             }
             (3, 2) => {
                 out.result_string = Some(reader.read_range_skip_body(limit)?);

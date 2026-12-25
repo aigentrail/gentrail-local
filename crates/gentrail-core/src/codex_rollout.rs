@@ -146,7 +146,11 @@ impl Rollout {
                 {
                     return None;
                 }
-                Some(json!({"role": "toolResult", "toolCallId": p["call_id"], "isError": failed}))
+                let size = crate::result_size::result_characters(&raw.to_string());
+                Some(
+                    json!({"role": "toolResult", "toolCallId": p["call_id"], "isError": failed,
+                            "resultCharacters": size}),
+                )
             }
             _ => None,
         }

@@ -34,6 +34,7 @@ pub mod recommendation_state;
 #[doc(hidden)]
 pub mod records;
 pub mod report;
+pub mod result_size;
 pub mod scan;
 pub mod scope;
 mod sqlite_snapshot;

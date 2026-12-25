@@ -9,8 +9,8 @@ use serde_json::Value;
 
 use crate::agy_proto_stream::{
     BlobSliceReader, BlobSource, ByteRange, StreamCommandOutput, StreamImportBody,
-    StreamImportStep, StreamScanBody, StreamScanStep, StreamTimestamp, StreamToolCall,
-    read_range_exact_bytes, read_range_prefix_utf8,
+    StreamImportStep, StreamScanBody, StreamScanRunCommand, StreamScanStep, StreamTimestamp,
+    StreamToolCall, read_range_exact_bytes, read_range_prefix_utf8,
 };
 use crate::records::{CallPhase, RecordState};
 use crate::report::{Counts, Report};
@@ -99,6 +99,104 @@ fn stream_command_output(output: Option<&StreamCommandOutput>) -> Option<ByteRan
             None
         }
     })
+}
+
+/// The texts that make up a command's whole output. `None` if its size is unknown:
+/// nothing was recorded, or a cut-off copy was. Then the history doesn't say how
+/// much is missing or which copy the model got.
+///
+/// `outputs` are the whole and the cut-off text of the combined output, its
+/// snapshot, stdout and stderr. `streams` are stdout and stderr in older steps.
+fn whole_output<T: Copy>(
+    outputs: [Option<(T, T)>; 4],
+    streams: [T; 2],
+    is_empty: fn(T) -> bool,
+) -> Option<Vec<T>> {
+    if outputs.iter().flatten().any(|(_, cut)| !is_empty(*cut)) {
+        return None;
+    }
+    let whole = |output: Option<(T, T)>| {
+        output
+            .map(|(whole, _)| whole)
+            .filter(|text| !is_empty(*text))
+    };
+    let [combined, snapshot, stdout, stderr] = outputs;
+    if let Some(text) = whole(combined).or_else(|| whole(snapshot)) {
+        return Some(vec![text]);
+    }
+    let [older_stdout, older_stderr] = streams;
+    let mut texts = vec![
+        whole(stdout).unwrap_or(older_stdout),
+        whole(stderr).unwrap_or(older_stderr),
+    ];
+    texts.retain(|text| !is_empty(*text));
+    (!texts.is_empty() || outputs.iter().any(Option::is_some)).then_some(texts)
+}
+
+/// Characters of a tool's output in one step, or `None` if they are unknown.
+fn output_characters(body: &Body) -> Option<u64> {
+    fn copies(output: &Option<proto::CommandOutput>) -> Option<(&str, &str)> {
+        let output = output.as_ref()?;
+        Some((&output.full, &output.truncated))
+    }
+    let count = |text: &str| text.chars().count() as u64;
+    let body = match body {
+        Body::RunCommand(body) => body,
+        Body::McpTool(body) => return body.result_string.as_deref().map(count),
+        Body::Generic(body) => return body.result.as_ref().map(|result| count(&result.result)),
+        _ => return None,
+    };
+    let texts = whole_output(
+        [
+            copies(&body.combined_output),
+            copies(&body.combined_output_snapshot),
+            copies(&body.stdout_output),
+            copies(&body.stderr_output),
+        ],
+        [body.stdout.as_str(), body.stderr.as_str()],
+        str::is_empty,
+    )?;
+    Some(texts.into_iter().map(count).sum())
+}
+
+fn stream_command_characters<S: BlobSource + ?Sized>(
+    source: &S,
+    body: &StreamScanRunCommand,
+) -> Option<u64> {
+    let copies = |output: &Option<StreamCommandOutput>| {
+        output
+            .as_ref()
+            .map(|output| (output.full, output.truncated))
+    };
+    let texts = whole_output(
+        [
+            copies(&body.combined_output),
+            copies(&body.combined_output_snapshot),
+            copies(&body.stdout_output),
+            copies(&body.stderr_output),
+        ],
+        [body.stdout, body.stderr],
+        ByteRange::is_empty,
+    )?;
+    stream_characters(source, texts)
+}
+
+/// Counts the characters of UTF-8 text without holding it in memory.
+fn stream_characters<S: BlobSource + ?Sized>(source: &S, texts: Vec<ByteRange>) -> Option<u64> {
+    let mut buffer = [0_u8; 8192];
+    let mut characters = 0;
+    for text in texts {
+        let mut reader = BlobSliceReader::new(source, text);
+        loop {
+            let read = reader.read(&mut buffer).ok()?;
+            if read == 0 {
+                break;
+            }
+            let starts = buffer[..read].iter().filter(|byte| **byte & 0xC0 != 0x80);
+            characters += starts.count() as u64;
+        }
+    }
+    Some(characters)
 }
 
 fn count_stream_range<S: BlobSource + ?Sized>(
@@ -319,6 +417,17 @@ fn record_stream_inner<S: BlobSource + ?Sized>(
                 } else {
                     String::new()
                 };
+                let characters = outcome.and_then(|_| match &body {
+                    StreamScanBody::RunCommand(cmd) => stream_command_characters(source, cmd),
+                    StreamScanBody::McpTool(mcp) => {
+                        stream_characters(source, vec![mcp.result_string?])
+                    }
+                    StreamScanBody::Generic(generic) => {
+                        stream_characters(source, vec![generic.result?])
+                    }
+                    _ => None,
+                });
+                state.count_output_size(&call.id, characters);
                 state.result(
                     &call.id,
                     outcome,
@@ -452,6 +561,8 @@ fn record_inner(step: Step, state: &mut RecordState, report: &mut Report) -> Res
                     3..=7 | 12 => None,
                     _ => return Ok(()),
                 };
+                let characters = outcome.and_then(|_| output_characters(body.as_ref()?));
+                state.count_output_size(&call.id, characters);
                 state.result(
                     &call.id,
                     outcome,
@@ -647,6 +758,8 @@ pub struct AgyImportToolCall {
     /// `None` until a step reports a terminal result. Planned, running and
     /// rejected calls must not look like successful executions.
     pub failed: Option<bool>,
+    /// Characters of the output. `None` if the size is unknown.
+    pub characters: Option<u64>,
     pub at_ns: u64,
 }
 
@@ -795,6 +908,7 @@ impl AgyImportAccumulator {
             *existing = AgyImportToolCall {
                 at_ns: existing.at_ns,
                 failed: existing.failed.max(entry.failed),
+                characters: entry.characters.or(existing.characters),
                 ..entry
             };
         } else {
@@ -847,6 +961,7 @@ impl AgyImportAccumulator {
                             tool_name: call.name.clone(),
                             args,
                             failed: None,
+                            characters: None,
                             at_ns,
                         },
                     );
@@ -872,6 +987,16 @@ impl AgyImportAccumulator {
                     rejected = mcp.user_rejected;
                 }
                 let outcome = (!rejected && matches!(step.status, 3 | 7)).then_some(failed);
+                let characters = outcome.and_then(|_| match body {
+                    StreamImportBody::RunCommand(cmd) => stream_command_characters(source, cmd),
+                    StreamImportBody::McpTool(mcp) => {
+                        stream_characters(source, vec![mcp.result_string?])
+                    }
+                    StreamImportBody::Generic(generic) => {
+                        stream_characters(source, vec![generic.result?])
+                    }
+                    _ => None,
+                });
                 let args =
                     sanitize_stream_tool_args(source, call, self.parse_args, self.client_name);
                 self.upsert_executed_call(AgyImportToolCall {
@@ -879,6 +1004,7 @@ impl AgyImportAccumulator {
                     tool_name: call.name.clone(),
                     args,
                     failed: outcome,
+                    characters,
                     at_ns,
                 });
             }
@@ -924,6 +1050,7 @@ impl AgyImportAccumulator {
                             tool_name: call.name.clone(),
                             args,
                             failed: None,
+                            characters: None,
                             at_ns,
                         },
                     );
@@ -949,12 +1076,14 @@ impl AgyImportAccumulator {
                     rejected = mcp.user_rejected;
                 }
                 let outcome = (!rejected && matches!(step.status, 3 | 7)).then_some(failed);
+                let characters = outcome.and_then(|_| output_characters(body.as_ref()?));
                 let args = sanitize_json_tool_args(call, self.parse_args, self.client_name);
                 self.upsert_executed_call(AgyImportToolCall {
                     call_id: call.id.clone(),
                     tool_name: call.name.clone(),
                     args,
                     failed: outcome,
+                    characters,
                     at_ns,
                 });
             }

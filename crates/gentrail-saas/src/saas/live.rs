@@ -5,6 +5,7 @@ use super::{
     build_tool_observation_spans, decide_prepared, hex_id, http_with_timeout, sanitize_tool_args,
     tool_observation_trace_id, unreachable_response,
 };
+use gentrail_core::result_size::result_characters;
 use serde::Deserialize;
 use serde_json::{Value, json, value::RawValue};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
@@ -45,6 +46,8 @@ pub struct Event<'a> {
     tool_input: Option<&'a RawValue>,
     #[serde(default)]
     tool_response: Value,
+    /// Counted by the pi and omp extension, which never passes the result on.
+    result_characters: Option<u64>,
 }
 
 fn native_id(id: Option<&str>) -> Option<&str> {
@@ -146,6 +149,9 @@ impl Event<'_> {
             parent_session_id: parent_session,
             parent_tool_call_id: parent_call,
         };
+        let characters = self
+            .result_characters
+            .or_else(|| result_characters(&self.tool_response.to_string()));
         let effective_session = subagent.parent_session_id.as_deref().unwrap_or(session);
         let spans = build_tool_observation_spans(
             &conn.agent_id,
@@ -154,7 +160,7 @@ impl Event<'_> {
             call,
             &self.tool_name,
             &self.args(conn),
-            super::ToolOutcome::result(is_error),
+            super::ToolResult::new(is_error, characters),
             now_ns(),
             &subagent,
         );
