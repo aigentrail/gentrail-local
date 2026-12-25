@@ -52,6 +52,8 @@ fn scan_matches_go_fixture_and_never_exposes_transcript_data()
         assert_eq!(usage[total], Value::Null, "{total}");
     }
     assert!(usage["notes"][0].as_str().is_some());
+    let agents = actual["coverage"]["by_agent"].take();
+    assert_eq!(agents["claude"]["files"], 1);
     let mut go_reference: Value =
         serde_json::from_str(include_str!("fixtures/scan_extended.json"))?;
     // Preserve every Go field, with the additive Rust counters expected explicitly.
@@ -63,6 +65,7 @@ fn scan_matches_go_fixture_and_never_exposes_transcript_data()
         go_reference[agent]["repeated_tool_approaches"] = serde_json::json!(0);
     }
     go_reference["usage"] = Value::Null;
+    go_reference["coverage"]["by_agent"] = Value::Null;
     assert_eq!(actual, go_reference);
     let json = succeeded(
         gentrail()
@@ -132,6 +135,90 @@ fn scan_json_counts_repeated_approaches_apart_from_retry_loops()
         for agent in ["codex", "pi", "omp", "agy"] {
             assert_eq!(report[agent]["repeated_tool_approaches"], 0, "{agent}");
         }
+    }
+    Ok(())
+}
+
+/// Runs `scan --json` in each way that can produce it. The second plain scan
+/// reads the saved history instead of the logs.
+fn scans(home: &std::path::Path) -> Result<Vec<Value>, Box<dyn std::error::Error>> {
+    [&[][..], &[], &["--recommendations"]]
+        .into_iter()
+        .map(|extra| {
+            let output = succeeded(
+                gentrail()
+                    .args(["scan", "--json", "--home"])
+                    .arg(home)
+                    .args(["--as-of", "2026-02-01T00:00:00Z"])
+                    .args(extra)
+                    .output()?,
+            );
+            Ok(serde_json::from_slice(&output)?)
+        })
+        .collect()
+}
+
+#[test]
+fn scan_json_splits_coverage_gaps_by_agent() -> Result<(), Box<dyn std::error::Error>> {
+    let home = TempDir::new()?;
+    let write = |path: &str, text: &str| -> std::io::Result<()> {
+        let path = home.path().join(path);
+        fs::create_dir_all(path.parent().ok_or(std::io::ErrorKind::InvalidInput)?)?;
+        fs::write(path, text)
+    };
+    let undated = "{\"type\":\"summary\"}\n";
+    write(".claude/projects/project/session.jsonl", undated)?;
+    write(".omp/agent/sessions/a.jsonl", &undated.repeat(2))?;
+    write(".omp/agent/sessions/b.jsonl", "not json\n")?;
+    write(
+        ".gemini/antigravity/conversations/unknown.db",
+        "not a database",
+    )?;
+    for report in scans(home.path())? {
+        let coverage = &report["coverage"];
+        let agents = coverage["by_agent"].as_object().ok_or("no agents")?;
+        assert_eq!(
+            agents.keys().collect::<Vec<_>>(),
+            ["agy", "claude", "codex", "omp", "pi"]
+        );
+        for (total, value) in coverage.as_object().ok_or("no coverage")? {
+            if let Some(value) = value.as_u64() {
+                let sum: u64 = agents.values().filter_map(|a| a[total].as_u64()).sum();
+                assert_eq!(sum, value, "{total}");
+            }
+        }
+        assert_eq!(agents["claude"]["undated_records"], 1);
+        assert_eq!(agents["omp"]["undated_records"], 2);
+        assert_eq!(agents["omp"]["invalid_records"], 1);
+        assert_eq!(agents["omp"]["missing_roots"], 2);
+        assert_eq!(agents["pi"]["missing_roots"], 3);
+    }
+
+    // An agent that the scan leaves out isn't reported as free of gaps.
+    let output = succeeded(
+        gentrail()
+            .args(["scan", "--json", "--agent", "omp", "--home"])
+            .arg(home.path())
+            .args(["--as-of", "2026-02-01T00:00:00Z"])
+            .output()?,
+    );
+    let report: Value = serde_json::from_slice(&output)?;
+    let agents = report["coverage"]["by_agent"]
+        .as_object()
+        .ok_or("no agents")?;
+    assert_eq!(agents.keys().collect::<Vec<_>>(), ["omp"]);
+
+    // A custom harness counts files only.
+    write(
+        ".config/gentrail/harnesses.json",
+        r#"{"demo":{"label":"Demo","executable":"demo","sessions":{"roots":[".demo"],"format":"jsonl"}}}"#,
+    )?;
+    write(".demo/session.jsonl", undated)?;
+    for report in scans(home.path())? {
+        assert_eq!(
+            report["coverage"]["by_agent"]["custom"],
+            serde_json::json!({"files": 1})
+        );
     }
     Ok(())
 }

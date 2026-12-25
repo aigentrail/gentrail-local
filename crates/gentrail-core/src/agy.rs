@@ -1020,6 +1020,7 @@ mod tests {
             coverage: Coverage::default(),
             diagnostics: crate::agent::Diagnostics::default(),
             projects: Default::default(),
+            by_agent: Default::default(),
         }
     }
 

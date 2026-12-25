@@ -205,6 +205,7 @@ fn scan_impl(
         coverage: Coverage::default(),
         diagnostics: crate::agent::Diagnostics::default(),
         projects: Default::default(),
+        by_agent: Default::default(),
     };
     // The explicitly selected home is the authority root, as with Go OpenRoot.
     // Resolve user-selected home aliases once, then deny symlinks while opening
@@ -314,6 +315,12 @@ fn scan_impl(
         }
         let c = std::mem::take(&mut report.coverage);
         crate::history::merge_coverage(&mut total, &c);
+        report.by_agent.insert(
+            source,
+            crate::report::AgentDetail {
+                coverage: c.clone(),
+            },
+        );
         if selection.is_some() {
             total.by_source.insert(
                 source,
@@ -558,6 +565,7 @@ fn empty_file_report(template: &Report, cached: bool) -> Report {
         coverage: Coverage::default(),
         diagnostics: crate::agent::Diagnostics::default(),
         projects: Default::default(),
+        by_agent: Default::default(),
     }
 }
 

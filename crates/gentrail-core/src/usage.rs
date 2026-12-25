@@ -266,7 +266,37 @@ impl<'a> From<&'a Counts> for LocalCounts<'a> {
     }
 }
 
+/// `Coverage` leaves the agents out of its own serialized form for the same reason.
+#[derive(Serialize)]
+struct LocalCoverage<'a> {
+    #[serde(flatten)]
+    totals: &'a Coverage,
+    by_agent: Value,
+}
+
 impl Report {
+    /// The coverage of each scanned agent, with the field names of the totals.
+    /// The entries add up to the totals.
+    fn coverage_by_agent(&self) -> Value {
+        let mut agents: serde_json::Map<String, Value> = self
+            .by_agent
+            .iter()
+            .map(|(source, detail)| (source.identity().0.to_owned(), json!(detail.coverage)))
+            .collect();
+        // Custom harnesses count files only. Their other gaps are unknown, so they
+        // have no such fields.
+        let listed: u32 = self
+            .by_agent
+            .values()
+            .map(|detail| detail.coverage.files)
+            .sum();
+        let custom = self.coverage.files.saturating_sub(listed);
+        if custom > 0 {
+            agents.insert("custom".into(), json!({ "files": custom }));
+        }
+        agents.into()
+    }
+
     pub fn usage(&self) -> Usage {
         let mut total = ProjectMetrics::default();
         for metrics in self.projects.values() {
@@ -297,7 +327,7 @@ impl Report {
             pi: LocalCounts<'a>,
             omp: LocalCounts<'a>,
             agy: LocalCounts<'a>,
-            coverage: &'a Coverage,
+            coverage: LocalCoverage<'a>,
             usage: Value,
         }
         // Naming every field makes a new one a compile error here.
@@ -313,6 +343,7 @@ impl Report {
             coverage,
             diagnostics: _,
             projects: _,
+            by_agent: _,
         } = self;
         ScanOutput {
             schema_version: *schema_version,
@@ -323,13 +354,19 @@ impl Report {
             pi: pi.into(),
             omp: omp.into(),
             agy: agy.into(),
-            coverage,
+            coverage: LocalCoverage {
+                totals: coverage,
+                by_agent: self.coverage_by_agent(),
+            },
             usage: self.usage_json(),
         }
     }
 
     /// Adds the local-only counts to a report that was serialized as is.
     pub fn add_local_counts(&self, value: &mut Value) {
+        if let Some(coverage) = value.get_mut("coverage").and_then(Value::as_object_mut) {
+            coverage.insert("by_agent".to_owned(), self.coverage_by_agent());
+        }
         for (source, counts) in self.sources() {
             if let Some(agent) = value
                 .get_mut(source.identity().0)

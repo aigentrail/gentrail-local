@@ -22,6 +22,7 @@ fn empty_report() -> Report {
         coverage: Coverage::default(),
         diagnostics: crate::agent::Diagnostics::default(),
         projects: Default::default(),
+        by_agent: Default::default(),
     }
 }
 

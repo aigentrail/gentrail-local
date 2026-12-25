@@ -1393,6 +1393,7 @@ mod tests {
             coverage: Default::default(),
             diagnostics: Default::default(),
             projects: Default::default(),
+            by_agent: Default::default(),
         };
 
         let mut prost_report = base_report();

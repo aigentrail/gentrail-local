@@ -28,6 +28,12 @@ and this project adheres to
   plain model. A model that only its own vendor offers for free now shows no
   list price instead of $0, because other hosts charge for it.
 
+### Added
+
+- `scan --json` now has `coverage.by_agent`, with the coverage gaps of each
+  scanned agent. Files of custom harnesses are under `custom`. The `connect`
+  upload is unchanged.
+
 ## [0.8.13] - 2026-12-24
 
 ### Added

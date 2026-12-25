@@ -11,6 +11,7 @@ pub(super) fn report() -> Report {
         schema_version: 1,
         diagnostics: gentrail_guard::fix::Diagnostics::default(),
         projects: Default::default(),
+        by_agent: Default::default(),
         window_start: end - chrono::Duration::days(30),
         window_end_exclusive: end,
         claude: Counts {

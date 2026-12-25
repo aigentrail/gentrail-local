@@ -318,6 +318,15 @@ pub struct Report {
     pub diagnostics: crate::agent::Diagnostics,
     #[serde(skip)]
     pub projects: Projects,
+    /// The parts of the shared totals that belong to each scanned agent. An agent
+    /// that the scan left out has no entry. Only local scan output shows it.
+    #[serde(skip)]
+    pub by_agent: std::collections::BTreeMap<Source, AgentDetail>,
+}
+
+#[derive(Clone, Default, Debug, PartialEq, Eq)]
+pub struct AgentDetail {
+    pub coverage: Coverage,
 }
 
 impl PartialEq for Report {
