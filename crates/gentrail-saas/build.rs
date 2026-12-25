@@ -6,10 +6,11 @@ use std::path::Path;
 // GENTRAIL_COLLECTOR_HASH at compile time so stale local checkpoints never
 // skip re-importing unchanged files after a parser or emitter fix.
 const COLLECTOR_FILES: &[&str] = &[
+    "../gentrail-pii/src/detect.rs",
     "../gentrail-pii/src/gitleaks_rules.json",
     "../gentrail-pii/src/lib.rs",
-    "../gentrail-pii/src/pii_secrets.rs",
     "../gentrail-pii/src/sanitize.rs",
+    "../gentrail-pii/src/secrets.rs",
     "../gentrail-core/src/agy.rs",
     "../gentrail-core/src/agy_database.rs",
     "../gentrail-core/src/agy_proto_stream.rs",

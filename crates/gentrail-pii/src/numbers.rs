@@ -3,7 +3,7 @@ use std::sync::LazyLock;
 use regex::Regex;
 
 use crate::iban_validator_gen::{iban_checksum_valid, iban_country_length};
-use crate::pii_normalize::NormalizedText;
+use crate::normalize::NormalizedText;
 use crate::{Finding, Kind};
 
 #[expect(clippy::expect_used, reason = "static regex")]

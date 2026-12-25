@@ -590,5 +590,5 @@ impl Settings {
 }
 
 #[cfg(test)]
-#[path = "tui_settings_tests.rs"]
+#[path = "settings_tests.rs"]
 mod tests;

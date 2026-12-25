@@ -1,5 +1,5 @@
 //! Local Gitleaks rules. Only matching spans leave this module, never their values.
-use crate::pii_normalize::NormalizedText;
+use crate::normalize::NormalizedText;
 use crate::{Finding, Kind};
 use aho_corasick::AhoCorasick;
 use regex::bytes::{Regex, RegexBuilder};

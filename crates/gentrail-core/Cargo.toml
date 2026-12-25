@@ -7,34 +7,25 @@ repository.workspace = true
 publish.workspace = true
 
 [dependencies]
-cap-fs-ext = "3"
-cap-std = "3"
-chrono = { version = "0.4", default-features = false, features = [
-  "std",
-  "serde",
-] }
-gentrail-cel = { path = "../gentrail-cel" }
-gentrail-pii = { path = "../gentrail-pii" }
-libc = "0.2"
-memchr = "2"
-prost = "0.14"
-regex = "1"
-rusqlite = { version = "0.44", features = [
-  "bundled",
-  "serialize",
-  "limits",
-  "hooks",
-  "blob",
-] }
-serde = { version = "1", features = ["derive"] }
-serde_json = { version = "1", features = ["arbitrary_precision", "raw_value"] }
-sha2 = "0.10"
-tempfile = "3"
-ureq = { version = "3", default-features = false, features = ["rustls"] }
+cap-fs-ext.workspace = true
+cap-std.workspace = true
+chrono.workspace = true
+gentrail-cel.workspace = true
+gentrail-pii.workspace = true
+libc.workspace = true
+memchr.workspace = true
+prost.workspace = true
+regex.workspace = true
+rusqlite.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+sha2.workspace = true
+tempfile.workspace = true
+ureq.workspace = true
 
 [dev-dependencies]
-hegeltest = "0.54.5"
-insta = { version = "1", default-features = false }
+hegeltest.workspace = true
+insta.workspace = true
 
 [lints]
 workspace = true

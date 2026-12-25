@@ -1916,5 +1916,4 @@ fn agent_rule_refinements_require_clean_replay_and_fresh_approval(tc: hegel::Tes
     assert!(!home.path().join(".pi/agent/AGENTS.md").exists());
 }
 
-#[path = "tui_implementation_view.rs"]
 mod view;

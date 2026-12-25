@@ -2191,7 +2191,7 @@ fn hooks_left_by_an_older_release_name_the_command_that_restores_reporting() {
         assert_ne!(edited, installed);
         fs::write(&extension, &edited).unwrap();
         assert_eq!(status(&[])["state"], "modified");
-        let refused = isolated_command(env!("CARGO_BIN_EXE_gentrail"), &home)
+        let refused = isolated_command(support::gentrail_bin(), &home)
             .args(["setup", "--agent", "omp", "--import", "no"])
             .output()
             .unwrap();
@@ -6682,7 +6682,7 @@ mod live_usage {
         )
         .unwrap();
         let hook = |variable: &str, stdin: &str| {
-            let mut child = isolated_command(env!("CARGO_BIN_EXE_gentrail"), &home)
+            let mut child = isolated_command(support::gentrail_bin(), &home)
                 .args(["hook", "--scope", "user", "--mode", "enforce", "--home"])
                 .arg(&home)
                 .args(["--agent", "omp"])

@@ -31,8 +31,8 @@ and this project adheres to
 - A one-shot run such as `omp -p` could exit before its last response was
   reported, which left that response out until a history import. Connected omp
   and pi hooks now hand it over as they start the reporting process. Hooks from
-  an earlier nightly build keep working, and `gentrail doctor` prints the command
-  that updates them.
+  an earlier nightly build keep working, and `gentrail doctor` prints the
+  command that updates them.
 - Token and spend totals match the agent logs, and they are the same in the
   terminal, `scan --text`, `scan --json` and `fix`. Codex sessions used to show
   no tokens. Claude Code repeats a response in its log while it streams, and

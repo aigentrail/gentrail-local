@@ -10,6 +10,7 @@ files:
 ignores:
   - src/**/*_tests.rs
   - crates/*/src/**/*_tests.rs
+  - crates/*/src/**/tests.rs
 rule:
   kind: macro_invocation
   has:

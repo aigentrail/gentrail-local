@@ -1,32 +1,17 @@
-#[path = "tui_actions.rs"]
 mod actions;
-#[path = "tui_guardrails.rs"]
 mod guardrails;
-#[path = "tui_implementation.rs"]
 mod implementation;
-#[path = "tui_markdown.rs"]
 mod markdown;
-#[path = "tui_navigation.rs"]
 mod navigation;
-#[path = "tui_onboarding.rs"]
 mod onboarding;
-#[path = "tui_progress.rs"]
+mod priorities;
 mod progress;
-#[path = "tui_review.rs"]
+mod recommendations;
 mod review;
-#[path = "tui_scope.rs"]
 mod scope_picker;
-#[path = "tui_settings.rs"]
 mod settings;
 
-#[path = "tui_priorities.rs"]
-mod priorities;
-
-#[path = "tui_recommendations.rs"]
-mod recommendations;
-
 #[cfg(test)]
-#[path = "tui_tests.rs"]
 mod tests;
 
 use chrono::{DateTime, Utc};

@@ -1,4 +1,3 @@
-#[path = "tui_widgets.rs"]
 pub(super) mod widgets;
 
 use super::*;

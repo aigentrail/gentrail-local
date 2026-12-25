@@ -20,7 +20,6 @@ const MARKER: &str = " # gentrail-protection-v1";
 const BLOCKED: &str =
     "Gentrail withheld sensitive or uncheckable text. Remove sensitive values before retrying.";
 
-#[path = "verify.rs"]
 mod verification;
 pub use verification::verification_summary;
 pub use verification::verify;

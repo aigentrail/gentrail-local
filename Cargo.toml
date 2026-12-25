@@ -26,6 +26,56 @@ license = "Elastic-2.0"
 repository = "https://github.com/aigentrail/gentrail-local"
 publish = false
 
+[workspace.dependencies]
+aho-corasick = "1"
+aws-lc-rs = { version = "1", default-features = false }
+cap-fs-ext = "3"
+cap-std = "3"
+cel = { version = "=0.15.1", default-features = false }
+chrono = { version = "0.4", default-features = false, features = [
+  "std",
+  "serde",
+] }
+crossterm = { version = "0.28", default-features = false, features = [
+  "events",
+] }
+flate2 = "1"
+gentrail-cel = { path = "crates/gentrail-cel" }
+gentrail-core = { path = "crates/gentrail-core" }
+gentrail-guard = { path = "crates/gentrail-guard" }
+gentrail-pii = { path = "crates/gentrail-pii" }
+gentrail-saas = { path = "crates/gentrail-saas" }
+gentrail-tui = { path = "crates/gentrail-tui" }
+getrandom = "0.4"
+hegeltest = "0.54.5"
+insta = { version = "1", default-features = false }
+libc = "0.2"
+memchr = "2"
+prost = "0.14"
+pulldown-cmark = { version = "0.13.5", default-features = false }
+ratatui = { version = "0.29", default-features = false, features = [
+  "crossterm",
+  "unstable-rendered-line-info",
+] }
+regex = "1"
+regex-syntax = "0.8"
+rusqlite = { version = "0.44", features = [
+  "bundled",
+  "serialize",
+  "limits",
+  "hooks",
+  "blob",
+] }
+rustix = { version = "1", features = ["process"] }
+semver = "1"
+serde = { version = "1", features = ["derive"] }
+serde_json = { version = "1", features = ["arbitrary_precision", "raw_value"] }
+sha2 = "0.10"
+tar = { version = "0.4", default-features = false }
+tempfile = "3"
+unicode-normalization = "0.1"
+ureq = { version = "3", default-features = false, features = ["rustls"] }
+
 [workspace.lints.rust]
 unsafe_code = "forbid"
 
@@ -46,43 +96,32 @@ name = "gentrail"
 path = "src/main.rs"
 
 [dependencies]
-cap-fs-ext = "3"
-cap-std = "3"
-chrono = { version = "0.4", default-features = false, features = [
-  "std",
-  "serde",
-] }
-crossterm = { version = "0.28", default-features = false, features = [
-  "events",
-] }
-gentrail-cel = { path = "crates/gentrail-cel" }
-gentrail-core = { path = "crates/gentrail-core" }
-gentrail-guard = { path = "crates/gentrail-guard" }
-gentrail-pii = { path = "crates/gentrail-pii" }
-gentrail-saas = { path = "crates/gentrail-saas" }
-gentrail-tui = { path = "crates/gentrail-tui" }
-getrandom = "0.4"
-libc = "0.2"
-rustix = { version = "1", features = ["process"] }
-serde = { version = "1", features = ["derive"] }
-serde_json = { version = "1", features = ["arbitrary_precision", "raw_value"] }
-sha2 = "0.10"
-tempfile = "3"
+cap-fs-ext.workspace = true
+cap-std.workspace = true
+chrono.workspace = true
+crossterm.workspace = true
+gentrail-cel.workspace = true
+gentrail-core.workspace = true
+gentrail-guard.workspace = true
+gentrail-pii.workspace = true
+gentrail-saas.workspace = true
+gentrail-tui.workspace = true
+getrandom.workspace = true
+libc.workspace = true
+rustix.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+sha2.workspace = true
+tempfile.workspace = true
 
 [dev-dependencies]
-flate2 = "1"
-hegeltest = "0.54.5"
-insta = { version = "1", default-features = false }
-prost = "0.14"
-rusqlite = { version = "0.44", features = [
-  "bundled",
-  "serialize",
-  "limits",
-  "hooks",
-  "blob",
-] }
-tar = { version = "0.4", default-features = false }
-ureq = { version = "3", default-features = false, features = ["rustls"] }
+flate2.workspace = true
+hegeltest.workspace = true
+insta.workspace = true
+prost.workspace = true
+rusqlite.workspace = true
+tar.workspace = true
+ureq.workspace = true
 
 [profile.release]
 lto = "thin"

@@ -1,5 +1,5 @@
 #[cfg(all(test, unix))]
-#[path = "tui_actions_tests.rs"]
+#[path = "actions_tests.rs"]
 mod tests;
 
 use super::navigation::widgets::{

@@ -8,10 +8,11 @@ VERSION = module_version()
 filegroup(
     name = "collector_sources",
     srcs = [
+        "src/detect.rs",
         "src/gitleaks_rules.json",
         "src/lib.rs",
-        "src/pii_secrets.rs",
         "src/sanitize.rs",
+        "src/secrets.rs",
     ],
     visibility = ["//crates/gentrail-saas:__pkg__"],
 )

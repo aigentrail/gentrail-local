@@ -344,5 +344,5 @@ impl Picker {
     }
 }
 #[cfg(test)]
-#[path = "tui_priorities_tests.rs"]
+#[path = "priorities_tests.rs"]
 mod tests;

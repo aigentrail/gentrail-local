@@ -60,8 +60,8 @@ research or fixture creation.
   every native GORM metadata/index declaration is reproduced.
 - `omp_extensions.json` holds the lines of the omp extension that the official
   v0.8.5 and v0.8.10 binaries, a v0.8.12 build, and a build of commit b658e85
-  wrote during `gentrail setup` against a loopback server. `{HOME}` and `{EXECUTABLE}`
-  replace the two paths. Add a release here, never edit one.
+  wrote during `gentrail setup` against a loopback server. `{HOME}` and
+  `{EXECUTABLE}` replace the two paths. Add a release here, never edit one.
 - `scan_extended.json` preserves the original Go fixture's Claude/Codex counters
   and adds zero new-agent counters, new coverage fields, and five extra missing
   roots. The original `scan.json` remains unchanged as the Go reference.

@@ -6,7 +6,7 @@ VERSION = module_version()
 
 rust_library(
     name = "gentrail-tui",
-    srcs = glob(["src/*.rs"]),
+    srcs = glob(["src/**/*.rs"]),
     aliases = aliases(),
     crate_name = "gentrail_tui",
     crate_root = "src/lib.rs",

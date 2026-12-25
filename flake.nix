@@ -190,8 +190,8 @@
                   set -eu
                   nixfmt --check flake.nix package.nix
                   mdformat --check --wrap 80 --number *.md docs/*.md tests/fixtures/*.md
-                  ast-grep test --skip-snapshot-tests
-                  ast-grep scan src crates
+                  ast-grep test -c .ast-grep/sgconfig.yml --skip-snapshot-tests
+                  ast-grep scan -c .ast-grep/sgconfig.yml src crates
                 '';
               }
               {

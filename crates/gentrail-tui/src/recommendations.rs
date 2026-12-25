@@ -5,7 +5,7 @@ use std::collections::BTreeSet;
 use std::path::Path;
 
 #[cfg(test)]
-#[path = "tui_recommendations_tests.rs"]
+#[path = "recommendations_tests.rs"]
 mod tests;
 
 #[derive(Default)]
