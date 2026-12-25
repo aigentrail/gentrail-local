@@ -2,12 +2,21 @@ load("@crates//gentrail-core:data.bzl", "aliases", "all_crate_deps")
 load("@rules_rs//rs:rust_library.bzl", "rust_library")
 load("@rules_rs//rs:rust_test.bzl", "rust_test")
 load("@rules_rust//cargo:defs.bzl", "cargo_build_script")
+load("//bazel:build_stamp.bzl", "gentrail_build_stamp")
 
 VERSION = module_version()
+
+gentrail_build_stamp(
+    name = "build_stamp",
+)
 
 cargo_build_script(
     name = "build_script",
     srcs = ["build.rs"],
+    build_script_env = {
+        "GENTRAIL_BUILD_FILE": "gentrail_build.txt",
+    },
+    data = [":build_stamp"],
     edition = "2024",
     version = VERSION,
 )

@@ -36,15 +36,12 @@ jobs:
           repository-cache: true
           disk-cache: ci-linux-x86_64
           cache-save: ${{ github.event_name != 'pull_request' && github.ref == 'refs/heads/main' }}
-      - name: Clippy
-        run: bazel build --config=ci --config=clippy //...
-      - name: Test
-        run: bazel test --config=ci //...
+      - name: Clippy and test
+        run: bazel test --config=ci --config=clippy //...
       - name: Onboarding & CLI smoke check
         shell: bash
         run: |
           set -euo pipefail
-          bazel build --config=ci //:gentrail
           bash tools/smoke-onboarding.sh bazel-bin/gentrail
 
   test:

@@ -32,8 +32,8 @@ and this project adheres to
   policy check. If the decision arrived but one of the two requests that confirm
   it got no answer, the call was blocked. The call now runs, the agent sees a
   warning once per session, and the call is reported as unchecked. A refusal,
-  such as a used-up quota, still blocks the call, and so does a missing approval.
-  Nothing changes with `--when-unreachable block`.
+  such as a used-up quota, still blocks the call, and so does a missing
+  approval. Nothing changes with `--when-unreachable block`.
 - A one-shot run such as `omp -p` could exit before its last response was
   reported, which left that response out until a history import. Connected omp
   and pi hooks now hand it over as they start the reporting process. Hooks from

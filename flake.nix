@@ -189,7 +189,7 @@
                 command = ''
                   set -eu
                   nixfmt --check flake.nix package.nix
-                  mdformat --check --wrap 80 --number *.md docs/*.md tests/fixtures/*.md
+                  git ls-files -z '*.md' | xargs -0 mdformat --check --wrap 80 --number
                   ast-grep test -c .ast-grep/sgconfig.yml --skip-snapshot-tests
                   ast-grep scan -c .ast-grep/sgconfig.yml src crates
                 '';

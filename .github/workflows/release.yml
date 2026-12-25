@@ -36,6 +36,18 @@ jobs:
   linux-build:
     needs: version
     if: needs.version.outputs.version != ''
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - arch: x86_64
+            config: release-linux-x86_64
+            artifact: gentrail-linux-x86_64
+            machine: Advanced Micro Devices X86-64
+          - arch: arm64
+            config: release-linux-arm64
+            artifact: gentrail-linux-aarch64
+            machine: AArch64
     runs-on: ubuntu-24.04
     timeout-minutes: 30
     steps:
@@ -46,34 +58,32 @@ jobs:
         with:
           bazelisk-cache: true
           repository-cache: true
-          disk-cache: release-linux
+          disk-cache: release-linux-${{ matrix.arch }}
           cache-save: ${{ github.event_name == 'push' }}
-      - name: Build and package static Linux executables
+      - name: Build and package static Linux executable
+        env:
+          CONFIG: ${{ matrix.config }}
+          ARTIFACT: ${{ matrix.artifact }}
+          MACHINE: ${{ matrix.machine }}
         run: |
           set -euo pipefail
           mkdir -p dist
-          for spec in \
-            "release-linux-x86_64:gentrail-linux-x86_64:Advanced Micro Devices X86-64" \
-            "release-linux-arm64:gentrail-linux-aarch64:AArch64"
-          do
-            IFS=: read -r config artifact machine <<< "$spec"
-            bazel build --config=ci --config="$config" //:gentrail
-            stage=$(mktemp -d)
-            install -m 755 bazel-bin/gentrail "$stage/gentrail"
-            readelf -h "$stage/gentrail" | grep -Fq "$machine"
-            readelf -l "$stage/gentrail" > program-headers.txt
-            readelf -d "$stage/gentrail" > dynamic-section.txt
-            if grep -q INTERP program-headers.txt || grep -q NEEDED dynamic-section.txt; then
-              echo "Linux executable $artifact is not static" >&2
-              exit 1
-            fi
-            tar --format=ustar -C "$stage" -czf "dist/$artifact.tar.gz" gentrail
-            rm -rf "$stage"
-          done
+          bazel build --config=ci --config="$CONFIG" //:gentrail
+          stage=$(mktemp -d)
+          install -m 755 bazel-bin/gentrail "$stage/gentrail"
+          readelf -h "$stage/gentrail" | grep -Fq "$MACHINE"
+          readelf -l "$stage/gentrail" > program-headers.txt
+          readelf -d "$stage/gentrail" > dynamic-section.txt
+          if grep -q INTERP program-headers.txt || grep -q NEEDED dynamic-section.txt; then
+            echo "Linux executable $ARTIFACT is not static" >&2
+            exit 1
+          fi
+          tar --format=ustar -C "$stage" -czf "dist/$ARTIFACT.tar.gz" gentrail
+          rm -rf "$stage"
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
-          name: unverified-linux
-          path: dist/gentrail-linux-*.tar.gz
+          name: unverified-linux-${{ matrix.arch }}
+          path: dist/${{ matrix.artifact }}.tar.gz
           if-no-files-found: error
           retention-days: 14
 
@@ -85,8 +95,10 @@ jobs:
       matrix:
         include:
           - os: ubuntu-24.04
+            arch: x86_64
             artifact: gentrail-linux-x86_64
           - os: ubuntu-24.04-arm
+            arch: arm64
             artifact: gentrail-linux-aarch64
     runs-on: ${{ matrix.os }}
     timeout-minutes: 15
@@ -102,7 +114,7 @@ jobs:
           sudo apt-get install --yes sqlite3 tmux
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
-          name: unverified-linux
+          name: unverified-linux-${{ matrix.arch }}
           pattern: ${{ matrix.artifact }}.tar.gz
           path: dist
       - name: Include license with x86_64 candidate
