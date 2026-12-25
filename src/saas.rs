@@ -8,6 +8,7 @@ mod conversations;
 mod coverage;
 mod fast_jsonl;
 pub(crate) mod live;
+pub(crate) mod live_usage;
 mod multi;
 mod otlp_proto;
 mod progress;
@@ -1585,6 +1586,33 @@ fn build_tool_observation_spans(
     [root, tool]
 }
 
+/// Token counts of one model call. `None` is a count that the agent didn't
+/// record. A report leaves it out, because zero would claim to know it.
+#[derive(Clone, Copy, Debug, Default)]
+struct TokenCounts {
+    input: Option<i64>,
+    output: Option<i64>,
+    cache_read: Option<i64>,
+    cache_write_5m: Option<i64>,
+    cache_write_1h: Option<i64>,
+}
+
+impl TokenCounts {
+    /// The recorded counts together, or `None` when they are too large to add.
+    fn total(self) -> Option<i64> {
+        [
+            self.input,
+            self.output,
+            self.cache_read,
+            self.cache_write_5m,
+            self.cache_write_1h,
+        ]
+        .into_iter()
+        .flatten()
+        .try_fold(0i64, i64::checked_add)
+    }
+}
+
 /// Build a model usage record span matching `product/cli/internal/guard/usage.go`
 /// and `product/ingestion/lambda-authproxy/extract.go` (`gentrail.usage.record = "true"`).
 #[allow(clippy::too_many_arguments)]
@@ -1595,22 +1623,21 @@ fn build_usage_record_span(
     record_key: &str,
     turn_id: &str,
     model: &str,
-    input: i64,
-    output: i64,
-    cache_read: i64,
-    cache_write_5m: i64,
-    cache_write_1h: i64,
+    tokens: TokenCounts,
     at_ns: u64,
     subagent: &SubagentMeta,
     project: Option<Value>,
 ) -> Value {
-    let total = input + output + cache_read + cache_write_5m + cache_write_1h;
+    let total = tokens.total().unwrap_or(i64::MAX);
+    let cache_write = match (tokens.cache_write_5m, tokens.cache_write_1h) {
+        (Some(short), Some(long)) => Some(short.saturating_add(long)),
+        (short, long) => short.or(long),
+    };
     let writer = subagent.writer(session_id);
     let trace_key = format!(
         "usage\0{client_name}\0history-import\0{agent_id}\0{writer}\0{record_key}\0{model}"
     );
     let trace_id = hex_id(&trace_key, 16);
-    let span_id = hex_id(&format!("{trace_id}:Model usage"), 8);
     let at_str = at_ns.to_string();
     let mut attrs = vec![
         attr_str("aigentrail.evidence.kind", "execution"),
@@ -1628,16 +1655,6 @@ fn build_usage_record_span(
         attr_str("gentrail.usage.turn_id", turn_id),
         attr_str("gen_ai.request.model", model),
         attr_int("gentrail.usage.calls", 1),
-        attr_int("gen_ai.usage.input_tokens", input),
-        attr_int("gen_ai.usage.output_tokens", output),
-        attr_int("gentrail.usage.cache_read_tokens", cache_read),
-        attr_int("gen_ai.usage.cache_read.input_tokens", cache_read),
-        attr_int(
-            "gen_ai.usage.cache_creation.input_tokens",
-            cache_write_5m + cache_write_1h,
-        ),
-        attr_int("gentrail.usage.cache_write_5m_tokens", cache_write_5m),
-        attr_int("gentrail.usage.cache_write_1h_tokens", cache_write_1h),
         attr_int("gen_ai.usage.total_tokens", total),
         // Always answer. A missing value means that an older client didn't
         // look, and must not read as "no subagents".
@@ -1650,17 +1667,40 @@ fn build_usage_record_span(
             },
         ),
     ];
+    attrs.extend(
+        [
+            ("gen_ai.usage.input_tokens", tokens.input),
+            ("gen_ai.usage.output_tokens", tokens.output),
+            ("gentrail.usage.cache_read_tokens", tokens.cache_read),
+            ("gen_ai.usage.cache_read.input_tokens", tokens.cache_read),
+            ("gen_ai.usage.cache_creation.input_tokens", cache_write),
+            (
+                "gentrail.usage.cache_write_5m_tokens",
+                tokens.cache_write_5m,
+            ),
+            (
+                "gentrail.usage.cache_write_1h_tokens",
+                tokens.cache_write_1h,
+            ),
+        ]
+        .into_iter()
+        .filter_map(|(key, count)| Some(attr_int(key, count?))),
+    );
     attrs.extend(subagent.extra_attrs());
     attrs.extend(project);
     json!({
         "traceId": trace_id,
-        "spanId": span_id,
+        "spanId": usage_span_id(&trace_id),
         "name": "Model usage",
         "kind": 1,
         "startTimeUnixNano": at_str,
         "endTimeUnixNano": at_str,
         "attributes": attrs,
     })
+}
+
+fn usage_span_id(trace_id: &str) -> String {
+    hex_id(&format!("{trace_id}:Model usage"), 8)
 }
 
 /// Compatibility entry point for callers that only have a policy decision.
@@ -2067,6 +2107,7 @@ fn import_target_in_scope(
         strip_args: options.strip_args,
         collect_spans: !options.dry_run,
         resume_scope: resume_scope.as_ref(),
+        wanted: None,
     };
     let (mut report, collected) = if options.dry_run {
         (HistoryImportReport::default(), collect(home, &ctx, None)?)
@@ -2480,6 +2521,8 @@ struct CollectContext<'a> {
     strip_args: bool,
     collect_spans: bool,
     resume_scope: Option<&'a BTreeMap<String, FileFingerprint>>,
+    /// Look for one model response instead of collecting a history.
+    wanted: Option<&'a live_usage::Wanted>,
 }
 
 impl CollectContext<'_> {
@@ -2636,13 +2679,19 @@ fn observe_turn(record: &Value, index: usize, turn: &mut Option<String>) {
     }
 }
 
+/// How many folders below its session root an agent's file can be.
+const SESSION_FOLDERS_MAX: u8 = 4;
+
 fn collect_jsonl_paths(
     dir: &Path,
     depth: u8,
     out: &mut Vec<PathBuf>,
     coverage: &mut HistoryCoverage,
 ) {
-    let Some(entries) = (depth <= 4).then(|| fs::read_dir(dir).ok()).flatten() else {
+    let Some(entries) = (depth <= SESSION_FOLDERS_MAX)
+        .then(|| fs::read_dir(dir).ok())
+        .flatten()
+    else {
         coverage.folders_not_read += 1;
         return;
     };
@@ -3011,6 +3060,7 @@ fn process_jsonl_file(
     let mut lines_not_read = 0usize;
     let mut requests: Vec<coverage::Request> = Vec::new();
     let mut session_usage_count = 0usize;
+    let mut noted = live_usage::Noted::default();
 
     let use_fast = agent != Agent::Codex;
     let parse_args = ctx.collect_spans && !ctx.strip_args;
@@ -3094,10 +3144,7 @@ fn process_jsonl_file(
             // One request keeps its ID in every copy of a session. Without an
             // ID it can only match itself.
             let mut note_request = |usage: &fast_jsonl::FastUsage, supporting: bool| {
-                let (input, output, cache_read, write_5m, write_1h) = usage.counts();
-                let tokens = [input, output, cache_read, write_5m, write_1h]
-                    .into_iter()
-                    .fold(0i64, i64::saturating_add);
+                let tokens = usage.counts().total().unwrap_or(i64::MAX);
                 if agent == Agent::Omp && tokens > 0 {
                     requests.push(coverage::Request {
                         id: match rec.id.as_deref().filter(|id| !id.is_empty()) {
@@ -3179,37 +3226,49 @@ fn process_jsonl_file(
                         .or(rec.model.as_deref())
                         .unwrap_or("")
                         .trim();
-                    let (input, output, cache_read, cache_write_5m, cache_write_1h) = u.counts();
-                    let total = [input, output, cache_read, cache_write_5m, cache_write_1h]
-                        .into_iter()
-                        .try_fold(0i64, i64::checked_add);
-                    if !model.is_empty() && total.is_some_and(|n| n > 0) {
+                    let tokens = u.counts();
+                    if !model.is_empty() && tokens.total().is_some_and(|n| n > 0) {
                         if agent == Agent::Claude
                             && let Some(id) = msg.id.as_deref().filter(|id| !id.is_empty())
                             && !assistant_ids.insert(id.to_owned())
                         {
                             continue;
                         }
+                        if ctx.wanted.is_some_and(|wanted| !wanted.is(msg)) {
+                            continue;
+                        }
                         if ctx.collect_spans {
                             let key = format!("import:{path_text}#{record_idx}");
                             let group = turn.as_deref().unwrap_or(&key);
                             let turn_id = hex_id(&format!("{raw_session_id}\0{group}"), 16);
-                            let span = build_usage_record_span(
+                            let mut span = build_usage_record_span(
                                 ctx.agent_id,
                                 ctx.client_name,
                                 &session_id,
                                 &key,
                                 &turn_id,
                                 model,
-                                input,
-                                output,
-                                cache_read,
-                                cache_write_5m,
-                                cache_write_1h,
+                                tokens,
                                 at_ns,
                                 &record_subagent_meta,
                                 project.clone(),
                             );
+                            if live_usage::supports(agent)
+                                && let Some(entry) = rec.id.as_deref().filter(|id| !id.is_empty())
+                            {
+                                match noted.trace_id(ctx, &raw_session_id, entry) {
+                                    Ok(Some(trace_id)) => {
+                                        span["spanId"] = json!(usage_span_id(trace_id));
+                                        span["traceId"] = json!(trace_id);
+                                    }
+                                    Ok(None) => {}
+                                    Err(_) => return Ok(Outcome::Failed),
+                                }
+                                if let Some(wanted) = ctx.wanted {
+                                    wanted.found(&raw_session_id, entry, span);
+                                    continue;
+                                }
+                            }
                             if let Ok(encoded) = serde_json::to_vec(&span) {
                                 session_units.push(vec![encoded]);
                             }
@@ -3392,10 +3451,14 @@ fn process_jsonl_file(
                             .max(0);
                         (w, 0)
                     };
-                let total = [input, output, cache_read, cache_write_5m, cache_write_1h]
-                    .into_iter()
-                    .try_fold(0i64, i64::checked_add);
-                if !model.is_empty() && total.is_some_and(|n| n > 0) {
+                let tokens = TokenCounts {
+                    input: Some(input),
+                    output: Some(output),
+                    cache_read: Some(cache_read),
+                    cache_write_5m: Some(cache_write_5m),
+                    cache_write_1h: Some(cache_write_1h),
+                };
+                if !model.is_empty() && tokens.total().is_some_and(|n| n > 0) {
                     if ctx.collect_spans {
                         let key = format!("import:{path_text}#{record_idx}");
                         let group = turn.as_deref().unwrap_or(&key);
@@ -3407,11 +3470,7 @@ fn process_jsonl_file(
                             &key,
                             &turn_id,
                             model,
-                            input,
-                            output,
-                            cache_read,
-                            cache_write_5m,
-                            cache_write_1h,
+                            tokens,
                             at_ns,
                             &record_subagent_meta,
                             project.clone(),
@@ -3426,6 +3485,9 @@ fn process_jsonl_file(
         }
     }
 
+    if ctx.wanted.is_some() {
+        return Ok(Outcome::Excluded);
+    }
     let session_tool_count = tool_calls.len();
     let total_spans = session_units.iter().map(Vec::len).sum::<usize>()
         + if ctx.collect_spans {
@@ -3650,11 +3712,13 @@ fn process_custom_jsonl_file(
                 &key,
                 &turn_id,
                 model,
-                input,
-                output,
-                0,
-                0,
-                0,
+                TokenCounts {
+                    input: Some(input),
+                    output: Some(output),
+                    cache_read: Some(0),
+                    cache_write_5m: Some(0),
+                    cache_write_1h: Some(0),
+                },
                 at_ns,
                 &subagent,
                 project.clone(),

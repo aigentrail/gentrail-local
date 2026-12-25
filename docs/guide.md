@@ -333,9 +333,20 @@ credentials for policy checks and live reports, without sending activity. The
 check reads the hook configuration. It cannot see whether a running agent has
 loaded the hook.
 
+Connected hooks for `omp` and `pi` also report the token usage of each model
+response a few seconds after it finishes. This runs in a separate process, so
+the agent doesn't wait for it. The report is the record that a history import
+would send for the same response, so a later import doesn't count it twice. It
+has the model, token counts, time, session IDs and, if your organization allows
+it, the project folder name. It never has prompts, replies or paths. Counts that
+the agent didn't record are left out. To recognize the response later, Gentrail
+notes hashed IDs in `~/.gentrail/live-usage`. If a report fails, the next import
+sends the record. Other agents report token usage only through history imports.
+
 User-level hook setup and status honor `CLAUDE_CONFIG_DIR`, `CODEX_HOME` and
 `PI_CODING_AGENT_DIR`. An explicit `--home` takes priority. These hook locations
-do not change which session directories are eligible for history imports.
+do not change which session directories are eligible for history imports and
+live token usage.
 
 Restart the agent and review its trust prompt. In Codex, type `/hooks` and trust
 the Gentrail hooks before restarting. Without `--mode`, setup keeps the mode of
@@ -354,9 +365,10 @@ installed hook connects only through `gentrail setup`.
 Updating Gentrail does not change installed hooks. Hooks from v0.8.7 and earlier
 work only on your machine, even with saved credentials. `gentrail doctor`,
 `gentrail hooks status` and `gentrail saas status` name each connected agent
-with such a hook and print the command that updates it in its current mode.
-Restart the agent afterwards. An omp or pi session that is already open keeps
-the old extension.
+with such a hook and print the command that updates it in its current mode. They
+do the same for connected `omp` and `pi` hooks from v0.8.12 and earlier, which
+work but don't report token usage. Restart the agent afterwards. An omp or pi
+session that is already open keeps the old extension.
 
 In enforce mode, the hook uses current rules for the selected agent and
 workspace. Empty, expired or unreadable rules trigger a remote check, as do
@@ -482,12 +494,13 @@ Gentrail runs offline by default. These actions have separate opt-in boundaries:
   provider. Inline discussion uses the native CLI with restricted permissions
   instead.
 - **Workspace sync.** A connected hook can send identifiers, tool names,
-  shortened and masked arguments, policy checks and outcomes. History imports
-  may also include model names, token counts and timestamps. Command text and
-  paths can still contain sensitive data. Use `--strip-args` on `history-import`
-  or `saas sync` to omit arguments. Hosted setup installs hooks. History upload
-  during setup requires `--import yes`. Use `--import no` to skip the history
-  scan. Omitting the flag previews history locally.
+  shortened and masked arguments, policy checks and outcomes. For omp and pi it
+  also sends the model name, token counts and time of each response. History
+  imports may include these for every agent. Command text and paths can still
+  contain sensitive data. Use `--strip-args` on `history-import` or `saas sync`
+  to omit arguments. Hosted setup installs hooks. History upload during setup
+  requires `--import yes`. Use `--import no` to skip the history scan. Omitting
+  the flag previews history locally.
 - **Summary upload:** `gentrail connect` saves and previews aggregate JSON
   locally. Upload requires an explicit HTTPS endpoint and confirmation, or
   `--yes`. `gentrail connect --dry-run --output summary.json` writes a preview

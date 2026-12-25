@@ -2,9 +2,9 @@
 //! redaction, event window and checkpoints as line-based transcripts.
 use super::{
     CollectContext, CollectedImport, FileFingerprint, HistoryCoverage, Outcome, SessionMeta,
-    SubagentMeta, ToolOutcome, attribution::project_attr, build_tool_observation_spans,
-    build_usage_record_span, clean_session_ref, fingerprint_matches, hash_file_head_tail, hex_id,
-    path_key, timestamp_ns,
+    SubagentMeta, TokenCounts, ToolOutcome, attribution::project_attr,
+    build_tool_observation_spans, build_usage_record_span, clean_session_ref, fingerprint_matches,
+    hash_file_head_tail, hex_id, path_key, timestamp_ns,
 };
 use crate::{
     agy::{self, AgyExtractedSession, AgyImportAccumulator},
@@ -385,11 +385,13 @@ pub(super) fn collect(
                                 &key,
                                 &hex_id(&format!("{}\0{group}", session.session_id), 16),
                                 &usage.model,
-                                usage.input_tokens,
-                                usage.output_tokens,
-                                usage.cache_read_tokens,
-                                0,
-                                0,
+                                TokenCounts {
+                                    input: Some(usage.input_tokens),
+                                    output: Some(usage.output_tokens),
+                                    cache_read: Some(usage.cache_read_tokens),
+                                    cache_write_5m: Some(0),
+                                    cache_write_1h: Some(0),
+                                },
                                 usage.at_ns,
                                 &subagent_meta,
                                 project.clone(),

@@ -600,7 +600,7 @@ fn saas_connection_access_and_omp_otlp_export_work_end_to_end() {
             "message": {
                 "role": "assistant",
                 "model": "gpt-6.3-astra",
-                "usage": { "input": 1000, "output": 250, "cacheRead": 500, "cost": { "total": 0.012 } },
+                "usage": { "input": 1000, "output": 250, "cacheRead": 500, "cacheWrite": 40, "cost": { "total": 0.012 } },
                 "content": [{ "type": "toolCall", "id": "c1", "name": "bash", "arguments": { "command": "cargo test" } }]
             }
         })
@@ -2098,6 +2098,7 @@ fn hooks_left_by_an_older_release_name_the_command_that_restores_reporting() {
     let extension = |release: &str| releases[release].join("\n") + "\n";
     let local = extension("0.8.5");
     let connected = extension("0.8.10");
+    let without_usage = extension("0.8.12");
     let observing = local
         .replace("\"enforce\",\"--home\"", "\"observe\",\"--home\"")
         .replace("\"enforce\":true", "\"enforce\":false");
@@ -2105,6 +2106,7 @@ fn hooks_left_by_an_older_release_name_the_command_that_restores_reporting() {
         (local, "enforce", false),
         (observing, "observe", false),
         (connected, "observe", true),
+        (without_usage, "enforce", true),
     ] {
         let temp = tempfile::tempdir().unwrap();
         let home = temp.path().canonicalize().unwrap();
@@ -2165,6 +2167,8 @@ fn hooks_left_by_an_older_release_name_the_command_that_restores_reporting() {
         let warning = row["warning"].as_str().unwrap();
         assert!(warning.contains("Restart omp"), "{warning}");
         assert_eq!(warning.contains("does not report live"), !reports);
+        assert_eq!(warning.contains("works, but"), reports);
+        assert_eq!(warning.contains("not token usage"), reports);
         assert_eq!(
             status(&["--home", home.to_str().unwrap()])["fix_command"],
             format!("{fix} --home '{}'", home.display())
@@ -2194,6 +2198,7 @@ fn hooks_left_by_an_older_release_name_the_command_that_restores_reporting() {
         let saved = Connection::load(&home, Agent::Omp).unwrap().unwrap();
         assert_eq!(saved.when_unreachable, WhenUnreachable::Block);
         let upgraded = fs::read_to_string(&extension).unwrap();
+        assert!(upgraded.contains("message_end"));
         // The printed command and a plain setup agree.
         fs::write(&extension, &installed).unwrap();
         run(&fix.split(' ').skip(1).collect::<Vec<_>>());
@@ -6256,4 +6261,376 @@ fn protobuf_wire_format_uploads_gzipped_spans_identical_to_json() {
     assert_eq!(cli_report["agent"], "relay-agent");
     assert_eq!(cli_report["spans_accepted"], 8);
     assert!(server.protobuf_count() > proto_before);
+}
+
+#[cfg(unix)]
+mod live_usage {
+    use super::*;
+
+    /// Runs the hook as the extension does once a model response has finished.
+    fn report_response(
+        home: &std::path::Path,
+        agent: &str,
+        file: &std::path::Path,
+        timestamp: u64,
+    ) {
+        let mut hook = isolated_command(env!("CARGO_BIN_EXE_gentrail"), home)
+            .args(["hook", "--scope", "user", "--mode", "enforce", "--home"])
+            .arg(home)
+            .args(["--agent", agent])
+            .stdin(std::process::Stdio::piped())
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::piped())
+            .spawn()
+            .unwrap();
+        let event = json!({
+            "hook_event_name": "MessageEnd", "session_file": file, "timestamp": timestamp
+        });
+        let mut stdin = hook.stdin.take().unwrap();
+        stdin.write_all(event.to_string().as_bytes()).unwrap();
+        drop(stdin);
+        let output = hook.wait_with_output().unwrap();
+        // Whatever happens to a report, the agent never hears about it.
+        assert!(output.status.success(), "{output:?}");
+        assert!(output.stdout.is_empty() && output.stderr.is_empty());
+    }
+
+    fn session_line(value: Value) -> String {
+        format!("{value}\n")
+    }
+
+    const RESPONSE_AT: u64 = 1_781_000_000_000;
+
+    /// A response as omp saves it. The entry is dated after the message inside it.
+    fn response_line(number: u64, usage: Value) -> String {
+        let at = RESPONSE_AT + number * 60_000;
+        let saved = chrono::DateTime::from_timestamp_millis(at as i64 + 1_234).unwrap();
+        session_line(json!({
+            "type": "message", "id": format!("entry-{number}"), "parentId": "PRIVATE_PARENT",
+            "timestamp": saved.to_rfc3339(),
+            "message": {
+                "role": "assistant", "model": "demo-model", "timestamp": at, "usage": usage,
+                "content": [
+                    {"type": "text", "text": "PRIVATE_REPLY"},
+                    {"type": "toolCall", "id": format!("call-{number}"), "name": "bash",
+                        "arguments": {"command": "PRIVATE_COMMAND"}}
+                ]
+            }
+        }))
+    }
+
+    fn append(path: &std::path::Path, text: &str) {
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        let mut file = fs::OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(path)
+            .unwrap();
+        file.write_all(text.as_bytes()).unwrap();
+    }
+
+    fn number_attribute(span: &Value, key: &str) -> Option<i64> {
+        let list = span["attributes"].as_array().unwrap();
+        let value = &list.iter().find(|a| a["key"] == key)?["value"]["intValue"];
+        value.as_i64().or_else(|| value.as_str()?.parse().ok())
+    }
+
+    /// Usage records and their tokens, stored as the server does it: the first copy
+    /// of a trace stays, and later ones change nothing.
+    #[derive(Default)]
+    struct StoredUsage(BTreeMap<String, Value>);
+
+    impl StoredUsage {
+        /// Returns how many of the received records were new.
+        fn receive(&mut self, server: &MockServer) -> (usize, usize) {
+            let (mut received, before) = (0, self.0.len());
+            for span in uploaded_spans(server) {
+                if span_text(&span, "gentrail.usage.record") != Some("true") {
+                    continue;
+                }
+                received += 1;
+                let trace = span["traceId"].as_str().unwrap().to_owned();
+                let stored = self.0.entry(trace).or_insert_with(|| span.clone());
+                assert_eq!(*stored, span, "both copies must agree in every field");
+            }
+            (received, self.0.len() - before)
+        }
+
+        fn tokens(&self) -> i64 {
+            self.0
+                .values()
+                .map(|span| number_attribute(span, "gen_ai.usage.total_tokens").unwrap())
+                .sum()
+        }
+    }
+
+    #[test]
+    fn a_response_reported_live_is_the_same_record_when_its_history_is_imported() {
+        let server = MockServer::start("live-usage", "allow");
+        server.set_controls("200 OK", json!({"controls": {}, "session_project": "on"}));
+        for agent in [Agent::Omp, Agent::Pi] {
+            let temp = tempfile::tempdir().unwrap();
+            let home = temp.path().canonicalize().unwrap();
+            let name = agent.name();
+            connect(&server, &home, agent, "live-usage");
+            let project = home.join(format!(".{name}/agent/sessions/-demo-"));
+            let main = project.join("main-1.jsonl");
+            let scout = project.join("main-1/Scout.jsonl");
+            let usage = |input: u64| json!({"input": input, "output": 20, "cacheRead": 7, "cacheWrite": 3, "cost": {"total": 0.5}});
+            let prompt = session_line(json!({
+                "type": "message", "id": "prompt", "message": {"role": "user", "content": "PRIVATE_PROMPT"}
+            }));
+            let mut stored = StoredUsage::default();
+
+            append(
+                &main,
+                &session_line(json!({"type": "session", "id": "main-1", "cwd": "/work/acme-api"})),
+            );
+            append(&main, &prompt);
+            append(&main, &response_line(1, usage(100)));
+            report_response(&home, name, &main, RESPONSE_AT + 60_000);
+            assert_eq!(stored.receive(&server), (1, 1));
+            append(&main, &response_line(2, usage(200)));
+            report_response(&home, name, &main, RESPONSE_AT + 120_000);
+            assert_eq!(stored.receive(&server), (1, 1));
+            // A project hook and a personal hook can both report one response.
+            report_response(&home, name, &main, RESPONSE_AT + 120_000);
+            assert_eq!(stored.receive(&server), (1, 0));
+            append(
+                &scout,
+                &session_line(json!({
+                    "type": "session", "id": "scout", "parentSession": "main-1", "forkTrigger": "task"
+                })),
+            );
+            append(&scout, &response_line(3, usage(400)));
+            report_response(&home, name, &scout, RESPONSE_AT + 180_000);
+            assert_eq!(stored.receive(&server), (1, 1));
+            assert_eq!(stored.tokens(), 100 + 200 + 400 + 3 * 30);
+
+            let import =
+                || import_history_with_options(&home, agent, &whole_history(), None).unwrap();
+            assert_eq!(import().usage_records_found, 3);
+            assert_eq!(stored.receive(&server), (3, 0));
+            assert_eq!(stored.tokens(), 790);
+
+            // The agent can move a session to another project, put a title before
+            // it, or remove a failed response. Each changes the place in the file
+            // that an import would otherwise use to tell records apart.
+            let moved = project.with_file_name("-other-").join("main-1.jsonl");
+            let text = fs::read_to_string(&main).unwrap();
+            append(
+                &moved,
+                &session_line(json!({"type": "title", "title": "PRIVATE_TITLE"})),
+            );
+            append(&moved, &text.replace(&prompt, ""));
+            fs::remove_file(&main).unwrap();
+            import();
+            let spans = uploaded_spans(&server);
+            let ids: BTreeSet<_> = spans
+                .iter()
+                .filter(|s| span_text(s, "gentrail.usage.record") == Some("true"))
+                .map(|s| s["traceId"].as_str().unwrap().to_owned())
+                .collect();
+            assert_eq!(ids, stored.0.keys().cloned().collect());
+
+            // What stays on this machine to make that work has no names in it.
+            let list = home.join(".gentrail/live-usage");
+            for file in fs::read_dir(&list).unwrap().flatten() {
+                let text = fs::read_to_string(file.path()).unwrap();
+                assert!(
+                    text.lines().all(
+                        |line| line.len() == 65 && line.split(' ').all(|part| part.len() == 32)
+                    )
+                );
+                use std::os::unix::fs::PermissionsExt as _;
+                let mode =
+                    |path: &std::path::Path| fs::metadata(path).unwrap().permissions().mode();
+                assert_eq!(mode(&file.path()) & 0o777, 0o600);
+                assert_eq!(mode(&list) & 0o777, 0o700);
+            }
+        }
+    }
+
+    #[test]
+    fn a_live_usage_report_sends_no_more_than_an_import_and_only_known_counts() {
+        let server = MockServer::start("live-private", "allow");
+        let temp = tempfile::tempdir().unwrap();
+        let home = temp.path().canonicalize().unwrap();
+        let main = home.join(".omp/agent/sessions/-demo-/main-1.jsonl");
+        append(
+            &main,
+            &session_line(
+                json!({"type": "session", "id": "main-1", "cwd": "/work/client/acme-api"}),
+            ),
+        );
+        append(
+            &main,
+            &response_line(1, json!({"input": 100, "output": 0, "cacheWrite": null})),
+        );
+        append(&main, &response_line(2, json!({})));
+        let first = || {
+            report_response(&home, "omp", &main, RESPONSE_AT + 60_000);
+            server.take_otlp()
+        };
+
+        // Without an account nothing is sent, noted or asked.
+        assert!(first().is_empty());
+        assert!(!home.join(".gentrail/live-usage").exists());
+
+        // The server keeps the first copy. Don't send one while it's unknown
+        // whether the organization wants folder names in it.
+        connect(&server, &home, Agent::Omp, "live-private");
+        server.set_controls("503 Service Unavailable", json!({}));
+        assert!(first().is_empty());
+
+        server.set_controls("200 OK", json!({"controls": {}}));
+        let hidden = first();
+        assert!(!serde_json::to_string(&hidden).unwrap().contains("acme-api"));
+        server.set_controls("200 OK", json!({"controls": {}, "session_project": "on"}));
+        let posts = first();
+        let payload = serde_json::to_string(&posts).unwrap();
+        for private in ["PRIVATE", "/work", "client/", ".omp", "main-1.jsonl"] {
+            assert!(!payload.contains(private), "{private} left the machine");
+        }
+        let spans = otlp_spans(&posts);
+        assert_eq!(spans.len(), 1, "tool calls have their own reports");
+        let span = &spans[0];
+        assert_eq!(
+            span_text(span, "gentrail.session.project"),
+            Some("acme-api")
+        );
+        let count = |key: &str| number_attribute(span, key);
+        assert_eq!(count("gen_ai.usage.input_tokens"), Some(100));
+        assert_eq!(count("gen_ai.usage.output_tokens"), Some(0));
+        assert_eq!(count("gen_ai.usage.total_tokens"), Some(100));
+        for unknown in [
+            "gen_ai.usage.cache_read.input_tokens",
+            "gentrail.usage.cache_read_tokens",
+            "gen_ai.usage.cache_creation.input_tokens",
+            "gentrail.usage.cache_write_5m_tokens",
+            "gentrail.usage.cache_write_1h_tokens",
+        ] {
+            assert_eq!(count(unknown), None, "{unknown}");
+        }
+        assert!(!payload.contains("cost"));
+
+        // An import reads only the agent's own session folder.
+        let elsewhere = home.join("elsewhere.jsonl");
+        fs::copy(&main, &elsewhere).unwrap();
+        report_response(&home, "omp", &elsewhere, RESPONSE_AT + 60_000);
+        assert!(server.take_otlp().is_empty());
+    }
+
+    #[test]
+    fn a_connected_extension_reports_usage_without_holding_up_the_agent() {
+        let temp = tempfile::tempdir().unwrap();
+        let home = temp.path().canonicalize().unwrap();
+        if !isolated_command("node", &home)
+            .arg("--version")
+            .output()
+            .is_ok_and(|out| out.status.success())
+        {
+            return;
+        }
+        let server = MockServer::start("live-extension", "allow");
+        let gentrail = |args: &[&str]| {
+            let output = isolated_command(env!("CARGO_BIN_EXE_gentrail"), &home)
+                .args(args)
+                .args(["--agent", "omp"])
+                .output()
+                .unwrap();
+            assert!(output.status.success(), "{output:?}");
+        };
+        let extension = home.join(".omp/agent/extensions/gentrail-local-user.js");
+        // An agent that was never connected has nobody to report to.
+        gentrail(&["hooks", "install", "--mode", "observe"]);
+        let local = fs::read_to_string(&extension).unwrap();
+        assert!(!local.contains("message_end"));
+        gentrail(&["hooks", "remove"]);
+
+        connect(&server, &home, Agent::Omp, "live-extension");
+        gentrail(&["setup", "--mode", "enforce", "--import", "no"]);
+        let main = home.join(".omp/agent/sessions/-demo-/main-1.jsonl");
+        fs::create_dir_all(main.parent().unwrap()).unwrap();
+        // omp creates the file only after it has told the extension.
+        let script = r#"
+        import {appendFileSync, readFileSync} from "node:fs";
+        const [file, text, timestamp, executable] = process.argv.slice(1);
+        let source = readFileSync(".omp/agent/extensions/gentrail-local-user.js", "utf8");
+        if (executable) source = source.replace(/"executable":"[^"]*"/, '"executable":' + JSON.stringify(executable));
+        const extension = await import("data:text/javascript;base64," + Buffer.from(source).toString("base64"));
+        const handlers = {};
+        extension.default({on(name, handler) { handlers[name] = handler; }});
+        const ctx = {sessionManager:{getSessionId:()=>"main-1", getSessionFile:()=>file}};
+        const usage = {input:100, output:20, cacheRead:0, cacheWrite:0, cost:{total:0.5}};
+        const content = [{type:"text", text:"PRIVATE_REPLY"}];
+        const end = (message, context) => {
+          const started = performance.now();
+          const result = handlers.message_end({type:"message_end", message}, context);
+          if (result !== undefined) throw new Error("the event was changed");
+          return performance.now() - started;
+        };
+        end({role:"user", content, timestamp:Number(timestamp)}, ctx);
+        end({role:"assistant", content, timestamp:Number(timestamp)}, ctx);
+        end({role:"assistant", content, usage, timestamp:Number(timestamp)}, {});
+        const took = end({role:"assistant", content, usage, timestamp:Number(timestamp)}, ctx);
+        if (took > 500) throw new Error("the agent waited " + took + " ms");
+        if (text) appendFileSync(file, text);
+    "#;
+        let header = session_line(json!({"type": "session", "id": "main-1", "cwd": "/work/demo"}));
+        let usage = json!({"input": 100, "output": 20, "cacheRead": 0, "cacheWrite": 0});
+        let text = header + &response_line(1, usage);
+        let timestamp = (RESPONSE_AT + 60_000).to_string();
+        let run = |text: &str, executable: &str| {
+            let started = std::time::Instant::now();
+            let output = isolated_command("node", &home)
+                .args(["--input-type=module", "-e", script])
+                .args([main.to_str().unwrap(), text, &timestamp, executable])
+                .output()
+                .unwrap();
+            assert!(output.status.success(), "{output:?}");
+            started.elapsed()
+        };
+        let wait_for = |ready: &dyn Fn() -> bool| {
+            for _ in 0..100 {
+                if ready() {
+                    return;
+                }
+                thread::sleep(std::time::Duration::from_millis(100));
+            }
+            panic!("nothing arrived");
+        };
+
+        run(&text, "");
+        wait_for(&|| !server.received_otlp.lock().unwrap().is_empty());
+        let spans = uploaded_spans(&server);
+        assert_eq!(spans.len(), 1);
+        assert_eq!(
+            number_attribute(&spans[0], "gen_ai.usage.total_tokens"),
+            Some(120)
+        );
+
+        // A slow or missing program changes nothing for the agent, and what it is
+        // told has no message content in it.
+        let slow = home.join("slow");
+        let seen = home.join("seen.json");
+        fs::write(
+            &slow,
+            format!(
+                "#!/bin/sh\ncat > '{}.part'\nmv '{0}.part' '{0}'\nsleep 10\n",
+                seen.display()
+            ),
+        )
+        .unwrap();
+        use std::os::unix::fs::PermissionsExt as _;
+        fs::set_permissions(&slow, fs::Permissions::from_mode(0o700)).unwrap();
+        assert!(run("", slow.to_str().unwrap()) < std::time::Duration::from_secs(10));
+        wait_for(&|| seen.exists());
+        let told: Value = serde_json::from_slice(&fs::read(&seen).unwrap()).unwrap();
+        assert_eq!(
+            told,
+            json!({"hook_event_name": "MessageEnd", "session_file": main, "timestamp": RESPONSE_AT + 60_000})
+        );
+        run("", "/nonexistent/gentrail");
+    }
 }

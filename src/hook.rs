@@ -160,6 +160,15 @@ fn run_checked(
     input: &mut impl Read,
 ) -> Result<Outcome, String> {
     let raw_input = read_bounded(input)?;
+    let raw_json = serde_json::from_slice::<Value>(&raw_input).unwrap_or_default();
+    let event_name = raw_json["hook_event_name"].as_str();
+    // A finished response is not a tool call, so no rule applies to it.
+    if event_name == Some(crate::saas::live_usage::EVENT)
+        && let (Some(home), Some(agent)) = (home, agent)
+    {
+        let _ = crate::saas::live_usage::report(home, agent, &raw_input);
+        return Ok(Outcome::Allow);
+    }
     let connected = match (home, agent) {
         (Some(home), Some(agent)) => {
             serde_json::from_slice::<crate::saas::live::Event<'_>>(&raw_input)
@@ -168,10 +177,7 @@ fn run_checked(
         }
         _ => None,
     };
-    if let Ok(raw_json) = serde_json::from_slice::<Value>(&raw_input)
-        && let Some(event_name) = raw_json["hook_event_name"].as_str()
-        && matches!(event_name, "PostToolUse" | "PostToolUseFailure")
-    {
+    if let Some(event_name @ ("PostToolUse" | "PostToolUseFailure")) = event_name {
         if let Some(tool_name) = raw_json["tool_name"].as_str() {
             let session_id = raw_json["session_id"].as_str();
             let tool_input = raw_json.get("tool_input").unwrap_or(&Value::Null);
