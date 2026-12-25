@@ -236,6 +236,15 @@ tool, as in `risky_action_tools`. A tool that Gentrail doesn't recognize is
 `unknown`. It leaves out outputs of unknown size, such as images and output that
 Antigravity cut off. It is `null` if no size is known.
 
+`usage.plan_limits` has the plan and limits that Codex last recorded in its
+session files: how much of each window was used, how long the window is and when
+it resets. It describes the moment in `recorded_at`, so the part used no longer
+applies once `resets_at` has passed. If you use several accounts, only the
+newest record of each limit is shown, because the files don't say which account
+it was. It is `null` if there is no such record. That doesn't mean that you use
+an API key. Credit balances and spending limits are left out, and `connect` and
+`history-import` don't send any of this.
+
 Rule hooks observe Claude Code, Codex, pi, omp and Antigravity (agy) tool calls
 locally. Choose one agent or use `--agent all` for all five:
 

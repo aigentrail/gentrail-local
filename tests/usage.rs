@@ -530,6 +530,95 @@ fn tool_outputs_are_counted_by_size_and_kind_of_tool() {
 }
 
 #[test]
+fn the_newest_codex_plan_limits_are_shown() {
+    let seconds = |at: &str| at.parse::<chrono::DateTime<chrono::Utc>>().unwrap();
+    let event = |at: &str, info: Value, limits: Value| {
+        let payload = json!({"type":"token_count","info":info,"rate_limits":limits});
+        codex(at, "event_msg", payload)
+    };
+    let limits = |plan: &str, used: f64, reset: &str| {
+        json!({"limit_id":"codex","plan_type":plan,
+            "primary":{"used_percent":used,"window_minutes":10_080,
+                "resets_at":seconds(reset).timestamp()},
+            "secondary":null,
+            "credits":{"has_credits":true,"unlimited":false,"balance":"synthetic-balance"},
+            "individual_limit":{"limit":"synthetic-limit","used":"1","remaining_percent":9,
+                "resets_at":1}})
+    };
+    let prompt = |at: &str| codex(at, "event_msg", json!({"type":"user_message"}));
+    let count = |at: &str| codex_count(at, [1000, 0, 100], Some([1000, 0, 100]));
+    let mut first = count("2026-01-10T10:00:00Z");
+    first["payload"]["rate_limits"] = limits("plus", 12.0, "2026-01-17T00:00:00Z");
+    let mut repeated = count("2026-01-20T10:00:00Z");
+    // The total is the same as before, so only the limits are new.
+    repeated["payload"]["rate_limits"] = limits("pro", 101.256, "2026-01-27T00:00:00Z");
+    let model = json!({"limit_id":"codex_model","plan_type":"not a label",
+        "primary":{"used_percent":0.0},"secondary":{"used_percent":-1.0}});
+
+    let home = tempfile::tempdir().unwrap();
+    let path = ".codex/sessions/2026/01/10/rollout-new.jsonl";
+    write(home.path(), path, &[prompt("2026-01-10T09:00:00Z"), first]);
+    scan_all_ways(home.path(), END);
+    write(
+        home.path(),
+        path,
+        &[
+            repeated,
+            event("2026-01-20T11:00:00Z", Value::Null, model),
+            // A copy of an old event, and one after the window.
+            event(
+                "2026-01-21T10:00:00Z",
+                Value::Null,
+                limits("plus", 12.0, "2026-01-17T00:00:00Z"),
+            ),
+            event(
+                "2026-02-02T10:00:00Z",
+                Value::Null,
+                limits("free", 1.0, "2026-02-09T00:00:00Z"),
+            ),
+        ],
+    );
+    // The order of the files doesn't matter.
+    let older = event(
+        "2026-01-19T10:00:00Z",
+        Value::Null,
+        limits("team", 5.0, "2026-01-26T00:00:00Z"),
+    );
+    for name in ["rollout-a.jsonl", "rollout-z.jsonl"] {
+        let records = [prompt("2026-01-19T09:00:00Z"), older.clone()];
+        write(
+            home.path(),
+            &format!(".codex/sessions/2026/01/10/{name}"),
+            &records,
+        );
+    }
+    let report = scan_all_ways(home.path(), END);
+    let usage = report.usage_json();
+    assert_eq!(
+        usage["plan_limits"],
+        json!([
+            {"agent":"codex","plan":"pro","limit":"codex","recorded_at":"2026-01-20T10:00:00Z",
+                "windows":[{"window_minutes":10_080,"used_percent":101.26,
+                    "resets_at":"2026-01-27T00:00:00Z"}]},
+            {"agent":"codex","plan":null,"limit":"codex_model",
+                "recorded_at":"2026-01-20T11:00:00Z",
+                "windows":[{"window_minutes":null,"used_percent":0.0,"resets_at":null}]},
+        ])
+    );
+    assert_eq!(usage["tokens"], 1100);
+    // Balances stay out, and the `connect` upload has none of this.
+    assert!(!usage.to_string().contains("synthetic"));
+    let uploaded = serde_json::to_string(&report).unwrap();
+    assert!(!uploaded.contains("plan_limits") && !uploaded.contains("codex_model"));
+
+    // Without a record the plan is unknown.
+    let home = tempfile::tempdir().unwrap();
+    write(home.path(), path, &[count("2026-01-10T10:00:00Z")]);
+    let usage = scan_all_ways(home.path(), END).usage_json();
+    assert_eq!(usage.get("plan_limits"), Some(&Value::Null));
+}
+
+#[test]
 fn a_response_split_between_two_scans_counts_once() {
     let home = tempfile::tempdir().unwrap();
     let path = ".claude/projects/shop/session.jsonl";

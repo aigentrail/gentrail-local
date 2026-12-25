@@ -4,11 +4,12 @@ use crate::agent::{Diagnostics, RiskPattern, ToolClass};
 use crate::model_prices::{self, ModelPrice};
 use crate::report::{
     CallOutcomes, CostSavingsSummary, Counts, Coverage, LARGE_OUTPUT_CHARACTERS, OutputSizes,
-    ProjectMetrics, Report, Source, SupportingUsage, format_count,
+    PlanLimit, ProjectMetrics, Report, Source, SupportingUsage, format_count,
 };
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value, json};
+use std::collections::btree_map::Entry;
 
 /// Token counts of one or more model responses. `cache_write_1h` is a part of
 /// `cache_write`. The other counts don't overlap.
@@ -58,6 +59,7 @@ pub(crate) struct Response {
 /// A model that the log leaves out, or one of too many.
 const UNKNOWN_MODEL: &str = "unknown";
 const MODELS_MAX: usize = 32;
+const LIMITS_MAX: usize = 16;
 
 /// A purpose that the log leaves out or that isn't a plain label.
 const UNKNOWN_PURPOSE: &str = "unknown";
@@ -266,6 +268,45 @@ impl ProjectMetrics {
                 characters,
                 over_20000_characters: (characters > LARGE_OUTPUT_CHARACTERS).into(),
             });
+    }
+
+    /// Limits are a state and not a sum, so only the newest record counts.
+    pub(crate) fn record_limit(&mut self, limit: PlanLimit) {
+        let id = limit.limit.clone().unwrap_or_default();
+        let known = self.plan_limits.len();
+        match self.plan_limits.entry(id) {
+            Entry::Occupied(mut newest) if limit.recorded_at >= newest.get().recorded_at => {
+                newest.insert(limit);
+            }
+            Entry::Vacant(free) if known < LIMITS_MAX => {
+                free.insert(limit);
+            }
+            _ => {}
+        }
+    }
+
+    /// Null when no plan limit was recorded. That doesn't mean that there is none.
+    fn plan_limits_json(&self) -> Value {
+        if self.plan_limits.is_empty() {
+            return Value::Null;
+        }
+        let limits = self.plan_limits.values().map(|limit| {
+            let windows = limit.windows.iter().map(|window| {
+                json!({
+                    "window_minutes": window.window_minutes,
+                    "used_percent": window.used_basis_points as f64 / 100.0,
+                    "resets_at": window.resets_at,
+                })
+            });
+            json!({
+                "agent": Source::Codex.identity().0,
+                "plan": limit.plan,
+                "limit": limit.limit,
+                "recorded_at": limit.recorded_at,
+                "windows": windows.collect::<Vec<_>>(),
+            })
+        });
+        Value::Array(limits.collect())
     }
 
     /// Null when no output has a known size.
@@ -505,6 +546,7 @@ impl Report {
         json["supporting_requests"] = metrics.supporting_json();
         json["failed_model_calls"] = metrics.failed_calls_json();
         json["tool_output_sizes"] = metrics.output_sizes_json();
+        json["plan_limits"] = metrics.plan_limits_json();
         json
     }
 

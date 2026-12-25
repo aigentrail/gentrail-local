@@ -57,6 +57,9 @@ and this project adheres to
 - `scan --json` now has `usage.tool_output_sizes`, the number of tool outputs
   with a known size, their characters and how many had more than 20,000
   characters, in total and by the kind of tool. The other totals are unchanged.
+- `scan --json` now has `usage.plan_limits`, the plan and the limits that Codex
+  last recorded in its session files, with the part used and the time of the
+  reset. It is `null` if Codex recorded none. Gentrail does not upload it.
 - `history-import` and connected hooks now also send how many characters of text
   a tool's output had, never the text. The size is left out if the history or
   the hook doesn't show the whole text that the model got. Importing again fills

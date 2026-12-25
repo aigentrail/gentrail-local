@@ -825,10 +825,16 @@ impl RecordState {
         ) {
             return;
         }
-        let Some(message) = serde_json::from_slice::<Value>(raw)
-            .ok()
-            .and_then(|record| self.rollout.message(&record, in_window, false))
-        else {
+        let Ok(record) = serde_json::from_slice::<Value>(raw) else {
+            return;
+        };
+        if in_window
+            && let Some(at) = entry.timestamp
+            && let Some(limit) = crate::codex_rollout::plan_limit(&record["payload"], at)
+        {
+            self.session_metrics.record_limit(limit);
+        }
+        let Some(message) = self.rollout.message(&record, in_window, false) else {
             return;
         };
         let count = |key: &str| message["usage"][key].as_u64().unwrap_or_default();
