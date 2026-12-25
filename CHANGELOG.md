@@ -13,6 +13,9 @@ and this project adheres to
 - `history-import` and `saas sync` no longer fail when there is nothing to send
   and Gentrail can't say whether your organization allows folder names. If there
   is something to send, they still stop before uploading anything.
+- `scan --json` now shows `repeated_tool_approaches` next to `retry_loops`. It
+  counts the same tool failing three times in a row with different input, which
+  `retry_loops` leaves out. The `connect` upload is unchanged.
 
 ## [0.8.13] - 2026-12-24
 

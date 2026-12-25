@@ -616,7 +616,7 @@ pub fn format_count(value: u64) -> String {
     formatted
 }
 
-fn serialize_timestamp<S: serde::Serializer>(
+pub(crate) fn serialize_timestamp<S: serde::Serializer>(
     timestamp: &DateTime<Utc>,
     serializer: S,
 ) -> Result<S::Ok, S::Error> {

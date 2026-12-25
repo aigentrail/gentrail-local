@@ -35,6 +35,13 @@ fn dry_run_and_decline_keep_exact_redacted_summary_local() -> Result<(), Box<dyn
     let mut counts: serde_json::Value = serde_json::from_slice(&scan.stdout)?;
     let usage = counts.as_object_mut().and_then(|scan| scan.remove("usage"));
     assert!(usage.is_some());
+    // Nor `repeated_tool_approaches`, which stays on this machine.
+    for agent in ["claude", "codex", "pi", "omp", "agy"] {
+        let local = counts[agent]
+            .as_object_mut()
+            .and_then(|agent| agent.remove("repeated_tool_approaches"));
+        assert!(local.is_some(), "{agent}");
+    }
     for (index, flags, answer) in [
         (0, vec!["--dry-run", "--yes"], "yes\n"),
         (1, vec![], "no\n"),

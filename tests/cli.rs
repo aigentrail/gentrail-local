@@ -60,6 +60,7 @@ fn scan_matches_go_fixture_and_never_exposes_transcript_data()
             "correction_turns":0, "repeated_prompts":0, "rapid_aborts":0,
             "tool_failure_streaks":u64::from(agent == "claude")
         });
+        go_reference[agent]["repeated_tool_approaches"] = serde_json::json!(0);
     }
     go_reference["usage"] = Value::Null;
     assert_eq!(actual, go_reference);
@@ -93,6 +94,45 @@ fn scan_matches_go_fixture_and_never_exposes_transcript_data()
         assert!(!text.contains(private));
     }
     assert!(!text.contains(home.path().to_string_lossy().as_ref()));
+    Ok(())
+}
+
+#[test]
+fn scan_json_counts_repeated_approaches_apart_from_retry_loops()
+-> Result<(), Box<dyn std::error::Error>> {
+    let home = TempDir::new()?;
+    let project = home.path().join(".claude/projects/project");
+    fs::create_dir_all(&project)?;
+    let mut lines = String::from(
+        r#"{"timestamp":"2026-01-02T00:00:00Z","type":"user","message":{"content":"synthetic task"}}
+"#,
+    );
+    for attempt in 1..=3 {
+        lines.push_str(&format!(
+            r#"{{"timestamp":"2026-01-03T00:00:0{attempt}Z","type":"assistant","message":{{"content":[{{"type":"tool_use","id":"call-{attempt}","name":"Bash","input":{{"command":"false {attempt}"}}}}]}}}}
+{{"timestamp":"2026-01-03T00:00:0{attempt}Z","type":"user","message":{{"content":[{{"type":"tool_result","tool_use_id":"call-{attempt}","is_error":true,"content":"failed"}}]}}}}
+"#
+        ));
+    }
+    fs::write(project.join("session.jsonl"), lines)?;
+    // The second plain scan reads the saved history instead of the log.
+    for extra in [&[][..], &[], &["--recommendations"]] {
+        let output = succeeded(
+            gentrail()
+                .args(["scan", "--json", "--home"])
+                .arg(home.path())
+                .args(["--as-of", "2026-02-01T00:00:00Z"])
+                .args(extra)
+                .output()?,
+        );
+        let report: Value = serde_json::from_slice(&output)?;
+        assert_eq!(report["claude"]["failed_tool_calls"], 3, "{extra:?}");
+        assert_eq!(report["claude"]["retry_loops"], 0, "{extra:?}");
+        assert_eq!(report["claude"]["repeated_tool_approaches"], 1, "{extra:?}");
+        for agent in ["codex", "pi", "omp", "agy"] {
+            assert_eq!(report[agent]["repeated_tool_approaches"], 0, "{agent}");
+        }
+    }
     Ok(())
 }
 

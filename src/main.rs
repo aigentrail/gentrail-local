@@ -613,6 +613,7 @@ fn run(arguments: impl Iterator<Item = OsString>) -> Result<ExitCode, String> {
                     }
                     let mut val = serde_json::to_value(&result)
                         .map_err(|e| format!("serialize scan analysis: {e}"))?;
+                    result.report.add_local_counts(&mut val);
                     if let Some(obj) = val.as_object_mut() {
                         obj.insert("summary".to_owned(), summary);
                         obj.insert("usage".to_owned(), result.report.usage_json());
