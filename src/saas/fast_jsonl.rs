@@ -3,6 +3,7 @@
 //! Borrows strings and raw tool-argument slices directly from the caller's
 //! reusable line buffer and skips prose, thinking blocks, and tool outputs via
 //! `serde::de::IgnoredAny` without allocating heap DOM trees.
+use super::TokenCounts;
 use serde::Deserialize;
 use serde::de::{Deserializer, IgnoredAny, MapAccess, SeqAccess, Visitor};
 use serde_json::value::RawValue;
@@ -271,10 +272,10 @@ pub(super) struct FastOutcomeMeta {
 
 #[derive(Default, Deserialize)]
 pub(super) struct FastCacheCreation {
-    #[serde(default, deserialize_with = "de_lossy_i64")]
-    pub ephemeral_5m_input_tokens: i64,
-    #[serde(default, deserialize_with = "de_lossy_i64")]
-    pub ephemeral_1h_input_tokens: i64,
+    #[serde(default, deserialize_with = "de_opt_i64")]
+    pub ephemeral_5m_input_tokens: Option<i64>,
+    #[serde(default, deserialize_with = "de_opt_i64")]
+    pub ephemeral_1h_input_tokens: Option<i64>,
 }
 
 #[derive(Default, Deserialize)]
@@ -308,29 +309,25 @@ fn de_recorded_cost<'de, D: Deserializer<'de>>(deserializer: D) -> Result<Option
 }
 
 impl FastUsage {
-    pub fn counts(&self) -> (i64, i64, i64, i64, i64) {
-        let input = self.input.or(self.input_tokens).unwrap_or(0).max(0);
-        let output = self.output.or(self.output_tokens).unwrap_or(0).max(0);
-        let cache_read = self
-            .cache_read
-            .or(self.cache_read_input_tokens)
-            .unwrap_or(0)
-            .max(0);
-        let (cw5, cw1) = if let Some(cc) = &self.cache_creation {
-            (
-                cc.ephemeral_5m_input_tokens.max(0),
-                cc.ephemeral_1h_input_tokens.max(0),
-            )
-        } else {
-            (
-                self.cache_write
-                    .or(self.cache_creation_input_tokens)
-                    .unwrap_or(0)
-                    .max(0),
-                0,
-            )
+    pub fn counts(&self) -> TokenCounts {
+        let known = |count: Option<i64>| count.map(|n| n.max(0));
+        let (cache_write_5m, cache_write_1h) = match &self.cache_creation {
+            Some(split) => (
+                known(split.ephemeral_5m_input_tokens),
+                known(split.ephemeral_1h_input_tokens),
+            ),
+            None => (
+                known(self.cache_write.or(self.cache_creation_input_tokens)),
+                None,
+            ),
         };
-        (input, output, cache_read, cw5, cw1)
+        TokenCounts {
+            input: known(self.input.or(self.input_tokens)),
+            output: known(self.output.or(self.output_tokens)),
+            cache_read: known(self.cache_read.or(self.cache_read_input_tokens)),
+            cache_write_5m,
+            cache_write_1h,
+        }
     }
 }
 
@@ -485,7 +482,7 @@ pub(super) enum FastTimestamp<'a> {
 }
 
 impl FastTimestamp<'_> {
-    fn to_ns(&self) -> Option<u64> {
+    pub fn to_ns(&self) -> Option<u64> {
         match self {
             Self::Str(s) => {
                 if let Ok(dt) = chrono::DateTime::parse_from_rfc3339(s)
@@ -765,8 +762,4 @@ fn de_opt_i64<'de, D: Deserializer<'de>>(deserializer: D) -> Result<Option<i64>,
         }
     }
     deserializer.deserialize_any(I64Visitor)
-}
-
-fn de_lossy_i64<'de, D: Deserializer<'de>>(deserializer: D) -> Result<i64, D::Error> {
-    Ok(de_opt_i64(deserializer)?.unwrap_or(0))
 }

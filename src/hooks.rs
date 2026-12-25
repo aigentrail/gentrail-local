@@ -149,7 +149,11 @@ pub fn upgrade(row: &Status, home: &Path, explicit_home: bool) -> Option<Upgrade
     }
     let (agent, scope) = (row.agent.name(), row.scope);
     let label = row.agent.label();
-    let problem = if row.saas {
+    let problem = if row.saas && matches!(row.agent, Agent::Pi | Agent::Omp) {
+        format!(
+            "The {scope} hook for {label} works, but an earlier Gentrail version wrote it. It reports tool calls live, but not token usage."
+        )
+    } else if row.saas {
         format!(
             "The {scope} hook for {label} was written by an earlier Gentrail version and misses newer reporting."
         )
@@ -680,15 +684,17 @@ fn pi_mode(
     if expected == text {
         return Some((kind, true));
     }
+    let current = pi_adapter(kind)?;
     // Exact legacy adapters (both local and prior SaaS) may be upgraded. Never discard user edits.
-    let with_results = PI_ADAPTER
-        .strip_suffix("}\n")
-        .map(|body| format!("{body}{PI_RESULTS}"))?;
+    let with_results = pi_adapter(Binding::Local(mode))?;
     let prior_results = with_results.replace(
         "        parent_tool_call_id: event.parentToolCallId ?? event.parent_tool_call_id,\n",
         "",
     );
-    if adapter == prior_results && expected.replace(&with_results, adapter) == text {
+    // Connected extensions reported results before they reported token usage.
+    if (adapter == prior_results || (kind.is_saas() && adapter == with_results))
+        && expected.replace(&current, adapter) == text
+    {
         return Some((kind, false));
     }
     if kind.is_saas() {
@@ -721,7 +727,7 @@ fn pi_mode(
         || adapter == previous_with_results
         || adapter == previous_current_results
         || adapter == original)
-        && expected.replace(&with_results, adapter) == text)
+        && expected.replace(&current, adapter) == text)
         .then_some((kind, false))
 }
 
@@ -875,13 +881,20 @@ fn binding(
     if kind.is_saas() {
         configuration["timeout"] = json!(kind.timeout_seconds() * 1000);
     }
-    let body = PI_ADAPTER
-        .strip_suffix("}\n")
-        .ok_or("invalid extension template")?;
-    let adapter = format!("{body}{PI_RESULTS}");
+    let adapter = pi_adapter(kind).ok_or("invalid extension template")?;
     Ok(format!(
         "// {marker}\nconst configuration = {configuration};\n{adapter}"
     ))
+}
+
+/// The code of an extension. Only a connected one reports token usage.
+fn pi_adapter(kind: Binding) -> Option<String> {
+    let checks = PI_ADAPTER.strip_suffix("}\n")?;
+    if !kind.is_saas() {
+        return Some(format!("{checks}{PI_RESULTS}"));
+    }
+    let results = PI_RESULTS.strip_suffix("}\n")?;
+    Some(format!("{PI_SPAWN}{checks}{results}{PI_USAGE}"))
 }
 
 // Pi's native extension boundary needs this small, dependency-free adapter.
@@ -927,6 +940,30 @@ const PI_RESULTS: &str = r#"  pi.on("tool_result", (event, context) => {
       });
     } catch {
       // A reporting failure must never change a tool's result.
+    }
+  });
+}
+"#;
+
+const PI_SPAWN: &str = "import { spawn } from \"node:child_process\";\n";
+
+// The agent runs this before it saves the response, so it can't wait for the
+// result. The separate process finds the response in the session file, which
+// also means that no content has to leave the extension.
+const PI_USAGE: &str = r#"  pi.on("message_end", (event, context) => {
+    try {
+      const message = event.message;
+      const session_file = context?.sessionManager?.getSessionFile?.();
+      if (message?.role !== "assistant" || !message.usage || !session_file) return;
+      const child = spawn(configuration.executable, configuration.arguments, {
+        cwd: configuration.root, detached: true, stdio: ["pipe", "ignore", "ignore"], windowsHide: true,
+      });
+      child.on("error", () => {});
+      child.stdin.on("error", () => {});
+      child.stdin.end(JSON.stringify({ hook_event_name: "MessageEnd", session_file, timestamp: message.timestamp }));
+      child.unref();
+    } catch {
+      // A reporting failure must never reach the agent.
     }
   });
 }

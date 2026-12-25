@@ -19,6 +19,12 @@ and this project adheres to
   of this run, so the total matches what the server stored. The JSON report has
   the earlier part as `spans_already_imported`. `setup --import yes` also
   accounts for every history file.
+- Live reporting for omp and pi includes token usage. A few seconds after a
+  model response finishes, the hook sends the same usage record that a history
+  import would send, so a later import doesn't count it twice. Until now, live
+  sessions showed 0 tokens and no cost before an import. The agent never waits
+  for this, and prompts, replies and paths are not sent. Installed hooks keep
+  working without it. `gentrail doctor` prints the command that updates them.
 
 ### Fixed
 
@@ -65,6 +71,8 @@ and this project adheres to
   reporting and enforcement are on, with the command that turns them on.
   `--online` also checks that the server accepts live reports. The sign-in
   commands that `scan` and `doctor` print now run as shown.
+- Imported usage records for Claude Code, omp and pi leave out token counts that
+  the agent didn't record. They used to be sent as 0.
 
 ## [0.8.12] - 2026-12-24
 

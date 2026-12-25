@@ -9,6 +9,9 @@ use serde::Deserialize;
 use serde_json::{Value, json, value::RawValue};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
+/// A slow collector must not erase a decision by exhausting the host timeout.
+const HOOK_TIMEOUT: Duration = Duration::from_millis(750);
+
 #[derive(Deserialize)]
 pub(crate) struct Event<'a> {
     pub hook_event_name: String,
@@ -155,7 +158,7 @@ impl Event<'_> {
             now_ns(),
             &subagent,
         );
-        send(conn, &spans);
+        send(conn, &spans, HOOK_TIMEOUT);
     }
 }
 
@@ -224,6 +227,7 @@ pub(super) fn report_check(
             "spanId": hex_id(&format!("{}{name}", req.invocation_id), 8),
             "startTimeUnixNano": now, "endTimeUnixNano": now, "attributes": attrs
         })],
+        HOOK_TIMEOUT,
     );
 }
 
@@ -243,7 +247,7 @@ pub(crate) fn verify_reporting(conn: &Connection) -> Result<(), String> {
     }
 }
 
-fn send(conn: &Connection, spans: &[Value]) {
+pub(super) fn send(conn: &Connection, spans: &[Value], timeout: Duration) {
     let payload = json!({
         "resourceSpans": [{
             "resource": {
@@ -260,9 +264,8 @@ fn send(conn: &Connection, spans: &[Value]) {
             }]
         }]
     });
-    // A slow collector must not erase a decision by exhausting the host timeout.
     if let Ok(body) = serde_json::to_vec(&payload) {
-        let _ = http_with_timeout(Duration::from_millis(750))
+        let _ = http_with_timeout(timeout)
             .post(&conn.trace_url())
             .header("Content-Type", "application/json")
             .header("Authorization", &format!("Bearer {}", conn.api_key))

@@ -14,6 +14,8 @@ additional or overridden harness definitions from
 | `omp`      | `.omp/agent/sessions`                                                        | Session header `parentSession`, `isSubagent`, inline `parentToolCallId`                                             | `.omp/agent/extensions/gentrail-local-user.js` (`tool_call`, `tool_result`)     |
 | `agy`      | `.gemini/antigravity-cli/conversations`, `.gemini/antigravity/conversations` | Sibling `brain/<parent>/.system_generated/{subagents,swarm}`, SQLite `parent_references`, `invoke_subagent`/`swarm` | `.gemini/config/hooks.json` (`PreToolUse`, `PostToolUse`, `PostToolUseFailure`) |
 
+Connected `pi` and `omp` hooks also handle `message_end`, to report token usage.
+
 When exporting to a Gentrail workspace, child subagent sessions fold into their
 parent `session.id` while preserving `gentrail.usage.subagent = "true"`,
 `gentrail.subagent = "true"`, `gentrail.parent_session_id`,
