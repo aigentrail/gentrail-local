@@ -27,6 +27,12 @@ use std::{
 
 type ScriptedTraceResponse = (String, Vec<(String, String)>, String);
 
+/// Modes such as `allow reserve 503` give a decision, then fail one later step.
+fn failing_step(mode: &str) -> Option<(&str, &str, &str)> {
+    let mut parts = mode.split(' ');
+    Some((parts.next()?, parts.next()?, parts.next()?))
+}
+
 struct MockServer {
     addr: String,
     received_otlp: Arc<Mutex<Vec<Value>>>,
@@ -367,6 +373,19 @@ impl MockServer {
                     let decision: Value = serde_json::from_str(&body).unwrap();
                     sent.lock().unwrap().push(decision.clone());
                     let (st, b) = match decide_mode {
+                        mode if let Some((answer, _, _)) = failing_step(mode) => {
+                            let id = decision["request_id"].as_str().unwrap();
+                            let response = json!({
+                                "request_id": id, "decision": answer.to_uppercase(),
+                                "rule":"check-env", "message":"Verify environment",
+                                "outcome":"verified",
+                                "admission":{"required":true,"protocol":"operation_v1",
+                                    "proposal_hash":"a".repeat(64),
+                                    "reserve_url":format!("/api/v1/decisions/{id}/admission")
+                                }
+                            });
+                            ("200 OK", response.to_string())
+                        }
                         "native" | "foreign-link" | "wrong-id" | "mismatch" | "missing-admission" | "gate" => {
                             let id = decision["request_id"].as_str().unwrap();
                             let mut response = json!({
@@ -426,7 +445,23 @@ impl MockServer {
                             "expires_at": now + if consume {10} else {20}
                         }
                     });
-                    ("200 OK".to_string(), Vec::new(), result.to_string())
+                    let step = if consume { "consume" } else { "reserve" };
+                    let (status, answer) = match failing_step(decide_mode) {
+                        Some((_, failing, failure)) if failing == step => match failure {
+                            "closed" => continue,
+                            "503" => ("503 Service Unavailable", "{}".to_owned()),
+                            "429" => ("429 Too Many Requests", "{}".to_owned()),
+                            "401" => ("401 Unauthorized", "{}".to_owned()),
+                            "garbled" => ("200 OK", "not a receipt".to_owned()),
+                            outcome => (
+                                "200 OK",
+                                json!({"decision":"BLOCK","outcome":outcome,"execution_authorized":false})
+                                    .to_string(),
+                            ),
+                        },
+                        _ => ("200 OK", result.to_string()),
+                    };
+                    (status.to_owned(), Vec::new(), answer)
                 } else if method == "POST" && path == "/v1/traces" {
                     if body.trim() == r#"{"resourceSpans":[]}"# {
                         let legacy_queued =
@@ -2809,6 +2844,121 @@ fn admission_requires_matching_request_origin_and_consumed_reservation() {
     }
 }
 
+#[test]
+fn a_later_step_without_an_answer_follows_the_unreachable_setting() {
+    let req = DecideRequest {
+        event_type: "tool_call".into(),
+        tool_name: "bash".into(),
+        tool_id: String::new(),
+        tool_args: json!({"command":"echo ok"}),
+        agent_id: "gentrail-omp".into(),
+        invocation_id: "a".repeat(32),
+        request_id: "b".repeat(64),
+    };
+    let check = |mode: &'static str, policy| {
+        let server = MockServer::start("synthetic-key", mode);
+        let conn =
+            Connection::new(Agent::Omp, &server.addr, "synthetic-key", None, policy).unwrap();
+        let response = decide(&conn, &req).unwrap();
+        // One attempt for each step. An interrupted consumption is not repeated.
+        let steps = if mode.contains("consume") { 2 } else { 1 };
+        assert_eq!(server.admissions.load(Ordering::Acquire), steps, "{mode}");
+        assert_eq!(response.outcome, "unavailable", "{mode}");
+        response
+    };
+    for mode in [
+        "allow reserve closed",
+        "allow reserve 503",
+        "allow reserve 429",
+        "allow reserve quota_unavailable",
+        "allow consume closed",
+        "allow consume 503",
+        "allow consume 429",
+        "allow consume quota_unavailable",
+    ] {
+        let allowed = check(mode, WhenUnreachable::Allow);
+        assert_eq!(allowed.parsed_decision(), Decision::Allow, "{mode}");
+        assert_eq!(allowed.rule, "unreachable-allow", "{mode}");
+        let blocked = check(mode, WhenUnreachable::Block);
+        assert_eq!(blocked.parsed_decision(), Decision::Block, "{mode}");
+        assert_eq!(blocked.rule, "admission-unconfirmed", "{mode}");
+    }
+    // The rule had already answered, so its warning is kept.
+    let warned = check("warn consume 503", WhenUnreachable::Allow);
+    assert_eq!(warned.parsed_decision(), Decision::Warn);
+    assert_eq!(warned.rule, "check-env");
+    assert_eq!(warned.message, "Verify environment");
+    // A refusal is an answer, and a missing approval is never assumed.
+    for mode in [
+        "allow reserve 401",
+        "allow reserve garbled",
+        "allow reserve quota_exhausted",
+        "allow reserve reservation_expired",
+        "allow reserve admission_conflict",
+        "allow reserve admission_required",
+        "allow consume 401",
+        "allow consume garbled",
+        "allow consume quota_exhausted",
+        "allow consume reservation_expired",
+        "allow consume admission_conflict",
+        "ask reserve 503",
+    ] {
+        for policy in [WhenUnreachable::Allow, WhenUnreachable::Block] {
+            let response = check(mode, policy);
+            assert_eq!(response.parsed_decision(), Decision::Block, "{mode}");
+            assert_eq!(response.rule, "admission-unconfirmed", "{mode}");
+        }
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn a_call_allowed_without_its_later_step_is_reported_as_unchecked() {
+    use gentrail_local::{
+        hook::{Outcome, run_for_agent},
+        scope::Mode,
+    };
+    for (policy, decision) in [
+        (WhenUnreachable::Allow, "ALLOW"),
+        (WhenUnreachable::Block, "BLOCK"),
+    ] {
+        let server = MockServer::start("synthetic-later", "allow consume quota_unavailable");
+        let tmp = tempfile::tempdir().unwrap();
+        Connection::new(Agent::Omp, &server.addr, "synthetic-later", None, policy)
+            .unwrap()
+            .save(tmp.path())
+            .unwrap();
+        let run = || {
+            let event = json!({"session_id":"later","call_id":"one","hook_event_name":"PreToolUse",
+                "tool_name":"bash","tool_input":{"command":"echo test"}})
+            .to_string();
+            run_for_agent(
+                &Scope::User,
+                Some(tmp.path()),
+                Mode::Enforce,
+                Some(Agent::Omp),
+                &mut event.as_bytes(),
+            )
+        };
+        let first = run();
+        let second = run();
+        if decision == "ALLOW" {
+            // The agent hears about it once for each session.
+            assert!(matches!(first, Outcome::Warn(_)));
+            assert!(matches!(second, Outcome::Allow));
+        } else {
+            assert!(matches!(first, Outcome::Block(_)));
+            assert!(matches!(second, Outcome::Block(_)));
+        }
+        for post in server.take_otlp() {
+            let report = check_input(&post);
+            assert_eq!(report["decision"], decision);
+            assert_eq!(report["outcome"], "unavailable");
+            assert_eq!(report["failure_policy"], policy.as_str());
+        }
+    }
+}
+
 fn attribute<'a>(span: &'a Value, key: &str) -> &'a Value {
     &span["attributes"]
         .as_array()
@@ -3470,7 +3620,7 @@ fn interrupted_json_reports_only_confirmed_work_and_resumes_the_rest() {
         r#"{"error":"PRIVATE_SERVER_MESSAGE"}"#,
     );
     let first = run();
-    assert_eq!(first.status.code(), Some(2), "{first:?}");
+    assert_eq!(first.status.code(), Some(2));
     let receipt: Value = serde_json::from_slice(&first.stdout).unwrap();
     assert_eq!(receipt["status"], "interrupted");
     assert_eq!(receipt["spans_accepted"], 3);
@@ -3484,7 +3634,7 @@ fn interrupted_json_reports_only_confirmed_work_and_resumes_the_rest() {
     }
     server.queue_trace_response("200 OK", accepted, "{}");
     let second = run();
-    assert!(second.status.success(), "{second:?}");
+    assert!(second.status.success());
     let receipt: Value = serde_json::from_slice(&second.stdout).unwrap();
     assert_eq!(receipt["sessions_skipped_resumed"], 1);
     assert_eq!(receipt["spans_accepted"], 3);
@@ -3865,7 +4015,7 @@ fn one_interrupted_agent_neither_hides_nor_blocks_the_others() {
         r#"{"error":"PRIVATE_SERVER_MESSAGE"}"#,
     );
     let first = run(&["history-import", "--json"]);
-    assert_eq!(first.status.code(), Some(2), "{first:?}");
+    assert_eq!(first.status.code(), Some(2));
     let receipt: Value = serde_json::from_slice(&first.stdout).unwrap();
     assert_eq!(receipt["status"], "interrupted");
     assert_eq!(receipt["interrupted"][0]["agent"], "codex");
@@ -3883,7 +4033,7 @@ fn one_interrupted_agent_neither_hides_nor_blocks_the_others() {
 
     // Sync uses the same checkpoints and retries only the interrupted agent.
     let second = run(&["saas", "sync"]);
-    assert!(second.status.success(), "{second:?}");
+    assert!(second.status.success());
     let output = String::from_utf8_lossy(&second.stdout);
     assert!(
         output.contains("codex · OTLP spans: 2 submitted, 2 accepted, 0 rejected"),
@@ -5525,12 +5675,12 @@ fn totals_match_the_server_after_an_interrupted_import_is_resumed() {
     }
     server.queue_trace_response("400 Bad Request", &[], "{}");
     let first = run();
-    assert_eq!(first.status.code(), Some(2), "{first:?}");
+    assert_eq!(first.status.code(), Some(2));
     let before = stored_spans(&server).len();
     assert_eq!(before, 12);
 
     let second = run();
-    assert!(second.status.success(), "{second:?}");
+    assert!(second.status.success());
     let text = String::from_utf8(second.stdout).unwrap();
     let stored = stored_spans(&server).len();
     assert_eq!(stored, 36);

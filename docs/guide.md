@@ -377,6 +377,12 @@ rules that need approval. A matching cached block still applies offline. An
 unresolved approval stops that call. Run `gentrail setup` again with the same
 scope, mode and `--import no` to refresh policies without importing history.
 
+If Gentrail gives no answer to a remote check, the call runs. You see one
+warning per session, and the call is reported as unchecked. To block such calls
+instead, connect with an API key and
+`gentrail saas connect --when-unreachable block`. A refusal from Gentrail, such
+as a used-up quota, blocks the call with either setting.
+
 ## Back up and restore Local
 
 Close the TUI first. Back up to a **new file** in a private directory:
