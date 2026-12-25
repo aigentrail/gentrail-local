@@ -160,6 +160,10 @@ fn agy_jsonl_and_native_sqlite_wal_agree() -> Result<(), Box<dyn std::error::Err
         "potentially_risky_actions":0,"potential_pii_outputs":1,
         "frustration":{"correction_turns":0,"repeated_prompts":0,"rapid_aborts":0,"tool_failure_streaks":0}});
     assert_eq!(reference["agy"], expected);
+    // The command's output was cut off, so its size is unknown.
+    let sizes = json!({"outputs":2,"characters":41,"over_20000_characters":0,"by_tool":{
+        "unknown":{"outputs":2,"characters":41,"over_20000_characters":0}}});
+    assert_eq!(reference["usage"]["tool_output_sizes"], sizes);
     fs::remove_file(home.path().join(root).join("session.jsonl"))?;
     let path = home.path().join(root).join("session.db");
     let connection = rusqlite::Connection::open(&path)?;
@@ -179,6 +183,7 @@ fn agy_jsonl_and_native_sqlite_wal_agree() -> Result<(), Box<dyn std::error::Err
     let (_, second) = scan(home.path(), "2026-05-31T00:00:00Z")?;
     assert_eq!(first, second);
     assert_eq!(active["agy"], expected);
+    assert_eq!(active["usage"]["tool_output_sizes"], sizes);
     assert_eq!(active["coverage"]["unsupported_files"], 0);
     assert_eq!(active["coverage"]["unsupported_records"], 0);
     assert_eq!(

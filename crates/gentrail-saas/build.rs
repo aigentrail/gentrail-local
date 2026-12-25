@@ -17,6 +17,7 @@ const COLLECTOR_FILES: &[&str] = &[
     "../gentrail-core/src/codex_rollout.rs",
     "../gentrail-core/src/harness.rs",
     "../gentrail-core/src/records.rs",
+    "../gentrail-core/src/result_size.rs",
     "../gentrail-core/src/sqlite_snapshot.rs",
     "src/saas.rs",
     "src/saas/admission.rs",

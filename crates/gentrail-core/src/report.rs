@@ -77,6 +77,9 @@ pub struct ProjectMetrics {
     /// above leave out calls that failed before the first token.
     #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
     pub call_outcomes: std::collections::BTreeMap<String, CallOutcomes>,
+    /// Sizes of the tool outputs with a known size, by `ToolClass::id`.
+    #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
+    pub output_sizes: std::collections::BTreeMap<String, OutputSizes>,
     /// Times of the first and last record that these totals include.
     #[serde(default)]
     pub span: Option<(DateTime<Utc>, DateTime<Utc>)>,
@@ -110,6 +113,26 @@ impl CallOutcomes {
     pub(crate) fn merge(&mut self, other: &Self) {
         self.calls = self.calls.saturating_add(other.calls);
         self.failed = self.failed.saturating_add(other.failed);
+    }
+}
+
+/// An output with more characters than this counts as large.
+pub const LARGE_OUTPUT_CHARACTERS: u64 = 20_000;
+
+#[derive(Clone, Copy, Default, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct OutputSizes {
+    pub outputs: u64,
+    pub characters: u64,
+    pub over_20000_characters: u64,
+}
+
+impl OutputSizes {
+    pub(crate) fn merge(&mut self, other: &Self) {
+        self.outputs = self.outputs.saturating_add(other.outputs);
+        self.characters = self.characters.saturating_add(other.characters);
+        self.over_20000_characters = self
+            .over_20000_characters
+            .saturating_add(other.over_20000_characters);
     }
 }
 
@@ -172,6 +195,12 @@ impl ProjectMetrics {
                 .entry(model.clone())
                 .or_default()
                 .merge(calls);
+        }
+        for (tool, sizes) in &other.output_sizes {
+            self.output_sizes
+                .entry(tool.clone())
+                .or_default()
+                .merge(sizes);
         }
         self.span = match (self.span, other.span) {
             (Some(a), Some(b)) => Some((a.0.min(b.0), a.1.max(b.1))),

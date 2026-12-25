@@ -3,8 +3,8 @@
 use crate::agent::{Diagnostics, RiskPattern, ToolClass};
 use crate::model_prices::{self, ModelPrice};
 use crate::report::{
-    CallOutcomes, CostSavingsSummary, Counts, Coverage, ProjectMetrics, Report, Source,
-    SupportingUsage, format_count,
+    CallOutcomes, CostSavingsSummary, Counts, Coverage, LARGE_OUTPUT_CHARACTERS, OutputSizes,
+    ProjectMetrics, Report, Source, SupportingUsage, format_count,
 };
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
@@ -257,6 +257,31 @@ impl ProjectMetrics {
             });
     }
 
+    pub(crate) fn count_output(&mut self, tool: ToolClass, characters: u64) {
+        self.output_sizes
+            .entry(tool.id().unwrap_or("unknown").to_owned())
+            .or_default()
+            .merge(&OutputSizes {
+                outputs: 1,
+                characters,
+                over_20000_characters: (characters > LARGE_OUTPUT_CHARACTERS).into(),
+            });
+    }
+
+    /// Null when no output has a known size.
+    fn output_sizes_json(&self) -> Value {
+        if self.output_sizes.is_empty() {
+            return Value::Null;
+        }
+        let mut total = OutputSizes::default();
+        for sizes in self.output_sizes.values() {
+            total.merge(sizes);
+        }
+        let mut json = json!(total);
+        json["by_tool"] = json!(self.output_sizes);
+        json
+    }
+
     /// Null when no agent recorded how its calls ended, because zero would claim
     /// that none failed.
     fn failed_calls_json(&self) -> Value {
@@ -479,6 +504,7 @@ impl Report {
         let metrics = self.metrics();
         json["supporting_requests"] = metrics.supporting_json();
         json["failed_model_calls"] = metrics.failed_calls_json();
+        json["tool_output_sizes"] = metrics.output_sizes_json();
         json
     }
 

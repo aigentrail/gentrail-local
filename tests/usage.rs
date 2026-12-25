@@ -455,6 +455,81 @@ fn failed_model_calls_are_counted_by_model_and_apart_from_the_totals() {
 }
 
 #[test]
+fn tool_outputs_are_counted_by_size_and_kind_of_tool() {
+    let at = "2026-01-10T10:00:00Z";
+    let large = "漢".repeat(20_001);
+    let results = [
+        ("1", "read", json!(large)),
+        (
+            "2",
+            "read",
+            json!([{"type":"text","text":"x".repeat(20_000)}]),
+        ),
+        ("3", "shell", json!([])),
+        // Neither shape says how much text the model got.
+        ("4", "read", json!([{"type":"image","data":large}])),
+        ("5", "read", json!({"stdout":large})),
+    ];
+    for root in [
+        ".claude/projects/shop",
+        ".codex/sessions/2026/01/10",
+        ".omp/agent/sessions/shop",
+        ".pi/agent/sessions/shop",
+    ] {
+        let mut records = Vec::new();
+        for (id, tool, result) in &results {
+            let (call, result) = if root.starts_with(".claude") {
+                (
+                    json!({"type":"assistant","message":{"role":"assistant","content":[
+                        {"type":"tool_use","id":id,"name":tool,"input":{}}]}}),
+                    json!({"type":"user","message":{"role":"user","content":[
+                        {"type":"tool_result","tool_use_id":id,"content":result}]}}),
+                )
+            } else if root.starts_with(".codex") {
+                (
+                    json!({"type":"response_item","payload":{
+                        "type":"function_call","call_id":id,"name":tool,"arguments":"{}"}}),
+                    json!({"type":"response_item","payload":{
+                        "type":"function_call_output","call_id":id,"output":result}}),
+                )
+            } else {
+                (
+                    json!({"type":"message","message":{"role":"assistant","content":[
+                        {"type":"toolCall","id":id,"name":tool,"arguments":{}}]}}),
+                    json!({"type":"message","message":{
+                        "role":"toolResult","toolCallId":id,"isError":false,"content":result}}),
+                )
+            };
+            // An agent can record the same result twice.
+            records.extend([call, result.clone(), result]);
+        }
+        for record in &mut records {
+            record["timestamp"] = json!(at);
+        }
+        let home = tempfile::tempdir().unwrap();
+        let path = format!("{root}/session.jsonl");
+        write(home.path(), &path, &records[..4]);
+        scan_all_ways(home.path(), END);
+        // The next scan reads only the new part of the file.
+        write(home.path(), &path, &records[4..]);
+        assert_eq!(
+            scan_all_ways(home.path(), END).usage_json()["tool_output_sizes"],
+            json!({"outputs":3,"characters":40_001,"over_20000_characters":1,"by_tool":{
+                "file_read":{"outputs":2,"characters":40_001,"over_20000_characters":1},
+                "shell":{"outputs":1,"characters":0,"over_20000_characters":0}}}),
+            "{root}"
+        );
+    }
+
+    // Without a known size there is no total, not even zero.
+    let home = tempfile::tempdir().unwrap();
+    let turn = claude_turn(at, "1", "claude-sonnet-4-6", None);
+    write(home.path(), ".claude/projects/shop/session.jsonl", &turn);
+    let usage = scan_all_ways(home.path(), END).usage_json();
+    assert_eq!(usage.get("tool_output_sizes"), Some(&Value::Null));
+}
+
+#[test]
 fn a_response_split_between_two_scans_counts_once() {
     let home = tempfile::tempdir().unwrap();
     let path = ".claude/projects/shop/session.jsonl";

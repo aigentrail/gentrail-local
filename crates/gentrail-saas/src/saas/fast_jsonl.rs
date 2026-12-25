@@ -1,9 +1,11 @@
 //! Zero-DOM streaming JSONL deserializer for Claude, pi, and OMP transcripts.
 //!
 //! Borrows strings and raw tool-argument slices directly from the caller's
-//! reusable line buffer and skips prose, thinking blocks, and tool outputs via
-//! `serde::de::IgnoredAny` without allocating heap DOM trees.
+//! reusable line buffer and skips prose and thinking blocks via
+//! `serde::de::IgnoredAny` without allocating heap DOM trees. Of a tool output it
+//! only counts the characters.
 use super::TokenCounts;
+use gentrail_core::result_size::result_characters;
 use serde::Deserialize;
 use serde::de::{Deserializer, IgnoredAny, MapAccess, SeqAccess, Visitor};
 use serde_json::value::RawValue;
@@ -246,7 +248,7 @@ pub(super) struct FastMessage<'a> {
     )]
     pub stop_reason: Option<Cow<'a, str>>,
     #[serde(default, borrow)]
-    pub content: Option<FastContent<'a>>,
+    pub content: Option<Content<'a>>,
 }
 
 impl<'a> FastMessage<'a> {
@@ -257,10 +259,14 @@ impl<'a> FastMessage<'a> {
             .or(self.tool_call_id_snake.as_deref())
     }
 
+    pub fn content(&self) -> Option<&FastContent<'a>> {
+        self.content.as_ref().map(|content| &content.parsed)
+    }
+
     pub fn has_user_prompt(&self) -> bool {
         self.role.as_deref() == Some("user")
             && matches!(
-                self.content,
+                self.content(),
                 Some(FastContent::Text) | Some(FastContent::Blocks { has_text: true, .. })
             )
     }
@@ -377,6 +383,9 @@ pub(super) struct FastBlock<'a> {
         deserialize_with = "de_opt_str"
     )]
     pub parent_tool_call_id_snake: Option<Cow<'a, str>>,
+    /// The output of a `tool_result`.
+    #[serde(default, borrow)]
+    pub content: Option<&'a RawValue>,
     #[serde(default, borrow)]
     pub arguments: Option<&'a RawValue>,
     #[serde(default, borrow)]
@@ -417,6 +426,26 @@ impl<'a> FastBlock<'a> {
         self.parent_tool_call_id_camel
             .as_deref()
             .or(self.parent_tool_call_id_snake.as_deref())
+    }
+}
+
+pub(super) struct Content<'a> {
+    raw: &'a RawValue,
+    parsed: FastContent<'a>,
+}
+
+impl Content<'_> {
+    /// Characters of text, for the content of a tool result.
+    pub fn size(&self) -> Option<u64> {
+        result_characters(self.raw.get())
+    }
+}
+
+impl<'de: 'a, 'a> Deserialize<'de> for Content<'a> {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        let raw = <&RawValue>::deserialize(deserializer)?;
+        let parsed = serde_json::from_str(raw.get()).map_err(serde::de::Error::custom)?;
+        Ok(Self { raw, parsed })
     }
 }
 

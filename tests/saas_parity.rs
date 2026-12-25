@@ -2136,6 +2136,7 @@ fn hooks_left_by_an_older_release_name_the_command_that_restores_reporting() {
     let connected = extension("0.8.10");
     let without_usage = extension("0.8.12");
     let misses_last = extension("b658e85");
+    let without_sizes = extension("0.8.13");
     let observing = local
         .replace("\"enforce\",\"--home\"", "\"observe\",\"--home\"")
         .replace("\"enforce\":true", "\"enforce\":false");
@@ -2145,8 +2146,10 @@ fn hooks_left_by_an_older_release_name_the_command_that_restores_reporting() {
         (connected, "observe", true),
         (without_usage, "enforce", true),
         (misses_last, "enforce", true),
+        (without_sizes, "enforce", true),
     ] {
         let has_usage = released.contains("message_end");
+        let piped = released.contains("child.stdin.end");
         let temp = tempfile::tempdir().unwrap();
         let home = temp.path().canonicalize().unwrap();
         let run = |args: &[&str]| {
@@ -2208,7 +2211,8 @@ fn hooks_left_by_an_older_release_name_the_command_that_restores_reporting() {
         assert_eq!(warning.contains("does not report live"), !reports);
         assert_eq!(warning.contains("works, but"), reports);
         assert_eq!(warning.contains("not token usage"), reports && !has_usage);
-        assert_eq!(warning.contains("can miss the last response"), has_usage);
+        assert_eq!(warning.contains("can miss the last response"), piped);
+        assert_eq!(warning.contains("how large"), has_usage && !piped);
         assert_eq!(
             status(&["--home", home.to_str().unwrap()])["fix_command"],
             format!("{fix} --home '{}'", home.display())
@@ -3087,9 +3091,11 @@ fn installed_omp_extension_correlates_real_results_and_keeps_distinct_calls_sepa
           const check = await handlers.tool_call(event,ctx);
           if (check?.block) throw new Error(check.reason);
         }
-        for (const toolCallId of ["native-session-c1","second", undefined]) {
+        const text = {type:"text", text:"PRIVATE_\u6f22\u{1f600}"}, image = {type:"image", data:"PRIVATE_IMAGE"};
+        const contents = {"native-session-c1":[text, image, text], second:"PRIVATE_RESULT", none:undefined, image:[image], empty:[]};
+        for (const toolCallId of ["native-session-c1","second", undefined, "none", "image", "empty"]) {
           await handlers.tool_result({toolName:"bash", toolCallId, isError: toolCallId === "second",
-             input:{command:"echo ok"}, content:"PRIVATE_RESULT"},ctx);
+             input:{command:"echo ok"}, content:contents[toolCallId]},ctx);
         }
     "#;
     let out = isolated_command("node", &home)
@@ -3120,8 +3126,25 @@ fn installed_omp_extension_correlates_real_results_and_keeps_distinct_calls_sepa
     );
     assert_ne!(requests[0]["request_id"], requests[1]["request_id"]);
     assert_ne!(requests[3]["request_id"], requests[4]["request_id"]);
-    let posts = server.take_otlp();
-    assert_eq!(posts.len(), 7, "five policy checks, two correlated results");
+    let mut posts = server.take_otlp();
+    assert_eq!(
+        posts.len(),
+        10,
+        "five policy checks, five correlated results"
+    );
+    assert_eq!(
+        result_sizes(&otlp_spans(&posts)),
+        [
+            ("native-session-c1", Some(20)),
+            ("second", Some(14)),
+            ("none", None),
+            ("image", None),
+            ("empty", Some(0)),
+        ]
+        .map(|(id, size)| (id.to_owned(), size))
+        .into()
+    );
+    posts.truncate(7);
     let serialized = serde_json::to_string(&posts).unwrap();
     assert!(!serialized.contains("PRIVATE_"));
     assert!(!serialized.contains("aigentrail.decision."));
@@ -3200,6 +3223,252 @@ fn installed_omp_extension_correlates_real_results_and_keeps_distinct_calls_sepa
         attribute(imported, "gen_ai.tool.call.id"),
         attribute(tool(5), "gen_ai.tool.call.id")
     );
+}
+
+/// The size of each call's result, by call ID. `None` is an unknown size.
+fn result_sizes(spans: &[Value]) -> BTreeMap<String, Option<i64>> {
+    let tools = spans.iter().filter(|span| span["parentSpanId"].is_string());
+    tools
+        .map(|span| {
+            let list = span["attributes"].as_array().unwrap();
+            let size = list
+                .iter()
+                .find(|a| a["key"] == "gentrail.tool.result.characters")
+                .map(|a| &a["value"]["intValue"])
+                .map(|value| {
+                    value
+                        .as_i64()
+                        .unwrap_or_else(|| value.as_str().unwrap().parse().unwrap())
+                });
+            (
+                attribute(span, "gen_ai.tool.call.id")
+                    .as_str()
+                    .unwrap()
+                    .to_owned(),
+                size,
+            )
+        })
+        .collect()
+}
+
+#[test]
+fn imports_send_the_size_of_a_result_but_never_its_text() {
+    let text = |text: &str| json!({"type":"text","text":text});
+    let image = json!({"type":"image","data":"PRIVATE_IMAGE"});
+    let results = [
+        ("string", json!("PRIVATE añ"), Some(10)),
+        (
+            "blocks",
+            json!([text("PRIVATE"), image, text("漢")]),
+            Some(8),
+        ),
+        ("empty", json!([]), Some(0)),
+        ("image", json!([image]), None),
+        ("shape", json!({"stdout":"PRIVATE"}), None),
+    ];
+    let at = "2026-05-01T00:00:01Z";
+    for agent in [Agent::Claude, Agent::Codex, Agent::Pi, Agent::Omp] {
+        let mut lines = vec![match agent {
+            Agent::Codex => {
+                json!({"type":"session_meta","timestamp":at,"payload":{"id":"sizes"}})
+            }
+            _ => json!({"type":"session","id":"sizes","timestamp":at}),
+        }];
+        let calls = results.iter().map(|(id, result, _)| (*id, Some(result)));
+        for (id, result) in calls.chain([("open", None)]) {
+            lines.push(match agent {
+                Agent::Claude => json!({"type":"assistant","sessionId":"sizes","timestamp":at,"message":{
+                    "role":"assistant","content":[{"type":"tool_use","id":id,"name":"Read","input":{}}]}}),
+                Agent::Codex => json!({"type":"response_item","timestamp":at,"payload":{
+                    "type":"function_call","call_id":id,"name":"shell","arguments":"{}"}}),
+                _ => json!({"type":"message","timestamp":at,"message":{
+                    "role":"assistant","content":[{"type":"toolCall","id":id,"name":"read","arguments":{}}]}}),
+            });
+            let Some(result) = result else {
+                continue;
+            };
+            lines.push(match agent {
+                Agent::Claude => json!({"type":"user","sessionId":"sizes","timestamp":at,"message":{
+                    "role":"user","content":[{"type":"tool_result","tool_use_id":id,"content":result}]}}),
+                Agent::Codex => json!({"type":"response_item","timestamp":at,"payload":{
+                    "type":"function_call_output","call_id":id,"output":result}}),
+                _ => json!({"type":"message","timestamp":at,"message":{
+                    "role":"toolResult","toolCallId":id,"isError":false,"content":result}}),
+            });
+        }
+        let server = MockServer::start("result-sizes", "allow");
+        let temp = tempfile::tempdir().unwrap();
+        connect(&server, temp.path(), agent, "result-sizes");
+        let folder = match agent {
+            Agent::Claude => ".claude/projects/-demo-",
+            Agent::Codex => ".codex/sessions/2026/05/01",
+            Agent::Pi => ".pi/agent/sessions/-demo-",
+            _ => ".omp/agent/sessions/-demo-",
+        };
+        let file = temp.path().join(folder).join("rollout-sizes.jsonl");
+        fs::create_dir_all(file.parent().unwrap()).unwrap();
+        let lines: String = lines.iter().map(|line| format!("{line}\n")).collect();
+        fs::write(&file, lines).unwrap();
+
+        import_history_with_options(temp.path(), agent, &whole_history(), None).unwrap();
+        let spans = observed_tools(&server);
+        assert!(!json!(spans).to_string().contains("PRIVATE"));
+        let mut expected: BTreeMap<_, _> = results
+            .iter()
+            .map(|(id, _, size)| ((*id).to_owned(), *size))
+            .collect();
+        // A call without a result isn't one with an empty result.
+        expected.insert("open".to_owned(), None);
+        assert_eq!(result_sizes(&spans), expected, "{}", agent.name());
+    }
+}
+
+#[test]
+fn an_antigravity_import_leaves_out_the_size_of_a_cut_off_output() {
+    let server = MockServer::start("agy-sizes", "allow");
+    let temp = tempfile::tempdir().unwrap();
+    connect(&server, temp.path(), Agent::Agy, "agy-sizes");
+    let root = temp.path().join(".gemini/antigravity/conversations");
+    fs::create_dir_all(&root).unwrap();
+    let step = |second: u32, id: &str, kind: &str, status: &str, body: (&str, Value)| {
+        json!({"type":kind, "status":status, body.0:body.1, "metadata":{
+            "createdAt":format!("2026-05-01T00:00:{second:02}Z"),
+            "toolCall":{"id":id,"name":"tool","argumentsJson":"{}"}}})
+    };
+    let run =
+        |second, id, status, body| step(second, id, "RUN_COMMAND", status, ("runCommand", body));
+    let lines = [
+        run(
+            1,
+            "whole",
+            "DONE",
+            json!({"combinedOutput":{"full":"PRIVATE añ"}}),
+        ),
+        run(
+            2,
+            "snapshot",
+            "DONE",
+            json!({"combinedOutputSnapshot":{"full":"PRIVATE"}}),
+        ),
+        run(
+            3,
+            "streams",
+            "DONE",
+            json!({"stdoutOutput":{"full":"PRIVATE"},"stderr":"漢"}),
+        ),
+        run(4, "silent", "DONE", json!({"combinedOutput":{}})),
+        // The history doesn't say how much is missing.
+        run(
+            5,
+            "cut",
+            "DONE",
+            json!({"combinedOutput":{"truncated":"PRIVATE"}}),
+        ),
+        run(
+            6,
+            "both",
+            "DONE",
+            json!({"combinedOutput":{"full":"PRIVATE","truncated":"P"}}),
+        ),
+        run(7, "nothing", "DONE", json!({"exitCode":0})),
+        run(
+            8,
+            "running",
+            "RUNNING",
+            json!({"combinedOutput":{"full":"PRIVATE"}}),
+        ),
+        run(
+            9,
+            "rejected",
+            "DONE",
+            json!({"userRejected":true,"stdout":"PRIVATE"}),
+        ),
+        step(
+            10,
+            "generic",
+            "GENERIC",
+            "DONE",
+            ("generic", json!({"result":{"result":"PRIVATE"}})),
+        ),
+        // A repeated step without the output doesn't erase the size.
+        run(11, "whole", "DONE", json!({"exitCode":0})),
+    ];
+    let lines: String = lines.iter().map(|line| format!("{line}\n")).collect();
+    fs::write(root.join("session.jsonl"), lines).unwrap();
+    let db = rusqlite::Connection::open(root.join("native.db")).unwrap();
+    db.execute_batch(include_str!("fixtures/agy.sql")).unwrap();
+    drop(db);
+
+    import_history_with_options(temp.path(), Agent::Agy, &whole_history(), None).unwrap();
+    let spans = observed_tools(&server);
+    assert!(!json!(spans).to_string().contains("PRIVATE"));
+    let expected = [
+        ("whole", Some(10)),
+        ("snapshot", Some(7)),
+        ("streams", Some(8)),
+        ("silent", Some(0)),
+        ("cut", None),
+        ("both", None),
+        ("nothing", None),
+        ("running", None),
+        ("rejected", None),
+        ("generic", Some(7)),
+        // From the database: a command with both copies, an MCP and a generic result.
+        ("synthetic-call-1", None),
+        ("synthetic-call-2", Some(20)),
+        ("synthetic-call-3", Some(21)),
+    ];
+    assert_eq!(
+        result_sizes(&spans),
+        expected.map(|(id, size)| (id.to_owned(), size)).into()
+    );
+}
+
+#[test]
+fn live_results_have_a_size_only_when_the_event_shows_what_the_model_got() {
+    use gentrail_local::{hook::run_for_agent, scope::Mode};
+    let server = MockServer::start("live-sizes", "allow");
+    let temp = tempfile::tempdir().unwrap();
+    let home = temp.path();
+    for agent in [Agent::Claude, Agent::Codex] {
+        connect(&server, home, agent, "live-sizes");
+        for (id, response) in [
+            ("string", json!("PRIVATE añ")),
+            (
+                "mcp",
+                json!({"content":[{"type":"text","text":"PRIVATE"}],"isError":false}),
+            ),
+            // Claude Code gives its own tools a result of their own shape.
+            (
+                "shape",
+                json!({"stdout":"PRIVATE","stderr":"","interrupted":false}),
+            ),
+            ("none", Value::Null),
+        ] {
+            let event = json!({"hook_event_name":"PostToolUse","session_id":"s","tool_name":"tool",
+                "tool_use_id":id,"tool_input":{},"tool_response":response});
+            let event = event.to_string();
+            run_for_agent(
+                &Scope::User,
+                Some(home),
+                Mode::Observe,
+                Some(agent),
+                &mut event.as_bytes(),
+            );
+        }
+        let spans = observed_tools(&server);
+        assert!(!json!(spans).to_string().contains("PRIVATE"));
+        let expected = [
+            ("string", Some(10)),
+            ("mcp", Some(7)),
+            ("shape", None),
+            ("none", None),
+        ];
+        assert_eq!(
+            result_sizes(&spans),
+            expected.map(|(id, size)| (id.to_owned(), size)).into()
+        );
+    }
 }
 
 fn observed_tools(server: &MockServer) -> Vec<Value> {

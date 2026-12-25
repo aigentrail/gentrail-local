@@ -185,6 +185,10 @@ fn output_text(raw: Option<&RawValue>) -> String {
         .map_or_else(String::new, |content| content.text().into_owned())
 }
 
+fn raw_characters(result: Option<&RawValue>) -> Option<u64> {
+    crate::result_size::result_characters(result?.get())
+}
+
 #[derive(Default, Deserialize)]
 #[serde(default)]
 struct UsageCost {
@@ -664,8 +668,10 @@ impl RecordState {
                                 )?;
                             }
                             Some("tool_result") if entry.kind.as_deref() == Some("user") => {
+                                let id = block.tool_use_id.as_deref().unwrap_or_default();
+                                self.count_output_size(id, raw_characters(block.content));
                                 self.tool_output(
-                                    block.tool_use_id.as_deref().unwrap_or_default(),
+                                    id,
                                     Some(block.is_error.unwrap_or(false)),
                                     &output_text(block.content),
                                     counts,
@@ -715,8 +721,10 @@ impl RecordState {
             }
             Some("function_call_output" | "custom_tool_call_output") => {
                 let text = output_text(payload.output);
+                let id = payload.call_id.as_deref().unwrap_or_default();
+                self.count_output_size(id, raw_characters(payload.output));
                 self.tool_output(
-                    payload.call_id.as_deref().unwrap_or_default(),
+                    id,
                     exit_code_text(&text).map(|code| code != 0),
                     &text,
                     counts,
@@ -1007,13 +1015,9 @@ impl RecordState {
                 self.count_output(&text(), counts)?;
             }
             Some("toolResult") => {
-                self.tool_output(
-                    message.tool_call_id.as_deref().unwrap_or_default(),
-                    message.is_error,
-                    &text(),
-                    counts,
-                    coverage,
-                )?;
+                let id = message.tool_call_id.as_deref().unwrap_or_default();
+                self.count_output_size(id, raw_characters(message.content));
+                self.tool_output(id, message.is_error, &text(), counts, coverage)?;
             }
             _ => {}
         }
@@ -1152,6 +1156,15 @@ impl RecordState {
         );
         debug_assert!(self.pending.len() <= PENDING_MAX);
         Ok(())
+    }
+
+    /// Adds the size of a call's result. Call this before `result`, which forgets
+    /// the call, so that a repeated result adds nothing.
+    pub(crate) fn count_output_size(&mut self, id: &str, characters: Option<u64>) {
+        let id: [u8; 32] = Sha256::digest(id.as_bytes()).into();
+        if let (Some(call), Some(characters)) = (self.pending.get(&id), characters) {
+            self.session_metrics.count_output(call.tool, characters);
+        }
     }
 
     fn tool_output(

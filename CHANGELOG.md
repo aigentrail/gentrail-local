@@ -54,6 +54,14 @@ and this project adheres to
   never the error. The next usage record of the session carries them, so
   failures after the last answer are sent once the session goes on. Importing
   again fills in sessions that were already imported and counts nothing twice.
+- `scan --json` now has `usage.tool_output_sizes`, the number of tool outputs
+  with a known size, their characters and how many had more than 20,000
+  characters, in total and by the kind of tool. The other totals are unchanged.
+- `history-import` and connected hooks now also send how many characters of text
+  a tool's output had, never the text. The size is left out if the history or
+  the hook doesn't show the whole text that the model got. Importing again fills
+  in the size of tool calls that were already imported. Run `gentrail setup`
+  again for pi and omp to report sizes live.
 
 ## [0.8.13] - 2026-12-24
 

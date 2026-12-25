@@ -30,6 +30,7 @@ filegroup(
         "src/codex_rollout.rs",
         "src/harness.rs",
         "src/records.rs",
+        "src/result_size.rs",
         "src/sqlite_snapshot.rs",
     ],
     visibility = ["//crates/gentrail-saas:__pkg__"],
