@@ -1,3 +1,4 @@
+mod support;
 use gentrail_local::{history::History, scan, scope::Scope};
 use rusqlite::Connection;
 use serde_json::Value;
@@ -167,7 +168,7 @@ fn history_exports_are_local_durable_and_do_not_acknowledge_failures_or_dry_runs
         include_bytes!("fixtures/pi.jsonl"),
     )?;
     let run = |extra: &[&str]| {
-        Command::new(env!("CARGO_BIN_EXE_gentrail"))
+        Command::new(support::gentrail_bin())
             .args(["connect", "--home"])
             .arg(home.path())
             .args(["--as-of", END, "--history-target", "cloud"])

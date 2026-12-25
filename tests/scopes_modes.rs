@@ -1,3 +1,4 @@
+mod support;
 use serde_json::{Value, json};
 use std::fs;
 use std::path::Path;
@@ -7,7 +8,7 @@ use tempfile::TempDir;
 type TestResult = Result<(), Box<dyn std::error::Error>>;
 
 fn gentrail(directory: &Path) -> Command {
-    let mut command = Command::new(env!("CARGO_BIN_EXE_gentrail"));
+    let mut command = Command::new(support::gentrail_bin());
     command.current_dir(directory).env("PATH", "");
     command
 }

@@ -1,4 +1,5 @@
 #![cfg(unix)]
+mod support;
 use gentrail_local::fix::{self, Agent};
 use std::fs;
 use std::os::unix::fs::PermissionsExt;
@@ -38,7 +39,7 @@ fn fixture(home: &Path, secret: &str) -> Result<(), Box<dyn std::error::Error>> 
 }
 
 fn invoke(home: &Path, path: &Path) -> Command {
-    let mut command = Command::new(env!("CARGO_BIN_EXE_gentrail"));
+    let mut command = Command::new(support::gentrail_bin());
     command
         .args(["fix", "--as-of", "2026-02-01T00:00:00Z", "--home"])
         .arg(home)

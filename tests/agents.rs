@@ -1,3 +1,4 @@
+mod support;
 use serde_json::{Value, json};
 use std::fs;
 use std::path::Path;
@@ -12,7 +13,7 @@ fn install(home: &Path, relative: &str, data: &[u8]) -> Result<(), Box<dyn std::
 }
 
 fn scan(home: &Path, end: &str) -> Result<(Value, Vec<u8>), Box<dyn std::error::Error>> {
-    let output = Command::new(env!("CARGO_BIN_EXE_gentrail"))
+    let output = Command::new(support::gentrail_bin())
         .arg("scan")
         .arg("--home")
         .arg(home)
@@ -125,7 +126,7 @@ fn agy_unknown_schema_and_unsafe_journal_are_not_silently_counted()
             root.join("credentials.json"),
             root.join("session.sqlite3-wal"),
         )?;
-        let output = Command::new(env!("CARGO_BIN_EXE_gentrail"))
+        let output = Command::new(support::gentrail_bin())
             .arg("scan")
             .arg("--home")
             .arg(home.path())

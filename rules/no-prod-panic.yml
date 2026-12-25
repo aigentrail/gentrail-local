@@ -6,8 +6,10 @@ message: >-
   production code. Handle the case explicitly or return a typed error.
 files:
   - src/**/*.rs
+  - crates/*/src/**/*.rs
 ignores:
   - src/**/*_tests.rs
+  - crates/*/src/**/*_tests.rs
 rule:
   kind: macro_invocation
   has:

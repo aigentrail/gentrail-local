@@ -1,3 +1,4 @@
+mod support;
 use gentrail_local::cel::{Condition, Matcher};
 use serde::Deserialize;
 use serde_json::json;
@@ -64,7 +65,7 @@ fn cli_rejects_unsupported_regex_without_a_false_result() -> Result<(), Box<dyn 
         vec!["--expression", r#"e.text.matches("(?i)private-canary")"#],
         vec!["--expression", "e.text.matches(e.pattern)"],
     ] {
-        let result = std::process::Command::new(env!("CARGO_BIN_EXE_gentrail"))
+        let result = std::process::Command::new(support::gentrail_bin())
             .arg("eval")
             .args(rule)
             .arg("--event")

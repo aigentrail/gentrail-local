@@ -1,3 +1,4 @@
+mod support;
 use std::fs;
 use std::io::Write;
 use std::net::TcpListener;
@@ -19,7 +20,7 @@ fn dry_run_and_decline_keep_exact_redacted_summary_local() -> Result<(), Box<dyn
     listener.set_nonblocking(true)?;
     let endpoint = format!("https://{}/summary", listener.local_addr()?);
     let invoke = |command: &str| {
-        let mut invocation = Command::new(env!("CARGO_BIN_EXE_gentrail"));
+        let mut invocation = Command::new(support::gentrail_bin());
         invocation
             .current_dir(directory.path())
             .arg(command)
@@ -92,7 +93,7 @@ fn default_connect_is_local_and_does_not_overwrite_existing_output()
     let directory = tempfile::tempdir()?;
     let summary = directory.path().join("summary.json");
     let run = || {
-        Command::new(env!("CARGO_BIN_EXE_gentrail"))
+        Command::new(support::gentrail_bin())
             .current_dir(directory.path())
             .args(["connect", "--home"])
             .arg(directory.path())
@@ -125,14 +126,14 @@ fn opt_in_flags_do_not_leak_into_other_commands() -> Result<(), Box<dyn std::err
         vec!["connect", "--yes"],
         vec!["connect", "--dry-run=true"],
     ] {
-        let result = Command::new(env!("CARGO_BIN_EXE_gentrail"))
+        let result = Command::new(support::gentrail_bin())
             .args(arguments)
             .env("HOME", "/does-not-exist/synthetic-home")
             .output()?;
         assert_eq!(result.status.code(), Some(2));
         assert!(result.stdout.is_empty());
     }
-    let result = Command::new(env!("CARGO_BIN_EXE_gentrail"))
+    let result = Command::new(support::gentrail_bin())
         .args(["update", "--help"])
         .env("HOME", "/does-not-exist/synthetic-home")
         .output()?;

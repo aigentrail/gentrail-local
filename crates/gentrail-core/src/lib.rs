@@ -1,0 +1,52 @@
+//! Offline agent transcript discovery and parsing, local SQLite history, and scan analysis.
+
+pub mod agent;
+#[doc(hidden)]
+pub mod agy;
+#[doc(hidden)]
+pub mod agy_database;
+mod agy_proto;
+mod agy_proto_stream;
+pub mod analysis;
+#[doc(hidden)]
+pub mod artifact;
+#[doc(hidden)]
+pub mod codex_rollout;
+pub mod diagnostics;
+pub mod dst;
+pub mod error_classifier;
+pub mod factory;
+pub mod frustration;
+pub mod harness;
+pub mod history;
+#[doc(hidden)]
+pub mod hook_files;
+#[doc(hidden)]
+pub mod impact;
+#[doc(hidden)]
+pub mod llm_scan;
+pub mod model_prices;
+#[doc(hidden)]
+pub mod preferences;
+pub mod presidio;
+#[doc(hidden)]
+pub mod recommendation_state;
+#[doc(hidden)]
+pub mod records;
+pub mod report;
+pub mod scan;
+pub mod scope;
+mod sqlite_snapshot;
+pub mod structures;
+#[doc(hidden)]
+pub mod test_signal;
+pub mod usage;
+
+/// Version for people, with the exact build unless this is a release, such as
+/// `0.8.12 (nightly 0123456)`. Servers and update checks get the plain version.
+pub const VERSION: &str = env!("GENTRAIL_VERSION");
+
+pub use gentrail_cel as cel;
+pub use gentrail_pii as pii;
+#[doc(hidden)]
+pub use hook_files::test_home;

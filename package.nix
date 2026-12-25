@@ -8,7 +8,8 @@ let
       ./rustfmt.toml
       ./LICENSE
       ./Cargo.lock
-      ./build.rs
+      ./crates
+      ./docs/agent-setup.md
       ./install.sh
       ./.github/workflows/nightly-release.yml
       ./src
@@ -17,13 +18,14 @@ let
   };
   common = {
     pname = "gentrail-local";
-    version = (builtins.fromTOML (builtins.readFile ./Cargo.toml)).package.version;
+    version = (builtins.fromTOML (builtins.readFile ./Cargo.toml)).workspace.package.version;
     src = source;
     strictDeps = true;
     cargoTestCommand = "cargo test";
     cargoTestExtraArgs = "--all-targets";
     env = {
       CARGO_PROFILE_DEV_DEBUG = "0";
+      GENTRAIL_CREDSTORE = "file";
     }
     // pkgs.lib.optionalAttrs pkgs.stdenv.hostPlatform.isMusl {
       RUSTFLAGS = "-C target-feature=+crt-static";

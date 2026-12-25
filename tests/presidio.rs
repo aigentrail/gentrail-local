@@ -1,4 +1,5 @@
 #![allow(clippy::unwrap_used, clippy::expect_used)]
+mod support;
 
 use std::io::{BufReader, Read, Write};
 use std::net::TcpListener;
@@ -7,7 +8,7 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 fn invoke(arguments: &[&str], input: &[u8], proxy: &str) -> Output {
-    let mut child = Command::new(env!("CARGO_BIN_EXE_gentrail"))
+    let mut child = Command::new(support::gentrail_bin())
         .args(arguments)
         .env_clear()
         .env("PATH", "")
@@ -231,7 +232,7 @@ fn saved_permissions_isolate_scan_text_and_hook_inputs() -> Result<(), Box<dyn s
         Ok(())
     };
     let run = |args: &[&str], input: &[u8]| -> std::io::Result<Output> {
-        let mut child = Command::new(env!("CARGO_BIN_EXE_gentrail"))
+        let mut child = Command::new(support::gentrail_bin())
             .env_clear()
             .env("HOME", root)
             .args(args)

@@ -6,6 +6,7 @@ message: >-
   For a static invariant use a narrow #[expect(clippy::expect_used, reason = "...")].
 files:
   - src/**/*.rs
+  - crates/*/src/**/*.rs
 rule:
   any:
     - kind: attribute_item

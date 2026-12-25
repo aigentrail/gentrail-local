@@ -5,6 +5,7 @@
 //! 429, 500, truncated JSON), emits structured pre-observability JSONL
 //! telemetry (`GENTRAIL_DST_TELEMETRY_PATH`), and verifies `always` (safety) +
 //! `sometimes` (liveness) invariants across seeds.
+mod support;
 
 use flate2::read::GzDecoder;
 use gentrail_local::dst::{Frontier, RewindConfig, Rng, SimTracker, swarm_config};
@@ -256,7 +257,7 @@ impl FaultSaasServer {
 }
 
 fn run_bin(home: &Path, args: &[&str], stdin: Option<&[u8]>) -> Result<Output, String> {
-    let mut cmd = Command::new(env!("CARGO_BIN_EXE_gentrail"));
+    let mut cmd = Command::new(support::gentrail_bin());
     cmd.env("HOME", home)
         .env_remove("XDG_CONFIG_HOME")
         .args(args)
@@ -285,7 +286,7 @@ fn dst_multiverse_scanner_diagnostics_replay_and_hooks() -> TestResult {
     let mut tracker = SimTracker::from_env();
     let saas_server = FaultSaasServer::start()?;
     let swarm_start = Instant::now();
-    let binary_size_bytes = fs::metadata(env!("CARGO_BIN_EXE_gentrail"))
+    let binary_size_bytes = fs::metadata(support::gentrail_bin())
         .map(|m| m.len())
         .unwrap_or(0);
 

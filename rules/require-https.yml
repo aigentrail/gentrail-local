@@ -4,5 +4,6 @@ severity: error
 message: Keep HTTPS enforcement enabled for outbound network requests.
 files:
   - src/**/*.rs
+  - crates/*/src/**/*.rs
 rule:
   pattern: $CLIENT.https_only(false)

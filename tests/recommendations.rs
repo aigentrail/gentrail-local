@@ -1,4 +1,5 @@
 #![allow(clippy::unwrap_used)]
+mod support;
 
 use gentrail_local::{
     analysis::{self, State},
@@ -86,7 +87,7 @@ fn only_recurring_patterns_survive_cache_and_selected_handoff(tc: TestCase) {
     let item = &result.recommendations
         [tc.draw(gs::integers::<usize>().max_value(result.recommendations.len() - 1))];
     let preview = || {
-        Command::new(env!("CARGO_BIN_EXE_gentrail"))
+        Command::new(support::gentrail_bin())
             .args([
                 "fix",
                 "--dry-run",

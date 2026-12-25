@@ -1,6 +1,7 @@
 //! End-to-end onboarding contract test: verifies `docs/agent-setup.md`,
 //! `gentrail --help` / `setup --help`, and `gentrail scan --scope user --json --recommendations`
 //! including `summary` and `diagnostics` blocks.
+mod support;
 
 use serde_json::Value;
 use std::fs;
@@ -20,7 +21,7 @@ fn onboarding_guide_help_and_json_scan_contract() -> TestResult {
     );
 
     // 2. Verify CLI help lists `setup` and `saas`, and `gentrail setup --help` succeeds.
-    let bin = env!("CARGO_BIN_EXE_gentrail");
+    let bin = support::gentrail_bin();
     let help = Command::new(bin).arg("--help").output()?;
     assert!(help.status.success());
     let help_text = String::from_utf8_lossy(&help.stdout);

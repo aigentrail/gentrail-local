@@ -1,4 +1,5 @@
 #![cfg(unix)]
+mod support;
 use serde_json::Value;
 use std::{
     fs,
@@ -9,7 +10,7 @@ use std::{
 };
 
 fn cli(home: &Path) -> Command {
-    let mut cmd = Command::new(env!("CARGO_BIN_EXE_gentrail"));
+    let mut cmd = Command::new(support::gentrail_bin());
     cmd.env_clear().env("HOME", home);
     cmd
 }

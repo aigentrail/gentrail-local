@@ -1,4 +1,5 @@
 #![allow(clippy::unwrap_used, clippy::expect_used)]
+mod support;
 
 use std::collections::BTreeSet;
 
@@ -248,7 +249,7 @@ fn existing_history_reclassifies_legacy_fingerprints_once() {
         .replace("123-45-6789", "normal sentence");
     std::fs::write(source, transcript).unwrap();
     let scan = || {
-        let output = std::process::Command::new(env!("CARGO_BIN_EXE_gentrail"))
+        let output = std::process::Command::new(support::gentrail_bin())
             .args(["scan", "--home"])
             .arg(home.path())
             .args(["--as-of", "2026-02-01T00:00:00Z", "--json"])

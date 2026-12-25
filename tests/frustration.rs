@@ -1,3 +1,4 @@
+mod support;
 use std::fs;
 use std::process::Command;
 
@@ -17,7 +18,7 @@ fn synthetic_session_signals_are_deterministic_private_and_session_local()
     // Separate sessions must not share the previous prompt, abort clock or streak.
     fs::write(root.join("two.jsonl"), b"{\"type\":\"message\",\"timestamp\":\"2026-01-10T00:00:03Z\",\"message\":{\"role\":\"user\",\"content\":\"Explain the result\"}}\n")?;
     let invoke = || {
-        Command::new(env!("CARGO_BIN_EXE_gentrail"))
+        Command::new(support::gentrail_bin())
             .args(["scan", "--json", "--home"])
             .arg(home.path())
             .args(["--as-of", "2026-02-01T00:00:00Z"])
