@@ -113,6 +113,19 @@ nix develop . -c check
 nix build .
 ```
 
+The Nix dev shell also provides Bazel 9 wired to `hermetic-llvm` and `rules_rs`
+for fast incremental `-O3` builds, Clippy checks, tests, and zero-sysroot static
+Linux musl releases:
+
+```sh
+nix develop . -c bazel test //...
+nix develop . -c bazel build --config=clippy //...
+nix develop . -c bazel build --config=opt //:gentrail
+nix develop . -c bazel build --config=opt-thinlto //:gentrail
+nix develop . -c bazel build --config=release-linux-x86_64 //:gentrail
+nix develop . -c bazel build --config=release-linux-arm64 //:gentrail
+```
+
 On x86-64 Linux with KVM, run the packaged TUI in a NixOS VM:
 
 ```sh

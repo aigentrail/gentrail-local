@@ -1,0 +1,81 @@
+load("@crates//gentrail-local:data.bzl", "aliases", "all_crate_deps")
+load("@rules_rs//rs:rust_binary.bzl", "rust_binary")
+load("@rules_rs//rs:rust_library.bzl", "rust_library")
+load("@rules_rs//rs:rust_test.bzl", "rust_test")
+
+VERSION = module_version()
+
+filegroup(
+    name = "test_fixtures",
+    srcs = glob(["tests/fixtures/**"]),
+    visibility = ["//crates:__subpackages__"],
+)
+
+rust_library(
+    name = "gentrail_local",
+    srcs = ["src/lib.rs"],
+    aliases = aliases(),
+    crate_root = "src/lib.rs",
+    edition = "2024",
+    rustc_flags = ["-Funsafe-code"],
+    version = VERSION,
+    deps = all_crate_deps(normal = True),
+)
+
+rust_binary(
+    name = "gentrail",
+    srcs = [
+        "src/main.rs",
+        "src/tokenize.rs",
+    ],
+    aliases = aliases(),
+    crate_root = "src/main.rs",
+    edition = "2024",
+    rustc_flags = ["-Funsafe-code"],
+    version = VERSION,
+    deps = all_crate_deps(normal = True) + [":gentrail_local"],
+)
+
+_INTEGRATION_TEST_DATA = [
+    ":gentrail",
+    "install.sh",
+    ".github/workflows/nightly-release.yml",
+] + glob([
+    "docs/*.md",
+    "tests/fixtures/**",
+    "tests/snapshots/**",
+])
+
+_INTEGRATION_COMPILE_DATA = [
+    "install.sh",
+    ".github/workflows/nightly-release.yml",
+] + glob(["tests/fixtures/**"])
+
+[
+    rust_test(
+        name = src.removeprefix("tests/").removesuffix(".rs") + "_test",
+        srcs = [
+            src,
+            "tests/support/mod.rs",
+        ],
+        aliases = aliases(),
+        compile_data = _INTEGRATION_COMPILE_DATA,
+        crate_name = src.removeprefix("tests/").removesuffix(".rs"),
+        crate_root = src,
+        data = _INTEGRATION_TEST_DATA,
+        edition = "2024",
+        env = {
+            "CARGO_BIN_EXE_gentrail": "$(rootpath //:gentrail)",
+            "INSTA_WORKSPACE_ROOT": ".",
+        },
+        rustc_env = {
+            "CARGO_MANIFEST_DIR": ".",
+        },
+        version = VERSION,
+        deps = all_crate_deps(
+            normal = True,
+            normal_dev = True,
+        ) + [":gentrail_local"],
+    )
+    for src in glob(["tests/*.rs"])
+]

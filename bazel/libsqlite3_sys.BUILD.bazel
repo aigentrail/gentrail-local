@@ -1,0 +1,3 @@
+load("@@//bazel:libsqlite3_sys.bzl", "libsqlite3_sys_bundled")
+
+libsqlite3_sys_bundled(name = "libsqlite3_sys_build_info")
