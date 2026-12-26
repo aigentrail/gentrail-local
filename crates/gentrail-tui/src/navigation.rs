@@ -307,7 +307,7 @@ impl App {
         };
 
         let problem_count = match &self.scan {
-            ScanState::Ready(analysis) => analysis.report.problems.len(),
+            ScanState::Ready(analysis) => problems::entries(analysis).len(),
             _ => 0,
         };
 

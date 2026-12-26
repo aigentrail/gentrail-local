@@ -388,6 +388,12 @@ fn scan_impl(
             observations.follow_up(),
             complete,
         )?;
+        crate::problem_changes::record(
+            &mut history,
+            scope,
+            &analysis.report,
+            all_sources && !coverage.has_read_gaps(),
+        )?;
         analysis.about = observations.about();
         analysis.recommendations = observations.recommendations();
         analysis.ranking = crate::recommendation_state::reconcile(
@@ -454,6 +460,9 @@ impl ScanCache {
         coverage: &Coverage,
         events: &[crate::history::Event],
     ) {
+        let window = report.window_start..report.window_end_exclusive;
+        let events_in_window = events.iter().filter(|e| window.contains(&e.timestamp));
+        report.facts.add_approvals(source, events_in_window);
         if let Some(observations) = &mut self.observations {
             // Fresh files contain all dates. Cache hits already filter events in SQL.
             if !events.is_empty()

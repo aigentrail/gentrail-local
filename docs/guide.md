@@ -176,9 +176,8 @@ projects and don’t paste secrets. Gentrail requests read-only discussion and
 does not approve commands or MCP actions. `Ctrl+C` stops the conversation but
 does not undo approved edits.
 
-Verified changes appear in **Tracked changes**. Rescan to compare later
-observations. A lower match rate alone does not prove that a change caused an
-improvement.
+Verified changes appear in **Tracked changes**. Rescan to see what was counted
+[before and after](#before-and-after).
 
 **Undo is limited to Gentrail-owned changes.** Gentrail can remove its unchanged
 instruction blocks and skill files, and tracked rules can be disabled or
@@ -186,6 +185,40 @@ removed. Removing a rule does not uninstall hooks or restore their previous
 mode. Edited blocks, occupied skill files, symlinks, and files changed after
 preview require manual review. Undo is not a rollback of arbitrary agent edits
 or commands. In suggestion details, `s` saves a draft without installing it.
+
+## Before and after
+
+For each tracked change, and for each [named problem](#named-problems) that you
+did something about, Gentrail counts the same thing in the 30 days before it and
+in the time after it.
+
+| Change                                | What is compared                                     | Needed in each window         |
+| ------------------------------------- | ---------------------------------------------------- | ----------------------------- |
+| A suggestion                          | Sessions with a match                                | 10 sessions                   |
+| A model fails often                   | Failed calls of this model                           | 50 calls                      |
+| Requests beside the conversation      | Their cost per day on which a session started        | 7 of these active days        |
+| Approvals that nobody could answer    | Requests for this tool that were denied without a UI | 10 requests                   |
+| A few sessions hold most of the spend | Median cost of a session                             | 20 sessions with a known cost |
+
+| State            | When                                                            | What you see                                      |
+| ---------------- | --------------------------------------------------------------- | ------------------------------------------------- |
+| Collecting       | The first 7 days, or no complete scan since the change          | What was counted so far                           |
+| Early result     | From day 7                                                      | The counts, without a verdict                     |
+| After the change | From day 30, with enough in each window                         | Both numbers, with the counts and dates           |
+| No clear change  | The same, but the difference is small or could easily be chance | The same numbers                                  |
+| Unknown          | Too little to count, an incomplete scan, or no known cost       | The reason. An unknown number is never shown as 0 |
+
+A difference is small below 10% of the earlier number. Whether it could be
+chance comes from a rank test (Mann-Whitney, 5%). The later window is always the
+last 30 days of your latest scan. A result never says that the change is the
+reason: other things may have changed too.
+
+If you undo a change and apply it again, the time after it starts again. The
+numbers from before the first change stay.
+
+Some changes leave nothing to compare. If you stop using a model that fails,
+there are no calls of it after the change, and the result says so. If the list
+price of a model changed in between, costs are not compared.
 
 ## Suggestions from your workspace
 
@@ -210,8 +243,9 @@ session. If the workspace cannot be reached, your change still works, and the
 state is sent the next time you open the view or run the command. An old
 workspace answers that it does not support this yet.
 
-After a change, the result shows **Collecting**. Numbers before and after are
-not compared here yet.
+After a change, the result shows **Collecting**. Your workspace gets numbers
+only when the [comparison](#before-and-after) is finished: the sessions, and the
+sessions with a match, before and after. An early result stays on this computer.
 
 ## Settings
 
@@ -286,6 +320,12 @@ A scan lists such problems first in `gentrail scan --text`, on the **Problems**
 page of the terminal UI (key `5`, or the **Problems** tab on a small screen) and
 under `findings` in `gentrail scan --json`. Each one has its counts and one
 step. Gentrail doesn't change any setting for you.
+
+When you have done the step, select the problem on the **Problems** page and
+press `i` for **I did this**. The page then shows the numbers
+[before and after](#before-and-after), also when a later scan no longer lists
+the problem. Press `u` twice for **I changed it back** to end it. Both are kept
+only in the local history.
 
 | Problem                               | Shown when, in the last 30 days                                                                                                                                |
 | ------------------------------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------- |
@@ -766,10 +806,10 @@ gentrail restore local.gt
 
 The file includes local history summaries, saved findings, work and priority
 preferences, recommendation tracking and user rules
-(`~/.config/gentrail/rules.json`). It is **not encrypted**. Rules can contain
-private text. The checksum detects corruption, not malicious changes. Only
-restore your own trusted files (up to 512 MiB). This format is separate from Go
-deployment snapshots.
+(`~/.config/gentrail/rules.json`), but not what you did about named problems. It
+is **not encrypted**. Rules can contain private text. The checksum detects
+corruption, not malicious changes. Only restore your own trusted files (up to
+512 MiB). This format is separate from Go deployment snapshots.
 
 Restore refuses to overwrite local data by default. Back up the destination
 before using `gentrail restore local.gt --replace`. This replaces the covered
@@ -890,8 +930,10 @@ Gentrail runs offline by default. These actions have separate opt-in boundaries:
   [workspace view](#suggestions-from-your-workspace) sends its ID, the rule
   version, the dates of your last scan, how many matches in how many sessions, a
   confidence word, the state (such as applied or rolled back) with its times,
-  whether you changed the text, and a reason word. It never sends prompts,
-  commands, file paths, file text or your own wording.
+  whether you changed the text, and a reason word. From 30 days after a change
+  it also sends how many sessions there were before and after it, and how many
+  of them had a match. It never sends prompts, commands, file paths, file text
+  or your own wording.
 - **Expensive task alert:** If your workspace has this
   [control](#workspace-controls) on, a connected Claude Code or Codex hook sends
   the model names and token counts of each task when the task ends.

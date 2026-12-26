@@ -1,5 +1,5 @@
 ---
-source: src/tui_tests.rs
+source: crates/gentrail-tui/src/tests.rs
 expression: terminal.backend().buffer()
 ---
 Buffer {
@@ -12,7 +12,7 @@ Buffer {
         "   Check for missing tools before running commands                    ",
         "   Limit tool output                                                  ",
         "     Claude Code · Tracking since 02 Feb 2026                         ",
-        "                                                                      ",
+        "     Unknown: no numbers from before the change                       ",
         "                                                                      ",
         " ↑↓ Move  Enter Results  ←→ Tabs  r Rescan  ^K Commands        ? Help ",
     ],
@@ -30,7 +30,7 @@ Buffer {
         x: 3, y: 6, fg: Rgb(104, 107, 118), bg: Reset, modifier: NONE,
         x: 45, y: 6, fg: Rgb(25, 26, 32), bg: Reset, modifier: NONE,
         x: 3, y: 7, fg: Rgb(104, 107, 118), bg: Reset, modifier: NONE,
-        x: 5, y: 7, fg: Rgb(25, 26, 32), bg: Reset, modifier: NONE,
+        x: 47, y: 7, fg: Rgb(25, 26, 32), bg: Reset, modifier: NONE,
         x: 1, y: 9, fg: Rgb(104, 107, 118), bg: Reset, modifier: NONE,
         x: 69, y: 9, fg: Rgb(25, 26, 32), bg: Reset, modifier: NONE,
     ]

@@ -1,7 +1,6 @@
 use super::*;
-use gentrail_core::impact::Comparison;
+use gentrail_core::comparison::{Comparison, State, Trend};
 use ratatui::widgets::{List, ListItem, ListState};
-use std::cmp::Ordering;
 use std::collections::BTreeMap;
 
 #[derive(Default)]
@@ -126,7 +125,7 @@ impl Panel {
                     gentrail_core::impact::comparison(
                         history.as_ref().map_err(Clone::clone)?,
                         &configuration.scope,
-                        item,
+                        &item.id,
                         analysis.window_end_exclusive,
                     )
                 })
@@ -140,20 +139,14 @@ impl Panel {
                         " · Tracking since {}",
                         result.started.format("%d %b %Y")
                     ));
-                    if analysis.window_end_exclusive < result.started {
-                        (String::new(), palette.muted)
-                    } else if let Some(summary) = &result.summary {
-                        has_results = true;
-                        let color = match result.trend {
-                            _ if item.is_some_and(|item| item.skill().is_some()) => palette.text,
-                            Some(Ordering::Less) => palette.success,
-                            Some(Ordering::Greater) => palette.danger,
-                            _ => palette.muted,
-                        };
-                        (summary.clone(), color)
-                    } else {
-                        (String::new(), palette.muted)
-                    }
+                    has_results |= matches!(result.state, State::Early | State::Ready);
+                    let color = match result.trend {
+                        _ if item.is_some_and(|item| item.skill().is_some()) => palette.text,
+                        Some(Trend::Lower) => palette.success,
+                        Some(Trend::Higher) => palette.danger,
+                        _ => palette.muted,
+                    };
+                    (result.headline(), color)
                 }
                 Some(Ok(None)) => (String::new(), palette.muted),
                 Some(Err(error)) => (recommendations::display_text(error), palette.warning),

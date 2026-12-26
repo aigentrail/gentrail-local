@@ -10,6 +10,7 @@ use rusqlite::{OptionalExtension, params};
 use serde::{Deserialize, Serialize};
 
 use crate::analysis::{Recommendation, SharedKind};
+use crate::comparison::{COMPARE_DAYS, Reason, State, Window};
 use crate::history::History;
 use crate::report::Source;
 use crate::scope::Scope;
@@ -18,8 +19,6 @@ use crate::{artifact, impact};
 const ERROR: &str = "cannot read or update the suggestions from your workspace";
 /// The version of the rule that the local scan counts with.
 const RULE_VERSION: u32 = 1;
-/// Numbers to compare need this much time after a change.
-const COMPARE_DAYS: i64 = 30;
 const SCOPE: &Scope = &Scope::User;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -283,19 +282,28 @@ impl Entry {
         }
     }
 
-    /// The result of a change, for which there are no numbers yet.
-    pub fn outcome_text(&self) -> Option<&'static str> {
+    /// The result of a change, with the numbers that the workspace gets.
+    pub fn outcome_text(&self) -> Option<String> {
         if self.status() == Status::Waiting {
             return None;
         }
         let outcome = self.report.as_ref()?.outcome.as_ref()?;
-        match (outcome.state, outcome.reason.as_deref()) {
-            (Measured::Collecting, _) => Some("Collecting, no number yet"),
-            (Measured::Unknown, Some("reapplied")) => Some("Unknown: applied again"),
-            (Measured::Unknown, Some("under_30_days")) => Some("Unknown: less than 30 days"),
-            (Measured::Unknown, _) => Some("Unknown: no numbers yet"),
-            _ => None,
-        }
+        let text = match (outcome.state, outcome.reason.as_deref()) {
+            (Measured::None, _) => return None,
+            (Measured::Ready, _) => {
+                let (before, after) = (outcome.before?, outcome.after?);
+                return Some(format!(
+                    "{} of {} sessions before, {} of {} after the change",
+                    before.matched, before.sessions, after.matched, after.sessions
+                ));
+            }
+            (Measured::Collecting, _) => "Collecting, no number yet",
+            (Measured::Unknown, Some("reapplied")) => "Unknown: applied again",
+            (Measured::Unknown, Some("under_30_days")) => "Unknown: less than 30 days",
+            (Measured::Unknown, Some("too_few_sessions")) => "Unknown: not enough sessions",
+            (Measured::Unknown, _) => "Unknown: no numbers yet",
+        };
+        Some(text.into())
     }
 
     /// Both counts with what they cover. They are never compared.
@@ -603,24 +611,21 @@ impl Store {
         (report.evidence, report.confidence) = self.evidence(&item.id)?;
         let before = report.change();
         let mut next = report.implementation.clone().unwrap_or_default();
-        let reapplied_earlier = report
+        let mut reapplied = report
             .outcome
             .as_ref()
             .is_some_and(|outcome| outcome.reason.as_deref() == Some("reapplied"));
-        let mut reapplied = reapplied_earlier;
         if ours {
             if before != Change::Applied || event == Some(Event::Approved) {
-                let started = impact::first_started(&self.history, SCOPE, &item.id)?;
-                let again = matches!(before, Change::RolledBack | Change::Changed)
-                    || report.rollback.is_some();
+                let started = impact::started(&self.history, SCOPE, &item.id)?;
                 let at = if event == Some(Event::Approved) || earlier.is_some() {
                     now
                 } else {
                     // Applied before the workspace asked.
                     started.map_or(now, |started| started.trunc_subsecs(0))
                 };
-                reapplied |=
-                    again || started.is_some_and(|started| at - started > Duration::minutes(1));
+                // The change was away for a while, but the numbers count from before that.
+                reapplied = started.is_some_and(|started| at - started > Duration::minutes(1));
                 next = Implementation {
                     state: Change::Applied,
                     method: Some(method(&item)),
@@ -693,7 +698,7 @@ impl Store {
             }
             _ => {}
         }
-        report.outcome = Some(self.outcome(&report, &next, reapplied, now)?);
+        report.outcome = Some(self.outcome(&item.id, &report, &next, reapplied, now)?);
         report.implementation = Some(next);
         Ok(Some(report))
     }
@@ -730,9 +735,10 @@ impl Store {
         ))
     }
 
-    /// Numbers before and after are not sent yet, only why there are none.
+    /// Only a finished comparison has numbers. An early result stays here.
     fn outcome(
         &self,
+        id: &str,
         report: &Report,
         implementation: &Implementation,
         reapplied: bool,
@@ -748,12 +754,43 @@ impl Store {
         let window = Duration::days(COMPARE_DAYS);
         Ok(match (implementation.state, since) {
             (Change::Applied, Some(since)) if reapplied => unknown(Some(since), "reapplied"),
-            (Change::Applied, Some(since)) if now - since < window => Outcome {
-                state: Measured::Collecting,
-                since: Some(since),
-                reason: Some("under_30_days".into()),
-                ..Outcome::default()
-            },
+            (Change::Applied, Some(since)) => {
+                let last = impact::observed(&self.history, SCOPE, id)?;
+                let result = last
+                    .map(|last| impact::comparison(&self.history, SCOPE, id, last.end))
+                    .transpose()?
+                    .flatten();
+                let sample = |window: Option<Window>| {
+                    window.map(|window| Sample {
+                        sessions: window.of,
+                        matched: window.amount,
+                    })
+                };
+                match result {
+                    Some(result) if result.state == State::Ready => Outcome {
+                        state: Measured::Ready,
+                        since: Some(since),
+                        before: sample(result.before),
+                        after: sample(result.after),
+                        reason: None,
+                    },
+                    Some(result) if result.state == State::Unknown => unknown(
+                        Some(since),
+                        match result.reason {
+                            Some(Reason::TooFewBefore | Reason::TooFewAfter) => "too_few_sessions",
+                            Some(Reason::NotScanned) => "not_scanned",
+                            _ => "incomplete_data",
+                        },
+                    ),
+                    _ if now - since < window => Outcome {
+                        state: Measured::Collecting,
+                        since: Some(since),
+                        reason: Some("under_30_days".into()),
+                        ..Outcome::default()
+                    },
+                    _ => unknown(Some(since), "not_scanned"),
+                }
+            }
             (Change::Applied | Change::Changed | Change::RolledBack, since) => {
                 let end = report.rollback.map_or(now, |rollback| rollback.at);
                 let reason = if reapplied {

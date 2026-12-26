@@ -242,7 +242,10 @@ impl Panel {
         let note = if undo {
             "Your workspace will see: rolled back and the time.".to_owned()
         } else {
-            format!("Your workspace will see: applied, the time, and this count: {counts}.")
+            format!(
+                "Your workspace will see: applied, the time, and this count: {counts}. After 30 \
+                 days also the sessions with a match before and after."
+            )
         };
         let mut shared = analysis.clone();
         // A change that someone removed can be applied again.

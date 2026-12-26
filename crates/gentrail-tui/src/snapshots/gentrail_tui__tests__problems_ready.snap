@@ -1,0 +1,27 @@
+---
+source: crates/gentrail-tui/src/tests.rs
+expression: show(&mut app)?
+---
+  ◆  1 See  2 Optimize  3 Control  4 Settings  5 Problems (1)                    r Rescan 
+──────────────────────────────────────────────────────────────────────────────────────────
+                                                                                          
+ Last 30 days                                                                             
+                                                                                          
+ ▌ A model fails often: made-up-large                                                     
+   The last scan no longer shows this.                                                    
+   Step: Set a fallback for this model in omp, under `retry.fallbackChains`.              
+   You did this on 2026-02-01.                                                            
+   After the change: 40% → 0% of calls failed                                             
+   Before: 80 of 200 calls failed, 2026-01-02 to 2026-02-01                               
+   After: 0 of 300 calls failed, 2026-02-01 to 2026-03-03                                 
+   Other things may have changed too.                                                     
+   u I changed it back                                                                    
+                                                                                          
+                                                                                          
+                                                                                          
+                                                                                          
+                                                                                          
+                                                                                          
+ ↑↓ Select  PgUp/PgDn Page                                                                
+──────────────────────────────────────────────────────────────────────────────────────────
+ ↑↓ move  ←→ pages  ⏎ open  p scope  r rescan  ^K commands  q quit                 ? Help

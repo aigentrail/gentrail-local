@@ -1,8 +1,9 @@
 //! Scope-local observed rates. These comparisons do not estimate causal effects.
 use crate::analysis::Recommendation;
+use crate::comparison::{COMPARE_DAYS, Comparison, Measure, Reason, Window, compare};
 use crate::history::History;
 use crate::recommendation_state::scope_key;
-use crate::report::{Report, Source, format_count};
+use crate::report::{Report, Source};
 use crate::scope::Scope;
 use chrono::{DateTime, Duration, Utc};
 use rusqlite::{OptionalExtension, params};
@@ -11,7 +12,6 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
 
 const ERROR: &str = "cannot read or update local recommendation tracking";
-const SESSIONS_MIN: u32 = 2;
 const SNAPSHOT_BYTES_MAX: usize = 262_144;
 
 /// One agent's complete scan observations, including sessions with no matches
@@ -132,7 +132,8 @@ pub fn record(
 }
 
 /// Tracking starts now, not at the date of a potentially historical scan.
-/// Repeated tracking, including after undo, never overwrites the first baseline.
+/// Tracking again after an undo starts a new time after the change. The first
+/// baseline stays: a later one could include days with the change.
 pub fn track(
     home: &Path,
     scope: &Scope,
@@ -177,9 +178,12 @@ pub fn track_at(
     initialize(&transaction)?;
     // Keep the original table and counts intact, including on legacy databases.
     // Legacy rows deliberately do not acquire a fabricated session denominator.
-    let inserted = transaction
+    let started_now = transaction
         .execute(
-            "INSERT INTO recommendation_impact VALUES(?,?,?,?,?) ON CONFLICT(scope,id) DO NOTHING",
+            "INSERT INTO recommendation_impact VALUES(?,?,?,?,?) ON CONFLICT(scope,id) DO UPDATE SET
+             seconds=excluded.seconds,nanos=excluded.nanos
+             WHERE EXISTS(SELECT 1 FROM recommendation_progress p
+              WHERE p.scope=excluded.scope AND p.id=excluded.id AND p.active=0)",
             params![
                 scope_key(scope),
                 item.id,
@@ -191,7 +195,7 @@ pub fn track_at(
         .map_err(|_| ERROR)?;
     transaction.execute(
         "INSERT INTO recommendation_progress VALUES(?,?,?,1) ON CONFLICT(scope,id) DO UPDATE SET active=1",
-        params![scope_key(scope), item.id, if inserted == 1 { baseline } else { None }],
+        params![scope_key(scope), item.id, if started_now == 1 { baseline } else { None }],
     ).map_err(|_| ERROR)?;
     transaction.commit().map_err(|_| ERROR.into())
 }
@@ -227,8 +231,8 @@ pub fn observed(history: &History, scope: &Scope, id: &str) -> Result<Option<Obs
     }))
 }
 
-/// When tracking of a suggestion first started, also after an undo.
-pub fn first_started(
+/// When tracking of a suggestion last started, also after an undo.
+pub fn started(
     history: &History,
     scope: &Scope,
     id: &str,
@@ -281,179 +285,104 @@ pub(crate) fn tracking(
     Ok(result)
 }
 
-/// A resolved recommendation's old count is never interpreted as zero. Exact sub-threshold counts come only
-/// from a complete observation sample with a real agent-session denominator.
-pub struct Comparison {
-    pub summary: Option<String>,
-    pub text: String,
-    pub started: DateTime<Utc>,
-    pub trend: Option<std::cmp::Ordering>,
-}
-
-pub fn status(
-    history: &History,
-    scope: &Scope,
-    item: &Recommendation,
-    end: DateTime<Utc>,
-) -> Result<Option<String>, String> {
-    Ok(comparison(history, scope, item, end)?.map(|result| result.text))
-}
-
+/// The numbers before and after a tracked change, as the scan that ended at `end`
+/// saw them. `None` while the suggestion is not tracked.
 pub fn comparison(
     history: &History,
     scope: &Scope,
-    item: &Recommendation,
+    id: &str,
     end: DateTime<Utc>,
 ) -> Result<Option<Comparison>, String> {
-    check_id(&item.id)?;
-    let Some(&started) = tracking(history, scope)?.get(&item.id) else {
+    check_id(id)?;
+    let Some(&started) = tracking(history, scope)?.get(id) else {
         return Ok(None);
     };
-    let pending = |text: &str| {
-        Ok(Some(Comparison {
-            started,
-            summary: None,
-            text: text.into(),
-            trend: None,
-        }))
-    };
-    if end < started {
-        return pending("No sessions scanned since this change. Run a new session, then rescan.");
-    }
-    let elapsed = end.signed_duration_since(started).num_days();
-    if elapsed < 30
-        && let Some(sample) = snapshot(history, scope)?.filter(|s| s.end == end)
+    let before = baseline(history, scope, id)?;
+    if let Ok(before) = &before
+        && before.end > started
     {
-        if !sample.complete {
-            return pending("Incomplete scan. Rescan before comparing results.");
-        }
-        if let Some(counts) = sample
+        return Err(ERROR.into());
+    }
+    let after = after(history, scope, id, started, end)?;
+    Ok(Some(compare(Measure::Matches, started, end, before, after)))
+}
+
+fn baseline(history: &History, scope: &Scope, id: &str) -> Result<Result<Window, Reason>, String> {
+    if !table_exists(history, "recommendation_progress")? {
+        return Ok(Err(Reason::NoBaseline));
+    }
+    let stored: Option<String> = history
+        .connection
+        .query_row(
+            "SELECT baseline FROM recommendation_progress WHERE scope=? AND id=?",
+            params![scope_key(scope), id],
+            |row| row.get(0),
+        )
+        .optional()
+        .map_err(|_| ERROR)?
+        .flatten();
+    let Some(stored) = stored else {
+        return Ok(Err(Reason::NoBaseline));
+    };
+    if stored.len() > 1024 {
+        return Err(ERROR.into());
+    }
+    let stored: Baseline = serde_json::from_str(&stored).map_err(|_| ERROR)?;
+    if stored.end.signed_duration_since(stored.start) != Duration::days(COMPARE_DAYS) {
+        return Err(ERROR.into());
+    }
+    // Early versions counted matches, not the sessions that had one.
+    let Some(matched) = stored.matched_sessions else {
+        return Ok(Err(Reason::NoBaseline));
+    };
+    if matched > stored.sessions
+        || u64::from(matched) > stored.matches
+        || (matched == 0 && stored.matches != 0)
+    {
+        return Err(ERROR.into());
+    }
+    Ok(Ok(Window::sessions(
+        stored.start,
+        stored.end,
+        matched,
+        stored.sessions,
+    )))
+}
+
+/// The time since the change, or the last 30 days once they are all after it.
+fn after(
+    history: &History,
+    scope: &Scope,
+    id: &str,
+    started: DateTime<Utc>,
+    end: DateTime<Utc>,
+) -> Result<Result<Window, Reason>, String> {
+    let Some(sample) = snapshot(history, scope)?.filter(|sample| sample.end == end) else {
+        return Ok(Err(Reason::NotScanned));
+    };
+    if end <= started {
+        return Ok(Err(Reason::NotScanned));
+    }
+    if !sample.complete {
+        return Ok(Err(Reason::IncompleteScan));
+    }
+    if sample.start < started {
+        return Ok(sample
             .follow_up
-            .get(&item.id)
+            .get(id)
             .filter(|row| row.started == started)
-        {
-            if counts.sessions == 0 {
-                return pending("No new sessions found. Rescan after your next session.");
-            }
-            let summary = format!(
-                "Early results · {} of {} new sessions with matches",
-                counts.matched_sessions, counts.sessions
-            );
-            return Ok(Some(Comparison {
-                started,
-                trend: None,
-                text: format!("{summary}\nToo early to compare. Rescan after 30 days of tracking."),
-                summary: Some(summary),
-            }));
-        }
+            .map(|row| Window::sessions(started, end, row.matched_sessions, row.sessions))
+            .ok_or(Reason::NotScanned));
     }
-    let baseline: Option<String> = if table_exists(history, "recommendation_progress")? {
-        history
-            .connection
-            .query_row(
-                "SELECT baseline FROM recommendation_progress WHERE scope=? AND id=?",
-                params![scope_key(scope), item.id],
-                |row| row.get(0),
-            )
-            .optional()
-            .map_err(|_| ERROR)?
-            .flatten()
-    } else {
-        None
+    let agent = sample.agents.get(id.split('-').next().ok_or(ERROR)?);
+    let (matched, sessions) = match agent {
+        None => (0, 0),
+        Some(agent) => match &agent.matched_sessions {
+            None => return Ok(Err(Reason::NotScanned)),
+            Some(counts) => (counts.get(id).copied().unwrap_or(0), agent.sessions),
+        },
     };
-    let Some(baseline) = baseline else {
-        return pending(
-            "Baseline rate unavailable: session count was not recorded.\nOriginal baseline retained. No comparable rate.",
-        );
-    };
-    if baseline.len() > 1024 {
-        return Err(ERROR.into());
-    }
-    let baseline: Baseline = serde_json::from_str(&baseline).map_err(|_| ERROR)?;
-    if baseline.end > started
-        || baseline.end.signed_duration_since(baseline.start) != Duration::days(30)
-        || baseline.matches > i64::MAX as u64
-    {
-        return Err(ERROR.into());
-    }
-    if baseline.sessions < SESSIONS_MIN {
-        return pending(
-            "Before window has fewer than 2 observed agent sessions.\nBaseline retained. No comparable rate.",
-        );
-    }
-    if elapsed < 30 {
-        return Ok(Some(Comparison {
-            summary: None,
-            text: format!(
-                "Collecting: {elapsed} of 30 days since tracking began.\nAt least 2 observed agent sessions required per window."
-            ),
-            started,
-            trend: None,
-        }));
-    }
-    let Some(current) = snapshot(history, scope)?
-        .filter(|sample| sample.end == end && sample.complete && sample.start >= started)
-    else {
-        return pending("Collecting: refresh a complete scan for this window.");
-    };
-    let agent_id = item.id.split('-').next().ok_or(ERROR)?;
-    let Some(agent) = current
-        .agents
-        .get(agent_id)
-        .filter(|agent| agent.sessions >= SESSIONS_MIN)
-    else {
-        return pending("Collecting: need 2 agent sessions in the after window.");
-    };
-    let matches = agent.matches.get(&item.id).copied().unwrap_or(0);
-    if let (Some(previous), Some(counts)) = (baseline.matched_sessions, &agent.matched_sessions) {
-        let current_count = counts.get(&item.id).copied().unwrap_or(0);
-        if previous > baseline.sessions
-            || u64::from(previous) > baseline.matches
-            || (previous == 0 && baseline.matches != 0)
-        {
-            return Err(ERROR.into());
-        }
-        let before = (100. * f64::from(previous) / f64::from(baseline.sessions)).round();
-        let after = (100. * f64::from(current_count) / f64::from(agent.sessions)).round();
-        let trend = after.total_cmp(&before);
-        let direction = match trend {
-            std::cmp::Ordering::Less => "Less frequent",
-            std::cmp::Ordering::Greater => "More frequent",
-            std::cmp::Ordering::Equal => "Same rounded rate",
-        };
-        let summary = format!("{direction} · {before}% → {after}% of sessions");
-        return Ok(Some(Comparison {
-            started,
-            trend: Some(trend),
-            text: format!(
-                "{summary}\nBefore: {previous} of {} sessions\nAfter: {current_count} of {} sessions\nEach period covers 30 days. Other factors may affect the results.",
-                baseline.sessions, agent.sessions
-            ),
-            summary: Some(summary),
-        }));
-    }
-    let before = baseline.matches as f64 / f64::from(baseline.sessions);
-    let after = matches as f64 / f64::from(agent.sessions);
-    Ok(Some(Comparison {
-        summary: Some(format!("Matches per session    {before:.2} → {after:.2}")),
-        started,
-        trend: Some((after * 100.).round().total_cmp(&(before * 100.).round())),
-        text: format!(
-            "{:.2} → {:.2} matches per session (30 days each)\nBefore: {:.2} ({} matches / {} sessions)\n  {} → {} UTC, end exclusive\nAfter: {:.2} ({} matches / {} sessions)\n  {} → {} UTC, end exclusive\nObservations only. Not a causal estimate.",
-            before,
-            after,
-            before,
-            format_count(baseline.matches),
-            baseline.sessions,
-            baseline.start.format("%Y-%m-%d"),
-            baseline.end.format("%Y-%m-%d"),
-            after,
-            format_count(matches),
-            agent.sessions,
-            current.start.format("%Y-%m-%d"),
-            current.end.format("%Y-%m-%d"),
-        ),
-    }))
+    Ok(Ok(Window::sessions(sample.start, end, matched, sessions)))
 }
 
 /// Undo stops tracking without destroying the original baseline or its counts.
@@ -597,6 +526,7 @@ fn check_id(id: &str) -> Result<(), String> {
 mod tests {
     use super::*;
     use crate::analysis::{Evidence, Observations, State};
+    use crate::comparison::State as CompareState;
     use hegel::{TestCase, generators as gs};
 
     fn end() -> DateTime<Utc> {
@@ -621,145 +551,178 @@ mod tests {
         scope: &Scope,
         end: DateTime<Utc>,
         sessions: u32,
-        matches: u64,
+        matched: u32,
         complete: bool,
     ) {
+        let follow_up = tracking(&History::open(home).unwrap(), scope).unwrap();
         let report = crate::scan::scan(home, end).unwrap();
-        let mut history = History::open(home).unwrap();
         record(
-            &mut history,
+            &mut History::open(home).unwrap(),
             scope,
             &report,
             &[Sample {
-                matched_sessions: None,
+                matched_sessions: Some(BTreeMap::from([(item().id, matched)])),
                 source: Source::Pi,
                 sessions,
-                matches: BTreeMap::from([(item().id, matches)]),
+                matches: BTreeMap::from([(item().id, u64::from(matched))]),
             }],
-            BTreeMap::new(),
+            follow_up
+                .into_iter()
+                .filter(|(_, started)| *started < end)
+                .map(|(id, started)| {
+                    let row = FollowUp {
+                        started,
+                        sessions,
+                        matched_sessions: matched,
+                        matches: u64::from(matched),
+                    };
+                    (id, row)
+                })
+                .collect(),
             complete,
         )
         .unwrap();
     }
 
-    fn label(home: &Path, scope: &Scope, end: DateTime<Utc>) -> String {
-        status(&History::open(home).unwrap(), scope, &item(), end)
+    fn result(home: &Path, scope: &Scope, end: DateTime<Utc>) -> Comparison {
+        comparison(&History::open(home).unwrap(), scope, &item().id, end)
             .unwrap()
             .unwrap()
     }
 
-    // Integration: Retracking must preserve the baseline across database writes.
+    // Integration: The state and the numbers come from what earlier scans stored.
     #[test]
-    fn non_overlapping_rates_keep_baseline_across_retracking_and_hide_partial_data() {
+    fn a_change_goes_from_collecting_to_a_comparison() {
         let home = tempfile::tempdir().unwrap();
-        let scope = Scope::User;
-        let after = end() + Duration::days(30);
-        record_sample(home.path(), &scope, end(), 10, 15, true);
-        track_at(home.path(), &scope, &item(), end(), end()).unwrap();
-        assert!(
-            label(home.path(), &scope, after - Duration::nanoseconds(1))
-                .starts_with("Collecting: 29 of 30 days")
-        );
-        record_sample(home.path(), &scope, after, 10, 4, true);
-        let expected = "1.50 → 0.40 matches per session (30 days each)\nBefore: 1.50 (15 matches / 10 sessions)\n  2026-01-02 → 2026-02-01 UTC, end exclusive\nAfter: 0.40 (4 matches / 10 sessions)\n  2026-02-01 → 2026-03-03 UTC, end exclusive\nObservations only. Not a causal estimate.";
-        assert_eq!(label(home.path(), &scope, after), expected);
+        let (home, scope) = (home.path(), &Scope::User);
+        record_sample(home, scope, end(), 20, 15, true);
+        track_at(home, scope, &item(), end(), end()).unwrap();
+        let day = |days| end() + Duration::days(days);
         assert_eq!(
-            comparison(&History::open(home.path()).unwrap(), &scope, &item(), after)
-                .unwrap()
-                .unwrap()
-                .trend,
-            Some(std::cmp::Ordering::Less)
+            result(home, scope, day(3)).text(),
+            "Collecting: no scan since the change\n\
+             Early result from 2026-02-08, comparison from 2026-03-03."
         );
-        assert!(expected.lines().all(|line| line.chars().count() <= 70));
-        untrack(home.path(), &scope, &item()).unwrap();
-        assert!(
-            applied(&History::open(home.path()).unwrap(), &scope)
-                .unwrap()
-                .is_empty()
-        );
-        track_at(home.path(), &scope, &item(), after, after).unwrap();
-        assert_eq!(label(home.path(), &scope, after), expected);
-        record_sample(home.path(), &scope, end(), 2, 99, true);
-        assert_eq!(label(home.path(), &scope, after), expected);
-        record_sample(home.path(), &scope, after, 10, 0, false);
+        record_sample(home, scope, day(3), 4, 1, true);
         assert_eq!(
-            label(home.path(), &scope, after),
-            "Collecting: refresh a complete scan for this window."
+            result(home, scope, day(3)).headline(),
+            "Collecting: day 3 of 30, 4 sessions so far"
         );
-        record_sample(home.path(), &scope, after, 1, 1, true);
+        record_sample(home, scope, day(12), 8, 2, true);
         assert_eq!(
-            label(home.path(), &scope, after),
-            "Collecting: need 2 agent sessions in the after window."
+            result(home, scope, day(12)).text(),
+            "Early result: 2 of 8 sessions had a match\n\
+             Before: 15 of 20 sessions had a match, 2026-01-02 to 2026-02-01\n\
+             After: 2 of 8 sessions had a match, 2026-02-01 to 2026-02-13\n\
+             Too early to compare. Rescan from 2026-03-03 on.\n\
+             Other things may have changed too."
         );
-        record_sample(home.path(), &scope, after, 10, 1, true);
-        let mut resolved = item();
-        resolved.state = State::Resolved;
-        resolved.count = 999;
-        assert!(
-            status(
-                &History::open(home.path()).unwrap(),
-                &scope,
-                &resolved,
-                after
-            )
-            .unwrap()
-            .unwrap()
-            .starts_with("1.50 → 0.10")
-        );
-        record_sample(home.path(), &scope, after, 10, 0, true);
-        assert!(label(home.path(), &scope, after).starts_with("1.50 → 0.00"));
-        let other = Scope::Repo(home.path().into());
+        record_sample(home, scope, day(30), 20, 4, true);
+        let ready = result(home, scope, day(30));
+        assert_eq!((ready.state, ready.reason), (CompareState::Ready, None));
         assert_eq!(
-            status(&History::open(home.path()).unwrap(), &other, &item(), after).unwrap(),
+            ready.text(),
+            "After the change: 75% → 20% of sessions\n\
+             Before: 15 of 20 sessions had a match, 2026-01-02 to 2026-02-01\n\
+             After: 4 of 20 sessions had a match, 2026-02-01 to 2026-03-03\n\
+             Other things may have changed too."
+        );
+        // An older scan can't replace it, and an incomplete one is no number.
+        record_sample(home, scope, end(), 2, 2, true);
+        assert_eq!(result(home, scope, day(30)), ready);
+        record_sample(home, scope, day(30), 20, 0, false);
+        assert_eq!(
+            result(home, scope, day(30)).headline(),
+            "Unknown: the last scan was incomplete"
+        );
+        record_sample(home, scope, day(30), 6, 0, true);
+        assert_eq!(
+            result(home, scope, day(30)).headline(),
+            "Unknown: 6 sessions after, 10 needed"
+        );
+        let other = Scope::Repo(home.into());
+        let history = History::open(home).unwrap();
+        assert_eq!(
+            comparison(&history, &other, &item().id, day(30)).unwrap(),
             None
         );
     }
 
-    // Integration: Read legacy baselines without starting a new collection window.
+    // Integration: Undo keeps the row, so a second apply has to move its date.
     #[test]
-    fn historical_apply_is_immediately_active_and_legacy_baseline_is_not_collecting() {
+    fn applying_again_after_an_undo_starts_again_with_the_first_baseline() {
         let home = tempfile::tempdir().unwrap();
-        let scope = Scope::User;
-        record_sample(home.path(), &scope, end(), 10, 15, true);
-        let started = end() + Duration::days(1);
-        track_at(home.path(), &scope, &item(), end(), started).unwrap();
+        let (home, scope) = (home.path(), &Scope::User);
+        record_sample(home, scope, end(), 20, 15, true);
+        track_at(home, scope, &item(), end(), end()).unwrap();
+        let later = end() + Duration::days(40);
+        record_sample(home, scope, later, 20, 3, true);
+        // Tracking what is tracked already changes nothing.
+        track_at(home, scope, &item(), later, later).unwrap();
+        let first = result(home, scope, later);
+        assert_eq!((first.state, first.started), (CompareState::Ready, end()));
+
+        untrack(home, scope, &item()).unwrap();
         assert!(
-            applied(&History::open(home.path()).unwrap(), &scope)
+            applied(&History::open(home).unwrap(), scope)
                 .unwrap()
-                .contains(&item().id)
+                .is_empty()
         );
+        let again = later + Duration::days(1);
+        track_at(home, scope, &item(), later, again).unwrap();
+        let second = result(home, scope, again + Duration::days(2));
         assert_eq!(
-            label(home.path(), &scope, end()),
-            "No sessions scanned since this change. Run a new session, then rescan."
+            (second.state, second.started),
+            (CompareState::Collecting, again)
         );
-        let legacy = Scope::Repo(home.path().into());
-        let history = History::open(home.path()).unwrap();
+        assert_eq!(second.before, first.before);
+        record_sample(home, scope, again + Duration::days(30), 20, 16, true);
+        assert_eq!(
+            result(home, scope, again + Duration::days(30)).headline(),
+            "No clear change: 75% → 80% of sessions"
+        );
+    }
+
+    // Integration: A database of an earlier version opens, and its missing numbers stay unknown.
+    #[test]
+    fn an_old_database_opens_without_a_comparison() {
+        let home = tempfile::tempdir().unwrap();
+        let (home, scope) = (home.path(), &Scope::User);
+        let history = History::open(home).unwrap();
+        initialize(&history.connection).unwrap();
+        let row = params![scope_key(scope), item().id, end().timestamp()];
         history
             .connection
-            .execute(
-                "INSERT INTO recommendation_impact VALUES(?,?,15,?,0)",
-                params![scope_key(&legacy), item().id, end().timestamp()],
-            )
+            .execute("INSERT INTO recommendation_impact VALUES(?,?,15,?,0)", row)
             .unwrap();
         drop(history);
-        track_at(home.path(), &legacy, &item(), end(), started).unwrap();
-        assert_eq!(
-            label(home.path(), &legacy, started),
-            "Baseline rate unavailable: session count was not recorded.\nOriginal baseline retained. No comparable rate."
-        );
-        untrack(home.path(), &legacy, &item()).unwrap();
-        let history = History::open(home.path()).unwrap();
-        assert_eq!(
-            history
-                .connection
-                .query_row(
-                    "SELECT baseline FROM recommendation_impact WHERE scope=?",
-                    [scope_key(&legacy)],
-                    |row| row.get::<_, i64>(0)
-                )
-                .unwrap(),
-            15
-        );
+        let later = end() + Duration::days(30);
+        record_sample(home, scope, later, 20, 3, true);
+        track_at(home, scope, &item(), later, later).unwrap();
+        let old = result(home, scope, later);
+        assert_eq!(old.started, end());
+        assert_eq!(old.headline(), "Unknown: no numbers from before the change");
+        // The next version counted matches, but not the sessions that had one.
+        let baseline = serde_json::json!({
+            "start": end() - Duration::days(30), "end": end(), "sessions": 10, "matches": 15
+        });
+        History::open(home)
+            .unwrap()
+            .connection
+            .execute(
+                "UPDATE recommendation_progress SET baseline=?",
+                [baseline.to_string()],
+            )
+            .unwrap();
+        assert_eq!(result(home, scope, later).reason, Some(Reason::NoBaseline));
+        untrack(home, scope, &item()).unwrap();
+        let count = "SELECT baseline FROM recommendation_impact";
+        let history = History::open(home).unwrap();
+        let kept: i64 = history
+            .connection
+            .query_row(count, [], |row| row.get(0))
+            .unwrap();
+        assert_eq!(kept, 15);
     }
 
     #[hegel::test]

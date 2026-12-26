@@ -440,7 +440,7 @@ struct App {
     palette: Palette,
     view: View,
     details: Pager,
-    problems: Pager,
+    problems: problems::Panel,
     recommendations: recommendations::Panel,
     workspace: workspace::Panel,
     progress: progress::Panel,
@@ -482,7 +482,7 @@ impl App {
             palette,
             view: View::Home,
             details: Pager::default(),
-            problems: Pager::default(),
+            problems: Default::default(),
             recommendations: recommendations::Panel::default(),
             workspace: workspace::Panel::default(),
             progress: progress::Panel::default(),
@@ -718,7 +718,7 @@ impl App {
             Err(_) => ScanState::Failed("cannot start local scan worker".into()),
         };
         self.details = Pager::default();
-        self.problems = Pager::default();
+        self.problems = Default::default();
         self.recommendations = recommendations::Panel::default();
         self.progress = progress::Panel::default();
     }
@@ -775,7 +775,7 @@ impl App {
                         );
                         self.scored_findings =
                             gentrail_core::factory::score_analysis(&fresh, &config);
-                        if self.view == View::Problems && fresh.report.problems.is_empty() {
+                        if self.view == View::Problems && problems::entries(&fresh).is_empty() {
                             self.view = View::ScanDetails;
                         }
                         self.scan = ScanState::Ready(Box::new(fresh));
@@ -814,7 +814,7 @@ impl App {
                 self.notice = None;
                 if report.open_suggestions() == 0 && self.view == View::Recommendations {
                     self.view = Self::without_suggestions(&report);
-                } else if self.view == View::Problems && report.report.problems.is_empty() {
+                } else if self.view == View::Problems && problems::entries(&report).is_empty() {
                     self.view = View::ScanDetails;
                 }
                 let mut action = Action::Continue;
@@ -1447,7 +1447,7 @@ impl App {
     }
 
     fn has_problems(&self) -> bool {
-        matches!(&self.scan,ScanState::Ready(report) if !report.report.problems.is_empty())
+        matches!(&self.scan,ScanState::Ready(report) if !problems::entries(report).is_empty())
     }
 
     fn scan_tabs(&self) -> Vec<(View, &'static str)> {
@@ -1471,7 +1471,7 @@ impl App {
 
     /// Where to go when a scan has no open suggestion.
     fn without_suggestions(report: &Analysis) -> View {
-        if report.report.problems.is_empty() {
+        if problems::entries(report).is_empty() {
             View::ScanDetails
         } else {
             View::Problems
@@ -1657,7 +1657,16 @@ impl App {
                 }
             }
             code if self.view == View::ScanDetails => self.details.key(code),
-            code if self.view == View::Problems => self.problems.key(code),
+            code if self.view == View::Problems => {
+                if let ScanState::Ready(report) = &mut self.scan
+                    && let Err(error) = self.problems.key(code, report, &self.configuration)
+                {
+                    self.notice = Some(Notice::Error(error));
+                }
+                if !self.has_problems() {
+                    self.view = View::ScanDetails;
+                }
+            }
             _ => {}
         }
         Action::Continue
@@ -2184,10 +2193,9 @@ impl App {
                     }
                 }
                 View::Problems => {
-                    let lines = problems::lines(palette, report);
-                    self.problems.draw(frame, body, lines);
+                    let focus = &mut self.targets.focus;
                     self.problems
-                        .draw_hint(frame, actions, palette, &mut self.targets.focus);
+                        .draw(palette, frame, body, actions, report, focus);
                 }
                 View::Home => unreachable!("launcher drawn above"),
             },

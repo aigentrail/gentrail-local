@@ -247,14 +247,14 @@ impl Review {
         let scope = &configuration.scope;
         let (impact, tracked) = gentrail_core::history::History::open(home)
             .and_then(|history| {
-                let impact = gentrail_core::impact::status(
+                let impact = gentrail_core::impact::comparison(
                     &history,
                     scope,
-                    item,
+                    &item.id,
                     analysis.window_end_exclusive,
                 )?;
                 let tracked = impact.is_some();
-                Ok((impact, tracked))
+                Ok((impact.map(|impact| impact.text()), tracked))
             })
             .unwrap_or_else(|_| (Some("Tracking unavailable.".into()), false));
         let rule = Tool::for_item(item)

@@ -14,7 +14,8 @@ expression: fixture.draw()
  │                                                                                │
  │    Claude Code · User instructions update                                      │
  │    Your workspace will see: applied, the time, and this count: 6 matches in 4  │
- │    sessions, 2025-12-02 to 2026-01-01, this agent only.                        │
+ │    sessions, 2025-12-02 to 2026-01-01, this agent only. After 30 days also     │
+ │    the sessions with a match before and after.                                 │
  │                                                                                │
  │  + After two identical failures, inspect the first actionable error and check  │
  │    the documented invocation and prerequisites. Change one relevant input or   │
@@ -22,7 +23,6 @@ expression: fixture.draw()
  │    stop and report the blocker rather than repeating the same call.            │
  │                                                                                │
  ╰────────────────────────────────────────────────────────────────────────────────╯
-
 
 
 

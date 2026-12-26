@@ -2492,3 +2492,113 @@ fn a_short_screen_reaches_the_problems_by_tabs() -> Result<(), Box<dyn std::erro
     assert!(screen_text(&terminal).contains("Step: Open these sessions"));
     Ok(())
 }
+
+/// Made-up omp history with one failing model, `failed` of 10 calls on each day.
+fn failing_days(
+    home: &std::path::Path,
+    days: std::ops::Range<i64>,
+    failed: usize,
+) -> std::io::Result<()> {
+    let folder = home.join(".omp/agent/sessions/work");
+    std::fs::create_dir_all(&folder)?;
+    for day in days {
+        let time = change_day() + chrono::Duration::days(day) + chrono::Duration::hours(12);
+        let mut text = serde_json::json!({"type":"session","id":format!("day{day}"),
+            "cwd":"/work/api","timestamp":time})
+        .to_string();
+        for call in 0..10 {
+            let (usage, stop) = if call < failed {
+                (serde_json::json!({}), "error")
+            } else {
+                (
+                    serde_json::json!({"input":100,"output":10,"cost":{"total":0.01}}),
+                    "stop",
+                )
+            };
+            let record = serde_json::json!({"type":"message","id":format!("day{day}-{call}"),
+                "timestamp":time,"message":{"role":"assistant","model":"made-up-large",
+                "content":[],"usage":usage,"stopReason":stop}});
+            text.push_str(&format!("\n{record}"));
+        }
+        std::fs::write(folder.join(format!("day{day}.jsonl")), text + "\n")?;
+    }
+    Ok(())
+}
+
+fn change_day() -> chrono::DateTime<chrono::Utc> {
+    chrono::DateTime::UNIX_EPOCH + chrono::Duration::days(20_485)
+}
+
+fn problems_page(home: &std::path::Path, day: i64) -> Result<App, String> {
+    let mut app = app(Theme::Dark);
+    app.configuration.home = home.to_owned();
+    let end = change_day() + chrono::Duration::days(day);
+    let analysis = gentrail_core::analysis::scan(home, end, &app.configuration.scope)?;
+    app.scan = ScanState::Ready(Box::new(analysis));
+    app.view = View::Problems;
+    Ok(app)
+}
+
+// Integration: The keys on the page change what later scans compare.
+#[test]
+fn a_person_says_what_they_did_about_a_problem() -> Result<(), Box<dyn std::error::Error>> {
+    let home = tempfile::tempdir()?;
+    let home = home.path();
+    failing_days(home, -20..0, 4)?;
+    let mut app = problems_page(home, 0)?;
+    let mut terminal = Terminal::new(TestBackend::new(90, 24))?;
+    let mut show = |app: &mut App| -> Result<String, std::io::Error> {
+        terminal.draw(|frame| app.draw(frame))?;
+        Ok(screen_text(&terminal))
+    };
+    assert!(show(&mut app)?.contains("i I did this"));
+    press(&mut app, KeyCode::Char('u'));
+    assert!(show(&mut app)?.contains("i I did this"));
+    press(&mut app, KeyCode::Char('i'));
+    let screen = show(&mut app)?;
+    assert!(
+        screen.contains("Collecting: no scan since the change"),
+        "{screen}"
+    );
+    assert!(screen.contains("u I changed it back"));
+    // One press asks, and another key keeps the change.
+    press(&mut app, KeyCode::Char('u'));
+    assert!(show(&mut app)?.contains("u Press again if you changed it back."));
+    press(&mut app, KeyCode::Char('k'));
+    assert!(show(&mut app)?.contains("u I changed it back"));
+    press(&mut app, KeyCode::Char('u'));
+    press(&mut app, KeyCode::Char('u'));
+    assert!(!show(&mut app)?.contains("You did this"));
+
+    let (user, start) = (app.configuration.scope.clone(), change_day());
+    let ScanState::Ready(analysis) = &app.scan else {
+        unreachable!("ready fixture")
+    };
+    let problem = analysis.report.problems[0].clone();
+    gentrail_core::problem_changes::mark(home, &user, &problem, start, start)?;
+    failing_days(home, 0..30, 0)?;
+    for (name, day) in [("collecting", 3), ("early", 12), ("ready", 30)] {
+        let mut app = problems_page(home, day)?;
+        insta::assert_snapshot!(format!("problems_{name}"), show(&mut app)?);
+        if name == "ready" {
+            // Nothing else is on the page once it is changed back.
+            press(&mut app, KeyCode::Char('u'));
+            press(&mut app, KeyCode::Char('u'));
+            assert!(app.view == View::ScanDetails);
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn the_selection_moves_to_the_next_problem() -> Result<(), Box<dyn std::error::Error>> {
+    let mut app = app_with_problems();
+    app.view = View::Problems;
+    let mut terminal = Terminal::new(TestBackend::new(90, 14))?;
+    for _ in 0..3 {
+        press(&mut app, KeyCode::Down);
+        terminal.draw(|frame| app.draw(frame))?;
+    }
+    insta::assert_snapshot!("problems_last_selected", screen_text(&terminal));
+    Ok(())
+}

@@ -120,6 +120,7 @@ pub(crate) fn reconcile(
     ranking.priorities = crate::preferences::load(history)?;
     ranking.work = crate::preferences::load_work(history)?;
     ranking.applied = crate::impact::applied(history, scope)?;
+    ranking.changes = crate::problem_changes::list(history, scope, end)?;
     let incoming = checked_items(items)?;
     let observed: BTreeSet<_> = incoming.keys().cloned().collect();
     let scope = scope_key(scope);
@@ -260,6 +261,8 @@ pub fn previous_scan(
     analysis.ranking.priorities = crate::preferences::load(history)?;
     analysis.ranking.work = crate::preferences::load_work(history)?;
     analysis.ranking.applied = crate::impact::applied(history, scope)?;
+    analysis.ranking.changes =
+        crate::problem_changes::list(history, scope, analysis.report.window_end_exclusive)?;
     analysis.ranking.learn(&analysis.recommendations);
     crate::analysis::withhold(&mut analysis);
     Ok(Some(analysis))

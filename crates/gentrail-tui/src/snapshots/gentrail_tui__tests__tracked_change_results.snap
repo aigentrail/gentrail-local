@@ -1,5 +1,5 @@
 ---
-source: src/tui_tests.rs
+source: crates/gentrail-tui/src/tests.rs
 expression: terminal.backend().buffer()
 ---
 Buffer {
@@ -14,10 +14,10 @@ Buffer {
         " No verified file change. Gentrail only tracks session activity.                                    ",
         "                                                                                                    ",
         " ╭ Results since the change ──────────────────────────────────────────────────╮                     ",
-        " │  Less frequent · 50% → 0% of sessions                                      │                     ",
-        " │  Before: 5 of 10 sessions                                                  │                     ",
-        " │  After: 0 of 10 sessions                                                   │                     ",
-        " │  Each period covers 30 days. Other factors may affect the results.         │                     ",
+        " │  After the change: 50% → 0% of sessions                                    │                     ",
+        " │  Before: 5 of 10 sessions had a match, 2025-12-03 to 2026-01-02            │                     ",
+        " │  After: 0 of 10 sessions had a match, 2026-01-02 to 2026-02-01             │                     ",
+        " │  Other things may have changed too.                                        │                     ",
         " ╰────────────────────────────────────────────────────────────────────────────╯                     ",
         "                                                                                                    ",
         " What counts as a match                                                                             ",
