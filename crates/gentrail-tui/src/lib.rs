@@ -3480,6 +3480,9 @@ fn scan_details(
     if sessions > 0 {
         lines.extend(usage_totals(palette, analysis, &usage).map(Line::from));
         lines.extend(savings_lines(palette, &analysis.report, &usage));
+        if let Some(tested) = &analysis.report.verification {
+            lines.extend(tested.lines().into_iter().map(Line::raw));
+        }
         lines.extend(
             usage
                 .notes
