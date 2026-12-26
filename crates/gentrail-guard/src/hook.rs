@@ -219,6 +219,15 @@ fn run_checked(
         let _ = gentrail_saas::saas::live_usage::report(home, agent, &raw_input);
         return Ok(Outcome::Allow);
     }
+    // The end of a task isn't a tool call either.
+    if event_name == Some("Stop")
+        && let (Some(home), Some(agent)) = (home, agent)
+    {
+        if let Ok(Some(conn)) = gentrail_saas::saas::Connection::load(home, agent) {
+            gentrail_saas::saas::guard_controls::after_task(home, &conn, &raw_json);
+        }
+        return Ok(Outcome::Allow);
+    }
     let connected = match (home, agent) {
         (Some(home), Some(agent)) => {
             serde_json::from_slice::<gentrail_saas::saas::live::Event<'_>>(&raw_input)
@@ -240,6 +249,9 @@ fn run_checked(
             && let Ok(Some(conn)) = gentrail_saas::saas::Connection::load(home, *agent)
         {
             event.report_result(&conn);
+            if mode == Mode::Enforce {
+                event.count_result(home, &conn);
+            }
         }
         return Ok(Outcome::Allow);
     }
@@ -276,7 +288,22 @@ fn run_checked(
         ..Evaluation::default()
     });
     *notice = evaluation.notice.take();
-    record(
+    // The workspace's controls count every call of a connected hook, also one
+    // that a local rule stops.
+    let mut connection = None;
+    let mut stopped = None;
+    if mode == Mode::Enforce
+        && let Some((home, agent, event)) = &connected
+        && event.hook_event_name == "PreToolUse"
+    {
+        connection = gentrail_saas::saas::Connection::load(home, *agent)
+            .ok()
+            .flatten();
+        stopped = connection
+            .as_ref()
+            .and_then(|conn| event.check_controls(home, conn));
+    }
+    let recorded = record(
         &directory,
         &Record {
             schema_version: 1,
@@ -287,7 +314,14 @@ fn run_checked(
             nix_test: evaluation.nix_test,
             python3: evaluation.python3,
         },
-    )?;
+    );
+    // A stopped call stays stopped if the audit file is busy.
+    if let Some(reason) = stopped
+        && !(mode == Mode::Enforce && evaluation.action == Action::Block)
+    {
+        return Ok(Outcome::Block(reason));
+    }
+    recorded?;
     let local_outcome = match (mode, evaluation.action) {
         (Mode::Observe, _) | (_, Action::Allow | Action::Log) => Outcome::Allow,
         (Mode::Enforce, Action::Warn) => Outcome::Warn(evaluation.reason),
@@ -306,9 +340,6 @@ fn run_checked(
     }
     let mut combined = local_outcome;
     let mut remote = true;
-    let connection = gentrail_saas::saas::Connection::load(home, agent)
-        .ok()
-        .flatten();
     if let Ok(Some(bundle)) =
         gentrail_saas::saas::PolicyBundle::load_for(home, agent, connection.as_ref())
     {
