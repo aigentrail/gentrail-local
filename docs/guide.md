@@ -176,9 +176,8 @@ projects and don’t paste secrets. Gentrail requests read-only discussion and
 does not approve commands or MCP actions. `Ctrl+C` stops the conversation but
 does not undo approved edits.
 
-Verified changes appear in **Tracked changes**. Rescan to compare later
-observations. A lower match rate alone does not prove that a change caused an
-improvement.
+Verified changes appear in **Tracked changes**. Rescan to see what was counted
+[before and after](#before-and-after).
 
 **Undo is limited to Gentrail-owned changes.** Gentrail can remove its unchanged
 instruction blocks and skill files, and tracked rules can be disabled or
@@ -186,6 +185,27 @@ removed. Removing a rule does not uninstall hooks or restore their previous
 mode. Edited blocks, occupied skill files, symlinks, and files changed after
 preview require manual review. Undo is not a rollback of arbitrary agent edits
 or commands. In suggestion details, `s` saves a draft without installing it.
+
+## Before and after
+
+For each tracked change, Gentrail counts the sessions with a match in the 30
+days before it and in the time after it.
+
+| State            | When                                                            | What you see                                          |
+| ---------------- | --------------------------------------------------------------- | ----------------------------------------------------- |
+| Collecting       | The first 7 days, or no complete scan since the change          | The number of sessions so far                         |
+| Early result     | From day 7                                                      | The counts, without a verdict                         |
+| After the change | From day 30, with 10 sessions or more in each window            | The share before and after, with the counts and dates |
+| No clear change  | The same, but the difference is small or could easily be chance | The same numbers                                      |
+| Unknown          | Too few sessions, an incomplete scan, or nothing from before it | The reason. An unknown number is never shown as 0     |
+
+A difference is small below 10% of the earlier share. Whether it could be chance
+comes from a rank test (Mann-Whitney, 5%). The later window is always the last
+30 days of your latest scan. A result never says that the change is the reason:
+other things may have changed too.
+
+If you undo a change and apply it again, the time after it starts again. The
+numbers from before the first change stay.
 
 ## Suggestions from your workspace
 
@@ -210,8 +230,9 @@ session. If the workspace cannot be reached, your change still works, and the
 state is sent the next time you open the view or run the command. An old
 workspace answers that it does not support this yet.
 
-After a change, the result shows **Collecting**. Numbers before and after are
-not compared here yet.
+After a change, the result shows **Collecting**. Your workspace gets numbers
+only when the [comparison](#before-and-after) is finished: the sessions, and the
+sessions with a match, before and after. An early result stays on this computer.
 
 ## Settings
 
@@ -890,8 +911,10 @@ Gentrail runs offline by default. These actions have separate opt-in boundaries:
   [workspace view](#suggestions-from-your-workspace) sends its ID, the rule
   version, the dates of your last scan, how many matches in how many sessions, a
   confidence word, the state (such as applied or rolled back) with its times,
-  whether you changed the text, and a reason word. It never sends prompts,
-  commands, file paths, file text or your own wording.
+  whether you changed the text, and a reason word. From 30 days after a change
+  it also sends how many sessions there were before and after it, and how many
+  of them had a match. It never sends prompts, commands, file paths, file text
+  or your own wording.
 - **Expensive task alert:** If your workspace has this
   [control](#workspace-controls) on, a connected Claude Code or Codex hook sends
   the model names and token counts of each task when the task ends.

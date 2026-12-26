@@ -1,5 +1,5 @@
 ---
-source: src/tui_recommendations_tests.rs
+source: crates/gentrail-tui/src/recommendations_tests.rs
 expression: terminal.backend().buffer()
 ---
 Buffer {
@@ -10,7 +10,7 @@ Buffer {
         "                                                                      ",
         " Check the test setup before retrying                                 ",
         " 48 matches across 2 sessions    Claude Code                          ",
-        " 1.50 → 0.40 matches per session (30 days each)                       ",
+        " After the change: 75% → 20% of sessions                              ",
         "                                                                      ",
         " Tests passed after a change to the test command.                     ",
         "                                                                      ",
@@ -39,7 +39,7 @@ Buffer {
         x: 1, y: 4, fg: Rgb(200, 202, 210), bg: Reset, modifier: NONE,
         x: 44, y: 4, fg: Rgb(242, 243, 246), bg: Reset, modifier: NONE,
         x: 1, y: 5, fg: Rgb(200, 202, 210), bg: Reset, modifier: NONE,
-        x: 47, y: 5, fg: Rgb(242, 243, 246), bg: Reset, modifier: NONE,
+        x: 40, y: 5, fg: Rgb(242, 243, 246), bg: Reset, modifier: NONE,
         x: 1, y: 9, fg: Rgb(132, 136, 145), bg: Reset, modifier: NONE,
         x: 2, y: 9, fg: Rgb(200, 202, 210), bg: Reset, modifier: NONE,
         x: 18, y: 9, fg: Rgb(132, 136, 145), bg: Reset, modifier: NONE,

@@ -625,7 +625,7 @@ fn manual_tracking_is_discoverable_and_does_not_write_an_artifact()
         if let Ok(preview) = &mut review.preview {
             preview.target = "<home>/.claude/CLAUDE.md".into();
         }
-        review.impact = Some("1.50 → 0.40 matches per session (30 days each)\nBefore: 15 matches / 10 sessions\nAfter: 4 matches / 10 sessions\nObservations only. Not a causal estimate.".into());
+        review.impact = Some("After the change: 75% → 20% of sessions\nBefore: 15 of 20 sessions had a match, 2026-01-02 to 2026-02-01\nAfter: 4 of 20 sessions had a match, 2026-02-01 to 2026-03-03\nOther things may have changed too.".into());
     }
     terminal.draw(|frame| app.draw(frame))?;
     insta::assert_debug_snapshot!("tracking_rates_70", terminal.backend().buffer());

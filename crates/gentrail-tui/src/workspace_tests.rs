@@ -138,7 +138,7 @@ impl Fixture {
             &report,
             &[Sample {
                 source: Source::Claude,
-                sessions: 8,
+                sessions: 12,
                 matches: BTreeMap::from([(ID.into(), loops)]),
                 matched_sessions: Some(BTreeMap::from([(ID.into(), loops.min(4) as u32)])),
             }],
@@ -156,7 +156,7 @@ impl Fixture {
             end: Some(report.window_end_exclusive),
         });
         let mut analysis = Analysis::from(report);
-        analysis.sessions_by_agent.insert(Source::Claude, 8);
+        analysis.sessions_by_agent.insert(Source::Claude, 12);
         app.view = View::Recommendations;
         app.scan = ScanState::Ready(Box::new(analysis));
         let terminal = Terminal::new(TestBackend::new(width, 40)).unwrap();
@@ -299,10 +299,164 @@ fn approve_undo_and_apply_again_send_the_whole_state() {
         let again = fixture.last_report();
         assert_eq!(again["implementation"]["state"], "applied");
         assert_eq!(again["rollback"], Value::Null);
-        assert_eq!(again["outcome"]["state"], "unknown");
-        assert_eq!(again["outcome"]["reason"], "reapplied");
+        // A new start date, so it can be compared again.
+        assert_eq!(again["outcome"]["state"], "collecting");
+        assert_eq!(again["outcome"]["since"], again["approval"]["at"]);
+        assert_eq!(again["outcome"]["reason"], "under_30_days");
         assert!(again["seq"].as_i64().unwrap() > undone["seq"].as_i64().unwrap());
     }
+}
+
+/// The rules of the workspace for this part of a report.
+fn accepted(outcome: &Value) -> bool {
+    let sample = |sample: &Value| {
+        let fields = sample.as_object().is_some_and(|fields| fields.len() == 2);
+        fields && sample["matched"].as_u64() <= sample["sessions"].as_u64()
+    };
+    let (before, after) = (&outcome["before"], &outcome["after"]);
+    let reasons = [
+        "under_30_days",
+        "too_few_sessions",
+        "reapplied",
+        "not_scanned",
+        "incomplete_data",
+    ];
+    let known = outcome["reason"]
+        .as_str()
+        .map(|word| reasons.contains(&word));
+    let fields = outcome.as_object().map_or(0, |fields| fields.len());
+    fields == 5
+        && match outcome["state"].as_str() {
+            Some("ready") => {
+                outcome["since"].is_string() && sample(before) && sample(after) && known.is_none()
+            }
+            Some("collecting") => {
+                outcome["since"].is_string()
+                    && before.is_null()
+                    && after.is_null()
+                    && known != Some(false)
+            }
+            Some("unknown") => before.is_null() && after.is_null() && known == Some(true),
+            _ => false,
+        }
+}
+
+// Integration: The report that reaches the server follows the rules of the contract.
+#[test]
+fn the_workspace_gets_numbers_only_from_a_finished_comparison() {
+    let mut fixture = Fixture::new(sent(), 6, 150);
+    fixture.press(KeyCode::Char('w'));
+    fixture.approve();
+    let since = fixture.last_report()["outcome"]["since"].clone();
+    for (days, sessions, matched, complete, state, reason, before, after) in [
+        // An early result shows on this computer only.
+        (
+            12,
+            20,
+            1,
+            true,
+            "collecting",
+            json!("under_30_days"),
+            Value::Null,
+            Value::Null,
+        ),
+        (
+            31,
+            20,
+            1,
+            false,
+            "unknown",
+            json!("incomplete_data"),
+            Value::Null,
+            Value::Null,
+        ),
+        (
+            32,
+            9,
+            1,
+            true,
+            "unknown",
+            json!("too_few_sessions"),
+            Value::Null,
+            Value::Null,
+        ),
+        (
+            33,
+            20,
+            1,
+            true,
+            "ready",
+            Value::Null,
+            json!({"sessions": 12, "matched": 4}),
+            json!({"sessions": 20, "matched": 1}),
+        ),
+    ] {
+        let mut history = gentrail_core::history::History::open(fixture.home.path()).unwrap();
+        let started = gentrail_core::impact::started(&history, &Scope::User, ID)
+            .unwrap()
+            .unwrap();
+        let mut report = crate::tests::report();
+        report.coverage = Default::default();
+        report.window_end_exclusive = started + chrono::Duration::days(days);
+        report.window_start = report.window_end_exclusive - chrono::Duration::days(30);
+        let counts = BTreeMap::from([(ID.into(), matched)]);
+        let sample = Sample {
+            source: Source::Claude,
+            sessions,
+            matches: BTreeMap::from([(ID.into(), u64::from(matched))]),
+            matched_sessions: Some(counts),
+        };
+        let follow_up = gentrail_core::impact::FollowUp {
+            started,
+            sessions,
+            matched_sessions: matched,
+            matches: u64::from(matched),
+        };
+        let follow_up = BTreeMap::from([(ID.into(), follow_up)]);
+        let samples = [sample];
+        record(
+            &mut history,
+            &Scope::User,
+            &report,
+            &samples,
+            follow_up,
+            complete,
+        )
+        .unwrap();
+        drop(history);
+        fixture.press(KeyCode::Char('r'));
+        let outcome = fixture.last_report()["outcome"].clone();
+        assert!(accepted(&outcome), "{outcome}");
+        assert_eq!(
+            outcome,
+            json!({"state": state, "since": since, "before": before, "after": after,
+                "reason": reason}),
+            "day {days}"
+        );
+    }
+    let screen = fixture.draw();
+    assert!(
+        screen.contains("4 of 12 sessions before, 1 of 20 after the change"),
+        "{screen}"
+    );
+}
+
+// Regression: Earlier versions kept the first date when a change was applied again.
+#[test]
+fn a_date_from_before_the_change_gives_no_numbers() {
+    let mut fixture = Fixture::new(sent(), 6, 90);
+    let item = gentrail_core::analysis::Recommendation::for_kind(
+        Source::Claude,
+        gentrail_core::analysis::SharedKind::UnchangedRetries,
+    );
+    let end = "2026-01-01T00:00:00Z".parse().unwrap();
+    let old = "2026-01-02T00:00:00Z".parse().unwrap();
+    gentrail_core::impact::track_at(fixture.home.path(), &Scope::User, &item, end, old).unwrap();
+    fixture.press(KeyCode::Char('w'));
+    fixture.approve();
+    let outcome = fixture.last_report()["outcome"].clone();
+    assert!(accepted(&outcome), "{outcome}");
+    assert_eq!(outcome["reason"], "reapplied");
 }
 
 /// A workspace cannot put a word on the screen or in a file.

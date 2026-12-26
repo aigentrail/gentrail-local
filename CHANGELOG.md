@@ -25,9 +25,16 @@ and this project adheres to
   terminal UI. See
   [Tested after the last edit](docs/guide.md#tested-after-the-last-edit). The
   next scan reads your sessions again. Nothing of this is uploaded.
+- 30 days after you apply a suggestion that your workspace sent, the workspace
+  gets the number of sessions before and after, and how many had a match.
 
 ### Changed
 
+- **Tracked changes** says more clearly whether something changed: Collecting,
+  Early result from day 7, a comparison from day 30, No clear change, or Unknown
+  with the reason. It now needs 10 sessions in each window instead of 2, and a
+  difference that is small or could easily be chance is no clear change. See
+  [Before and after](docs/guide.md#before-and-after).
 - `gentrail scan --text` shows one entry when two agents get the same advice,
   with the counts of each.
 - "Correction turns" is now called "Messages after a failed call", which is what
@@ -39,6 +46,9 @@ and this project adheres to
 
 ### Fixed
 
+- A suggestion that you undo and apply again gets a new start date. It kept the
+  first one, so sessions without the change counted as sessions after it, and
+  the workspace could only show "applied again".
 - The rule that stops a commit or push after unchecked edits now knows tests
   that `uv run`, `npx`, `poetry run`, `pnpm exec` and similar commands start,
   more test programs such as `swift test`, and scripts such as

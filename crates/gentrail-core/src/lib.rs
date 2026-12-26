@@ -13,6 +13,7 @@ pub mod analysis;
 pub mod artifact;
 #[doc(hidden)]
 pub mod codex_rollout;
+pub mod comparison;
 #[doc(hidden)]
 pub mod compressed;
 pub mod diagnostics;
