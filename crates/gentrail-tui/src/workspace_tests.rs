@@ -386,6 +386,18 @@ fn a_dismissal_is_sent_and_a_newer_request_shows_it_again() {
 }
 
 #[test]
+fn a_dismissal_is_never_older_than_the_request_it_answers() {
+    // The web sent it within the same second, or its clock is ahead.
+    let at = "2099-01-01T00:00:00.700Z";
+    let mut fixture = Fixture::new(item("sent", at), 6, 90);
+    fixture.press(KeyCode::Char('w'));
+    fixture.press(KeyCode::Char('d'));
+    let time = |value: &str| chrono::DateTime::parse_from_rfc3339(value).unwrap();
+    let report = fixture.last_report();
+    assert!(time(report["dismissal"]["at"].as_str().unwrap()) >= time(at));
+}
+
+#[test]
 fn a_dismissal_on_the_web_leaves_an_applied_change() {
     let mut fixture = Fixture::new(sent(), 6, 150);
     fixture.press(KeyCode::Char('w'));
