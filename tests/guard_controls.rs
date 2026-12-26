@@ -857,5 +857,29 @@ fn doctor_says_which_controls_are_on_and_applied_here() -> TestResult {
         "{codex}"
     );
     assert_eq!(doctor(false)?, lines);
+    let setup = home
+        .command()
+        .args([
+            "setup", "--agent", "claude", "--mode", "enforce", "--import", "no", "--url",
+        ])
+        .arg(&home.server.origin)
+        .arg("--home")
+        .arg(&home.path)
+        .env("GENTRAIL_API_KEY", "synthetic-key")
+        .output()?;
+    assert!(setup.status.success(), "{setup:?}");
+    let lines = doctor(false)?;
+    let claude = lines
+        .iter()
+        .find(|line| line.starts_with("Claude Code"))
+        .ok_or("claude")?;
+    assert!(
+        claude.contains("stop after 3 identical calls (enforce, applied here)"),
+        "{claude}"
+    );
+    assert!(
+        claude.contains("alert when a task costs over $25 (enforce, applied here)"),
+        "{claude}"
+    );
     Ok(())
 }
