@@ -1,5 +1,6 @@
 //! Offline agent transcript discovery and parsing, local SQLite history, and scan analysis.
 
+pub mod about;
 pub mod agent;
 #[doc(hidden)]
 pub mod agy;

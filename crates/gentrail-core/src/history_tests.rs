@@ -9,6 +9,7 @@ fn cursor_batches_and_replacement_transactions_are_atomic() -> Result<(), Box<dy
     let event = Event {
         diagnostics: Default::default(),
         patterns: Vec::new(),
+        subjects: Vec::new(),
         timestamp: "2026-01-10T00:00:00Z".parse()?,
         counts: Counts {
             tasks: 1,

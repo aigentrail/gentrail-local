@@ -1,3 +1,4 @@
+use crate::about::Subject;
 use std::borrow::Cow;
 use std::collections::HashMap;
 use std::sync::LazyLock;
@@ -37,6 +38,9 @@ struct PendingCall {
     exact_test: Option<crate::test_signal::ExactTest>,
     act: Act,
     at: At,
+    /// The command name and the file name, for the names of a suggestion.
+    #[serde(default)]
+    detail: (String, String),
 }
 
 /// What the PII checks found in the input of a call.
@@ -97,6 +101,9 @@ pub struct RecordState {
     diagnostics: Diagnostics,
     frustration: crate::frustration::SessionSignals,
     sequence: crate::analysis::Sequence,
+    /// The matches of the current record and what they were about.
+    #[serde(default)]
+    subjects: Vec<Subject>,
     seen_prompts: std::collections::BTreeSet<[u8; 32]>,
     project_name: Option<String>,
     /// Set when the session has activity that the report counts.
@@ -532,6 +539,7 @@ impl RecordState {
             let mut event = crate::history::Event::delta(timestamp, &before, after);
             event.diagnostics = std::mem::take(&mut self.diagnostics);
             event.patterns = std::mem::take(&mut self.sequence.matches);
+            event.subjects = std::mem::take(&mut self.subjects);
             self.history_risk_adjustment = 0;
             if event.counts != Counts::default()
                 || !event.patterns.is_empty()
@@ -546,6 +554,7 @@ impl RecordState {
         } else {
             self.active |= before != after;
             self.sequence.matches.clear();
+            self.subjects.clear();
         }
         Ok(())
     }
@@ -1240,6 +1249,7 @@ impl RecordState {
         let tool = Tool::for_call(self.source, name);
         let exact_test = test_signal::ExactTest::detect(operation, input);
         let act = Act::of(self.source, name, input);
+        let detail = crate::about::detail(tool_class, operation, input);
         let at = match self.pending.get(&key) {
             Some(previous) => previous.at,
             None => {
@@ -1308,10 +1318,21 @@ impl RecordState {
                 exact_test,
                 act,
                 at,
+                detail,
             },
         );
         debug_assert!(self.pending.len() <= PENDING_MAX);
         Ok(())
+    }
+
+    fn subject(&self, pattern: crate::analysis::Pattern, call: &PendingCall) -> Subject {
+        Subject {
+            pattern: Some(pattern),
+            tool: call.tool_name.clone(),
+            command: call.detail.0.clone(),
+            file: call.detail.1.clone(),
+            project: self.project_name.clone().unwrap_or_default(),
+        }
     }
 
     /// Counts a call that is not known yet and returns the name to report it with.
@@ -1424,6 +1445,7 @@ impl RecordState {
             return;
         };
         let signature = pending.signature;
+        let matched = self.sequence.matches.len();
         if let Some(test) = self.sequence.outcome(
             pending.operation,
             pending.exact_test,
@@ -1435,6 +1457,11 @@ impl RecordState {
             self.diagnostics.replay[tool as usize].exact[test as usize].recoveries += 1;
         }
         self.frustration.outcome(failed, &mut counts.frustration);
+        for index in matched..self.sequence.matches.len() {
+            let pattern = self.sequence.matches[index];
+            let subject = self.subject(pattern, &pending);
+            self.subjects.push(subject);
+        }
         if !failed {
             self.failures = 0;
             self.last_failed_tool = None;
@@ -1480,7 +1507,13 @@ impl RecordState {
         } else if self.turn_errors == 3 {
             counts.turns_with_three_plus_errors += 1;
         }
+        let missing = self.diagnostics.missing_commands;
         self.diagnostics.failure(pending.tool, output);
+        if self.diagnostics.missing_commands > missing {
+            let mut subject = self.subject(crate::analysis::Pattern::MissingCommand, &pending);
+            subject.command = crate::about::missing_program(output).unwrap_or_default();
+            self.subjects.push(subject);
+        }
         if self.failures == 0 || signature != self.previous {
             self.failures = 0;
         }
@@ -1679,7 +1712,7 @@ fn sanitize_tool_name(name: &str, class: crate::agent::ToolClass) -> String {
     }
 }
 
-fn is_opaque_token(token: &str) -> bool {
+pub(crate) fn is_opaque_token(token: &str) -> bool {
     let trimmed = token.trim_matches(|c: char| !c.is_ascii_alphanumeric() && c != '-' && c != '_');
     if trimmed.len() < 16 {
         return false;

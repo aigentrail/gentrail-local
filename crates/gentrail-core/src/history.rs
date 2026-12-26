@@ -1,5 +1,6 @@
 //! Local-only history without prompts, arguments or outputs. The only names it
-//! keeps for a session are its project folder, tools and models.
+//! keeps for a session are its project folder, tools, models, test and build
+//! commands, missing programs and the base names of files read.
 #[cfg(test)]
 #[path = "history_tests.rs"]
 mod tests;
@@ -92,6 +93,8 @@ pub struct Event {
     pub(crate) diagnostics: crate::agent::Diagnostics,
     #[serde(skip)]
     pub(crate) patterns: Vec<crate::analysis::Pattern>,
+    #[serde(skip)]
+    pub(crate) subjects: Vec<crate::about::Subject>,
 }
 
 impl Event {
@@ -100,6 +103,7 @@ impl Event {
             timestamp,
             diagnostics: Default::default(),
             patterns: Vec::new(),
+            subjects: Vec::new(),
             counts: Counts {
                 tasks: after.tasks - before.tasks,
                 tool_calls: after.tool_calls - before.tool_calls,
@@ -802,6 +806,7 @@ impl History {
                 counts,
                 diagnostics: metadata.diagnostics,
                 patterns: metadata.patterns,
+                subjects: metadata.subjects,
             });
         }
         Ok(events)
@@ -873,6 +878,8 @@ struct LocalMetadata {
     diagnostics: crate::agent::Diagnostics,
     #[serde(default)]
     patterns: Vec<crate::analysis::Pattern>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    subjects: Vec<crate::about::Subject>,
 }
 
 /// Totals that don't belong to a single event. They cover the whole file, not
@@ -940,6 +947,7 @@ fn insert_event(
             .then(|| serde_json::to_string(&LocalMetadata {
                 diagnostics: event.diagnostics.clone(),
                 patterns: event.patterns.clone(),
+                subjects: event.subjects.clone(),
             }))
             .transpose()
             .map_err(|_| rusqlite::Error::InvalidQuery)?,

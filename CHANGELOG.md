@@ -10,6 +10,11 @@ and this project adheres to
 
 ### Added
 
+- Suggestions about repeated calls, missing tools, recoveries and workflows say
+  which tool, command, file or project they are about, how often, and one step.
+  The names stay on your computer. The next scan reads your sessions again. A
+  report saved by an earlier version has no names until you scan again. See
+  [What a suggestion is about](docs/guide.md#what-a-suggestion-is-about).
 - The savings from failed calls name the tool that failed most, in
   `gentrail scan --text` and the terminal UI. The name never goes into a prompt
   for an agent.

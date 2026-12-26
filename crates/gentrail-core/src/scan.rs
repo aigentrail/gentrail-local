@@ -14,7 +14,7 @@ use std::path::Path;
 use std::time::SystemTime;
 
 pub(crate) const RECORD_BYTES_MAX: usize = crate::pii::RECORD_BYTES_MAX;
-const ANALYSIS_VERSION: &str = "analysis-v29";
+const ANALYSIS_VERSION: &str = "analysis-v30";
 const PREFIX_HASH_WINDOW: usize = 4096;
 const LINE_READER_CAPACITY: usize = 64 * 1024;
 const DEPTH_MAX: u32 = 32;
@@ -388,12 +388,14 @@ fn scan_impl(
             observations.follow_up(),
             complete,
         )?;
+        analysis.about = observations.about();
         analysis.recommendations = observations.recommendations();
         analysis.ranking = crate::recommendation_state::reconcile(
             &mut history,
             scope,
             &mut analysis.recommendations,
             &analysis.report,
+            &analysis.about,
             complete,
         )?;
         crate::analysis::withhold(&mut analysis);
