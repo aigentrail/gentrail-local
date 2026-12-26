@@ -394,7 +394,7 @@ impl Store {
                     agent,
                     kind,
                     state,
-                    item.request.at.timestamp(),
+                    item.request.at.timestamp_millis(),
                     report,
                     seq,
                     sent
@@ -407,7 +407,7 @@ impl Store {
              WHERE login=? AND id=?",
             params![
                 state,
-                item.request.at.timestamp(),
+                item.request.at.timestamp_millis(),
                 reported_seq,
                 item.theirs
                     .as_ref()
@@ -473,7 +473,8 @@ impl Store {
                         "dismissed" => RequestState::Dismissed,
                         _ => RequestState::Gone,
                     },
-                    at: DateTime::from_timestamp(row.get(5).map_err(|_| ERROR)?, 0).ok_or(ERROR)?,
+                    at: DateTime::from_timestamp_millis(row.get(5).map_err(|_| ERROR)?)
+                        .ok_or(ERROR)?,
                 },
                 theirs: row
                     .get::<_, Option<String>>(9)
@@ -658,7 +659,10 @@ impl Store {
         }
         match event {
             Some(Event::Dismissed) if !ours && next.state != Change::Changed => {
-                report.dismissal = Some(At { at: now });
+                // Never before the request that it answers, also within one second.
+                report.dismissal = Some(At {
+                    at: now.max(entry.request.at),
+                });
                 report.approval = None;
             }
             Some(Event::Restored) => report.dismissal = None,
