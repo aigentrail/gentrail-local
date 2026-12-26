@@ -181,6 +181,89 @@ fn a_scan_says_what_each_suggestion_is_about() {
     assert!(line(&grown, "omp-unchanged-retries").starts_with("`bash` 2 times, `grep` 1 time."));
 }
 
+// Integration: Claude Code and Codex write calls, inputs and folders in their own way.
+#[test]
+fn names_are_read_from_claude_and_codex_sessions() {
+    let home = tempfile::tempdir().unwrap();
+    let large = "line\n".repeat(4_000);
+    let missing = "bash: protoc: command not found";
+    let failing = "cargo test --lib private_case";
+    // Command, output and exit code.
+    let commands = [
+        ("make private-target", missing, 127),
+        (failing, "failed", 1),
+        (failing, "failed", 1),
+        (failing, "failed", 1),
+        ("cargo test --lib", "ok", 0),
+    ];
+    for name in ["one", "two"] {
+        let mut claude = Vec::new();
+        let mut codex = vec![json!({"type":"session_meta",
+            "payload":{"id":name,"cwd":"/work/private-dir/billing"}})];
+        let mut claude_call = |id: String, tool: &str, input: Value, output: &str, failed: bool| {
+            claude.push(
+                json!({"type":"assistant","sessionId":name,"cwd":"/work/private-dir/billing",
+                "message":{"id":id,"role":"assistant","content":[
+                    {"type":"tool_use","id":id,"name":tool,"input":input}]}}),
+            );
+            claude.push(
+                json!({"type":"user","sessionId":name,"cwd":"/work/private-dir/billing",
+                "message":{"role":"user","content":[
+                    {"type":"tool_result","tool_use_id":id,"content":output,"is_error":failed}]}}),
+            );
+        };
+        for index in 0..2 {
+            let input = json!({"file_path":"/work/private-dir/billing/schema.sql"});
+            claude_call(format!("r{index}"), "Read", input, &large, false);
+        }
+        for (index, (command, output, code)) in commands.into_iter().enumerate() {
+            let input = json!({"command":command});
+            claude_call(format!("c{index}"), "Bash", input, output, code != 0);
+            let id = format!("c{index}");
+            let arguments = json!({"cmd":command}).to_string();
+            codex.push(
+                json!({"type":"response_item","payload":{"type":"function_call",
+                "name":"exec_command","arguments":arguments,"call_id":id}}),
+            );
+            let output = format!("Process exited with code {code}\nOutput:\n{output}");
+            codex.push(json!({"type":"response_item","payload":{
+                "type":"function_call_output","call_id":id,"output":output}}));
+        }
+        for (path, records) in [
+            (format!(".claude/projects/work/{name}.jsonl"), claude),
+            (
+                format!(".codex/sessions/2026/01/10/rollout-{name}.jsonl"),
+                codex,
+            ),
+        ] {
+            let path = home.path().join(path);
+            fs::create_dir_all(path.parent().unwrap()).unwrap();
+            let mut file = fs::File::create(path).unwrap();
+            for mut record in records {
+                record["timestamp"] = json!(DAY);
+                writeln!(file, "{record}").unwrap();
+            }
+        }
+    }
+    let result = scan(home.path());
+    assert_parts_add_up(&result);
+    let mut lines: Vec<_> = result
+        .recommendations
+        .iter()
+        .map(|item| format!("{}: {}", item.id, line(&result, &item.id)))
+        .collect();
+    lines.sort();
+    insta::assert_snapshot!(lines.join("\n"), @r"
+    claude-context-repeated-read: `Read` 2 times. Files: `schema.sql` 2 times. In `billing`. Step: read only the lines you need.
+    claude-missing-command: `protoc` 2 times. In `billing`. Step: open the project's dev shell first.
+    claude-recovery-tests: `cargo test` 2 times. In `billing`. Step: write the working command into the project's instructions.
+    claude-unchanged-retries: `Bash` 2 times. In `billing`. Step: read the first error and change one input before a retry.
+    codex-missing-command: `protoc` 2 times. In `billing`. Step: open the project's dev shell first.
+    codex-recovery-tests: `cargo test` 2 times. In `billing`. Step: write the working command into the project's instructions.
+    codex-unchanged-retries: `exec_command` 2 times. In `billing`. Step: read the first error and change one input before a retry.
+    ");
+}
+
 // Integration: a history and a saved report from before names were kept.
 #[test]
 fn a_history_without_names_still_opens() {
