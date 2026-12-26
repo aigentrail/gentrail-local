@@ -8,15 +8,6 @@ and this project adheres to
 
 ## [Unreleased]
 
-### Added
-
-- A suggestion that you send from your workspace's web app now shows in the
-  terminal UI under **Suggestions**, key `w`. You approve it on your computer,
-  with the same ID on both sides, and the web app sees that it is applied,
-  rolled back or dismissed. `gentrail recommendations --workspace` lists them.
-  See
-  [Suggestions from your workspace](docs/guide.md#suggestions-from-your-workspace).
-
 ### Fixed
 
 - The rule that stops a commit or push after unchecked edits no longer takes a
@@ -116,6 +107,12 @@ and this project adheres to
 
 ### Added
 
+- A suggestion that you send from your workspace's web app now shows in the
+  terminal UI under **Suggestions**, key `w`. You approve it on your computer,
+  with the same ID on both sides, and the web app sees that it is applied,
+  rolled back or dismissed. `gentrail recommendations --workspace` lists them.
+  See
+  [Suggestions from your workspace](docs/guide.md#suggestions-from-your-workspace).
 - The scan now explains the potential savings. `scan --text`, the prompt of
   `fix` and the terminal UI show the rate, the cost it applies to, the overlap
   and the confidence of each part. `scan --json` also has the usage, prices and
