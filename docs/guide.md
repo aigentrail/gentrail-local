@@ -402,9 +402,10 @@ Limits: Gentrail knows a list of test, build and lint commands, also when
 `uv run`, `npx` or a similar command starts them, and scripts of the project
 whose name says that they test, such as `scripts/test.sh`. Another command
 counts as no check. It doesn't look at output to find a result that the command
-hides. It finds the edits of a subagent only for Claude Code and Codex; for the
-others a subagent call after the last test gives unknown. It reads Codex
-commands from shell calls, not from scripts of its `exec` tool.
+hides. It finds the edits of a subagent for Claude Code, Codex and omp, and
+counts them for the session that started it. For the others a subagent call
+after the last test gives unknown. It reads Codex commands from shell calls, not
+from scripts of its `exec` tool.
 
 `gentrail scan --json` has the counts under `verification`:
 `sessions_with_edits`, `verified`, `not_verified`, `unknown`, `unknown_reasons`

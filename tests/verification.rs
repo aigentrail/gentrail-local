@@ -549,7 +549,7 @@ fn the_edits_of_a_subagent_count_for_the_session_that_started_it() {
         let found = summary(home.path());
         assert_eq!(found.unknown.get(&Reason::IncompleteData), Some(&1));
     }
-    // These agents don't say where the edits of a subagent are.
+    // Without a file of the subagent, its edits are not known.
     for agent in [Agent::Pi, Agent::Omp, Agent::Agy] {
         let home = TempDir::new().unwrap();
         write(
@@ -570,6 +570,50 @@ fn the_edits_of_a_subagent_count_for_the_session_that_started_it() {
         );
         assert_eq!(summary(home.path()).verified, 1);
     }
+}
+
+#[test]
+fn omp_subagents_count_for_the_session_whose_folder_they_are_in() {
+    const SESSION: &str = "2026-01-10T10-00-00-000Z_parent";
+    let wait = |steps: &[Step]| [&[Run("ls"); 4], steps].concat();
+    let both = |home: &Path| {
+        let found = summary(home);
+        // The second scan reads what the first one kept.
+        let cached = scan::scan_cached(home, end(), &Scope::User).unwrap();
+        assert_eq!(cached.verification.unwrap(), found);
+        found
+    };
+    let judge = |session: &[Step], subagents: &[(&str, Vec<Step>)]| {
+        let home = TempDir::new().unwrap();
+        write(home.path(), Agent::Omp, SESSION, &json!({}), session);
+        for (name, steps) in subagents {
+            let name = format!("{SESSION}/{name}");
+            write(home.path(), Agent::Omp, &name, &json!({}), steps);
+        }
+        both(home.path())
+    };
+    let one = |reason: Option<Reason>| Summary {
+        verified: u64::from(reason.is_none()),
+        not_verified: 0,
+        unknown: reason.map(|reason| (reason, 1)).into_iter().collect(),
+    };
+    // The subagents edit, and the session above them runs the test.
+    let edits = [("Fix", vec![CODE]), ("Fix/Again", vec![Run("ls"), CODE])];
+    assert_eq!(judge(&wait(&[Task, TEST]), &edits), one(None));
+    // The subagent edits after the test.
+    let late = [("Fix", wait(&[CODE]))];
+    assert_eq!(
+        judge(&[CODE, TEST, Task], &late),
+        one(Some(Reason::NoCheckSeen))
+    );
+    // The file of the subagent shows that it didn't edit.
+    let reads = [("Look", wait(&[]))];
+    assert_eq!(judge(&[CODE, TEST, Task], &reads), one(None));
+    // Without the session above them, their state can't be told.
+    let home = TempDir::new().unwrap();
+    let name = format!("{SESSION}/Fix");
+    write(home.path(), Agent::Omp, &name, &json!({}), &[CODE, TEST]);
+    assert_eq!(both(home.path()), one(Some(Reason::IncompleteData)));
 }
 
 #[test]
