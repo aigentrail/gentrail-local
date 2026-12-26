@@ -20,8 +20,8 @@ env:
 
 jobs:
   gate:
-    # Dispatch and pull request CI runs also reach this workflow. Publish only a
-    # commit whose own push run of ci passed on main.
+    # Dispatch and pull request CI runs also reach this workflow. Only a push run
+    # of ci on main counts.
     if: >-
       github.event_name == 'workflow_dispatch' ||
       (github.event.workflow_run.conclusion == 'success' &&
@@ -31,23 +31,32 @@ jobs:
     timeout-minutes: 5
     permissions:
       actions: read
+      contents: read
     outputs:
       sha: ${{ steps.ci.outputs.sha }}
       build: ${{ steps.ci.outputs.build }}
       ci: ${{ steps.ci.outputs.url }}
     steps:
-      - name: Require a passing main CI run for this commit
+      # The commit that started this run may not be the newest: CI of an older
+      # commit can finish last, and its nightly would replace the newer one.
+      - name: Pick the newest commit on main that passed CI
         id: ci
         env:
           GH_TOKEN: ${{ github.token }}
-          SHA: ${{ github.event.workflow_run.head_sha || github.sha }}
+          FORCE: ${{ github.event_name == 'workflow_dispatch' }}
         run: |
           set -euo pipefail
-          run=$(gh api "repos/$GITHUB_REPOSITORY/actions/workflows/ci.yml/runs?branch=main&event=push&head_sha=$SHA&per_page=1" \
-            --jq '.workflow_runs[0] // {} | "\(.conclusion // .status // "missing") \(.html_url // "")"')
-          if [[ ${run%% *} != success ]]; then
-            echo "::error::No nightly for $SHA. Its main CI run is ${run%% *}. ${run#* }"
+          run=$(gh api "repos/$GITHUB_REPOSITORY/actions/workflows/ci.yml/runs?branch=main&event=push&status=success&per_page=50" \
+            --jq '.workflow_runs | max_by(.run_number) // {} | "\(.head_sha // "") \(.html_url // "")"')
+          SHA=${run%% *}
+          if [[ -z $SHA ]]; then
+            echo "::error::No nightly. No main CI run passed."
             exit 1
+          fi
+          published=$(gh release view nightly --repo "$GITHUB_REPOSITORY" --json body --jq .body 2>/dev/null || true)
+          if [[ $FORCE != true && $published == *"$SHA"* ]]; then
+            echo "The nightly is already $SHA."
+            exit 0
           fi
           {
             echo "sha=$SHA"
@@ -57,6 +66,7 @@ jobs:
 
   build-linux:
     needs: gate
+    if: needs.gate.outputs.sha != ''
     strategy:
       fail-fast: false
       matrix:
@@ -118,6 +128,7 @@ jobs:
 
   build-darwin:
     needs: gate
+    if: needs.gate.outputs.sha != ''
     runs-on: ubuntu-24.04
     timeout-minutes: 30
     env:

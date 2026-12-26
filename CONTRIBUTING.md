@@ -77,7 +77,8 @@ builds and smoke-tests the release archives across Linux, macOS, and Windows,
 signs the checksums, publishes the GitHub release, and pins
 [install.sh](install.sh).
 [Nightly release](.github/workflows/nightly-release.yml) publishes the `nightly`
-channel after `ci` passes on `main`.
+channel after `ci` passes on `main`. It takes the newest commit that passed, and
+does nothing when that commit is published already.
 
 ## Development checks
 

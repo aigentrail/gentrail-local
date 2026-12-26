@@ -8,13 +8,14 @@ use tempfile::TempDir;
 
 const WORKFLOW: &str = include_str!("../.github/workflows/nightly-release.yml");
 const SHA: &str = "0123456789abcdef0123456789abcdef01234567";
+const OLDER: &str = "89abcdef0123456789abcdef0123456789abcdef";
 const URL: &str = "https://github.example/actions/runs/1";
 
 #[test]
 fn every_nightly_job_waits_for_the_gate() {
     for job in [
-        "  build-linux:\n    needs: gate\n",
-        "  build-darwin:\n    needs: gate\n",
+        "  build-linux:\n    needs: gate\n    if: needs.gate.outputs.sha != ''\n",
+        "  build-darwin:\n    needs: gate\n    if: needs.gate.outputs.sha != ''\n",
         "  publish-nightly:\n    needs: [gate, build-linux, build-darwin]\n",
     ] {
         assert!(WORKFLOW.contains(job), "missing gate dependency: {job}");
@@ -28,11 +29,14 @@ fn every_nightly_build_names_its_commit() {
     assert_eq!(WORKFLOW.matches(env).count(), 2, "Linux and Darwin builds");
 }
 
+// Regression: CI of an older commit finished last, and its nightly replaced the
+// newer one.
 #[test]
-fn only_a_passing_main_ci_run_reaches_the_builds() -> Result<(), Box<dyn std::error::Error>> {
+fn a_nightly_is_the_newest_commit_that_passed_ci() -> Result<(), Box<dyn std::error::Error>> {
     let (_, step) = WORKFLOW
-        .split_once("- name: Require a passing main CI run for this commit\n")
+        .split_once("- name: Pick the newest commit on main that passed CI\n")
         .ok_or("the workflow has no CI gate step")?;
+    assert!(step.contains("--jq '.workflow_runs | max_by(.run_number) // {} "));
     let (_, body) = step
         .split_once("run: |\n")
         .ok_or("the gate has no script")?;
@@ -45,54 +49,43 @@ fn only_a_passing_main_ci_run_reaches_the_builds() -> Result<(), Box<dyn std::er
     let tmp = TempDir::new()?;
     let root = tmp.path();
     let gh = root.join("gh");
-    // The query must name this commit's push run on main, not any run of ci.
+    // The query must ask for passed push runs on main, not any run of ci.
     fs::write(
         &gh,
-        "#!/bin/sh\ncase \"$2\" in\n  \"repos/owner/repo/actions/workflows/ci.yml/runs?branch=main&event=push&head_sha=$SHA\"*) ;;\n  *) exit 2 ;;\nesac\ntest -n \"$RUN\" || exit 1\necho \"$RUN\"\n",
+        "#!/bin/sh\ncase \"$1 $2\" in\n  \"api repos/owner/repo/actions/workflows/ci.yml/runs?branch=main&event=push&status=success&\"*) test -n \"$RUN\" || exit 1; echo \"$RUN\" ;;\n  \"release view\") test -n \"$PUBLISHED\" || exit 1; echo \"Rolling nightly build from main ($PUBLISHED).\" ;;\n  *) exit 2 ;;\nesac\n",
     )?;
     fs::set_permissions(&gh, fs::Permissions::from_mode(0o755))?;
     let base_path = std::env::var("PATH").unwrap_or_else(|_| "/usr/bin:/bin".to_owned());
     let output = root.join("output");
-    let gate = |run: &str| -> Result<(bool, String), Box<dyn std::error::Error>> {
+    let gate = |run: &str,
+                published: &str,
+                force: &str|
+     -> Result<(bool, String), Box<dyn std::error::Error>> {
         fs::write(&output, "")?;
         let result = Command::new("bash")
             .args(["-c", &script])
             .env("PATH", format!("{}:{base_path}", root.display()))
             .env("GITHUB_REPOSITORY", "owner/repo")
             .env("GITHUB_OUTPUT", &output)
-            .env("SHA", SHA)
             .env("RUN", run)
+            .env("PUBLISHED", published)
+            .env("FORCE", force)
             .output()?;
         Ok((result.status.success(), fs::read_to_string(&output)?))
     };
 
-    assert_eq!(
-        gate(&format!("success {URL}"))?,
-        (
-            true,
-            format!("sha={SHA}\nbuild=nightly 0123456\nurl={URL}\n")
-        )
+    let run = format!("{SHA} {URL}");
+    let build = (
+        true,
+        format!("sha={SHA}\nbuild=nightly 0123456\nurl={URL}\n"),
     );
-    // The empty value makes `gh` itself fail.
-    for state in [
-        "failure",
-        "cancelled",
-        "timed_out",
-        "in_progress",
-        "queued",
-        "missing",
-        "",
-    ] {
-        let run = if state.is_empty() {
-            String::new()
-        } else {
-            format!("{state} {URL}")
-        };
-        assert_eq!(
-            gate(&run)?,
-            (false, String::new()),
-            "state {state:?} passed the gate"
-        );
-    }
+    assert_eq!(gate(&run, OLDER, "false")?, build);
+    assert_eq!(gate(&run, "", "false")?, build, "no nightly yet");
+    assert_eq!(gate(&run, SHA, "true")?, build, "started by hand");
+    // No commit to build: the other jobs are skipped.
+    assert_eq!(gate(&run, SHA, "false")?, (true, String::new()));
+    // No CI run passed, and `gh` itself fails.
+    assert_eq!(gate(" ", OLDER, "false")?, (false, String::new()));
+    assert_eq!(gate("", OLDER, "false")?, (false, String::new()));
     Ok(())
 }
