@@ -894,6 +894,17 @@ mod tests {
             "nix-shell -p cargo --run 'cargo check'",
             "ast-grep test",
             "check-policy",
+            "uv run --with pytest-xdist pytest -q",
+            "npx --yes vitest run",
+            "npm exec -- jest",
+            "yarn jest src",
+            "pnpm --filter web run test:unit",
+            "make -C server test",
+            "python manage.py test",
+            "swift test",
+            "xcodebuild -scheme App test",
+            "./scripts/test.sh",
+            "bash scripts/run_tests.sh",
         ] {
             let input = json!({"command": cmd});
             assert!(is_verify_command("Bash", &input), "expected verify: {cmd}");
@@ -903,6 +914,12 @@ mod tests {
             "cargo test --help",
             "pytest --version",
             "cargo test --no-run",
+            "cargo nextest list",
+            "npx prettier --write src",
+            "uv run main.py",
+            "bash /tmp/test.sh",
+            "test -f Cargo.toml",
+            "cat tests/test.sh",
         ] {
             let input = json!({"command": cmd});
             assert!(

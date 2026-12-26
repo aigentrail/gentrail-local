@@ -290,12 +290,12 @@ on the **See** page of the terminal UI, such as
 
 - **Verified:** a test passed, and Gentrail could read that result.
 - **Not verified:** the last check failed, or the agent committed or pushed with
-  no check after the edit.
+  no check that we know after the edit.
 - **Unknown:** everything else, with one reason.
 
 | Reason               | In the JSON          | Meaning                                                                                   |
 | -------------------- | -------------------- | ----------------------------------------------------------------------------------------- |
-| no check seen        | `no_check_seen`      | No check ran after the last edit, or a commit came before the test.                       |
+| no check seen        | `no_check_seen`      | No check ran after the last edit of code, or a commit came before the test.               |
 | result hidden        | `result_hidden`      | The command hides the exit status of the check, such as `cargo test \| tail`.             |
 | only a build or lint | `weaker_check_only`  | A build, lint or type check passed, but no test ran.                                      |
 | no result recorded   | `no_result_recorded` | The call has no result, such as one that was stopped or left running in the background.   |
@@ -305,10 +305,14 @@ on the **See** page of the terminal UI, such as
 A percentage is shown only when unknown is at most half. It is the share of
 verified among verified and not verified.
 
-Limits: Gentrail knows a list of test, build and lint commands, so another
-command counts as no check. It doesn't look at output to find a result that the
-command hides. It finds the edits of a subagent only for Claude Code and Codex;
-for the others a subagent call after the last test gives unknown. It reads Codex
+An edit of documents after a passing test changes nothing.
+
+Limits: Gentrail knows a list of test, build and lint commands, also when
+`uv run`, `npx` or a similar command starts them, and scripts of the project
+whose name says that they test, such as `scripts/test.sh`. Another command
+counts as no check. It doesn't look at output to find a result that the command
+hides. It finds the edits of a subagent only for Claude Code and Codex; for the
+others a subagent call after the last test gives unknown. It reads Codex
 commands from shell calls, not from scripts of its `exec` tool.
 
 `gentrail scan --json` has the counts under `verification`:
@@ -418,6 +422,9 @@ exit status, only the summary of `cargo test`, nextest, `go test`, pytest, Jest
 or Vitest can show that it passed. When the agent reports no status, as Codex
 does, a check that runs alone counts unless its output shows a failure. A file
 that a shell command changes, for example with `sed -i`, isn't seen as an edit.
+Tests that `uv run`, `npx` or a similar command starts count too, and so do
+scripts of the project whose name says that they test, such as
+`scripts/test.sh`.
 
 Patterns in rules use a subset of the syntax of Go's `regexp`. The only flag is
 `(?i)` at the start of a pattern, which ignores upper and lower case.

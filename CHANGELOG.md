@@ -34,6 +34,10 @@ and this project adheres to
 
 ### Fixed
 
+- The rule that stops a commit or push after unchecked edits now knows tests
+  that `uv run`, `npx`, `poetry run`, `pnpm exec` and similar commands start,
+  more test programs such as `swift test`, and scripts such as
+  `scripts/test.sh`.
 - The rule that stops a commit or push after unchecked edits no longer takes a
   failed test for a passed one when the command hides its exit status, such as
   `cargo test | tail -5`, `cargo test || true` or `cargo test; echo done`.

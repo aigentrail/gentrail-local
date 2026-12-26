@@ -7,7 +7,7 @@
 
 use crate::report::Source;
 use crate::shell::{
-    Unwrapped, basename, is_edit_tool, segment_is_shipping, segment_is_verify, shell_command,
+    CheckKind, Unwrapped, basename, check_kind, is_edit_tool, segment_is_shipping, shell_command,
     shell_tokens, unwrap_wrappers,
 };
 use serde::{Deserialize, Serialize};
@@ -194,33 +194,6 @@ fn segments(command: &str, depth: u8, out: &mut Vec<Segment>) {
     }
 }
 
-/// `Some(true)` for a test, `Some(false)` for a build, lint or type check.
-fn check_of(words: &[String]) -> Option<bool> {
-    if !segment_is_verify(words)
-        || words
-            .iter()
-            .any(|word| matches!(word.as_str(), "--collect-only" | "--co"))
-    {
-        return None;
-    }
-    let (first, rest) = words.split_first()?;
-    let sub = rest.first().map(String::as_str).unwrap_or_default();
-    let next = rest.get(1).map(String::as_str).unwrap_or_default();
-    Some(match basename(first) {
-        "pytest" | "jest" | "vitest" | "rspec" | "ctest" | "tox" | "nox" | "playwright"
-        | "cypress" => true,
-        "cargo" if sub == "nextest" => return (next == "run").then_some(true),
-        "cargo" | "go" | "make" | "just" | "dotnet" | "mix" | "ast-grep" | "sg" => sub == "test",
-        "npm" | "pnpm" | "yarn" | "bun" => sub == "test" || (sub == "run" && next == "test"),
-        "python" | "python3" => matches!(next, "pytest" | "unittest"),
-        "mvn" | "mvnw" => matches!(sub, "test" | "verify"),
-        "gradle" | "gradlew" => matches!(sub, "test" | "check"),
-        "zig" => true,
-        "bundle" => next == "rspec",
-        _ => false,
-    })
-}
-
 fn ships(words: &[String]) -> bool {
     let program = words.first().map(|word| basename(word));
     segment_is_shipping(words)
@@ -291,7 +264,7 @@ fn shell_act(command: &str) -> Act {
         last.then = "";
     }
     let harmless = |words: &[String]| {
-        check_of(words).is_some()
+        check_kind(words).is_some()
             || words.first().is_some_and(|word| {
                 matches!(
                     basename(word),
@@ -306,7 +279,7 @@ fn shell_act(command: &str) -> Act {
         if ships(&segment.words) && !checked {
             shipped = true;
         }
-        let Some(is_test) = check_of(&segment.words) else {
+        let Some(kind) = check_kind(&segment.words) else {
             continue;
         };
         checked = true;
@@ -322,7 +295,10 @@ fn shell_act(command: &str) -> Act {
                 || (start > 0 && all[start - 1].then == "||"),
             blamed: all[start..].iter().all(|other| harmless(&other.words)),
         };
-        *(if is_test { &mut test } else { &mut weaker }) = Some(check);
+        *(match kind {
+            CheckKind::Test => &mut test,
+            CheckKind::Weaker => &mut weaker,
+        }) = Some(check);
     }
     if test.is_none() && weaker.is_none() && !shipped && !rewritten {
         return Act::Nothing;
@@ -352,8 +328,9 @@ pub struct Timeline {
     main: bool,
     /// The agent marks the whole file as one of a subagent.
     subagent: bool,
+    /// Latest edit of code. An edit of docs can't break what a test showed.
     edit: Option<At>,
-    code: bool,
+    docs: bool,
     /// Latest passed, failed, hidden and unrecorded test.
     test: [Option<At>; 4],
     weaker: [Option<At>; 4],
@@ -407,9 +384,9 @@ impl Timeline {
             Act::Nothing => {}
             Act::Subagent => self.unseen(at),
             // A failed edit changed nothing.
-            Act::Edit { docs } if failed != Some(true) => {
+            Act::Edit { docs: true } if failed != Some(true) => self.docs = true,
+            Act::Edit { docs: false } if failed != Some(true) => {
                 self.edit = self.edit.max(Some(at));
-                self.code |= !docs;
             }
             Act::Edit { .. } => {}
             Act::Shell {
@@ -453,7 +430,7 @@ impl Timeline {
 
     fn merge(&mut self, other: &Self) {
         self.edit = self.edit.max(other.edit);
-        self.code |= other.code;
+        self.docs |= other.docs;
         for (mine, theirs) in self.test.iter_mut().zip(other.test) {
             *mine = (*mine).max(theirs);
         }
@@ -466,10 +443,9 @@ impl Timeline {
 
     /// `None` for a session without an edit.
     fn state(&self) -> Option<State> {
-        let edit = self.edit?;
-        if !self.code {
-            return Some(State::Unknown(Reason::OnlyDocsEdited));
-        }
+        let Some(edit) = self.edit else {
+            return self.docs.then_some(State::Unknown(Reason::OnlyDocsEdited));
+        };
         let after = |at: Option<At>| at.filter(|at| *at > edit);
         let test = self.test.map(after);
         let weaker = self.weaker.map(after);
@@ -569,7 +545,7 @@ pub(crate) fn summarize<'a>(
     for (source, timeline) in timelines.filter(|(_, timeline)| timeline.is_subagent()) {
         match timeline.parent.and_then(|id| ids.get(&(source, id))) {
             Some(&index) => sessions[index].merge(timeline),
-            None if timeline.edit.is_some() => {
+            None if timeline.edit.is_some() || timeline.docs => {
                 *summary.unknown.entry(Reason::IncompleteData).or_default() += 1;
             }
             None => {}

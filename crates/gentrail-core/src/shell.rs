@@ -134,6 +134,10 @@ pub fn unwrap_wrappers(words: &[String]) -> Unwrapped<'_> {
     let mut slice = words;
     // Strip leading env assignments and transparent wrappers.
     loop {
+        if let Some(program) = project_program(slice) {
+            slice = program;
+            continue;
+        }
         match slice {
             [first, rest @ ..] if is_env_assignment(first) => slice = rest,
             [first, rest @ ..]
@@ -185,6 +189,58 @@ pub fn unwrap_wrappers(words: &[String]) -> Unwrapped<'_> {
         return Unwrapped::Script(&slice[2]);
     }
     Unwrapped::Words(slice)
+}
+
+/// What `uv run`, `npx` and similar commands start.
+fn project_program(words: &[String]) -> Option<&[String]> {
+    let first = basename(words.first()?);
+    let skip = match (first, words.get(1).map(String::as_str)) {
+        ("npx" | "bunx" | "pnpx" | "uvx", _) => 1,
+        ("uv" | "poetry" | "pipenv" | "pdm" | "hatch" | "rye" | "pixi", Some("run"))
+        | ("npm" | "pnpm" | "yarn", Some("exec" | "dlx"))
+        | ("bun", Some("x")) => 2,
+        // `yarn jest` starts a program of the project too.
+        (
+            "pnpm" | "yarn" | "bun",
+            Some(
+                "jest" | "vitest" | "mocha" | "playwright" | "cypress" | "tsc" | "eslint" | "biome",
+            ),
+        ) => 1,
+        _ => return None,
+    };
+    Some(skip_flags(&words[skip..]))
+}
+
+/// Leaves out the flags at the start, with their values.
+fn skip_flags(mut words: &[String]) -> &[String] {
+    while let [flag, rest @ ..] = words
+        && flag.starts_with(['-', '+'])
+    {
+        let has_value = matches!(
+            flag.as_str(),
+            "-C" | "-F"
+                | "-f"
+                | "-p"
+                | "-w"
+                | "--cwd"
+                | "--dir"
+                | "--directory"
+                | "--env-file"
+                | "--extra"
+                | "--file"
+                | "--filter"
+                | "--group"
+                | "--package"
+                | "--prefix"
+                | "--project"
+                | "--python"
+                | "--with"
+                | "--with-requirements"
+                | "--workspace"
+        );
+        words = rest.get(usize::from(has_value)..).unwrap_or_default();
+    }
+    words
 }
 
 pub fn segment_is_shipping(words: &[String]) -> bool {
@@ -245,57 +301,109 @@ pub fn segment_is_shipping(words: &[String]) -> bool {
     }
 }
 
+/// What a passing check command shows.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum CheckKind {
+    Test,
+    /// A build, lint or type check. It doesn't show that the code works.
+    Weaker,
+}
+
 pub fn segment_is_verify(words: &[String]) -> bool {
-    let Some((first, rest)) = words.split_first() else {
-        return false;
-    };
+    check_kind(words).is_some()
+}
+
+pub fn check_kind(words: &[String]) -> Option<CheckKind> {
+    use CheckKind::{Test, Weaker};
+    let (first, rest) = words.split_first()?;
     if words.iter().any(|w| {
         matches!(
             w.as_str(),
-            "--help" | "-h" | "--version" | "--list" | "--no-run"
+            "--help" | "-h" | "--version" | "--list" | "--no-run" | "--collect-only" | "--co"
         )
     }) {
-        return false;
+        return None;
     }
-    let prog = basename(first);
-    let sub1 = rest.first().map(String::as_str);
-    let sub2 = rest.get(1).map(String::as_str);
-    match prog {
-        "cargo" => matches!(
-            sub1,
-            Some("test" | "nextest" | "check" | "clippy" | "build")
-        ),
-        "go" => matches!(sub1, Some("test" | "vet" | "build")),
+    let args = skip_flags(rest);
+    let sub1 = args.first().map_or("", String::as_str);
+    let after = skip_flags(args.get(1..).unwrap_or_default());
+    let sub2 = after.first().map_or("", String::as_str);
+    let one_of = |name: &str, tests: &[&str], weaker: &[&str]| {
+        if tests.contains(&name) {
+            Some(Test)
+        } else {
+            weaker.contains(&name).then_some(Weaker)
+        }
+    };
+    match basename(first) {
+        "cargo" if sub1 == "nextest" => (sub2 == "run").then_some(Test),
+        "cargo" => one_of(sub1, &["test"], &["check", "clippy", "build"]),
+        "go" => one_of(sub1, &["test"], &["vet", "build"]),
         "npm" | "pnpm" | "yarn" | "bun" => {
-            matches!(sub1, Some("test" | "check" | "lint" | "typecheck"))
-                || (sub1 == Some("run")
-                    && matches!(
-                        sub2,
-                        Some("test" | "check" | "lint" | "typecheck" | "build" | "verify")
-                    ))
+            let runs = matches!(sub1, "run" | "run-script");
+            // `test:unit` is a part of the tests.
+            let name = if runs { sub2 } else { sub1 };
+            let name = name.split_once(':').map_or(name, |(name, _)| name);
+            one_of(name, &["test"], &["check", "lint", "typecheck"])
+                .or_else(|| one_of(name, &[], &["build", "verify"]).filter(|_| runs))
         }
-        "pytest" | "jest" | "vitest" | "mypy" | "pyright" | "tsc" | "eslint" | "oxlint"
-        | "check-policy" | "rspec" | "ctest" | "tox" | "nox" => true,
-        "python" | "python3" => {
-            sub1 == Some("-m") && matches!(sub2, Some("pytest" | "unittest" | "mypy"))
+        "pytest" | "jest" | "vitest" | "mocha" | "rspec" | "phpunit" | "bats" | "ctest" | "tox"
+        | "nox" => Some(Test),
+        "mypy" | "pyright" | "tsc" | "eslint" | "oxlint" | "check-policy" => Some(Weaker),
+        "python" | "python3" => match rest {
+            [flag, module, ..] if flag == "-m" => {
+                one_of(module, &["pytest", "unittest"], &["mypy"])
+            }
+            _ if sub1.ends_with("manage.py") => one_of(sub2, &["test"], &[]),
+            _ => is_test_script(sub1).then_some(Test),
+        },
+        "ruff" | "biome" => one_of(sub1, &[], &["check", "lint"]),
+        "nix" if sub1 == "flake" => one_of(sub2, &[], &["check"]),
+        "nix" => one_of(sub1, &[], &["build"]),
+        "ast-grep" | "sg" => one_of(sub1, &["test"], &["scan"]),
+        "make" | "just" => {
+            if ["test-", "test_", "test:"]
+                .iter()
+                .any(|start| sub1.starts_with(start))
+            {
+                return Some(Test);
+            }
+            one_of(
+                sub1,
+                &["test", "tests"],
+                &["check", "lint", "verify", "build", "ci"],
+            )
         }
-        "ruff" | "biome" => matches!(sub1, Some("check" | "lint")),
-        "nix" => matches!(sub1, Some("build")) || (sub1 == Some("flake") && sub2 == Some("check")),
-        "ast-grep" | "sg" => matches!(sub1, Some("test" | "scan")),
-        "make" | "just" => matches!(
-            sub1,
-            Some("test" | "check" | "lint" | "verify" | "build" | "ci")
-        ),
-        "playwright" => sub1 == Some("test"),
-        "cypress" => sub1 == Some("run"),
-        "mvn" | "mvnw" => matches!(sub1, Some("test" | "verify" | "check")),
-        "gradle" | "gradlew" => matches!(sub1, Some("test" | "check" | "build")),
-        "dotnet" => matches!(sub1, Some("test" | "build")),
-        "mix" => sub1 == Some("test"),
-        "zig" => sub1 == Some("build") && sub2 == Some("test"),
-        "bundle" => sub1 == Some("exec") && matches!(sub2, Some("rspec" | "rake")),
-        _ => false,
+        "playwright" | "flutter" | "dart" | "rails" | "mix" => one_of(sub1, &["test"], &[]),
+        "cypress" => one_of(sub1, &["run"], &[]),
+        "mvn" | "mvnw" => one_of(sub1, &["test", "verify"], &["check"]),
+        "gradle" | "gradlew" => one_of(sub1, &["test", "check"], &["build"]),
+        "dotnet" | "swift" | "bazel" | "bazelisk" => one_of(sub1, &["test"], &["build"]),
+        "deno" => one_of(sub1, &["test"], &["check", "lint"]),
+        "xcodebuild" => {
+            let action = |name: &str| rest.iter().any(|word| word == name);
+            one_of(if action("test") { "test" } else { "" }, &["test"], &[])
+                .or_else(|| action("build").then_some(Weaker))
+        }
+        "zig" => (sub1 == "test" || (sub1 == "build" && sub2 == "test")).then_some(Test),
+        "rake" => one_of(sub1, &["test", "spec"], &[]),
+        "bundle" if sub1 == "exec" => match after.get(1).map(String::as_str) {
+            Some("test" | "spec") if sub2 == "rake" => Some(Test),
+            _ => one_of(sub2, &["rspec"], &["rake"]),
+        },
+        "bash" | "sh" | "zsh" => is_test_script(sub1).then_some(Test),
+        _ => (first.contains('/') && is_test_script(first)).then_some(Test),
     }
+}
+
+/// A script of the project such as `scripts/test.sh` or `run_tests`.
+fn is_test_script(path: &str) -> bool {
+    let name = basename(path);
+    let name = name.split_once('.').map_or(name, |(name, _)| name);
+    !path.starts_with("/tmp/")
+        && name
+            .split(['-', '_'])
+            .any(|word| matches!(word, "test" | "tests"))
 }
 
 pub fn basename(token: &str) -> &str {

@@ -157,7 +157,21 @@ fn table() -> Vec<Case> {
         case(
             "docs after the test",
             &[CODE, TEST, Edit("/work/CHANGELOG.md")],
-            unknown(NoCheck),
+            VERIFIED,
+        ),
+        case(
+            "started by another tool",
+            &[CODE, Run("uv run --group dev pytest -q")],
+            VERIFIED,
+        ),
+        case(
+            "script of the project",
+            &[
+                CODE,
+                Run("bash scripts/run_tests.sh"),
+                Run("git commit -m x"),
+            ],
+            VERIFIED,
         ),
         failed("commit without a test", &[CODE, Run("git commit -m x")]),
         case(
