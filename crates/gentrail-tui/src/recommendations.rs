@@ -1824,6 +1824,38 @@ impl Panel {
                     .add_modifier(Modifier::BOLD);
                 let finding = analysis.finding(index);
 
+                let (prio_label, prio_color) =
+                    priority_badge(finding.matches, finding.sessions, palette);
+                let kind_label = change_kind_label(item);
+                let mut head_lines = vec![
+                    Line::styled(display_text(&item.title), bold),
+                    Line::from(vec![
+                        Span::styled(
+                            prio_label,
+                            Style::default().fg(prio_color).add_modifier(Modifier::BOLD),
+                        ),
+                        Span::styled(
+                            format!(" · {kind_label} · "),
+                            Style::default().fg(palette.accent),
+                        ),
+                        Span::styled(summary(&finding), muted),
+                    ]),
+                    Line::raw(""),
+                ];
+                let about = analysis.about_line(&finding.members);
+                let named = about.is_some();
+                if let Some(about) = about {
+                    head_lines.push(Line::raw(display_text(&about)));
+                    head_lines.push(Line::raw(""));
+                }
+                head_lines.push(Line::raw(display_text(reason)));
+                let head_para = Paragraph::new(head_lines).wrap(Wrap { trim: true });
+                let head_h = if named {
+                    (head_para.line_count(inner.width) as u16).max(5)
+                } else {
+                    5
+                };
+
                 let diff_lines: Vec<Line<'static>> = display_text(proposal)
                     .lines()
                     .map(|line| {
@@ -1834,15 +1866,22 @@ impl Panel {
                 let diff_w = inner.width.saturating_sub(4).max(1);
                 let diff_h = (diff_para.line_count(diff_w) as u16)
                     .saturating_add(2)
-                    .clamp(4, inner.height.saturating_sub(14).clamp(4, 16));
-                let ev_h = if show_inline_evidence {
+                    .clamp(4, inner.height.saturating_sub(9 + head_h).clamp(4, 16));
+                let mut ev_h = if show_inline_evidence {
                     (finding.evidence().count() + 2).clamp(3, 8) as u16
                 } else {
                     0
                 };
+                // With names the head is taller. The evidence gives up the rows,
+                // so that the proposed change stays whole.
+                if named {
+                    let room = inner.height.saturating_sub(head_h + 6 + diff_h);
+                    ev_h = if room < 3 { 0 } else { ev_h.min(room) };
+                }
+                let show_inline_evidence = ev_h > 0;
 
                 let [head, metrics_area, _, diff_area, _, ev_area, _] = Layout::vertical([
-                    Constraint::Length(5),
+                    Constraint::Length(head_h),
                     Constraint::Length(4),
                     Constraint::Length(1),
                     Constraint::Length(diff_h),
@@ -1851,30 +1890,7 @@ impl Panel {
                     Constraint::Min(0),
                 ])
                 .areas(inner);
-
-                let (prio_label, prio_color) =
-                    priority_badge(finding.matches, finding.sessions, palette);
-                let kind_label = change_kind_label(item);
-                frame.render_widget(
-                    Paragraph::new(vec![
-                        Line::styled(display_text(&item.title), bold),
-                        Line::from(vec![
-                            Span::styled(
-                                prio_label,
-                                Style::default().fg(prio_color).add_modifier(Modifier::BOLD),
-                            ),
-                            Span::styled(
-                                format!(" · {kind_label} · "),
-                                Style::default().fg(palette.accent),
-                            ),
-                            Span::styled(summary(&finding), muted),
-                        ]),
-                        Line::raw(""),
-                        Line::raw(display_text(reason)),
-                    ])
-                    .wrap(Wrap { trim: true }),
-                    head,
-                );
+                frame.render_widget(head_para, head);
 
                 let metric_block = Block::new()
                     .borders(ratatui::widgets::Borders::ALL)
@@ -2245,6 +2261,9 @@ impl Panel {
                         Style::default().fg(palette.muted),
                     ),
                 ];
+                if let Some(about) = analysis.about_line(&[item]) {
+                    lines.push(Line::raw(display_text(&about)));
+                }
                 if let Some(Err(error)) = &review.rule {
                     lines.push(Line::styled(
                         format!("Rule unavailable: {error}"),

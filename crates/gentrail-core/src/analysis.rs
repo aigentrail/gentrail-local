@@ -1,4 +1,5 @@
 //! Local recommendations use fixed rules and counters, never transcript text.
+use crate::about::{About, Counter, Subject};
 use crate::agent::ToolClass;
 use crate::history::{Event, History};
 use crate::report::{Source, format_count};
@@ -20,6 +21,9 @@ pub struct Analysis {
     pub sessions_by_agent: BTreeMap<Source, u32>,
     #[serde(skip)]
     pub ranking: crate::preferences::Ranking,
+    /// What the suggestions are about, by their identifier.
+    #[serde(skip)]
+    pub about: BTreeMap<String, About>,
 }
 
 impl std::ops::Deref for Analysis {
@@ -63,6 +67,7 @@ impl From<Report> for Analysis {
             recommendations: Vec::new(),
             sessions_by_agent: BTreeMap::new(),
             ranking: Default::default(),
+            about: BTreeMap::new(),
         }
     }
 }
@@ -131,6 +136,26 @@ impl Analysis {
             matches: members.iter().map(|item| item.count).sum(),
             sessions: members.iter().map(|item| u64::from(item.sessions)).sum(),
             members,
+        }
+    }
+
+    /// Which tool, project or file the suggestion for `members` is about, how
+    /// often, and one step. It is for the screen of this computer only.
+    pub fn about_line(&self, members: &[&Recommendation]) -> Option<String> {
+        crate::about::line(&self.about, members)
+    }
+
+    /// Adds the names next to each suggestion in the JSON of a local scan.
+    pub fn add_about_json(&self, value: &mut serde_json::Value) {
+        let Some(rows) = value["recommendations"].as_array_mut() else {
+            return;
+        };
+        for (row, item) in rows.iter_mut().zip(&self.recommendations) {
+            if let (Some(line), Some(about)) = (self.about_line(&[item]), self.about.get(&item.id))
+            {
+                row["about"] = serde_json::json!(about);
+                row["about_line"] = line.into();
+            }
         }
     }
 
@@ -230,8 +255,11 @@ impl Analysis {
                 let parts: Vec<_> = members.iter().map(|&item| text(item)).collect();
                 parts.join(", ")
             };
+            let about = self
+                .about_line(&members)
+                .map_or_else(String::new, |line| format!("  {line}\n"));
             output.push_str(&format!(
-                "\n{} · {}  [{}]\n  Matches: {} · Sessions: {}\n  {}\n",
+                "\n{} · {}  [{}]\n  Matches: {} · Sessions: {}\n{about}  {}\n",
                 join(|item| &item.agent),
                 item.title,
                 join(|item| &item.id),
@@ -384,7 +412,7 @@ impl Recommendation {
         )
     }
 
-    fn pattern(&self) -> Option<Pattern> {
+    pub(crate) fn pattern(&self) -> Option<Pattern> {
         Pattern::ALL.into_iter().find(|pattern| {
             self.id
                 .strip_suffix(pattern.details().0)
@@ -1140,6 +1168,7 @@ impl Sequence {
 #[derive(Default)]
 pub(crate) struct Observations {
     items: BTreeMap<(Source, Pattern), Recommendation>,
+    names: BTreeMap<(Source, Pattern), Counter>,
     tracked: BTreeMap<Source, BTreeMap<Pattern, crate::impact::FollowUp>>,
     sessions: BTreeMap<Source, u32>,
 }
@@ -1221,6 +1250,18 @@ impl Observations {
             for pattern in &event.patterns {
                 record(*pattern, 1);
             }
+            for subject in &event.subjects {
+                if let Subject {
+                    pattern: Some(pattern),
+                    ..
+                } = subject
+                {
+                    self.names
+                        .entry((source, *pattern))
+                        .or_default()
+                        .add(subject);
+                }
+            }
             record(Pattern::MissingCommand, event.diagnostics.missing_commands);
         }
         let Some(last) = last else {
@@ -1290,6 +1331,18 @@ impl Observations {
                     .filter(|((agent, _), _)| *agent == source)
                     .map(|(_, item)| (item.id.clone(), item.count))
                     .collect(),
+            })
+            .collect()
+    }
+
+    pub(crate) fn about(&self) -> BTreeMap<String, About> {
+        let none = Counter::default();
+        self.items
+            .iter()
+            .filter(|(_, item)| item.sessions >= 2)
+            .map(|(key, item)| {
+                let names = self.names.get(key).unwrap_or(&none);
+                (item.id.clone(), names.about(key.1, item.count))
             })
             .collect()
     }

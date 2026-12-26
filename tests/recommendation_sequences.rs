@@ -229,9 +229,10 @@ fn repeated_context_requires_large_identical_results_and_inputs_without_interrup
         let name = if search { "search" } else { "read" };
         let output = format!("private-output-canary{}", "x".repeat(size - 21));
         assert_eq!(output.len(), size);
-        let input = json!({"path":format!("private-path-{session}")});
+        // The name of a read file is stored. The folders around it never are.
+        let input = json!({"path":format!("private-dir/file-{session}")});
         let second_input = if input_changed {
-            json!({"path":"different-private-path"})
+            json!({"path":"private-dir/different"})
         } else {
             input.clone()
         };

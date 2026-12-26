@@ -656,6 +656,7 @@ fn run(arguments: impl Iterator<Item = OsString>) -> Result<ExitCode, String> {
                         );
                     }
                     result.report.add_local_counts(&mut val);
+                    result.add_about_json(&mut val);
                     write_json(&val)?
                 }
                 ScanFormat::Json => {

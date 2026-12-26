@@ -254,6 +254,31 @@ output or input. If a required Presidio check fails, scans and text commands
 report an error instead of returning incomplete results. Uncheck a use and save
 to stop future requests for it.
 
+## What a suggestion is about
+
+Under a suggestion about repeated calls, errors or a workflow, a scan adds a
+line with what the matches were about, how often, and one step, such as:
+
+```text
+`bash` 9 times, `read` 3 times. Mostly in `billing`. Step: read the first error
+and change one input before a retry.
+```
+
+It is in `gentrail scan --text`, on the Optimize page and in the details of the
+terminal UI, and in `gentrail scan --json --recommendations` as `about` and
+`about_line` next to each recommendation.
+
+Depending on the suggestion, the names are tools, test or build commands,
+missing programs, files and projects. A command is only its program and
+subcommand, such as `cargo test`, and a file is only its base name. At most
+three names are shown and five are in the JSON. The rest is "other", and matches
+without a known name are "unknown", so the parts add up to the matches.
+
+The names stay in `~/.gentrail/history.db` on your computer. They are not part
+of a suggestion's title or text, so they are never written to an instruction
+file or a skill, or put into a prompt for an agent. They are not uploaded. A
+report saved by an earlier version has no names. Scan again to get them.
+
 ## Named problems
 
 Some advice is only useful with a name: which model, which tool, which project.

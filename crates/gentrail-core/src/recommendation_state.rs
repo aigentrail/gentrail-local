@@ -73,6 +73,8 @@ struct ReportEnrichments {
     problems: Vec<crate::findings::Problem>,
     #[serde(default)]
     verification: Option<crate::verification::Summary>,
+    #[serde(default)]
+    about: BTreeMap<String, crate::about::About>,
 }
 
 impl ReportEnrichments {
@@ -86,10 +88,11 @@ impl ReportEnrichments {
             projects: report.projects.clone(),
             problems: report.problems.clone(),
             verification: report.verification.clone(),
+            about: BTreeMap::new(),
         }
     }
 
-    fn apply_to(self, report: &mut crate::report::Report) {
+    fn apply_to(self, report: &mut crate::report::Report) -> BTreeMap<String, crate::about::About> {
         self.claude.apply_to(&mut report.claude);
         self.codex.apply_to(&mut report.codex);
         self.pi.apply_to(&mut report.pi);
@@ -98,6 +101,7 @@ impl ReportEnrichments {
         report.projects = self.projects;
         report.problems = self.problems;
         report.verification = self.verification;
+        self.about
     }
 }
 
@@ -108,6 +112,7 @@ pub(crate) fn reconcile(
     scope: &Scope,
     items: &mut Vec<Recommendation>,
     report: &crate::report::Report,
+    about: &BTreeMap<String, crate::about::About>,
     complete: bool,
 ) -> Result<crate::preferences::Ranking, String> {
     let end = report.window_end_exclusive;
@@ -174,8 +179,9 @@ pub(crate) fn reconcile(
                 params![scope, snapshot],
             )
             .map_err(|_| ERROR)?;
-        let enrichments =
-            serde_json::to_string(&ReportEnrichments::from_report(report)).map_err(|_| ERROR)?;
+        let mut enrichments = ReportEnrichments::from_report(report);
+        enrichments.about = about.clone();
+        let enrichments = serde_json::to_string(&enrichments).map_err(|_| ERROR)?;
         transaction
             .execute(
                 "INSERT OR REPLACE INTO scan_report_enrichments(scope, payload) VALUES(?, ?)",
@@ -296,6 +302,7 @@ pub fn saved_report(
         return Err(ERROR.into());
     }
     report.diagnostics = diagnostics;
+    let mut about = BTreeMap::new();
     if let Ok(Some(payload)) = db
         .query_row(
             "SELECT payload FROM scan_report_enrichments WHERE scope=?",
@@ -305,9 +312,10 @@ pub fn saved_report(
         .optional()
         && let Ok(enrichments) = serde_json::from_str::<ReportEnrichments>(&payload)
     {
-        enrichments.apply_to(&mut report);
+        about = enrichments.apply_to(&mut report);
     }
     let mut analysis = crate::analysis::Analysis::from(report);
+    analysis.about = about;
 
     let mut stored = load(db, &key)?;
     for id in ids {
@@ -525,7 +533,15 @@ mod properties {
                 Vec::new()
             };
             let report = crate::scan::scan(home.path(), time(end)).unwrap();
-            reconcile(&mut history, scope, &mut items, &report, complete).unwrap();
+            reconcile(
+                &mut history,
+                scope,
+                &mut items,
+                &report,
+                &Default::default(),
+                complete,
+            )
+            .unwrap();
             let visible = if observed {
                 Some(if expected[slot] == Some(State::Dismissed) {
                     State::Dismissed
