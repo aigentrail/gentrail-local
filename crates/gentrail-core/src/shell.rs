@@ -194,6 +194,15 @@ pub fn unwrap_wrappers(words: &[String]) -> Unwrapped<'_> {
 /// What `uv run`, `npx` and similar commands start.
 fn project_program(words: &[String]) -> Option<&[String]> {
     let first = basename(words.first()?);
+    if first == "node" {
+        // `node node_modules/vitest/vitest.mjs run` starts vitest.
+        let program = node_args(&words[1..]);
+        return matches!(
+            basename(program.first()?),
+            "jest" | "jest.js" | "vitest" | "vitest.mjs"
+        )
+        .then_some(program);
+    }
     let skip = match (first, words.get(1).map(String::as_str)) {
         ("npx" | "bunx" | "pnpx" | "uvx", _) => 1,
         ("uv" | "poetry" | "pipenv" | "pdm" | "hatch" | "rye" | "pixi", Some("run"))
@@ -347,8 +356,8 @@ pub fn check_kind(words: &[String]) -> Option<CheckKind> {
             one_of(name, &["test"], &["check", "lint", "typecheck"])
                 .or_else(|| one_of(name, &[], &["build", "verify"]).filter(|_| runs))
         }
-        "pytest" | "jest" | "vitest" | "mocha" | "rspec" | "phpunit" | "bats" | "ctest" | "tox"
-        | "nox" => Some(Test),
+        "pytest" | "jest" | "jest.js" | "vitest" | "vitest.mjs" | "mocha" | "rspec" | "phpunit"
+        | "bats" | "ctest" | "tox" | "nox" => Some(Test),
         "mypy" | "pyright" | "tsc" | "eslint" | "oxlint" | "check-policy" => Some(Weaker),
         name if is_python(name) => match python_args(rest) {
             [flag, module, ..] if flag == "-m" => {
@@ -365,7 +374,10 @@ pub fn check_kind(words: &[String]) -> Option<CheckKind> {
                 .is_some_and(|script| is_test_script(script))
                 .then_some(Test),
         },
-        "node" | "tsx" => runs_node_tests(rest).then_some(Test),
+        "node" | "tsx" => node_args(rest)
+            .first()
+            .is_some_and(|arg| arg == "--test")
+            .then_some(Test),
         "ruff" | "biome" => one_of(sub1, &[], &["check", "lint"]),
         "nix" if sub1 == "flake" => one_of(sub2, &[], &["check"]),
         "nix" => one_of(sub1, &[], &["build"]),
@@ -426,14 +438,12 @@ pub(crate) fn python_args(mut words: &[String]) -> &[String] {
     words
 }
 
-/// Whether `node` or `tsx` gets `--test` before the name of a script.
-fn runs_node_tests(mut words: &[String]) -> bool {
+/// The arguments of `node` or `tsx` from `--test` or the script on.
+fn node_args(mut words: &[String]) -> &[String] {
     while let [flag, rest @ ..] = words
         && flag.starts_with('-')
+        && flag != "--test"
     {
-        if flag == "--test" {
-            return true;
-        }
         let has_value = matches!(
             flag.as_str(),
             "-r" | "--require"
@@ -446,7 +456,7 @@ fn runs_node_tests(mut words: &[String]) -> bool {
         );
         words = rest.get(usize::from(has_value)..).unwrap_or_default();
     }
-    false
+    words
 }
 
 /// A script of the project such as `scripts/test.sh` or `run_tests`.
