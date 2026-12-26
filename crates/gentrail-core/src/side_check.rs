@@ -281,8 +281,8 @@ fn too_few(before: u64, after: u64, minimum: u64) -> Option<String> {
     }
 }
 
-/// Both values. Only a finished comparison says when they don't differ.
-fn values(
+/// Words before the values. Only a finished comparison says when they don't differ.
+fn verdict(
     comparison: &Comparison,
     measure: Measure,
     before: &Window,
@@ -311,7 +311,7 @@ fn cost_line(comparison: &Comparison, before: &Side, after: &Side) -> String {
         None if repriced => return "Cost: unknown. The list price of a model changed.".into(),
         None => format!(
             "Cost: {}{} → {} per session (median)",
-            values(comparison, Measure::SessionCosts, &earlier, &later),
+            verdict(comparison, Measure::SessionCosts, &earlier, &later),
             cost(earlier.amount),
             cost(later.amount)
         ),
@@ -343,7 +343,7 @@ fn time_line(comparison: &Comparison, before: &Side, after: &Side) -> String {
     let later = after.median(start, |row| Some(row.4));
     format!(
         "Active time: {}{} → {} per session (median)",
-        values(comparison, Measure::SessionCosts, &earlier, &later),
+        verdict(comparison, Measure::SessionCosts, &earlier, &later),
         minutes(earlier.amount),
         minutes(later.amount)
     )
@@ -373,11 +373,11 @@ fn tested_line(comparison: &Comparison, before: &Side, after: &Side) -> String {
         *reasons.entry(reason).or_default() += sessions;
     }
     if known + known_after + unknown + unknown_after == 0 {
-        return "Tested after the last edit: no sessions with edits.".into();
+        return "Tested: no sessions with edits.".into();
     }
     let count = |sessions: u32| format_count(u64::from(sessions));
     let mut line = match too_few(u64::from(known), u64::from(known_after), TESTED_MIN) {
-        Some(why) => format!("Tested after the last edit: {why}"),
+        Some(why) => format!("Tested: {why}"),
         None => {
             let start = comparison.started;
             let earlier = Window::sessions(start, start, verified, known);
@@ -388,10 +388,10 @@ fn tested_line(comparison: &Comparison, before: &Side, after: &Side) -> String {
             {
                 "too many unknown to compare, "
             } else {
-                values(comparison, Measure::Matches, &earlier, &later)
+                verdict(comparison, Measure::Matches, &earlier, &later)
             };
             format!(
-                "Tested after the last edit: {verdict}{} of {} → {} of {} verified",
+                "Tested: {verdict}{} of {} → {} of {} verified",
                 count(verified),
                 count(known),
                 count(verified_after),

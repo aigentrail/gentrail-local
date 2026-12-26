@@ -166,7 +166,7 @@ fn a_named_problem_shows_what_else_changed() {
             "Also in these sessions (24 before, 12 after):",
             "Cost: Not enough sessions yet (12 of 20). Left out without a known cost: 1 and 0",
             "Active time: Not enough sessions yet (12 of 20)",
-            "Tested after the last edit: 19 of 23 → 12 of 12 verified. \
+            "Tested: 19 of 23 → 12 of 12 verified. \
              Unknown: 1 and 0, mostly result hidden",
         ]
     );
@@ -178,7 +178,7 @@ fn a_named_problem_shows_what_else_changed() {
             "Also in these sessions (24 before, 30 after):",
             "Cost: $0.50 → $0.85 per session (median). Left out without a known cost: 1 and 0",
             "Active time: 10 min → 4 min per session (median)",
-            "Tested after the last edit: 19 of 23 → 30 of 30 verified. \
+            "Tested: 19 of 23 → 30 of 30 verified. \
              Unknown: 1 and 0, mostly result hidden",
         ]
     );
@@ -240,7 +240,7 @@ fn a_suggestion_shows_what_else_changed() {
             "Also in these sessions (22 before, 30 after):",
             "Cost: no clear change, $0.50 → $0.50 per session (median)",
             "Active time: under 1 min → 3 min per session (median)",
-            "Tested after the last edit: no clear change, 22 of 22 → 30 of 30 verified",
+            "Tested: no clear change, 22 of 22 → 30 of 30 verified",
         ]
     );
 }
@@ -319,7 +319,7 @@ fn a_line_says_why_it_has_no_numbers() {
         [
             "Cost: Not enough sessions before the change (6 of 20)",
             "Active time: Not enough sessions before the change (6 of 20)",
-            "Tested after the last edit: Not enough sessions before the change (6 of 10)",
+            "Tested: Not enough sessions before the change (6 of 10)",
         ]
     );
 
@@ -346,7 +346,7 @@ fn a_line_says_why_it_has_no_numbers() {
     let tested = side(rows(Some(1), 20), unsure);
     assert_eq!(
         tested[3],
-        "Tested after the last edit: too many unknown to compare, 20 of 20 → 0 of 10 verified. \
+        "Tested: too many unknown to compare, 20 of 20 → 0 of 10 verified. \
          Unknown: 0 and 25, mostly no check seen"
     );
 

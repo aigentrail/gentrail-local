@@ -117,7 +117,7 @@ fn a_failing_model_goes_from_collecting_to_a_comparison_and_back() {
          Also in these sessions (20 before, 12 after):\n\
          Cost: Not enough sessions yet (12 of 20)\n\
          Active time: Not enough sessions yet (12 of 20)\n\
-         Tested after the last edit: no sessions with edits.\n\
+         Tested: no sessions with edits.\n\
          Other things may have changed too."
     );
     let ready = result(home, 30);
@@ -130,7 +130,7 @@ fn a_failing_model_goes_from_collecting_to_a_comparison_and_back() {
          Also in these sessions (20 before, 30 after):\n\
          Cost: $0.06 → $0.09 per session (median)\n\
          Active time: no clear change, under 1 min → under 1 min per session (median)\n\
-         Tested after the last edit: no sessions with edits.\n\
+         Tested: no sessions with edits.\n\
          Other things may have changed too."
     );
     // The terminal view opens with the saved scan.
@@ -211,7 +211,7 @@ fn background_spend_counts_days_and_stops_at_unknown_or_changed_prices() {
          Also in these sessions (20 before, 10 after):\n\
          Cost: Not enough sessions yet (10 of 20)\n\
          Active time: Not enough sessions yet (10 of 20)\n\
-         Tested after the last edit: no sessions with edits.\n\
+         Tested: no sessions with edits.\n\
          Other things may have changed too."
     );
 
@@ -275,7 +275,7 @@ fn approvals_and_expensive_sessions_have_their_own_numbers() {
              Also in these sessions (24 before, 30 after):\n\
              Cost: no clear change, $1.00 → $1.05 per session (median)\n\
              Active time: no clear change, under 1 min → under 1 min per session (median)\n\
-             Tested after the last edit: no sessions with edits.\n\
+             Tested: no sessions with edits.\n\
              Other things may have changed too.",
             "No clear change: $1.00 → $1.05 per session (median)\n\
              Before: median $1.00 in 24 sessions with a known cost, the top 10% made 74% of the \
@@ -284,7 +284,7 @@ fn approvals_and_expensive_sessions_have_their_own_numbers() {
              spend, 2026-02-01 to 2026-03-03\n\
              Also in these sessions (24 before, 30 after):\n\
              Active time: no clear change, under 1 min → under 1 min per session (median)\n\
-             Tested after the last edit: no sessions with edits.\n\
+             Tested: no sessions with edits.\n\
              Other things may have changed too.",
         ]
     );

@@ -20,7 +20,7 @@ expression: show(&mut app)?
    Also in these sessions (20 before, 12 after):                                          
    Cost: Not enough sessions yet (12 of 20)                                               
    Active time: Not enough sessions yet (12 of 20)                                        
-   Tested after the last edit: no sessions with edits.                                    
+   Tested: no sessions with edits.                                                        
    Other things may have changed too.                                                     
  ↑↓ Select  PgUp/PgDn Page                                                                
 ──────────────────────────────────────────────────────────────────────────────────────────

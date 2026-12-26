@@ -22,8 +22,7 @@ expression: screen_text(&terminal)
                                             │  (median)                                 │ 
                                             │  Active time: 12 min → 7 min per session  │ 
                                             │  (median)                                 │ 
-                                            │  Tested after the last edit: 24 of 24 →   │ 
-                                            │  22 of 22 verified                        │ 
+                                            │  Tested: 24 of 24 → 22 of 22 verified     │ 
                                             │                                           │ 
                                             │  APPLIED CHANGE                           │ 
                                             │  + After two identical failures, check    │ 
@@ -33,6 +32,7 @@ expression: screen_text(&terminal)
                                             │  ⏎ View / Undo                            │ 
                                             │                                           │ 
                                             ╰───────────────────────────────────────────╯ 
+                                                                                          
                                                                                           
                                                                                           
                                                                                           

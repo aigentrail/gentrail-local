@@ -18,7 +18,7 @@ expression: screen_text(&terminal)
  │  Also in these sessions (24 before, 22 after):                             │           
  │  Cost: $1.06 → $0.49 per session (median)                                  │           
  │  Active time: 12 min → 7 min per session (median)                          │           
- │  Tested after the last edit: 24 of 24 → 22 of 22 verified                  │           
+ │  Tested: 24 of 24 → 22 of 22 verified                                      │           
  │  Other things may have changed too.                                        │           
  ╰────────────────────────────────────────────────────────────────────────────╯           
                                                                                           

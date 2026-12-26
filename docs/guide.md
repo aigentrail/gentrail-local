@@ -213,17 +213,24 @@ chance comes from a rank test (Mann-Whitney, 5%). The later window is always the
 last 30 days of your latest scan. A result never says that the change is the
 reason: other things may have changed too.
 
+If you undo a change and apply it again, the time after it starts again. The
+numbers from before the first change stay.
+
+Some changes leave nothing to compare. If you stop using a model that fails,
+there are no calls of it after the change, and the result says so. If the list
+price of a model changed in between, costs are not compared.
+
 ### What else changed
 
 Below an early result or a finished one, Gentrail answers one more question: did
 something else get worse? It looks at the sessions of the same agents, in the
 same two windows.
 
-| Line                       | What it says                                                | Needed in each window           |
-| -------------------------- | ----------------------------------------------------------- | ------------------------------- |
-| Cost                       | Median cost of a session at list prices                     | 20 sessions with a known cost   |
-| Active time                | Median time between records, without pauses over 30 minutes | 20 sessions                     |
-| Tested after the last edit | Sessions that passed, of those where the result can be read | 10 sessions with a known result |
+| Line        | What it says                                                                           | Needed in each window           |
+| ----------- | -------------------------------------------------------------------------------------- | ------------------------------- |
+| Cost        | Median cost of a session at list prices                                                | 20 sessions with a known cost   |
+| Active time | Median time between records, without pauses over 30 minutes                            | 20 sessions                     |
+| Tested      | Sessions that passed a test after the last edit, of those where the result can be read | 10 sessions with a known result |
 
 There is no cost line when the main number is already the median cost of a
 session. A session without a known cost is left out of the cost and counted. If
@@ -238,13 +245,6 @@ compared. This rule is for these lines only, not for the main number. Project
 names are not shown here, and nothing of this is uploaded.
 
 A change that you tracked with an earlier version has no such lines.
-
-If you undo a change and apply it again, the time after it starts again. The
-numbers from before the first change stay.
-
-Some changes leave nothing to compare. If you stop using a model that fails,
-there are no calls of it after the change, and the result says so. If the list
-price of a model changed in between, costs are not compared.
 
 ## Suggestions from your workspace
 

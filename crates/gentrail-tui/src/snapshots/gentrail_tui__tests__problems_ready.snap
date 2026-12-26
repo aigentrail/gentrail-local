@@ -17,7 +17,7 @@ expression: show(&mut app)?
    Also in these sessions (20 before, 30 after):                                          
    Cost: $0.06 → $0.10 per session (median)                                               
    Active time: no clear change, under 1 min → under 1 min per session (median)           
-   Tested after the last edit: no sessions with edits.                                    
+   Tested: no sessions with edits.                                                        
    Other things may have changed too.                                                     
    u I changed it back                                                                    
                                                                                           
