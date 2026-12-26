@@ -16,6 +16,7 @@ mod otlp_proto;
 pub mod plan_limits;
 mod progress;
 mod receipts;
+pub mod suggestions;
 mod upload;
 
 pub use coverage::{HistoryCoverage, RequestTotals, SupportingRequests};

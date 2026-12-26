@@ -67,6 +67,7 @@ Usage:
   gentrail redact [FILE|-] [--presidio-url LOOPBACK_ORIGIN]
   gentrail tokenize --map NEW_FILE [FILE|-]
   gentrail detokenize --map FILE [FILE|-]
+  gentrail recommendations --workspace [--json] [--home DIRECTORY]
   gentrail fix [--recommendation ID] [--agent claude|codex|pi|omp|agy] [--dry-run] [--scope repo|dir|user] [--home DIRECTORY] [--as-of RFC3339]
   gentrail scan [--agent claude|claude-code|codex|pi|omp|agy|all] [--scope repo|dir|user] [--mode observe] [--home DIRECTORY] [--as-of RFC3339] [--text|--json] [--recommendations]
   gentrail eval --condition FILE --event FILE [--mode observe|enforce]
@@ -81,6 +82,7 @@ Usage:
 scan reads the last 30 days of local Claude Code, Codex, pi, omp and Antigravity sessions.
 scan shows recommendations and activity in terminals. Pipes default to aggregate JSON.
 --recommendations includes ranked suggestions and hashed session references in JSON.
+recommendations --workspace lists what your workspace sent to this computer and the state of each. It approves nothing.
 fix --recommendation ID reviews one open suggestion. --dry-run prints the exact prompt without launching an agent.
 PII counters cover normalized email, SSNs, cards, IBANs, phones and typed placeholders.
 --as-of fixes the exclusive window end for deterministic comparisons.
@@ -171,6 +173,10 @@ enum Command {
         agent: hooks::Agent,
         action: hooks::Action,
         home: Option<PathBuf>,
+    },
+    Recommendations {
+        home: Option<PathBuf>,
+        json: bool,
     },
     Backup {
         path: PathBuf,
@@ -1381,6 +1387,10 @@ fn run(arguments: impl Iterator<Item = OsString>) -> Result<ExitCode, String> {
             let _ = std::io::stdin().lock().read_to_end(&mut input);
             return status_line::run(&home, earlier.as_deref(), &input);
         }
+        Command::Recommendations { home, json } => {
+            let (home, _) = scan_inputs(home, None)?;
+            workspace_recommendations(&home, json)?;
+        }
         Command::PlanLimits { action, home } => {
             let (home, _) = scan_inputs(home, None)?;
             match action {
@@ -1608,6 +1618,7 @@ fn parse(arguments: impl Iterator<Item = OsString>) -> Result<Command, String> {
         "setup" => Some(parse_setup),
         "status-line" => Some(parse_status_line),
         "plan-limits" => Some(parse_plan_limits),
+        "recommendations" => Some(parse_recommendations),
         _ => None,
     };
     if let Some(parse_options) = parse_options {
@@ -2908,6 +2919,95 @@ fn parse_status_line(raw_args: &[OsString]) -> Result<Command, String> {
         home,
         preview,
     })
+}
+
+fn parse_recommendations(raw_args: &[OsString]) -> Result<Command, String> {
+    let mut args = ArgCursor::new(raw_args);
+    let (mut home, mut json, mut workspace) = (None, false, false);
+    while let Some(flag) = args.flag(NON_UTF8)? {
+        match flag {
+            "--home" => home = Some(args.path(HOME_MISSING)?),
+            "--json" => json = true,
+            "--workspace" => workspace = true,
+            _ => return Err(format!("unknown recommendations option: {flag}")),
+        }
+    }
+    if !workspace {
+        return Err("recommendations requires --workspace. Use scan for local suggestions".into());
+    }
+    Ok(Command::Recommendations { home, json })
+}
+
+/// Shows the list and the state. It has no way to approve: an agent could
+/// approve text for itself.
+fn workspace_recommendations(home: &Path, json: bool) -> Result<(), String> {
+    let view = gentrail_local::saas::suggestions::open(home)?;
+    if json {
+        return write_json(&serde_json::json!({
+            "schema_version": 1,
+            "signed_in": view.signed_in,
+            "problem": view.problem.map(|problem| problem.text()),
+            "suggestions": view.entries.iter().map(|entry| {
+                let item = entry.recommendation();
+                let [(_, here), (_, theirs)] = entry.counts();
+                serde_json::json!({
+                    // An unknown suggestion shows nothing that the workspace wrote.
+                    "id": item.as_ref().map(|item| &item.id),
+                    "agent": item.as_ref().map(|item| &item.agent),
+                    "title": item.as_ref().map(|item| item.suggestion()),
+                    "status": entry.status(),
+                    "state": entry.state_text(),
+                    "sent": entry.sent,
+                    "this_computer": here,
+                    "workspace": theirs,
+                    "result": entry.outcome_text(),
+                })
+            }).collect::<Vec<_>>(),
+        }));
+    }
+    let mut text = String::new();
+    if !view.signed_in {
+        text.push_str(gentrail_local::saas::suggestions::Problem::SignIn.text());
+        text.push('\n');
+    } else {
+        if let Some(problem) = view.problem {
+            text.push_str(problem.text());
+            text.push('\n');
+        }
+        if view.unsent() {
+            text.push_str("Some changes are not sent yet. They are sent the next time.\n");
+        }
+        if view.entries.is_empty() && view.problem.is_none() {
+            text.push_str("Nothing was sent to this computer.\n");
+        }
+        for entry in &view.entries {
+            match entry.recommendation() {
+                Some(item) => {
+                    text.push_str(&format!(
+                        "{}  {} · {}\n  {}\n",
+                        item.id,
+                        item.agent,
+                        item.suggestion(),
+                        entry.state_text()
+                    ));
+                    for (label, count) in entry.counts() {
+                        text.push_str(&format!("  {label}: {count}\n"));
+                    }
+                    if let Some(result) = entry.outcome_text() {
+                        text.push_str(&format!("  Result: {result}\n"));
+                    }
+                }
+                None => {
+                    text.push_str(entry.state_text());
+                    text.push('\n');
+                }
+            }
+        }
+        if !view.entries.is_empty() {
+            text.push_str("To review one, run gentrail, open Suggestions and press w.\n");
+        }
+    }
+    write_output(text.as_bytes())
 }
 
 fn parse_plan_limits(raw_args: &[OsString]) -> Result<Command, String> {

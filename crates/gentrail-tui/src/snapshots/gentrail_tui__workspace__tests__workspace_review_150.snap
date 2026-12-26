@@ -1,0 +1,43 @@
+---
+source: crates/gentrail-tui/src/workspace_tests.rs
+expression: fixture.draw()
+---
+
+   ══════  ███████ ███    ██ ████████ ██████   █████  ██ ██
+  ══       ██      ████   ██    ██    ██   ██ ██   ██ ██ ██
+  ══   ═══ █████   ██ ██  ██    ██    ██████  ███████ ██ ██
+  ══    ══ ██      ██  ██ ██    ██    ██   ██ ██   ██ ██ ██
+   ══════  ███████ ██   ████    ██    ██   ██ ██   ██ ██ ███████
+
+  1 See   2 Optimize   3 Control   4 Settings                                                                                    ✓ 0 logs · 0 sources
+──────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────
+
+ Review change
+
+ Suggested improvement
+ Avoid repeating failed commands
+
+ ╭ Proposed change ─────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────╮
+ │                                                                                                                                                  │
+ │    Claude Code · User instructions update                                                                                                        │
+ │    Your workspace will see: applied, the time, and this count: 6 matches in 4 sessions, 2025-12-02 to 2026-01-01, this agent only.               │
+ │                                                                                                                                                  │
+ │  + After two identical failures, inspect the first actionable error and check the documented invocation and prerequisites. Change one relevant   │
+ │    input or gather new evidence before retrying. If the failure remains unexplained, stop and report the blocker rather than repeating the same  │
+ │    call.                                                                                                                                         │
+ │                                                                                                                                                  │
+ ╰──────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────╯
+
+
+
+
+
+
+
+
+
+ What would you like to do?
+ › 1. Approve change   ^D View full diff
+   2. Message agent
+   3. Skip change
+ ↑↓ Move   Enter Select   Esc Back

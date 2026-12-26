@@ -10,6 +10,7 @@ mod recommendations;
 mod review;
 mod scope_picker;
 mod settings;
+mod workspace;
 
 #[cfg(test)]
 mod tests;
@@ -446,6 +447,7 @@ struct App {
     view: View,
     details: Pager,
     recommendations: recommendations::Panel,
+    workspace: workspace::Panel,
     progress: progress::Panel,
     modal: Modal,
     scored_findings: Vec<gentrail_core::factory::ScoredFinding>,
@@ -486,6 +488,7 @@ impl App {
             view: View::Home,
             details: Pager::default(),
             recommendations: recommendations::Panel::default(),
+            workspace: workspace::Panel::default(),
             progress: progress::Panel::default(),
             modal: Modal::None,
             scored_findings: Vec::new(),
@@ -724,6 +727,7 @@ impl App {
     }
 
     fn poll(&mut self) -> Result<Action, String> {
+        self.workspace.poll(&self.configuration);
         if let ScanState::Ready(analysis) = &self.scan {
             if let Some(indices) = self
                 .screen
@@ -743,6 +747,7 @@ impl App {
                 session.poll(analysis, &self.configuration);
                 if let Some((tracked, notice)) = session.completion() {
                     self.implementation = None;
+                    self.workspace.refresh(&self.configuration.home);
                     self.notice = notice;
                     self.focus = None;
                     if self.recommendations.in_detail() {
@@ -845,6 +850,7 @@ impl App {
                 self.scored_findings = gentrail_core::factory::score_analysis(&report, &config);
                 self.scan = ScanState::Ready(Box::new(report));
                 self.recommendations.reviewer = self.preferred;
+                self.workspace.refresh(&self.configuration.home);
                 self.focus = None;
                 return Ok(action);
             }
@@ -859,6 +865,35 @@ impl App {
         {
             self.notice = None;
         }
+        if self.workspace.open
+            && self.modal.is_none()
+            && self.setup.is_none()
+            && self.screen.is_none()
+            && self.settings.is_none()
+        {
+            let analysis = match &self.scan {
+                ScanState::Ready(analysis) => Some(analysis.as_ref()),
+                _ => None,
+            };
+            if self.workspace.event(
+                &event,
+                analysis,
+                self.recommendations.reviewer,
+                &self.configuration,
+            ) {
+                // A change or an undo moves what the other views count.
+                if let ScanState::Ready(analysis) = &mut self.scan
+                    && let Ok(history) =
+                        gentrail_core::history::History::open(&self.configuration.home)
+                    && let Ok(applied) =
+                        gentrail_core::impact::applied(&history, &self.configuration.scope)
+                {
+                    analysis.ranking.applied = applied;
+                    self.progress.invalidate();
+                }
+                return Action::Continue;
+            }
+        }
         if let Some(session) = &mut self.implementation
             && let ScanState::Ready(analysis) = &mut self.scan
         {
@@ -870,6 +905,7 @@ impl App {
                     &self.configuration,
                 ) {
                     self.implementation = None;
+                    self.workspace.refresh(&self.configuration.home);
                     self.guardrails = guardrails::Status::load(&self.configuration);
                 }
                 self.progress.invalidate_status();
@@ -1472,6 +1508,11 @@ impl App {
                 ));
             }
             KeyCode::Char('r') => return self.control(Control::Rescan),
+            KeyCode::Char('w')
+                if self.view != View::Home && workspace::available(&self.configuration.home) =>
+            {
+                self.workspace.show(&self.configuration);
+            }
             KeyCode::Tab | KeyCode::BackTab if self.view == View::Home => {
                 self.home_selected = next_focus(self.home_selected, HOME_CONTROLS.len(), key.code);
             }
@@ -1624,6 +1665,19 @@ impl App {
             {
                 session.draw(frame, area, &self.palette, analysis, &self.configuration);
             }
+            return;
+        }
+        if self.workspace.open
+            && self.modal.is_none()
+            && self.setup.is_none()
+            && self.screen.is_none()
+            && self.settings.is_none()
+            && frame.area().width >= 70
+            && frame.area().height >= 10
+        {
+            let area = self.draw_navigation(frame, frame.area());
+            self.workspace
+                .draw(frame, area, &self.palette, &self.configuration);
             return;
         }
         if let Modal::Commands(menu) = &mut self.modal
@@ -2062,6 +2116,7 @@ impl App {
                     }
                 }
                 View::Recommendations => {
+                    let body = workspace_hint(palette, frame, body, detail, &self.configuration);
                     self.recommendations.draw(
                         palette,
                         frame,
@@ -2078,6 +2133,7 @@ impl App {
                         .focus_targets(&mut self.targets.focus, report);
                 }
                 View::ScanDetails => {
+                    let body = workspace_hint(palette, frame, body, detail, &self.configuration);
                     if body.width >= 115 && body.height >= 20 {
                         draw_overview_dashboard(
                             palette,
@@ -2418,6 +2474,25 @@ impl PageLayout {
             footer,
         }
     }
+}
+
+/// Says how to open the suggestions from the workspace, under the content.
+fn workspace_hint(
+    palette: &Palette,
+    frame: &mut Frame,
+    body: Rect,
+    detail: bool,
+    configuration: &Configuration,
+) -> Rect {
+    if detail || body.height < 8 || !workspace::available(&configuration.home) {
+        return body;
+    }
+    let [rest, hint] = Layout::vertical([Constraint::Min(0), Constraint::Length(1)]).areas(body);
+    frame.render_widget(
+        Line::styled(workspace::HINT, Style::default().fg(palette.accent)),
+        hint,
+    );
+    rest
 }
 
 fn draw_header(palette: &Palette, frame: &mut Frame, area: Rect, heading: &str) {
@@ -4023,6 +4098,9 @@ impl App {
                     rows.push(("Review scan with agent", Char('g')));
                     rows.push(("Local guardrails", Char('G')));
                 }
+            }
+            if workspace::available(&self.configuration.home) {
+                rows.push(("From your workspace", Char('w')));
             }
             rows.push(("Home", Esc));
         }

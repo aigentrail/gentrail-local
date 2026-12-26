@@ -18,6 +18,10 @@ and this project adheres to
   command after it. A build or lint behind a pipe no longer counts. Codex gives
   no exit status, so Gentrail now also reads its output for failures. Run
   `gentrail rules install-pack` again to get the new block message.
+- The suggestion about repeating unchanged inputs now counts only failures in a
+  row. A successful call ends the run, also a read or an edit between two failed
+  commands. A new request no longer ends it. Scans read your sessions again, so
+  its counts can change.
 - Connected hooks now apply the three controls that you turn on in the web app:
   stop the 4th identical call in a row, pause a tool that keeps failing, and
   alert when a task costs more than the limit. Before, `gentrail` ignored them.
@@ -103,6 +107,12 @@ and this project adheres to
 
 ### Added
 
+- A suggestion that you send from your workspace's web app now shows in the
+  terminal UI under **Suggestions**, key `w`. You approve it on your computer,
+  with the same ID on both sides, and the web app sees that it is applied,
+  rolled back or dismissed. `gentrail recommendations --workspace` lists them.
+  See
+  [Suggestions from your workspace](docs/guide.md#suggestions-from-your-workspace).
 - The scan now explains the potential savings. `scan --text`, the prompt of
   `fix` and the terminal UI show the rate, the cost it applies to, the overlap
   and the confidence of each part. `scan --json` also has the usage, prices and

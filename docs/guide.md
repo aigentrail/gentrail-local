@@ -187,6 +187,32 @@ mode. Edited blocks, occupied skill files, symlinks, and files changed after
 preview require manual review. Undo is not a rollback of arbitrary agent edits
 or commands. In suggestion details, `s` saves a draft without installing it.
 
+## Suggestions from your workspace
+
+In your workspace's web app you can send a suggestion to your own computer. The
+first one is about repeating a failed tool call. Sign in with
+`gentrail saas login` on the computer, then open **Suggestions** in `gentrail`
+and press `w` for **From your workspace**. It works in user scope only.
+
+The workspace names only the kind of suggestion and the agent. The text that you
+read and approve is part of Gentrail, so a server cannot put text or a command
+in your files. You see your computer's count and the workspace's count, with
+what each covers. Read the diff to the end, then approve. Nothing changes
+without this, and no command approves for you. `u` undoes the change and `d`
+dismisses the suggestion.
+
+`gentrail recommendations --workspace` lists what was sent and the state of
+each. Add `--json` for scripts.
+
+Gentrail asks the workspace only when you open this view or run that command. It
+sends the state after you decide here, and after a later scan in the same
+session. If the workspace cannot be reached, your change still works, and the
+state is sent the next time you open the view or run the command. An old
+workspace answers that it does not support this yet.
+
+After a change, the result shows **Collecting**. Numbers before and after are
+not compared here yet.
+
 ## Settings
 
 Open **Settings** on Home, or press `s` on a scan tab outside suggestion
@@ -758,6 +784,13 @@ Gentrail runs offline by default. These actions have separate opt-in boundaries:
   locally. Upload requires an explicit HTTPS endpoint and confirmation, or
   `--yes`. `gentrail connect --dry-run --output summary.json` writes a preview
   without sending it. There is no default receiver or background sync.
+- **Suggestions from your workspace:** After you decide on one, or a change for
+  it is already in your instruction file, the
+  [workspace view](#suggestions-from-your-workspace) sends its ID, the rule
+  version, the dates of your last scan, how many matches in how many sessions, a
+  confidence word, the state (such as applied or rolled back) with its times,
+  whether you changed the text, and a reason word. It never sends prompts,
+  commands, file paths, file text or your own wording.
 - **Expensive task alert:** If your workspace has this
   [control](#workspace-controls) on, a connected Claude Code or Codex hook sends
   the model names and token counts of each task when the task ends.

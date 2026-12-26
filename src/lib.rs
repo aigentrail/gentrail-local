@@ -3,7 +3,7 @@
 pub use gentrail_cel as cel;
 pub use gentrail_core::{
     VERSION, analysis, diagnostics, dst, error_classifier, factory, frustration, harness, history,
-    model_prices, presidio, report, scan, scope, structures, usage,
+    model_prices, presidio, report, scan, scope, structures, usage, workspace_suggestions,
 };
 pub use gentrail_guard::{
     activity, backup, connect, doctor, feedback, fix, guard, hook, hooks, legacy, mcp, protection,
