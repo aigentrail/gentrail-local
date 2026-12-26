@@ -1100,6 +1100,21 @@ fn python_and_node_tests_are_known_programs() {
         ("time pytest", PYTEST_OK, PYTEST_BAD),
         ("npx vitest run", VITEST_OK, VITEST_BAD),
         ("./node_modules/.bin/vitest run", VITEST_OK, VITEST_BAD),
+        (
+            "node node_modules/vitest/vitest.mjs run",
+            VITEST_OK,
+            VITEST_BAD,
+        ),
+        (
+            "node --experimental-vm-modules node_modules/jest/bin/jest.js",
+            "Tests:       2 passed, 2 total",
+            "Tests:       1 failed, 1 passed, 2 total",
+        ),
+        (
+            "node --import tsx node_modules/.bin/vitest run",
+            VITEST_OK,
+            VITEST_BAD,
+        ),
         ("(cd web && npx vitest run)", VITEST_OK, VITEST_BAD),
     ] {
         // The command sets the exit status, so it needs no summary.
@@ -1130,6 +1145,7 @@ fn python_and_node_tests_are_known_programs() {
         ("node --test | tail -9", false, NODE_BAD, None),
         ("node --test | grep pass", false, "# pass 11", hidden),
         ("node server.js --test", false, NODE_OK, none),
+        ("node server.js vitest.mjs", false, "", none),
     ]);
     judge_commands(&cases);
 }
@@ -1167,6 +1183,11 @@ fn a_runner_that_a_command_only_names_needs_a_clear_result() {
             "--- FAIL: TestA (0.00s)",
         ),
         ("ssh host 'node --test'", NODE_OK, NODE_BAD),
+        (
+            "ssh host 'node node_modules/vitest/vitest.mjs run'",
+            VITEST_OK,
+            VITEST_BAD,
+        ),
     ] {
         cases.push((command, false, ok, Some(VERIFIED)));
         cases.push((command, false, bad, None));

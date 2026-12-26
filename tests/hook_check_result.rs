@@ -371,5 +371,6 @@ fn node_test_runs_count() -> TestResult {
             false,
         ),
         (claude("node server.js --test", ""), false),
+        (claude("node node_modules/vitest/vitest.mjs run", ""), true),
     ])
 }

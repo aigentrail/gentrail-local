@@ -359,11 +359,13 @@ fn rewrites(words: &[String]) -> bool {
     })
 }
 
-const NAMED: [(&str, Runner); 9] = [
+const NAMED: [(&str, Runner); 11] = [
     ("pytest", Runner::Pytest),
     ("unittest", Runner::Unittest),
     ("vitest", Runner::Js),
+    ("vitest.mjs", Runner::Js),
     ("jest", Runner::Js),
+    ("jest.js", Runner::Js),
     ("cargo test", Runner::Cargo),
     ("cargo nextest", Runner::Cargo),
     ("go test", Runner::Go),
