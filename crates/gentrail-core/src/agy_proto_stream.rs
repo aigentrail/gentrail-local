@@ -1344,6 +1344,7 @@ mod tests {
             by_agent: Default::default(),
             facts: Default::default(),
             problems: Vec::new(),
+            verification: None,
         };
 
         let mut prost_report = base_report();

@@ -2903,7 +2903,12 @@ fn draw_overview_dashboard(
     };
     let single_stats_row = area.width >= 150;
     let note_height = usage.notes.len() as u16;
-    let stats_height = if single_stats_row { 2 } else { 3 };
+    let tested = analysis
+        .report
+        .verification
+        .as_ref()
+        .map(|summary| summary.lines().swap_remove(0));
+    let stats_height = if single_stats_row { 2 } else { 3 } + u16::from(tested.is_some());
     // List as many projects as fit beside the other sections. When none fit, SEE
     // gives up its spare tool rows.
     let used = stats_height
@@ -3035,6 +3040,7 @@ fn draw_overview_dashboard(
     stats_lines.push(Line::from(
         [tokens, vec![Span::styled("  ·  ", muted)], spend].concat(),
     ));
+    stats_lines.extend(tested.map(Line::raw));
     if hidden {
         stats_lines.extend(
             usage

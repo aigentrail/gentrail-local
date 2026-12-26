@@ -372,6 +372,7 @@ mod tests {
                 by_agent: Default::default(),
                 facts: Default::default(),
                 problems: Vec::new(),
+                verification: None,
             })
         };
 
@@ -478,6 +479,7 @@ mod tests {
             by_agent: Default::default(),
             facts: Default::default(),
             problems: Vec::new(),
+            verification: None,
         });
         let findings = score_analysis(&analysis, &config);
         let expected = (failures * 100 / calls) >= u64::from(min_rate_pct) && failures >= threshold;

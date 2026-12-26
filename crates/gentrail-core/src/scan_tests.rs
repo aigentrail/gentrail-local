@@ -25,6 +25,7 @@ fn empty_report() -> Report {
         by_agent: Default::default(),
         facts: Default::default(),
         problems: Vec::new(),
+        verification: None,
     }
 }
 

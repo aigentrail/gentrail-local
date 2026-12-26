@@ -281,6 +281,41 @@ the messages that you sent after a failed call, so a thank-you counted too. The
 reports now call it by that name. Decisions that you saved about these
 suggestions stay, and a change that you applied from one stays tracked.
 
+## Tested after the last edit
+
+For each session of the last 30 days that edited code, Gentrail looks at what
+came after its last edit. The result is one line in `gentrail scan --text` and
+on the **See** page of the terminal UI, such as
+`Tested after the last edit: 18 verified, 6 not verified, 11 unknown`.
+
+- **Verified:** a test passed, and Gentrail could read that result.
+- **Not verified:** the last check failed, or the agent committed or pushed with
+  no check after the edit.
+- **Unknown:** everything else, with one reason.
+
+| Reason               | In the JSON          | Meaning                                                                                   |
+| -------------------- | -------------------- | ----------------------------------------------------------------------------------------- |
+| no check seen        | `no_check_seen`      | No check ran after the last edit, or a commit came before the test.                       |
+| result hidden        | `result_hidden`      | The command hides the exit status of the check, such as `cargo test \| tail`.             |
+| only a build or lint | `weaker_check_only`  | A build, lint or type check passed, but no test ran.                                      |
+| no result recorded   | `no_result_recorded` | The call has no result, such as one that was stopped or left running in the background.   |
+| only docs edited     | `only_docs_edited`   | Only documents such as Markdown files were edited.                                        |
+| incomplete data      | `incomplete_data`    | A record can't be read, a subagent may have edited, or a shell command rewrote code late. |
+
+A percentage is shown only when unknown is at most half. It is the share of
+verified among verified and not verified.
+
+Limits: Gentrail knows a list of test, build and lint commands, so another
+command counts as no check. It doesn't look at output to find a result that the
+command hides. It finds the edits of a subagent only for Claude Code and Codex;
+for the others a subagent call after the last test gives unknown. It reads Codex
+commands from shell calls, not from scripts of its `exec` tool.
+
+`gentrail scan --json` has the counts under `verification`:
+`sessions_with_edits`, `verified`, `not_verified`, `unknown`, `unknown_reasons`
+and `verified_percent` (`null` when no percentage is shown). Without a session
+with edits it has only `sessions_with_edits`. This stays on your computer.
+
 ## Command-line tools
 
 CLI scans default to user-wide logs, unlike the terminal interface.

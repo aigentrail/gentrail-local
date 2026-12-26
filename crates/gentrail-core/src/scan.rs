@@ -14,7 +14,7 @@ use std::path::Path;
 use std::time::SystemTime;
 
 pub(crate) const RECORD_BYTES_MAX: usize = crate::pii::RECORD_BYTES_MAX;
-const ANALYSIS_VERSION: &str = "analysis-v28";
+const ANALYSIS_VERSION: &str = "analysis-v29";
 const PREFIX_HASH_WINDOW: usize = 4096;
 const LINE_READER_CAPACITY: usize = 64 * 1024;
 const DEPTH_MAX: u32 = 32;
@@ -208,6 +208,7 @@ fn scan_impl(
         by_agent: Default::default(),
         facts: Default::default(),
         problems: Vec::new(),
+        verification: None,
     };
     // The explicitly selected home is the authority root, as with Go OpenRoot.
     // Resolve user-selected home aliases once, then deny symlinks while opening
@@ -363,6 +364,10 @@ fn scan_impl(
     if let Some(history) = &cache.history {
         history.commit_scan()?;
         report.problems = crate::findings::build(&report);
+        let checks = report.facts.checks.iter();
+        report.verification = Some(crate::verification::summarize(
+            checks.map(|(agent, checks)| (*agent, checks)),
+        ));
     }
     let mut analysis = Analysis::from(report);
     if let (Some(mut history), Some(observations)) = (cache.history, cache.observations) {
@@ -601,6 +606,7 @@ fn empty_file_report(template: &Report, cached: bool) -> Report {
         by_agent: Default::default(),
         facts: Default::default(),
         problems: Vec::new(),
+        verification: None,
     }
 }
 
@@ -1788,6 +1794,7 @@ fn scan_file_records_impl(
                 record.clear();
                 let events = state.history.take();
                 let detector = state.detector.take();
+                state.mark_unreadable();
                 state.finish(report);
                 state = crate::records::RecordState::default();
                 state.history = events;

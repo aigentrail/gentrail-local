@@ -71,6 +71,8 @@ pub(crate) fn plain_name(name: &str) -> String {
 pub struct Facts {
     agents: BTreeMap<Source, ProjectMetrics>,
     sessions: Vec<Session>,
+    /// What each session file edited and tested.
+    pub(crate) checks: Vec<(Source, crate::verification::Timeline)>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -86,6 +88,8 @@ impl Facts {
     /// Adds the part of one session file that is inside the report window.
     pub(crate) fn add(&mut self, agent: Source, projects: &crate::report::Projects) {
         for (project, metrics) in projects {
+            let checks = metrics.checks.iter().cloned();
+            self.checks.extend(checks.map(|checks| (agent, checks)));
             let known = self.agents.entry(agent).or_default();
             for (purpose, usage) in &metrics.supporting {
                 known

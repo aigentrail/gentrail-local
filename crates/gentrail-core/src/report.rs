@@ -83,6 +83,10 @@ pub struct ProjectMetrics {
     /// Times of the first and last record that these totals include.
     #[serde(default)]
     pub span: Option<(DateTime<Utc>, DateTime<Utc>)>,
+    /// What each session file in these totals edited and tested. `merge` leaves
+    /// it out, so only the totals of one file hold it, and `Facts` reads it.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub checks: Vec<crate::verification::Timeline>,
 }
 
 #[derive(Clone, Copy, Default, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -373,6 +377,10 @@ pub struct Report {
     /// output shows them.
     #[serde(skip)]
     pub problems: Vec<crate::findings::Problem>,
+    /// Sessions with edits, by whether a test passed after the last one. Only a
+    /// scan with local history fills it, and only local output shows it.
+    #[serde(skip)]
+    pub verification: Option<crate::verification::Summary>,
 }
 
 #[derive(Clone, Default, Debug, PartialEq, Eq)]
@@ -575,6 +583,14 @@ impl Report {
             output.push('\n');
             if index == 0 {
                 output.push_str(&widths.map(|width| "─".repeat(width)).join("  "));
+                output.push('\n');
+            }
+        }
+        if let Some(verification) = &self.verification {
+            output.push('\n');
+            for (index, line) in verification.lines().iter().enumerate() {
+                output.push_str(if index == 0 { "" } else { "  " });
+                output.push_str(line);
                 output.push('\n');
             }
         }

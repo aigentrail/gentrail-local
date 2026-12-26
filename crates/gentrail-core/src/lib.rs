@@ -50,6 +50,7 @@ pub mod structures;
 #[doc(hidden)]
 pub mod test_signal;
 pub mod usage;
+pub mod verification;
 pub mod workspace_suggestions;
 
 /// Version for people, with the exact build unless this is a release, such as

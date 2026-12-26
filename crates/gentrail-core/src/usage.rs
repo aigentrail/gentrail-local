@@ -610,6 +610,8 @@ impl Report {
             coverage: LocalCoverage<'a>,
             usage: Value,
             findings: Value,
+            #[serde(skip_serializing_if = "Option::is_none")]
+            verification: Option<Value>,
         }
         // Naming every field makes a new one a compile error here.
         let Report {
@@ -627,6 +629,7 @@ impl Report {
             by_agent: _,
             facts: _,
             problems: _,
+            verification,
         } = self;
         let local = |source, counts| LocalCounts {
             counts,
@@ -647,6 +650,7 @@ impl Report {
             },
             usage: self.usage_json(),
             findings: self.findings_json(),
+            verification: verification.as_ref().map(|summary| summary.json()),
         }
     }
 
@@ -659,6 +663,9 @@ impl Report {
     pub fn add_local_counts(&self, value: &mut Value) {
         if let Some(object) = value.as_object_mut() {
             object.insert("findings".to_owned(), self.findings_json());
+            if let Some(verification) = &self.verification {
+                object.insert("verification".to_owned(), verification.json());
+            }
         }
         if let Some(coverage) = value.get_mut("coverage").and_then(Value::as_object_mut) {
             coverage.insert("by_agent".to_owned(), self.coverage_by_agent());

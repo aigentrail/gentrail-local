@@ -8,6 +8,14 @@ and this project adheres to
 
 ## [Unreleased]
 
+### Added
+
+- Scans show how often a test passed after the last edit of a session:
+  `gentrail scan --text`, `scan --json` (`verification`) and the See page of the
+  terminal UI. See
+  [Tested after the last edit](docs/guide.md#tested-after-the-last-edit). The
+  next scan reads your sessions again. Nothing of this is uploaded.
+
 ### Changed
 
 - `gentrail scan --text` shows one entry when two agents get the same advice,

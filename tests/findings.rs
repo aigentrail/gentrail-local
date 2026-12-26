@@ -232,6 +232,8 @@ fn uploads_do_not_carry_the_new_fields() {
             "composer-prediction",
             "findings",
             "problems",
+            "verification",
+            "unchecked_ship",
         ] {
             assert!(!sent.contains(local), "{local}: {sent}");
         }
