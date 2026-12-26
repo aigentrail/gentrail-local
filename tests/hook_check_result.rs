@@ -355,3 +355,21 @@ fn a_hidden_failure_counts_like_a_plain_one() -> TestResult {
     assert!(String::from_utf8_lossy(&warned.stderr).contains("failed twice"));
     Ok(())
 }
+
+// Integration: `node --test` is a test for the hooks too.
+#[test]
+fn node_test_runs_count() -> TestResult {
+    check(&[
+        (claude("node --test", ""), true),
+        (claude("node --import tsx --test tests/", ""), true),
+        (
+            claude("node --test | tail -9", "# pass 2\n# fail 0\n"),
+            true,
+        ),
+        (
+            claude("node --test | tail -9", "# pass 1\n# fail 1\n"),
+            false,
+        ),
+        (claude("node server.js --test", ""), false),
+    ])
+}

@@ -401,8 +401,18 @@ Another command can set the exit status, as in `cargo test | tail -5`,
 the output. A failure line means that the test failed, also beside pass lines.
 Otherwise the pass line of the runner means that it passed, unless `head` or the
 agent cut off the end of the output, or the call itself failed. It reads the
-summaries of `cargo test`, `go test`, pytest, Jest, Vitest and `bun test`. The
-result of a build, lint or type check stays hidden.
+summaries of `cargo test`, `go test`, pytest, unittest, Jest, Vitest,
+`node --test` and `bun test`. The result of a build, lint or type check stays
+hidden.
+
+A test can also start where Gentrail doesn't follow it, such as in a shell
+function, a loop, `eval`, `$(…)`, `ssh`, `docker exec` or a cell of omp's `eval`
+tool. When Gentrail sees no test but the text names `pytest`, `unittest`,
+`vitest`, `jest`, `cargo test`, `cargo nextest`, `go test`, `bun test` or
+`node --test`, it looks for the summary of that runner in the output. With a
+clear pass or failure the call counts as a test. Otherwise it counts as no
+check. A command that only shows text, such as `cat` or `grep`, never counts
+this way.
 
 An edit of documents after a passing test changes nothing. Neither does an edit
 of a file under `/tmp`, `/private/tmp` or `/var/folders`, or at omp's `local://`

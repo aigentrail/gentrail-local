@@ -1035,3 +1035,240 @@ fn an_older_codex_record_wraps_the_output_in_json() {
     fs::write(file, all.join("\n") + "\n").unwrap();
     assert_eq!(summary(home.path()), one(VERIFIED));
 }
+
+const UNITTEST_OK: &str = "..\n----\nRan 12 tests in 0.034s\n\nOK";
+const UNITTEST_BAD: &str = "Ran 12 tests in 0.034s\n\nFAILED (failures=1)";
+const NODE_OK: &str = "# tests 12\n# pass 12\n# fail 0\n# cancelled 0";
+const NODE_BAD: &str = "\u{2139} pass 11\n\u{2139} fail 1";
+const PYTEST_OK: &str = "== 2 passed in 0.10s ==";
+const PYTEST_BAD: &str = "== 1 failed, 1 passed in 0.10s ==";
+const VITEST_OK: &str = "      Tests  2 passed (2)";
+const VITEST_BAD: &str = "      Tests  1 failed | 1 passed (2)";
+const GO_OK: &str = "ok  \texample.test/a\t0.21s";
+
+/// The states of `cases` for Claude Code, Codex and omp. A case is a command,
+/// whether its call failed, its output, and the state. `None` is not verified.
+fn judge_commands(cases: &[(&'static str, bool, &'static str, Option<Expected>)]) {
+    let mut wrong = Vec::new();
+    for agent in [Agent::Claude, Agent::Codex, Agent::Omp] {
+        for &(command, error, output, expected) in cases {
+            let home = TempDir::new().unwrap();
+            let steps = [CODE, Says(command, error, output)];
+            write(home.path(), agent, "one", &json!({}), &steps);
+            let expected = expected.map_or_else(
+                || Summary {
+                    not_verified: 1,
+                    ..one(None)
+                },
+                one,
+            );
+            let found = summary(home.path());
+            if found != expected {
+                wrong.push(format!(
+                    "{} · {command} · {output:?}: {found:?}",
+                    agent as u8
+                ));
+            }
+        }
+    }
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+}
+
+#[test]
+fn python_and_node_tests_are_known_programs() {
+    let none = Some(unknown(Reason::NoCheckSeen));
+    let mut cases = Vec::new();
+    for (command, ok, bad) in [
+        ("python3.12 -m unittest", UNITTEST_OK, UNITTEST_BAD),
+        (
+            ".venv/bin/python -m unittest discover -s tests",
+            UNITTEST_OK,
+            UNITTEST_BAD,
+        ),
+        ("python -W error -m unittest", UNITTEST_OK, UNITTEST_BAD),
+        (
+            "PYTHONPATH=src python -m unittest",
+            UNITTEST_OK,
+            UNITTEST_BAD,
+        ),
+        ("python -u -m pytest", PYTEST_OK, PYTEST_BAD),
+        ("node --test", NODE_OK, NODE_BAD),
+        ("node --test tests/", NODE_OK, NODE_BAD),
+        ("node --import tsx --test", NODE_OK, NODE_BAD),
+        ("npx tsx --test", NODE_OK, NODE_BAD),
+        ("timeout 300 pytest", PYTEST_OK, PYTEST_BAD),
+        ("time pytest", PYTEST_OK, PYTEST_BAD),
+        ("npx vitest run", VITEST_OK, VITEST_BAD),
+        ("./node_modules/.bin/vitest run", VITEST_OK, VITEST_BAD),
+        ("(cd web && npx vitest run)", VITEST_OK, VITEST_BAD),
+    ] {
+        // The command sets the exit status, so it needs no summary.
+        cases.push((command, false, ok, Some(VERIFIED)));
+        cases.push((command, false, "", Some(VERIFIED)));
+        cases.push((command, true, bad, None));
+    }
+    let piped = "python -m unittest 2>&1 | tail -3";
+    let hidden = Some(unknown(Reason::ResultHidden));
+    cases.extend([
+        (piped, false, UNITTEST_OK, Some(VERIFIED)),
+        (piped, false, UNITTEST_BAD, None),
+        (
+            piped,
+            false,
+            "Ran 3 tests in 0.1s\n\nOK (skipped=1)",
+            Some(VERIFIED),
+        ),
+        (
+            piped,
+            false,
+            "Ran 3 tests in 0.1s\n\nOK (skipped=3)",
+            hidden,
+        ),
+        (piped, false, "Ran 0 tests in 0.000s\n\nOK", hidden),
+        (piped, false, "OK", hidden),
+        ("node --test | tail -9", false, NODE_OK, Some(VERIFIED)),
+        ("node --test | tail -9", false, NODE_BAD, None),
+        ("node --test | grep pass", false, "# pass 11", hidden),
+        ("node server.js --test", false, NODE_OK, none),
+    ]);
+    judge_commands(&cases);
+}
+
+#[test]
+fn a_runner_that_a_command_only_names_needs_a_clear_result() {
+    let none = Some(unknown(Reason::NoCheckSeen));
+    let mut cases = Vec::new();
+    for (command, ok, bad) in [
+        (
+            "run() { python -m unittest; }; run",
+            UNITTEST_OK,
+            UNITTEST_BAD,
+        ),
+        ("if ! pytest; then exit 1; fi", PYTEST_OK, PYTEST_BAD),
+        ("{ cargo test; }", CARGO_OK, CARGO_BAD),
+        ("if ! cargo test; then exit 1; fi", CARGO_OK, CARGO_BAD),
+        ("eval \"pytest -q\"", PYTEST_OK, PYTEST_BAD),
+        (
+            "out=$(pytest -q 2>&1); echo \"$out\"",
+            PYTEST_OK,
+            PYTEST_BAD,
+        ),
+        ("echo \"$(pytest -q)\"", PYTEST_OK, PYTEST_BAD),
+        ("ssh host 'cd app && pytest -q'", PYTEST_OK, PYTEST_BAD),
+        (
+            "ssh -p 22 user@host \"bash -lc 'pytest'\"",
+            PYTEST_OK,
+            PYTEST_BAD,
+        ),
+        ("docker compose exec web pytest", PYTEST_OK, PYTEST_BAD),
+        (
+            "docker exec app go test ./...",
+            GO_OK,
+            "--- FAIL: TestA (0.00s)",
+        ),
+        ("ssh host 'node --test'", NODE_OK, NODE_BAD),
+    ] {
+        cases.push((command, false, ok, Some(VERIFIED)));
+        cases.push((command, false, bad, None));
+        cases.push((command, false, "", none));
+        cases.push((command, true, ok, none));
+    }
+    let remote = "ssh host pytest";
+    cases.extend([
+        // Only the lines of the named runner count.
+        (remote, false, CARGO_OK, none),
+        (remote, false, CARGO_BAD, none),
+        ("ssh host pytest | head -5", false, PYTEST_OK, none),
+        ("ssh host pytest &", false, PYTEST_OK, none),
+        // Mentions and commands that only read.
+        ("echo \"run pytest\"", false, PYTEST_OK, none),
+        ("grep -rn pytest .", false, PYTEST_OK, none),
+        ("grep -n \"passed\" pytest.log", false, PYTEST_OK, none),
+        ("cat out.txt | grep pytest", false, PYTEST_OK, none),
+        ("tail -5 log # pytest", false, PYTEST_OK, none),
+        (
+            "cd app && sed -n 1,9p notes-on pytest",
+            false,
+            PYTEST_OK,
+            none,
+        ),
+        (
+            "gh run view 7 --log | grep 'cargo test'",
+            false,
+            CARGO_OK,
+            none,
+        ),
+        (
+            "gh api repos/a/b/actions/jobs/7/logs | grep -E 'pytest|passed'",
+            false,
+            PYTEST_OK,
+            none,
+        ),
+        ("cat > run.txt <<'END'\npytest\nEND", false, "", none),
+        ("pip install pytest", false, "Successfully installed", none),
+        ("which pytest", false, "/usr/bin/pytest", none),
+        ("run() { python -m unittest; }", false, "", none),
+        ("pip install pytest-cov", false, PYTEST_OK, none),
+    ]);
+    judge_commands(&cases);
+}
+
+#[test]
+fn a_cell_of_omp_that_names_a_runner_needs_a_clear_result() {
+    let none = unknown(Reason::NoCheckSeen);
+    let cases = [
+        ("py", "!pytest -q", PYTEST_OK, false, Some(VERIFIED)),
+        ("py", "print(sh(\"pytest -q\"))", PYTEST_BAD, false, None),
+        (
+            "py",
+            "subprocess.run([\"pytest\", \"-q\"])",
+            PYTEST_OK,
+            false,
+            Some(VERIFIED),
+        ),
+        ("py", "sh(\"go test ./...\")", GO_OK, false, Some(VERIFIED)),
+        (
+            "js",
+            "await sh`npx vitest run`",
+            VITEST_OK,
+            false,
+            Some(VERIFIED),
+        ),
+        ("py", "sh(\"pytest\")", PYTEST_OK, true, Some(none)),
+        ("py", "print(\"pytest\")", "pytest", false, Some(none)),
+        (
+            "py",
+            "print(open(\"pytest.log\").read())",
+            PYTEST_OK,
+            false,
+            Some(none),
+        ),
+    ];
+    for (language, code, output, error, expected) in cases {
+        let home = TempDir::new().unwrap();
+        let mut all = lines(Agent::Omp, "one", &json!({}), &[CODE]);
+        all.push(
+            json!({"type":"message","timestamp":time(9),"message":{"role":"assistant",
+                "content":[{"type":"toolCall","id":"cell","name":"eval",
+                    "arguments":{"language":language,"code":code}}]}})
+            .to_string(),
+        );
+        all.push(
+            json!({"type":"message","timestamp":time(10),"message":{"role":"toolResult",
+                "toolCallId":"cell","toolName":"eval","isError":error,
+                "content":[{"type":"text","text":output}]}})
+            .to_string(),
+        );
+        let file = path(home.path(), Agent::Omp, "one");
+        fs::create_dir_all(file.parent().unwrap()).unwrap();
+        fs::write(file, all.join("\n") + "\n").unwrap();
+        let expected = expected.map_or_else(
+            || Summary {
+                not_verified: 1,
+                ..one(None)
+            },
+            one,
+        );
+        assert_eq!(summary(home.path()), expected, "{code}");
+    }
+}
