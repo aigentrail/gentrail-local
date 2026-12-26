@@ -18,7 +18,8 @@ fn cli(home: &Path, cwd: &Path) -> Command {
 fn success(output: Output) -> Vec<u8> {
     assert!(
         output.status.success(),
-        "{}",
+        "{}: {}",
+        output.status,
         String::from_utf8_lossy(&output.stderr)
     );
     assert!(output.stderr.is_empty());
@@ -69,34 +70,17 @@ fn moved_executable_repairs_only_intact_protection_for_the_selected_agent()
 -> Result<(), Box<dyn std::error::Error>> {
     let temp = TempDir::new()?;
     let home = temp.path().canonicalize()?;
-    // Give the same executable a removable path without opening it for writing.
-    // A concurrent fork can inherit a copy's writer and cause ETXTBSY on Linux.
-    let binary = Path::new(support::gentrail_bin());
-    let (_old_install, previous) = match binary.parent().and_then(|dir| TempDir::new_in(dir).ok()) {
-        Some(dir) => {
-            let path = dir.path().join("old Gentrail's binary");
-            fs::hard_link(binary, &path)?;
-            (dir, path)
-        }
-        None => {
-            let dir = TempDir::new()?;
-            let path = dir.path().join("old Gentrail's binary");
-            if fs::hard_link(binary, &path).is_err() {
-                #[cfg(unix)]
-                {
-                    let status = Command::new("cp").arg(binary).arg(&path).status()?;
-                    assert!(status.success(), "copy binary failed: {status}");
-                }
-                #[cfg(not(unix))]
-                {
-                    let staged = dir.path().join("staged");
-                    fs::copy(binary, &staged)?;
-                    fs::rename(&staged, &path)?;
-                }
-            }
-            (dir, path)
-        }
-    };
+    // Another process makes the copy. If this one did, a fork in another test
+    // could hold it open, and Linux doesn't run such a file. It isn't a hard link,
+    // because macOS sometimes kills a program that starts while a link to it is
+    // made or removed, and the other tests start the same one.
+    let old_install = TempDir::new()?;
+    let previous = old_install.path().join("old Gentrail's binary");
+    let copy = Command::new("cp")
+        .arg(support::gentrail_bin())
+        .arg(&previous)
+        .status()?;
+    assert!(copy.success(), "copy binary failed: {copy}");
     let agents = [
         ("claude", "ask"),
         ("agy", "ask"),
