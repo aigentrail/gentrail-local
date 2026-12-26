@@ -518,7 +518,8 @@ pub enum Decision {
 impl Decision {
     pub fn parse(raw: &str) -> Self {
         match raw.trim().to_ascii_uppercase().as_str() {
-            "ALLOW" => Self::Allow,
+            // The server has recorded the call and lets it run.
+            "ALLOW" | "LOG" => Self::Allow,
             "BLOCK" | "DENY" | "GATE" => Self::Block,
             "WARN" => Self::Warn,
             "ASK" | "APPROVAL" => Self::Ask,
@@ -636,6 +637,11 @@ pub fn should_warn_unreachable_once(home: &Path, session_id: &str) -> bool {
     } else {
         session_id
     };
+    warn_once(home, key)
+}
+
+/// Returns `true` at most once per `key`.
+pub fn warn_once(home: &Path, key: &str) -> bool {
     let dir = home.join(".gentrail").join("state");
     if std::fs::create_dir_all(&dir).is_err() {
         return false;
@@ -975,7 +981,8 @@ impl HistoryImportReport {
 }
 
 pub(crate) use gentrail_pii::{
-    cached_regex, sanitize_arg_string, sanitize_tool_args, sanitize_tool_args_from_reader,
+    cached_regex, sanitize_arg_string, sanitize_decision_args, sanitize_tool_args,
+    sanitize_tool_args_from_reader,
 };
 
 fn parse_timestamp_ns(val: &Value, msg: Option<&Value>, fallback_ns: u64) -> u64 {

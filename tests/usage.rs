@@ -2,7 +2,7 @@
 
 use gentrail_local::{
     analysis,
-    report::Report,
+    report::{ProjectMetrics, Report},
     saas::{Connection, WhenUnreachable, build_otlp_payload},
     scan,
     scope::Scope,
@@ -63,6 +63,14 @@ fn scan_all_ways(home: &Path, end: &str) -> Report {
         assert_eq!(report.projects, direct.projects, "{name}");
         assert_eq!(tools(&report), tools(&direct), "{name}");
     }
+    // The projects and the agents describe the same calls.
+    let agents = direct.totals();
+    let sum = |count: fn(&ProjectMetrics) -> u64| direct.projects.values().map(count).sum::<u64>();
+    assert_eq!(sum(|project| project.tool_calls), agents.tool_calls);
+    assert_eq!(
+        sum(|project| project.failed_tool_calls),
+        agents.failed_tool_calls
+    );
     direct
 }
 
@@ -133,6 +141,61 @@ fn antigravity_sessions_follow_the_scan_window() {
         assert!(report.projects.is_empty(), "{name}");
         assert!(report.agy.tool_stats.is_empty(), "{name}");
     }
+}
+
+#[test]
+fn a_call_that_antigravity_proposes_and_then_runs_counts_once() {
+    let home = tempfile::tempdir().unwrap();
+    let step = |second: u32, kind: &str, body: Value| {
+        let mut step = body;
+        step["type"] = json!(kind);
+        step["status"] = json!("DONE");
+        step["metadata"]["createdAt"] = json!(format!("2026-01-10T10:00:{second:02}Z"));
+        step
+    };
+    // 25 calls, each in a proposal and in the step that ran it.
+    let calls: Vec<_> = (0..25)
+        .map(|index| {
+            let (name, input) = match index {
+                0 => ("invoke_subagent", json!({"task": "Check the build"})),
+                1 => (
+                    "run_command",
+                    json!({"command": "grep jane@example.com list.csv"}),
+                ),
+                _ => ("run_command", json!({"command": format!("echo {index}")})),
+            };
+            json!({"id": format!("call-{index}"), "name": name, "argumentsJson": input.to_string()})
+        })
+        .collect();
+    let mut steps = vec![
+        step(0, "USER_INPUT", json!({"userInput": {"query": "Check it"}})),
+        step(
+            1,
+            "PLANNER_RESPONSE",
+            json!({"plannerResponse": {"response": "Checking", "toolCalls": calls}}),
+        ),
+    ];
+    for (second, call) in (2..).zip(&calls) {
+        steps.push(step(
+            second,
+            "GENERIC",
+            json!({"metadata": {"toolCall": call}, "generic": {"result": {"result": "done"}}}),
+        ));
+    }
+    write(
+        home.path(),
+        ".gemini/antigravity-cli/conversations/session.jsonl",
+        &steps,
+    );
+
+    let report = scan_all_ways(home.path(), END);
+    let project = &report.projects["other"];
+    assert_eq!((project.tool_calls, report.agy.tool_calls), (25, 25));
+    assert_eq!(project.sub_agents, 1);
+    assert_eq!(report.agy.tool_call_pii_inputs, 1);
+    assert_eq!(report.agy.turns_with_fifty_plus_calls, 0);
+    let by_tool = report.agy.tool_stats.values().map(|tool| tool.calls);
+    assert_eq!(by_tool.sum::<u64>(), 25);
 }
 
 fn omp(second: u32, id: &str, record: Value) -> Value {

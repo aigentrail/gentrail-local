@@ -2,8 +2,8 @@
 //! result with native session and call IDs can be joined to a historical call.
 use super::{
     Connection, DecideRequest, DecideResponse, SubagentMeta, attr_int, attr_str,
-    build_tool_observation_spans, decide_prepared, hex_id, http_with_timeout, sanitize_tool_args,
-    tool_observation_trace_id, unreachable_response,
+    build_tool_observation_spans, decide_prepared, hex_id, http_with_timeout,
+    sanitize_decision_args, sanitize_tool_args, tool_observation_trace_id, unreachable_response,
 };
 use gentrail_core::result_size::result_characters;
 use serde::Deserialize;
@@ -75,11 +75,8 @@ pub struct Check<'a> {
 }
 
 impl Event<'_> {
-    fn args(&self, conn: &Connection) -> Value {
-        self.tool_input
-            .and_then(|raw| serde_json::from_str(raw.get()).ok())
-            .map(|value| sanitize_tool_args(&conn.client, &value))
-            .unwrap_or_else(|| json!({}))
+    fn args(&self) -> Option<Value> {
+        serde_json::from_str(self.tool_input?.get()).ok()
     }
 
     pub fn check(&self, conn: &Connection) -> Option<Check<'_>> {
@@ -110,7 +107,10 @@ impl Event<'_> {
             // Let the server resolve its own registry ID. A native tool-use ID
             // identifies an attempt, not a registry entry.
             tool_id: String::new(),
-            tool_args: self.args(conn),
+            tool_args: self.args().map_or_else(
+                || json!({}),
+                |args| sanitize_decision_args(&conn.client, &args),
+            ),
             agent_id: conn.agent_id.clone(),
             invocation_id,
             request_id,
@@ -159,7 +159,10 @@ impl Event<'_> {
             effective_session,
             call,
             &self.tool_name,
-            &self.args(conn),
+            // The history of the session has the same arguments.
+            &self
+                .args()
+                .map_or_else(|| json!({}), |args| sanitize_tool_args(&conn.client, &args)),
             super::ToolResult::new(is_error, characters),
             now_ns(),
             &subagent,

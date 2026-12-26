@@ -891,7 +891,13 @@ fn run(arguments: impl Iterator<Item = OsString>) -> Result<ExitCode, String> {
             }
             RulesAction::List { scope, json, home } => {
                 let (home, _) = scan_inputs(home, None)?;
-                let (path, rules) = session_guard::list_rules(&home, &scope)?;
+                let (path, rules) = session_guard::list_rules(&home, &scope).map_err(|error| {
+                    let path = session_guard::rules_path(&home, &scope);
+                    format!(
+                        "cannot read {}: {error}. No local rule is applied until it is fixed",
+                        path.display()
+                    )
+                })?;
                 if json {
                     write_json(&serde_json::json!({
                         "path": path.display().to_string(),
@@ -902,7 +908,15 @@ fn run(arguments: impl Iterator<Item = OsString>) -> Result<ExitCode, String> {
                     write_text!("No local rules configured in {}.\n", path.display())?;
                 } else {
                     let mut out = format!("Local rules in {} ({}):\n", path.display(), rules.len());
-                    for rule in rules {
+                    for (index, rule) in rules.into_iter().enumerate() {
+                        if let Some(error) = rule.error {
+                            let name = match rule.name.as_str() {
+                                "" => format!("rule {}", index + 1),
+                                name => name.to_owned(),
+                            };
+                            out.push_str(&format!("- [skipped] {name}: can't be read ({error})\n"));
+                            continue;
+                        }
                         let status = if rule.enabled { "enabled" } else { "disabled" };
                         let cel = rule
                             .condition

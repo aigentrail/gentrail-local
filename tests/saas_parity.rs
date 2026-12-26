@@ -225,6 +225,13 @@ mod otlp_wire {
 
 impl MockServer {
     fn start(expected_key: &'static str, decide_mode: &'static str) -> Self {
+        // These tests save connections in this process. Without the setting, the
+        // keys would land in the real keychain. A temporary home doesn't help.
+        assert_eq!(
+            std::env::var("GENTRAIL_CREDSTORE").as_deref(),
+            Ok("file"),
+            "run these tests with GENTRAIL_CREDSTORE=file"
+        );
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let addr = format!("http://{}", listener.local_addr().unwrap());
         let received_otlp = Arc::new(Mutex::new(Vec::new()));
@@ -2889,6 +2896,10 @@ fn a_later_step_without_an_answer_follows_the_unreachable_setting() {
         assert_eq!(blocked.parsed_decision(), Decision::Block, "{mode}");
         assert_eq!(blocked.rule, "admission-unconfirmed", "{mode}");
     }
+    // A rule that only records follows the same steps as one that allows.
+    let recorded = check("log consume 503", WhenUnreachable::Allow);
+    assert_eq!(recorded.parsed_decision(), Decision::Allow);
+    assert_eq!(recorded.rule, "unreachable-allow");
     // The rule had already answered, so its warning is kept.
     let warned = check("warn consume 503", WhenUnreachable::Allow);
     assert_eq!(warned.parsed_decision(), Decision::Warn);
@@ -2907,6 +2918,7 @@ fn a_later_step_without_an_answer_follows_the_unreachable_setting() {
         "allow consume quota_exhausted",
         "allow consume reservation_expired",
         "allow consume admission_conflict",
+        "log reserve quota_exhausted",
         "ask reserve 503",
     ] {
         for policy in [WhenUnreachable::Allow, WhenUnreachable::Block] {
@@ -2914,6 +2926,52 @@ fn a_later_step_without_an_answer_follows_the_unreachable_setting() {
             assert_eq!(response.parsed_decision(), Decision::Block, "{mode}");
             assert_eq!(response.rule, "admission-unconfirmed", "{mode}");
         }
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn a_rule_that_only_records_lets_the_call_run() {
+    use gentrail_local::{
+        hook::{Outcome, run_for_agent},
+        scope::Mode,
+    };
+    // No later step fails here. An answer that this version doesn't know blocks.
+    for (mode, decision, steps) in [
+        ("log no failure", "ALLOW", 2),
+        ("allow no failure", "ALLOW", 2),
+        ("logged no failure", "BLOCK", 0),
+        ("quarantine no failure", "BLOCK", 0),
+    ] {
+        let server = MockServer::start("synthetic-log", mode);
+        let tmp = tempfile::tempdir().unwrap();
+        connect(&server, tmp.path(), Agent::Omp, "synthetic-log");
+        let event = json!({"session_id":"log","call_id":"one","hook_event_name":"PreToolUse",
+            "tool_name":"payments","tool_input":{"amount":50}})
+        .to_string();
+        let outcome = run_for_agent(
+            &Scope::User,
+            Some(tmp.path()),
+            Mode::Enforce,
+            Some(Agent::Omp),
+            &mut event.as_bytes(),
+        );
+        if decision == "ALLOW" {
+            assert!(matches!(outcome, Outcome::Allow), "{mode}");
+        } else {
+            assert!(matches!(outcome, Outcome::Block(_)), "{mode}");
+        }
+        assert_eq!(server.admissions.load(Ordering::Acquire), steps, "{mode}");
+        // The report names the rule that recorded the call.
+        let posts = server.take_otlp();
+        let [post] = posts.as_slice() else {
+            panic!("{mode}: one report expected");
+        };
+        let report = check_input(post);
+        assert_eq!(report["decision"], decision, "{mode}");
+        assert_eq!(report["outcome"], "verified", "{mode}");
+        let root = &post["resourceSpans"][0]["scopeSpans"][0]["spans"][0];
+        assert_eq!(attribute(root, "gentrail.rule"), "check-env", "{mode}");
     }
 }
 
@@ -2963,6 +3021,62 @@ fn a_call_allowed_without_its_later_step_is_reported_as_unchecked() {
             assert_eq!(report["failure_policy"], policy.as_str());
         }
     }
+}
+
+#[cfg(unix)]
+#[test]
+fn a_decision_names_a_dangerous_command_that_shortening_hides() {
+    use gentrail_local::{hook::run_for_agent, scope::Mode};
+    let server = MockServer::start("synthetic-hidden", "allow");
+    let tmp = tempfile::tempdir().unwrap();
+    connect(&server, tmp.path(), Agent::Omp, "synthetic-hidden");
+    let long = "echo step; ".repeat(40);
+    let args = json!({
+        "command": format!("{long}rm -rf customer-files"),
+        "sql": format!("SELECT '{long}'; DELETE FROM customers WHERE id = 1"),
+        "query": format!("{} DELETE FROM customers;", "SELECT 1; ".repeat(40)),
+        "path": format!("{long}rm -rf customer-files"),
+    });
+    for stage in ["PreToolUse", "PostToolUse"] {
+        let event = json!({"hook_event_name":stage,"session_id":"s","tool_name":"bash",
+            "tool_use_id":"id","tool_input":args,"tool_response":{"success":true}})
+        .to_string();
+        let _ = run_for_agent(
+            &Scope::User,
+            Some(tmp.path()),
+            Mode::Enforce,
+            Some(Agent::Omp),
+            &mut event.as_bytes(),
+        );
+    }
+    let decisions = server.decisions.lock().unwrap().clone();
+    let sent = &decisions[0]["tool_args"];
+    let command = sent["command"].as_str().unwrap();
+    assert!(command.ends_with(" ; rm -rf ;"), "{command}");
+    let query = sent["query"].as_str().unwrap();
+    assert!(query.ends_with(" ; DELETE FROM _ ;"), "{query}");
+    assert_eq!(
+        sent["sql"],
+        "SELECT '…'; DELETE FROM customers WHERE id = 1"
+    );
+    for text in [command, query] {
+        assert!(text.chars().count() <= 400);
+        assert!(!text.contains("customer"), "{text}");
+    }
+
+    // The import of the session's history finds the same arguments for this call,
+    // so the reported result must keep them as they always were.
+    let posts = server.take_otlp();
+    let result = posts
+        .iter()
+        .flat_map(|post| post["resourceSpans"][0]["scopeSpans"][0]["spans"].as_array())
+        .flatten()
+        .find(|span| span["name"] != "Policy check: bash" && span.to_string().contains("echo step"))
+        .unwrap();
+    let stored: Value =
+        serde_json::from_str(attribute(result, "input.value").as_str().unwrap()).unwrap();
+    assert_eq!(stored["command"], long[..400]);
+    assert_eq!(stored["path"], sent["path"]);
 }
 
 fn attribute<'a>(span: &'a Value, key: &str) -> &'a Value {

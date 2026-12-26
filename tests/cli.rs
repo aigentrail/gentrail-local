@@ -480,6 +480,24 @@ fn doctor_tells_hook_mode_local_rules_and_protection_apart()
         "Codex: sensitive-data protection is off."
     );
 
+    fs::write(
+        &rules_file,
+        r#"{"rules":[{"name":"one","action":"BLOCK","condition":{"cel":"false"}},
+{"name":"two","action":"BLOCK","condition":{"cel":"false +"}}]}"#,
+    )?;
+    let report = doctor()?;
+    let skipped = find(&report, "local_rules", "Local rules");
+    assert_eq!(skipped["status"], "warn");
+    assert_eq!(
+        skipped["summary"],
+        "Local rules: 1 enabled in the user scope. Skipped because they can't be read: 1. Policies from the web app aren't listed here."
+    );
+    assert!(
+        skipped["fix_command"]
+            .as_str()
+            .is_some_and(|command| command.starts_with("gentrail rules list --scope user"))
+    );
+
     fs::write(&rules_file, "{")?;
     let report = doctor()?;
     let invalid = find(&report, "local_rules", "Local rules");

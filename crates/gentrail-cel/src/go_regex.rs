@@ -5,6 +5,7 @@ use regex::Regex;
 use regex_syntax::ast::{self, Ast, ClassSetItem, Visitor};
 
 const UNSUPPORTED: &str = "regex syntax is outside the supported Go/RE2 subset";
+const IGNORE_CASE: &str = "(?i)";
 
 pub fn register(environment: &mut Env) -> Result<(), String> {
     cel::add_member_overload!(environment, fn regex_matches: (CelString, CelString) -> Result<CelBool>,
@@ -30,6 +31,12 @@ pub fn compile(pattern: &str) -> Result<Option<Regex>, String> {
     if pattern.len() > 16_384 {
         return Err("regex exceeds source limit".into());
     }
+    // At the start, this flag covers the whole pattern in Go and Rust. Both add
+    // the simple Unicode case folds to a class before they negate it.
+    let (flags, pattern) = match pattern.strip_prefix(IGNORE_CASE) {
+        Some(rest) => (IGNORE_CASE, rest),
+        None => ("", pattern),
+    };
     let mut completed = None;
     let tree = match ast::parse::ParserBuilder::new()
         .nest_limit(64)
@@ -66,7 +73,7 @@ pub fn compile(pattern: &str) -> Result<Option<Regex>, String> {
     for (start, end, replacement) in replacements.into_iter().rev() {
         translated.replace_range(start..end, replacement);
     }
-    Regex::new(&translated)
+    Regex::new(&format!("{flags}{translated}"))
         .map(Some)
         .map_err(|_| UNSUPPORTED.into())
 }

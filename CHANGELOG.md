@@ -59,6 +59,32 @@ and this project adheres to
   every model. Turns without a model to compare with are left out, and a note
   says so. Sessions already scanned are scanned again.
 - Amounts of exactly half a cent now always round up.
+- Rules of a workspace that only record a call no longer block it. The hook took
+  the server's record-only answer for an unknown one. The call now runs through
+  the same checks as an allowed call, and the report still names the rule.
+- Workspace rules now see a dangerous command in the part that shortening
+  removes: after the first 400 characters, in a long quoted text or in a
+  heredoc. The hook reads the whole command on your machine and adds only the
+  name of the operation, such as `rm -rf` or `DROP TABLE`, to the request for a
+  decision. It adds no path, table name or other text. A cut command now ends
+  with `…`, so that half of a `DELETE` with a condition no longer looks like one
+  without. A long text that only mentions such a command, such as a commit
+  message, is now judged like a short one. Imported history doesn't change.
+- One rule that Gentrail can't read no longer switches off all rules in
+  `rules.json` without a word. An enforcing hook skips only that rule and shows
+  a warning once in each session. It also shows one if it can't read the whole
+  file, in which case calls still run. `gentrail rules list` marks the skipped
+  rules with the reason, `rules list --json` has it as `error`, and `doctor`
+  counts them. **If your file has such a rule, its other rules start to apply
+  again.**
+- A pattern in a local rule or in `eval` can now start with `(?i)` to ignore
+  upper and lower case, as in Go's `regexp`. Gentrail rejected it before. Other
+  flags, and `(?i)` further into a pattern, are still rejected.
+- Antigravity tool calls no longer count twice in the project totals.
+  Antigravity records a call when the model proposes it and again when it runs,
+  and only the totals of each agent counted it once. The share of failed calls
+  behind the potential savings, the calls of each tool and the number of
+  subagents were affected too. Sessions already scanned are scanned again.
 
 ### Added
 

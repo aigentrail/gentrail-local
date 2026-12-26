@@ -1,5 +1,6 @@
 //! Tool-argument filtering and PII/secret redaction for transcript and OTLP emitters.
 
+use crate::decision::{self, Language};
 use serde_json::{Value, json};
 use std::sync::OnceLock;
 
@@ -70,6 +71,16 @@ pub fn cached_regex(
 }
 
 pub fn sanitize_arg_string(raw: &str, max_chars: usize) -> String {
+    let masked = mask_arg_string(raw);
+    if masked.chars().count() > max_chars {
+        masked.chars().take(max_chars).collect()
+    } else {
+        masked
+    }
+}
+
+/// Replaces long quoted text, paths in the home directory and private data.
+pub(crate) fn mask_arg_string(raw: &str) -> String {
     let mut value = raw.to_owned();
     if let Some(re) = cached_regex(
         &HEREDOC_RE,
@@ -92,12 +103,7 @@ pub fn sanitize_arg_string(raw: &str, max_chars: usize) -> String {
     if let Some(re) = cached_regex(&TILDE_PATH_RE, r#"~(/[^\s"']*)+"#) {
         value = re.replace_all(&value, "~/…").into_owned();
     }
-    let masked = crate::redact(&value).unwrap_or_else(|_| "[redacted]".into());
-    if masked.chars().count() > max_chars {
-        masked.chars().take(max_chars).collect()
-    } else {
-        masked
-    }
+    crate::redact(&value).unwrap_or_else(|_| "[redacted]".into())
 }
 
 fn arg_key_policy(client: &str, key: &str) -> Option<(bool, usize)> {
@@ -133,6 +139,28 @@ fn arg_key_policy(client: &str, key: &str) -> Option<(bool, usize)> {
 }
 
 pub fn sanitize_tool_args(client: &str, args: &Value) -> Value {
+    sanitize_args(client, args, |_, command, limit| {
+        sanitize_arg_string(command, limit)
+    })
+}
+
+/// Like `sanitize_tool_args`, for a policy decision only. A dangerous operation
+/// that the shortened command would hide is named at its end.
+pub fn sanitize_decision_args(client: &str, args: &Value) -> Value {
+    sanitize_args(client, args, |key, command, limit| {
+        let language = match key.to_ascii_lowercase().as_str() {
+            "query" | "sql" | "statement" => Language::Sql,
+            _ => Language::Shell,
+        };
+        decision::shorten(language, command, limit)
+    })
+}
+
+fn sanitize_args(
+    client: &str,
+    args: &Value,
+    shorten_command: impl Fn(&str, &str, usize) -> String,
+) -> Value {
     let Some(map) = args.as_object() else {
         return json!({});
     };
@@ -145,6 +173,9 @@ pub fn sanitize_tool_args(client: &str, args: &Value) -> Value {
             continue;
         };
         match v {
+            Value::String(s) if is_cmd => {
+                out.insert(k.clone(), Value::String(shorten_command(k, s, limit)));
+            }
             Value::String(s) => {
                 out.insert(k.clone(), Value::String(sanitize_arg_string(s, limit)));
             }
@@ -154,10 +185,7 @@ pub fn sanitize_tool_args(client: &str, args: &Value) -> Value {
                     .filter_map(Value::as_str)
                     .collect::<Vec<_>>()
                     .join(" ");
-                out.insert(
-                    k.clone(),
-                    Value::String(sanitize_arg_string(&joined, limit)),
-                );
+                out.insert(k.clone(), Value::String(shorten_command(k, &joined, limit)));
             }
             Value::Number(_) | Value::Bool(_) => {
                 out.insert(k.clone(), v.clone());

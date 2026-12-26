@@ -96,6 +96,21 @@ fn silent(output: &Output) {
     assert!(output.stderr.is_empty(), "{output:?}");
 }
 
+/// The call runs, and the output explains which rules don't apply.
+fn noticed(output: &Output, parts: &[&str]) -> TestResult {
+    assert_eq!(output.status.code(), Some(0), "{output:?}");
+    let response: Value = serde_json::from_slice(&output.stdout)?;
+    let context = response["hookSpecificOutput"]["additionalContext"]
+        .as_str()
+        .ok_or("no text for the agent")?;
+    let person = String::from_utf8_lossy(&output.stderr);
+    for part in parts {
+        assert!(context.contains(part), "{part}: {context}");
+        assert!(person.contains(part), "{part}: {person}");
+    }
+    Ok(())
+}
+
 fn blocked(output: &Output) {
     assert_eq!(output.status.code(), Some(2), "{output:?}");
     assert!(output.stdout.is_empty(), "{output:?}");
@@ -337,32 +352,221 @@ fn malformed_inputs_and_arguments_fail_open_even_in_enforce() -> TestResult {
     Ok(())
 }
 
+fn session_event(session: &str) -> Result<Vec<u8>, serde_json::Error> {
+    let mut event: Value = serde_json::from_slice(&event())?;
+    event["session_id"] = json!(session);
+    serde_json::to_vec(&event)
+}
+
 #[test]
-fn invalid_policy_or_any_rule_error_invalidates_the_entire_policy() -> TestResult {
-    let fixture = Fixture::new()?;
-    for invalid in [
-        json!({"name":"invalid","action":"UNKNOWN","condition":{"cel":"true"}}),
-        json!({"name":"invalid","action":"BLOCK","condition":{"cel":"e.tool_name +"}}),
-        json!({"name":"invalid","action":"BLOCK","condition":{"cel":"e.absent > 0"}}),
-        json!({"name":"invalid","action":"BLOCK","enabled":"false","condition":{"cel":"true"}}),
-        json!({"name":"invalid","action":"BLOCK","enabled":false,"condition":42}),
-    ] {
+fn a_rule_that_cannot_be_read_only_switches_off_itself() -> TestResult {
+    let unreadable = [
+        json!({"name":"broken","action":"UNKNOWN","condition":{"cel":"true"}}),
+        json!({"name":"broken","condition":{"cel":"true"}}),
+        json!({"name":"broken","action":"BLOCK","condition":{"cel":"true"},"extra":1}),
+        json!({"name":"broken","action":"BLOCK","condition":{"cel":"e.tool_name +"}}),
+        json!({"name":"broken","action":"BLOCK","condition":{"cel":"e.tool_name.matches('(?m)x')"}}),
+        json!({"name":"broken","action":"BLOCK","condition":{"cel":"true","extra":1}}),
+        json!({"name":"broken","action":"BLOCK","enabled":"false","condition":{"cel":"true"}}),
+        json!({"name":"broken","action":"BLOCK","message":"x".repeat(513),"condition":{"cel":"true"}}),
+        json!({"name":"broken","action":"BLOCK","condition":42}),
+    ];
+    for broken in unreadable {
+        let fixture = Fixture::new()?;
         for reverse in [false, true] {
-            let mut rules = vec![rule("BLOCK"), invalid.clone()];
-            if reverse {
-                rules.reverse();
-            }
-            fixture.write_policy("user", &json!({"rules": rules}))?;
-            silent(&fixture.run(&["--mode", "enforce"], &event())?);
+            let with = |action: &str| {
+                let mut rules = vec![rule(action), broken.clone()];
+                if reverse {
+                    rules.reverse();
+                }
+                fixture.write_policy("user", &json!({"rules": rules}))
+            };
+            with("BLOCK")?;
+            blocked(&fixture.run(&["--mode", "enforce"], &event())?);
+            with("WARN")?;
+            warned(&fixture.run(&["--mode", "enforce"], &event())?)?;
+            with("ALLOW")?;
+            silent(&fixture.run(&["--mode", "observe"], &event())?);
         }
     }
-    for policy in [b"{".to_vec(), b"[]".to_vec(), vec![b' '; 16 * 1024 * 1024]] {
+    Ok(())
+}
+
+#[test]
+fn each_session_hears_once_about_rules_that_cannot_be_read() -> TestResult {
+    let fixture = Fixture::new()?;
+    let broken =
+        |name: &str| json!({"name":name,"action":"BLOCK","condition":{"cel":"e.tool_name +"}});
+    let run = |session: &str| fixture.run(&["--mode", "enforce"], &session_event(session)?);
+    let parts = [
+        "rule \"one\" (invalid CEL expression)",
+        "The other rules still apply.",
+        "gentrail rules list --scope user",
+    ];
+    // A block has its own reason, so the notice waits for another call.
+    fixture.write_policy("user", &json!({"rules": [rule("BLOCK"), broken("one")]}))?;
+    blocked(&run("a")?);
+    fixture.write_policy("user", &json!({"rules": [rule("ALLOW"), broken("one")]}))?;
+    noticed(&run("a")?, &parts)?;
+    silent(&run("a")?);
+    noticed(&run("b")?, &parts)?;
+    silent(&run("b")?);
+    // A warning of another rule and the notice fit in one answer.
+    fixture.write_policy("user", &json!({"rules": [rule("WARN"), broken("one")]}))?;
+    let both = run("c")?;
+    warned(&both)?;
+    noticed(&both, &parts)?;
+    let warning = run("c")?;
+    warned(&warning)?;
+    assert!(!String::from_utf8_lossy(&warning.stderr).contains("one"));
+
+    // Another problem is another notice.
+    let mut unnamed = broken("");
+    unnamed["message"] = json!("two\nlines");
+    let rules = [
+        broken("one"),
+        unnamed,
+        broken("three"),
+        broken("four"),
+        broken("five"),
+    ];
+    fixture.write_policy("user", &json!({"rules": rules}))?;
+    noticed(
+        &run("a")?,
+        &[
+            "rule \"one\"",
+            "rule 2 (its name or message",
+            "rule \"three\"",
+            "and 2 more",
+        ],
+    )?;
+    silent(&run("a")?);
+
+    // A rule that is switched off has no effect anyway.
+    let mut disabled = broken("off");
+    disabled["enabled"] = json!(false);
+    disabled["condition"] = json!(42);
+    fixture.write_policy("user", &json!({"rules": [disabled]}))?;
+    silent(&run("d")?);
+    Ok(())
+}
+
+#[test]
+fn antigravity_asks_once_about_rules_that_cannot_be_read() -> TestResult {
+    let fixture = Fixture::new()?;
+    let broken = json!({"name":"broken","action":"BLOCK","condition":{"cel":"e.tool_name +"}});
+    fixture.write_policy("user", &json!({"rules": [broken]}))?;
+    let call = json!({
+        "hookEventName":"PreToolUse",
+        "conversationId":"synthetic",
+        "toolCall":{"name":"SyntheticTool","args":{}},
+    })
+    .to_string();
+    let run = || -> Result<Value, Box<dyn std::error::Error>> {
+        let output = fixture.run(&["--mode", "enforce", "--agy"], call.as_bytes())?;
+        Ok(serde_json::from_slice(&output.stdout)?)
+    };
+    let first = run()?;
+    assert_eq!(first["decision"], "ask");
+    let reason = first["reason"].as_str().unwrap_or_default();
+    assert!(reason.contains("rule \"broken\""), "{reason}");
+    assert_eq!(run()?, json!({}));
+    Ok(())
+}
+
+#[test]
+fn a_file_that_cannot_be_read_allows_the_call_and_says_so() -> TestResult {
+    let parts = [
+        "No local rule is applied",
+        "user rules file",
+        "gentrail rules list",
+    ];
+    let many = json!({"rules": vec![rule("BLOCK"); 65]}).to_string();
+    for (policy, reason) in [
+        (b"{".to_vec(), "not a valid list of rules"),
+        (b"[]".to_vec(), "not a valid list of rules"),
+        (
+            br#"{"rules":[],"extra":1}"#.to_vec(),
+            "not a valid list of rules",
+        ),
+        (many.into_bytes(), "more than 64 rules"),
+        (vec![b' '; 16 * 1024 * 1024], "cannot open the file"),
+    ] {
+        let fixture = Fixture::new()?;
+        fixture.write_policy("user", &json!({}))?;
         fs::write(fixture.policy("user"), policy)?;
+        silent(&fixture.run(&["--mode", "observe"], &event())?);
+        let output = fixture.run(&["--mode", "enforce"], &event())?;
+        noticed(&output, &parts)?;
+        noticed(&output, &[reason])?;
         silent(&fixture.run(&["--mode", "enforce"], &event())?);
     }
-    fs::remove_file(fixture.policy("user"))?;
-    fs::create_dir(fixture.policy("user"))?;
-    silent(&fixture.run(&["--mode", "enforce"], &event())?);
+    let fixture = Fixture::new()?;
+    fs::create_dir_all(fixture.policy("user"))?;
+    noticed(&fixture.run(&["--mode", "enforce"], &event())?, &parts)?;
+    Ok(())
+}
+
+#[test]
+fn a_rule_that_fails_while_it_runs_allows_the_whole_call() -> TestResult {
+    let fixture = Fixture::new()?;
+    let failing = json!({"name":"failing","action":"BLOCK","condition":{"cel":"e.absent > 0"}});
+    for rules in [
+        [rule("BLOCK"), failing.clone()],
+        [failing.clone(), rule("BLOCK")],
+    ] {
+        fixture.write_policy("user", &json!({"rules": rules}))?;
+        silent(&fixture.run(&["--mode", "enforce"], &event())?);
+    }
+    Ok(())
+}
+
+#[test]
+fn rules_list_shows_the_rules_that_the_hook_skips() -> TestResult {
+    let fixture = Fixture::new()?;
+    let list = |arguments: &[&str]| {
+        Command::new(support::gentrail_bin())
+            .env("HOME", &fixture.home)
+            .args(["rules", "list", "--scope", "user", "--home"])
+            .arg(&fixture.home)
+            .args(arguments)
+            .output()
+    };
+    let broken = json!({"name":"broken","action":"BLOCK","condition":{"cel":"e.tool_name +"}});
+    let unnamed = json!({"action":"NOPE","condition":{"cel":"true"}});
+    fixture.write_policy("user", &json!({"rules": [rule("BLOCK"), broken, unnamed]}))?;
+    let output = list(&[])?;
+    assert!(output.status.success(), "{output:?}");
+    let text = String::from_utf8(output.stdout)?;
+    for line in [
+        "- [BLOCK · enabled] synthetic rule  (e.tool_name == 'SyntheticTool')",
+        "- [skipped] broken: can't be read (invalid CEL expression)",
+        "- [skipped] rule 3: can't be read (it has an unknown, missing or invalid field)",
+    ] {
+        assert!(text.contains(line), "{line}: {text}");
+    }
+    let listed: Value = serde_json::from_slice(&list(&["--json"])?.stdout)?;
+    assert!(listed["rules"][0].get("error").is_none());
+    assert_eq!(listed["rules"][1]["error"], "invalid CEL expression");
+
+    // An edit never rewrites a file with a rule that it can't read.
+    let before = fs::read(fixture.policy("user"))?;
+    let install = Command::new(support::gentrail_bin())
+        .env("HOME", &fixture.home)
+        .args(["rules", "install-pack", "--pack", "trust", "--home"])
+        .arg(&fixture.home)
+        .output()?;
+    assert!(!install.status.success());
+    let error = String::from_utf8(install.stderr)?;
+    assert!(error.contains("rule \"broken\": invalid CEL"), "{error}");
+    assert_eq!(fs::read(fixture.policy("user"))?, before);
+
+    fs::write(fixture.policy("user"), "{")?;
+    let output = list(&[])?;
+    assert!(!output.status.success());
+    let error = String::from_utf8(output.stderr)?;
+    assert!(error.contains("rules.json"), "{error}");
+    assert!(error.contains("No local rule is applied"), "{error}");
     Ok(())
 }
 
@@ -436,7 +640,10 @@ fn symlinked_policy_is_not_followed() -> TestResult {
     let policy = fixture.policy("user");
     fs::create_dir_all(policy.parent().ok_or("missing fixture parent")?)?;
     symlink(&target, &policy)?;
-    silent(&fixture.run(&["--mode", "enforce"], &event())?);
+    noticed(
+        &fixture.run(&["--mode", "enforce"], &event())?,
+        &["No local rule is applied"],
+    )?;
     Ok(())
 }
 

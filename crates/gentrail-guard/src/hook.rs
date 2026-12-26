@@ -2,13 +2,15 @@
 use gentrail_cel::{Condition, MatchResult, Matcher};
 use gentrail_core::scope::{Mode, Scope};
 use serde::{Deserialize, Serialize};
-use serde_json::{Value, json};
+use serde_json::{Value, json, value::RawValue};
 use std::io::Read;
 use std::path::Path;
 
 const INPUT_MAX: u64 = 1 << 20;
 const RULES_MAX: usize = 64;
 const AUDIT_MAX: u64 = 8 << 20;
+/// How many rules a notice names.
+const NAMED_MAX: usize = 3;
 
 #[derive(Clone, Copy, Default, PartialEq, Eq, PartialOrd, Ord, Deserialize, Serialize)]
 #[serde(rename_all = "UPPERCASE")]
@@ -28,8 +30,9 @@ pub enum Outcome {
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
-struct Rules {
-    rules: Vec<Rule>,
+struct Rules<'a> {
+    #[serde(borrow)]
+    rules: Vec<&'a RawValue>,
 }
 
 #[derive(Deserialize)]
@@ -72,12 +75,22 @@ struct Record {
     python3: Option<crate::test_rule::Decision>,
 }
 
+#[derive(Default)]
 struct Evaluation {
     python3: Option<crate::test_rule::Decision>,
     nix_test: Option<crate::test_rule::Decision>,
     action: Action,
     reason: String,
     pii_detected: bool,
+    /// Not every rule could be checked.
+    error: bool,
+    notice: Option<Notice>,
+}
+
+/// Rules that can't be read never stop a call, so the user has to hear of them.
+struct Notice {
+    session: String,
+    text: String,
 }
 
 // stdin is one bounded JSON document, terminated by the agent closing its pipe.
@@ -151,7 +164,25 @@ pub fn run_for_agent(
     agent: Option<crate::fix::Agent>,
     input: &mut impl Read,
 ) -> Outcome {
-    run_checked(scope, home, mode, agent, input).unwrap_or(Outcome::Allow)
+    let mut notice = None;
+    let outcome =
+        run_checked(scope, home, mode, agent, input, &mut notice).unwrap_or(Outcome::Allow);
+    let (Mode::Enforce, Some(home), Some(notice)) = (mode, home, notice) else {
+        return outcome;
+    };
+    let before = match outcome {
+        // The agent only gets the reason for the block. A later call has the notice.
+        Outcome::Block(_) => return outcome,
+        Outcome::Warn(reason) => Some(reason),
+        Outcome::Allow => None,
+    };
+    let key = format!("local rules\0{}\0{}", notice.session, notice.text);
+    match (before, gentrail_saas::saas::warn_once(home, &key)) {
+        (Some(reason), true) => Outcome::Warn(format!("{reason}\n{}", notice.text)),
+        (None, true) => Outcome::Warn(notice.text),
+        (Some(reason), false) => Outcome::Warn(reason),
+        (None, false) => Outcome::Allow,
+    }
 }
 
 /// The extension hands over a finished response in a variable, because an agent
@@ -170,6 +201,7 @@ fn run_checked(
     mode: Mode,
     agent: Option<crate::fix::Agent>,
     input: &mut impl Read,
+    notice: &mut Option<Notice>,
 ) -> Result<Outcome, String> {
     let mut raw_input = read_bounded(input)?;
     // Only a hook that was given nothing to check looks at the environment.
@@ -223,29 +255,27 @@ fn run_checked(
             )
         });
     let directory = storage(scope, home)?;
-    let evaluation = (|| {
-        let rules = match open_file(&directory, "rules.json", false) {
-            Ok(mut file) => read_bounded(&mut file)?,
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
-                b"{\"rules\":[]}".to_vec()
-            }
-            Err(_) => return Err("cannot open hook rules".into()),
-        };
-        evaluate(&raw_input, &rules, mode, home, agent, session_snapshot)
-    })();
-    let (evaluation, error) = match evaluation {
-        Ok(evaluation) => (evaluation, false),
-        Err(_) => (
-            Evaluation {
-                nix_test: None,
-                python3: None,
-                action: Action::Allow,
-                reason: String::new(),
-                pii_detected: false,
-            },
-            true,
-        ),
+    let rules = match open_file(&directory, "rules.json", false) {
+        Ok(mut file) => read_bounded(&mut file),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+            Ok(b"{\"rules\":[]}".to_vec())
+        }
+        Err(_) => Err("cannot open the file".into()),
     };
+    let mut evaluation = evaluate(
+        &raw_input,
+        rules,
+        scope,
+        mode,
+        home,
+        agent,
+        session_snapshot,
+    )
+    .unwrap_or_else(|_| Evaluation {
+        error: true,
+        ..Evaluation::default()
+    });
+    *notice = evaluation.notice.take();
     record(
         &directory,
         &Record {
@@ -253,7 +283,7 @@ fn run_checked(
             mode,
             action: evaluation.action,
             pii_detected: evaluation.pii_detected,
-            error,
+            error: evaluation.error,
             nix_test: evaluation.nix_test,
             python3: evaluation.python3,
         },
@@ -467,7 +497,8 @@ fn operation(tool_name: &str, tool_input: &Value) -> gentrail_core::analysis::Op
 
 fn evaluate(
     input: &[u8],
-    rules: &[u8],
+    rules: Result<Vec<u8>, String>,
+    scope: &Scope,
     mode: Mode,
     home: Option<&Path>,
     agent: Option<crate::fix::Agent>,
@@ -504,19 +535,41 @@ fn evaluate(
         session.unwrap_or_default(),
     );
     event["pii_detected"] = json!(pii_detected);
-    let compiled = compile(rules)?;
+    let rules = rules.and_then(|bytes| compile(&bytes));
+    let notice = notice(&rules, scope).map(|text| Notice {
+        session: input
+            .session_id
+            .as_ref()
+            .and_then(Value::as_str)
+            .unwrap_or_default()
+            .to_owned(),
+        text,
+    });
     let mut result = Evaluation {
-        nix_test: None,
-        python3: None,
-        action: Action::Allow,
-        reason: String::new(),
         pii_detected,
+        error: notice.is_some(),
+        notice,
+        ..Evaluation::default()
     };
+    // A rule that can't be read has no effect. Each rule can only make the
+    // decision stricter, so the others decide as they would without it.
+    let compiled = rules
+        .unwrap_or_default()
+        .into_iter()
+        .filter_map(|entry| entry.rule.ok().flatten());
     for (action, reason, matcher, tag) in compiled {
-        let matched = match matcher.evaluate(&event)? {
-            MatchResult::EvaluationError => return Err("hook CEL runtime error".into()),
-            MatchResult::Matched => true,
-            MatchResult::NotMatched => false,
+        let matched = match matcher.evaluate(&event) {
+            Ok(MatchResult::Matched) => true,
+            Ok(MatchResult::NotMatched) => false,
+            // The policy allows the whole call if a rule fails while it runs.
+            Ok(MatchResult::EvaluationError) | Err(_) => {
+                return Ok(Evaluation {
+                    pii_detected,
+                    error: true,
+                    notice: result.notice,
+                    ..Evaluation::default()
+                });
+            }
         };
         let decision = if tag
             .as_ref()
@@ -573,64 +626,138 @@ fn evaluate(
     Ok(result)
 }
 
-pub(crate) fn validate(rules: &[u8]) -> Result<(), String> {
-    compile(rules).map(drop)
+/// What the user has to know about rules that aren't applied.
+fn notice(rules: &Result<Vec<Entry>, String>, scope: &Scope) -> Option<String> {
+    let file = format!("the {} rules file", scope.name());
+    let list = format!("`gentrail rules list --scope {}`", scope.name());
+    let entries = match rules {
+        Ok(entries) => entries,
+        Err(reason) => {
+            return Some(format!(
+                "No local rule is applied, because {file} can't be read ({reason}). Run {list}."
+            ));
+        }
+    };
+    let unread: Vec<_> = entries
+        .iter()
+        .filter(|entry| entry.enabled)
+        .filter_map(|entry| Some((&entry.label, entry.rule.as_ref().err()?)))
+        .collect();
+    let mut named: Vec<_> = unread
+        .iter()
+        .take(NAMED_MAX)
+        .map(|(label, reason)| format!("{label} ({reason})"))
+        .collect();
+    if unread.len() > NAMED_MAX {
+        named.push(format!("and {} more", unread.len() - NAMED_MAX));
+    }
+    (!unread.is_empty()).then(|| {
+        format!(
+            "Gentrail skips what it can't read in {file}: {}. The other rules still apply. Run {list}.",
+            named.join(", ")
+        )
+    })
 }
+
+/// Accepts a file only if every rule can be read. Edits and restores use this,
+/// so they never rewrite or add what the hook would skip.
+pub(crate) fn validate(rules: &[u8]) -> Result<(), String> {
+    for entry in compile(rules)? {
+        entry
+            .rule
+            .map_err(|reason| format!("{}: {reason}", entry.label))?;
+    }
+    Ok(())
+}
+
+/// For each rule in the file, why the hook can't read it.
+pub(crate) fn unreadable(rules: &[u8]) -> Result<Vec<Option<String>>, String> {
+    let entries = compile(rules)?.into_iter();
+    Ok(entries.map(|entry| entry.rule.err()).collect())
+}
+
 type Compiled = (Action, String, Matcher, Option<crate::test_rule::Tag>);
-fn compile(rules: &[u8]) -> Result<Vec<Compiled>, String> {
-    let rules: Rules = serde_json::from_slice(rules).map_err(|_| "invalid hook rules")?;
-    if rules.rules.len() > RULES_MAX {
-        return Err("hook rule limit exceeded".into());
+
+/// A rule in the file.
+struct Entry {
+    /// Its name, or its position if it has no usable one.
+    label: String,
+    enabled: bool,
+    /// `None` for a rule that is switched off.
+    rule: Result<Option<Compiled>, String>,
+}
+
+fn compile(rules: &[u8]) -> Result<Vec<Entry>, String> {
+    let file: Rules<'_> =
+        serde_json::from_slice(rules).map_err(|_| "it is not a valid list of rules")?;
+    if file.rules.len() > RULES_MAX {
+        return Err(format!("it has more than {RULES_MAX} rules"));
     }
-    // Admit the entire enabled policy before accepting any decision. A malformed
-    // later rule must not accidentally turn a partial evaluation into a block.
-    let mut compiled = Vec::new();
-    for rule in rules.rules {
-        if rule.name.len() > 128
-            || rule.message.len() > 512
-            || rule
-                .name
-                .chars()
-                .chain(rule.message.chars())
-                .any(char::is_control)
-        {
-            return Err("invalid hook rule explanation".into());
-        }
-        let condition = rule.condition.as_object().ok_or("invalid hook condition")?;
-        if condition.keys().any(|key| {
-            !matches!(
-                key.as_str(),
-                "cel" | "event_type" | "operator" | "field_checks" | "quota"
-            )
-        }) {
-            return Err("unknown hook condition field".into());
-        }
-        let mut condition: Condition =
-            serde_json::from_value(rule.condition).map_err(|_| "invalid hook condition")?;
-        if let Some(cel) = crate::test_rule::Tool::upgrade(&condition.cel) {
-            condition.cel = cel;
-        }
-        if !condition.operator.is_empty()
-            && !condition.operator.eq_ignore_ascii_case("AND")
-            && !condition.operator.eq_ignore_ascii_case("OR")
-        {
-            return Err("invalid hook condition operator".into());
-        }
-        if !rule.enabled {
-            continue;
-        }
-        let tag = crate::test_rule::Tag::parse(&rule.name);
-        let matcher = Matcher::new(&condition)?;
-        let reason = if !rule.message.trim().is_empty() {
-            rule.message
-        } else if !rule.name.trim().is_empty() {
-            rule.name
-        } else {
-            "Review the proposed tool call against the configured safety policy.".into()
-        };
-        compiled.push((rule.action, reason, matcher, tag));
+    Ok(file
+        .rules
+        .into_iter()
+        .enumerate()
+        .map(|(index, raw)| {
+            let fields = serde_json::from_str::<Value>(raw.get()).unwrap_or_default();
+            let label = fields["name"]
+                .as_str()
+                .filter(|name| !name.trim().is_empty() && explains(name, 128))
+                .map_or_else(
+                    || format!("rule {}", index + 1),
+                    |name| format!("rule \"{name}\""),
+                );
+            Entry {
+                label,
+                enabled: fields["enabled"] != false,
+                rule: compile_rule(raw),
+            }
+        })
+        .collect())
+}
+
+fn explains(text: &str, max: usize) -> bool {
+    text.len() <= max && !text.chars().any(char::is_control)
+}
+
+fn compile_rule(raw: &RawValue) -> Result<Option<Compiled>, String> {
+    let rule: Rule = serde_json::from_str(raw.get())
+        .map_err(|_| "it has an unknown, missing or invalid field")?;
+    if !explains(&rule.name, 128) || !explains(&rule.message, 512) {
+        return Err("its name or message is too long or has control characters".into());
     }
-    Ok(compiled)
+    let condition = rule.condition.as_object().ok_or("invalid condition")?;
+    if condition.keys().any(|key| {
+        !matches!(
+            key.as_str(),
+            "cel" | "event_type" | "operator" | "field_checks" | "quota"
+        )
+    }) {
+        return Err("unknown field in the condition".into());
+    }
+    let mut condition: Condition =
+        serde_json::from_value(rule.condition).map_err(|_| "invalid condition")?;
+    if let Some(cel) = crate::test_rule::Tool::upgrade(&condition.cel) {
+        condition.cel = cel;
+    }
+    if !condition.operator.is_empty()
+        && !condition.operator.eq_ignore_ascii_case("AND")
+        && !condition.operator.eq_ignore_ascii_case("OR")
+    {
+        return Err("invalid operator in the condition".into());
+    }
+    if !rule.enabled {
+        return Ok(None);
+    }
+    let tag = crate::test_rule::Tag::parse(&rule.name);
+    let matcher = Matcher::new(&condition)?;
+    let reason = if !rule.message.trim().is_empty() {
+        rule.message
+    } else if !rule.name.trim().is_empty() {
+        rule.name
+    } else {
+        "Review the proposed tool call against the configured safety policy.".into()
+    };
+    Ok(Some((rule.action, reason, matcher, tag)))
 }
 
 fn storage(scope: &Scope, home: Option<&Path>) -> Result<cap_std::fs::Dir, String> {
