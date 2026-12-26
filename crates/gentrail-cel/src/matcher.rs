@@ -92,7 +92,8 @@ impl Matcher {
             return Err("CEL event must be a JSON object".into());
         }
         let mut bounds = EventBounds::default();
-        let event = event_value(event, 0, &mut bounds)?;
+        let mut event = event_value(event, 0, &mut bounds)?;
+        name_input_both_ways(&mut event);
         let mut nodes = 0;
         let mut literal_collection_max = self.literal_collection_max;
         let work = ast_work(
@@ -113,6 +114,23 @@ impl Matcher {
             Ok(CelValue::Bool(false)) => Ok(MatchResult::NotMatched),
             Ok(_) => Err("condition result is not boolean".into()),
             Err(_) => Ok(MatchResult::EvaluationError),
+        }
+    }
+}
+
+/// Agents call the input of a tool `tool_input` and the service calls it
+/// `tool_args`. A rule may use either name, whichever one the event has.
+fn name_input_both_ways(event: &mut CelValue) {
+    let CelValue::Map(fields) = event else {
+        return;
+    };
+    let fields = Arc::make_mut(&mut fields.map);
+    for (absent, present) in [("tool_input", "tool_args"), ("tool_args", "tool_input")] {
+        let key = |name: &str| cel::objects::Key::String(Arc::new(name.to_owned()));
+        if !fields.contains_key(&key(absent))
+            && let Some(input) = fields.get(&key(present)).cloned()
+        {
+            fields.insert(key(absent), input);
         }
     }
 }

@@ -52,6 +52,8 @@ fn enabled() -> bool {
 #[derive(Deserialize)]
 struct Input {
     session_id: Option<Value>,
+    /// Only Codex sends one.
+    turn_id: Option<Value>,
     hook_event_name: String,
     tool_name: String,
     tool_input: Value,
@@ -229,7 +231,7 @@ fn run_checked(
             }
             Err(_) => return Err("cannot open hook rules".into()),
         };
-        evaluate(&raw_input, &rules, mode, home, session_snapshot)
+        evaluate(&raw_input, &rules, mode, home, agent, session_snapshot)
     })();
     let (evaluation, error) = match evaluation {
         Ok(evaluation) => (evaluation, false),
@@ -432,11 +434,43 @@ fn check_presidio(home: &Path, text: &str) -> Result<bool, String> {
     Ok(!client.detect(text)?.is_empty())
 }
 
+/// What a rule can read about a tool call, except `pii_detected`. The replay
+/// uses this too, so a rule finds in the history what it would find live.
+pub(crate) fn rule_event(
+    codex: bool,
+    tool_name: &str,
+    tool_input: &Value,
+    session: crate::session_guard::SessionSnapshot,
+) -> Value {
+    let operation = operation(tool_name, tool_input);
+    let exact = crate::test_rule::ExactTest::detect(operation, Some(tool_input));
+    let mut event = json!({
+        "codex": codex,
+        "direct_python3": crate::test_rule::python3(Some(tool_input)),
+        "direct_test": crate::test_rule::direct(operation),
+        "event_type": "tool_call",
+        "hook_event_name": "PreToolUse",
+        "session": session.to_json(),
+        "tool_input": tool_input,
+        "tool_name": tool_name,
+    });
+    for test in crate::test_rule::ExactTest::ALL {
+        event[test.field()] = json!(exact == Some(test));
+    }
+    event
+}
+
+fn operation(tool_name: &str, tool_input: &Value) -> gentrail_core::analysis::Operation {
+    let class = crate::fix::ToolClass::from_name(tool_name);
+    gentrail_core::analysis::Operation::detect(class, Some(tool_input))
+}
+
 fn evaluate(
     input: &[u8],
     rules: &[u8],
     mode: Mode,
     home: Option<&Path>,
+    agent: Option<crate::fix::Agent>,
     session: Option<crate::session_guard::SessionSnapshot>,
 ) -> Result<Evaluation, String> {
     let input: Input = serde_json::from_slice(input).map_err(|_| "invalid hook input")?;
@@ -459,21 +493,17 @@ fn evaluate(
                 false
             }
         };
-    let operation = gentrail_core::analysis::Operation::detect(
-        crate::fix::ToolClass::from_name(&input.tool_name),
-        Some(&input.tool_input),
-    );
-    let direct_test = crate::test_rule::direct(operation);
-    let exact = crate::test_rule::ExactTest::detect(operation, Some(&input.tool_input));
-    let mut event = json!({
-        "direct_python3": crate::test_rule::python3(Some(&input.tool_input)),
-        "direct_test": direct_test, "event_type":"tool_call", "tool_name":input.tool_name,
-        "tool_args":input.tool_input, "pii_detected":pii_detected,
-        "session": session.unwrap_or_default().to_json()
+    // A hook without a connection isn't told which agent runs it.
+    let codex = agent.map_or(input.turn_id.is_some(), |agent| {
+        agent == crate::fix::Agent::Codex
     });
-    for test in crate::test_rule::ExactTest::ALL {
-        event[test.field()] = json!(exact == Some(test));
-    }
+    let mut event = rule_event(
+        codex,
+        &input.tool_name,
+        &input.tool_input,
+        session.unwrap_or_default(),
+    );
+    event["pii_detected"] = json!(pii_detected);
     let compiled = compile(rules)?;
     let mut result = Evaluation {
         nix_test: None,
@@ -488,14 +518,27 @@ fn evaluate(
             MatchResult::Matched => true,
             MatchResult::NotMatched => false,
         };
-        if let Some(tag) = tag
-            && tag.tool.name() == input.tool_name
+        let decision = if tag
+            .as_ref()
+            .is_some_and(|tag| tag.tool == crate::test_rule::Tool::PiPython)
         {
-            let decision = if tag.tool == crate::test_rule::Tool::PiPython {
-                &mut result.python3
+            &mut result.python3
+        } else {
+            &mut result.nix_test
+        };
+        // The rule for Claude Code matches Codex calls too, and the record has
+        // room for one rule. Record the one for Codex if there is one.
+        let codex_rule = tag
+            .as_ref()
+            .is_some_and(|tag| tag.tool == crate::test_rule::Tool::Codex);
+        if let Some(tag) = tag
+            && tag.tool.hook_name() == input.tool_name
+            && if codex_rule {
+                codex
             } else {
-                &mut result.nix_test
-            };
+                decision.is_none()
+            }
+        {
             *decision = Some(crate::test_rule::Decision {
                 revision: tag.revision,
                 warned: mode == Mode::Enforce
@@ -505,7 +548,7 @@ fn evaluate(
                 attempt: if mode == Mode::Enforce && action == Action::Warn {
                     tag.attempt(
                         input.session_id.as_ref().and_then(Value::as_str),
-                        operation,
+                        operation(&input.tool_name, &input.tool_input),
                         &input.tool_input,
                     )
                 } else {
@@ -562,8 +605,11 @@ fn compile(rules: &[u8]) -> Result<Vec<Compiled>, String> {
         }) {
             return Err("unknown hook condition field".into());
         }
-        let condition: Condition =
+        let mut condition: Condition =
             serde_json::from_value(rule.condition).map_err(|_| "invalid hook condition")?;
+        if let Some(cel) = crate::test_rule::Tool::upgrade(&condition.cel) {
+            condition.cel = cel;
+        }
         if !condition.operator.is_empty()
             && !condition.operator.eq_ignore_ascii_case("AND")
             && !condition.operator.eq_ignore_ascii_case("OR")

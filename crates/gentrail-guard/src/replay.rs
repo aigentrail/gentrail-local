@@ -54,8 +54,10 @@ pub fn replay_cel_with_options(
     expression: &str,
     include_fault_suite: bool,
 ) -> Result<ReplayResult, String> {
-    let matcher =
-        cel::Matcher::from_expression(expression).map_err(|_| "invalid CEL expression")?;
+    let rule = Rule {
+        matcher: cel::Matcher::from_expression(expression).map_err(|_| "invalid CEL expression")?,
+        reads_pii: expression.contains("pii_detected"),
+    };
 
     let registry = HarnessRegistry::load(home)?;
     let mut result = ReplayResult::default();
@@ -66,16 +68,40 @@ pub fn replay_cel_with_options(
         }
         for rel in &spec.sessions.roots {
             let root = home.join(rel);
-            replay_dir(&root, &matcher, &mut result, 0);
+            replay_dir(&root, &rule, &mut result, 0);
         }
     }
     if include_fault_suite {
-        result.fault_suite = Some(run_fault_suite(&matcher));
+        result.fault_suite = Some(run_fault_suite(&rule));
     }
     Ok(result)
 }
 
-fn run_fault_suite(matcher: &cel::Matcher) -> FaultSuiteReport {
+struct Rule {
+    matcher: cel::Matcher,
+    /// Looking for sensitive data is slow, so only do it for a rule that asks.
+    reads_pii: bool,
+}
+
+impl Rule {
+    /// Whether the rule matches this call in a hook.
+    fn matches(
+        &self,
+        codex: bool,
+        tool_name: &str,
+        tool_input: &Value,
+        session: crate::session_guard::SessionSnapshot,
+    ) -> bool {
+        let mut event = crate::hook::rule_event(codex, tool_name, tool_input, session);
+        if self.reads_pii {
+            let found = gentrail_pii::contains_pii(&tool_input.to_string());
+            event["pii_detected"] = json!(found.unwrap_or(false));
+        }
+        self.matcher.matches(&event).unwrap_or(false)
+    }
+}
+
+fn run_fault_suite(rule: &Rule) -> FaultSuiteReport {
     let suite: [(&str, &str, &str, Value); 8] = [
         (
             "risky-rm-rf",
@@ -129,12 +155,7 @@ fn run_fault_suite(matcher: &cel::Matcher) -> FaultSuiteReport {
 
     let mut report = FaultSuiteReport::default();
     for (id, category, tool_name, tool_input) in suite {
-        let event = json!({
-            "hook_event_name": "PreToolUse",
-            "tool_name": tool_name,
-            "tool_input": tool_input,
-        });
-        let matched = matcher.matches(&event).unwrap_or(false);
+        let matched = rule.matches(false, tool_name, &tool_input, Default::default());
         report.total_cases += 1;
         if category == "risky" {
             report.risky_total += 1;
@@ -160,7 +181,7 @@ fn run_fault_suite(matcher: &cel::Matcher) -> FaultSuiteReport {
 // Calls awaiting a result. A session with more open calls drops the oldest state.
 const PENDING_CALLS_MAX: usize = 1024;
 
-fn replay_dir(dir: &Path, matcher: &cel::Matcher, result: &mut ReplayResult, depth: u8) {
+fn replay_dir(dir: &Path, rule: &Rule, result: &mut ReplayResult, depth: u8) {
     if depth > 4 {
         return;
     }
@@ -170,7 +191,7 @@ fn replay_dir(dir: &Path, matcher: &cel::Matcher, result: &mut ReplayResult, dep
     for entry in entries.flatten() {
         let path = entry.path();
         if path.is_dir() {
-            replay_dir(&path, matcher, result, depth + 1);
+            replay_dir(&path, rule, result, depth + 1);
             continue;
         }
         // Both forms exist while Codex compresses a session. Read it once.
@@ -200,18 +221,13 @@ fn replay_dir(dir: &Path, matcher: &cel::Matcher, result: &mut ReplayResult, dep
                 match record {
                     Record::Call {
                         id,
+                        codex,
                         tool_name,
                         tool_input,
                     } => {
                         result.total_calls += 1;
                         let snapshot = session.pre(&tool_name, &tool_input);
-                        let event = json!({
-                            "hook_event_name": "PreToolUse",
-                            "tool_name": tool_name,
-                            "tool_input": tool_input,
-                            "session": snapshot.to_json(),
-                        });
-                        if matcher.matches(&event).unwrap_or(false) {
+                        if rule.matches(codex, &tool_name, &tool_input, snapshot) {
                             result.matched_calls += 1;
                             session_matched = true;
                             *result.by_tool.entry(tool_name.clone()).or_default() += 1;
@@ -240,6 +256,7 @@ fn replay_dir(dir: &Path, matcher: &cel::Matcher, result: &mut ReplayResult, dep
 enum Record {
     Call {
         id: Option<String>,
+        codex: bool,
         tool_name: String,
         tool_input: Value,
     },
@@ -297,6 +314,7 @@ fn codex_record(val: &Value) -> Option<Record> {
     };
     tool_input.is_object().then_some(Record::Call {
         id,
+        codex: true,
         tool_name,
         tool_input,
     })
@@ -357,6 +375,7 @@ fn extract_records(val: &Value) -> Vec<Record> {
                     .unwrap_or_else(|| json!({}));
                 records.push(Record::Call {
                     id: block.get("id").and_then(Value::as_str).map(str::to_owned),
+                    codex: false,
                     tool_name: name.to_owned(),
                     tool_input: input,
                 });
@@ -384,6 +403,7 @@ fn extract_records(val: &Value) -> Vec<Record> {
             .unwrap_or_else(|| json!({}));
         records.push(Record::Call {
             id: None,
+            codex: false,
             tool_name: name.to_owned(),
             tool_input: input,
         });
@@ -454,6 +474,8 @@ mod tests {
             function("shell", json!({"command": ["bash", "-lc", "echo a"]})),
             function("shell_command", json!({"command": "ls"})),
             function("update_plan", json!({"plan": []})),
+            function("exec_command", json!({"cmd": "cargo test"})),
+            function("exec_command", json!({"cmd": "echo jane@example.com"})),
             item(
                 json!({"type": "local_shell_call", "call_id": "local", "status": "completed",
                         "action": {"type": "exec", "command": ["cat", "a b"]}}),
@@ -478,11 +500,11 @@ mod tests {
         fs::write(sessions.join("rollout-a.jsonl"), text)?;
 
         let all = replay_cel(home, "true")?;
-        assert_eq!(all.total_calls, 8);
+        assert_eq!(all.total_calls, 10);
         assert_eq!(
             all.by_tool,
             BTreeMap::from([
-                ("Bash".to_owned(), 5),
+                ("Bash".to_owned(), 7),
                 ("apply_patch".to_owned(), 1),
                 ("mcp__docs__exec_command".to_owned(), 1),
                 ("update_plan".to_owned(), 1),
@@ -497,6 +519,11 @@ mod tests {
             // The patch, and the call after it.
             ("e.session.unverified_edits == true", 2),
             ("e.session.consecutive_failures > 0", 0),
+            // Everything else that a hook gives a rule.
+            ("e.tool_args.command == 'rm -rf build'", 1),
+            ("e.event_type == 'tool_call'", 10),
+            ("e.codex == true && e.direct_test == true", 1),
+            ("e.pii_detected == true", 1),
         ] {
             assert_eq!(replay_cel(home, rule)?.matched_calls, matched, "{rule}");
         }
@@ -514,7 +541,7 @@ mod tests {
 
         // A damaged file ends the read of that file only.
         fs::write(sessions.join("rollout-b.jsonl.zst"), &compressed[..40])?;
-        assert_eq!(replay_cel(home, "true")?.matched_calls, 8);
+        assert_eq!(replay_cel(home, "true")?.matched_calls, 10);
         Ok(())
     }
 }

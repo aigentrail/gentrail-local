@@ -53,6 +53,14 @@ impl Tool {
             Self::Codex => "exec_command",
         }
     }
+    /// The name in a hook event. Codex records `exec_command` in its history but
+    /// calls every shell tool `Bash` in its hooks.
+    pub fn hook_name(self) -> &'static str {
+        match self {
+            Self::Codex => "Bash",
+            _ => self.name(),
+        }
+    }
     pub fn default_message(self) -> &'static str {
         match self {
             Self::PiPython => {
@@ -82,11 +90,29 @@ impl Tool {
         }
     }
     pub fn expression(self, trigger: Trigger) -> String {
+        // Claude Code calls its shell tool `Bash` too. Older versions of Gentrail
+        // that share the rules file don't know `codex`, and must not fail on it.
+        let agent = match self {
+            Self::Codex => "has(e.codex) && e.codex == true && ",
+            _ => "",
+        };
         format!(
-            "e.tool_name == '{}' && e.{} == true",
-            self.name(),
+            "{agent}e.tool_name == '{}' && e.{} == true",
+            self.hook_name(),
             self.field(trigger)
         )
+    }
+    /// The current form of a rule that an earlier version generated for Codex.
+    /// The old form had the name from the history, so it never matched a call.
+    pub fn upgrade(expression: &str) -> Option<String> {
+        [Trigger::Direct]
+            .into_iter()
+            .chain(ExactTest::ALL.map(Trigger::Exact))
+            .find(|&trigger| {
+                let field = Self::Codex.field(trigger);
+                expression == format!("e.tool_name == 'exec_command' && e.{field} == true")
+            })
+            .map(|trigger| Self::Codex.expression(trigger))
     }
     pub fn prefix(self) -> String {
         if self == Self::PiPython {
@@ -213,7 +239,9 @@ impl Replay {
             ),
             (true, self.matches),
         ] {
-            if matcher.matches(&json!({"tool_name":tool.name(),(tool.field(trigger)):direct}))? {
+            if matcher.matches(&json!({"codex": tool == Tool::Codex,
+                "tool_name": tool.hook_name(), (tool.field(trigger)): direct}))?
+            {
                 matched += count;
             }
         }

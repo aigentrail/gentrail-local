@@ -1,4 +1,5 @@
 mod support;
+use gentrail_local::test_rule::{Tool, Trigger};
 use serde_json::{Value, json};
 use std::fs;
 use std::io::Write;
@@ -127,6 +128,71 @@ fn warned(output: &Output) -> TestResult {
         let text = String::from_utf8_lossy(bytes);
         assert!(!text.contains("private-hook-canary"));
         assert!(!text.contains("jane@example.com"));
+    }
+    Ok(())
+}
+
+// Regression: rules that read `tool_input`, which is every generated rule that
+// looks at a command, never matched in a hook.
+#[test]
+fn rules_read_the_input_by_either_name() -> TestResult {
+    let fixture = Fixture::new()?;
+    // The second name must not count towards the size limit of an event.
+    let long = format!("rm -rf build # {}", "x".repeat(700_000));
+    for command in ["rm -rf build", long.as_str()] {
+        for name in ["tool_input", "tool_args"] {
+            let event = json!({"hook_event_name": "PreToolUse", "tool_name": "Bash",
+                "tool_input": {"command": command}})
+            .to_string();
+            let mut policy = rule("BLOCK");
+            for (cel, matches) in [
+                (format!("e.{name}.command.startsWith('rm -rf')"), true),
+                (format!("e.{name}.command.startsWith('ls')"), false),
+            ] {
+                policy["condition"] = json!({"cel": cel});
+                fixture.write_policy("user", &json!({"rules": [policy]}))?;
+                let output = fixture.run(&["--mode", "enforce"], event.as_bytes())?;
+                if matches {
+                    blocked(&output);
+                } else {
+                    silent(&output);
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+// Regression: the generated rule for Codex had the tool name from the history,
+// so it never matched a call. An installed rule works without a change.
+#[test]
+fn the_codex_test_rule_matches_only_codex() -> TestResult {
+    let fixture = Fixture::new()?;
+    let current = Tool::Codex.expression(Trigger::Direct);
+    for cel in [
+        "e.tool_name == 'exec_command' && e.direct_test == true",
+        current.as_str(),
+    ] {
+        let mut policy = rule("BLOCK");
+        policy["condition"] = json!({"cel": cel});
+        fixture.write_policy("user", &json!({"rules": [policy]}))?;
+        for (codex, command, matches) in [
+            (true, "cargo test", true),
+            (true, "nix develop -c cargo test", false),
+            (false, "cargo test", false),
+        ] {
+            let mut event = json!({"hook_event_name": "PreToolUse", "tool_name": "Bash",
+                "tool_input": {"command": command}});
+            if codex {
+                event["turn_id"] = json!("synthetic-turn");
+            }
+            let output = fixture.run(&["--mode", "enforce"], event.to_string().as_bytes())?;
+            if matches {
+                blocked(&output);
+            } else {
+                silent(&output);
+            }
+        }
     }
     Ok(())
 }

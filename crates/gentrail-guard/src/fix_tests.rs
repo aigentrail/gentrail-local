@@ -233,6 +233,30 @@ fn every_guardrail_candidate_installs_and_matches_its_failure()
     ] {
         assert!(!matches("command", command)?, "unexpected match: {command}");
     }
+
+    // The installed rules act in a hook, not only in a preview.
+    for (command, warns) in [
+        ("rm -rf /tmp/data", true),
+        ("cargo test", true),
+        ("nix develop -c cargo test", false),
+        ("git status", false),
+    ] {
+        let event = serde_json::json!({
+            "hook_event_name": "PreToolUse",
+            "session_id": "synthetic",
+            "tool_name": "Bash",
+            "tool_input": {"command": command},
+        })
+        .to_string();
+        let outcome = crate::hook::run(
+            &Scope::User,
+            Some(home.path()),
+            gentrail_core::scope::Mode::Enforce,
+            &mut event.as_bytes(),
+        );
+        let warned = matches!(outcome, crate::hook::Outcome::Warn(_));
+        assert_eq!(warned, warns, "{command}");
+    }
     Ok(())
 }
 

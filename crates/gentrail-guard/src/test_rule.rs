@@ -167,12 +167,12 @@ impl Stage {
 }
 const EDITED: &str = "The generated rule was edited or duplicated. Review rules.json manually.";
 
-fn entry(tool: Tool, trigger: Trigger, stage: Stage, message: &str, revision: u64) -> Value {
+fn entry(tool: Tool, expression: &str, stage: Stage, message: &str, revision: u64) -> Value {
     let mut rule = json!({
         "action": stage.action(),
         "enabled": stage != Stage::Disabled,
         "message": message,
-        "condition": {"cel": tool.expression(trigger)}
+        "condition": {"cel": expression}
     });
     let digest = Sha256::digest(rule.to_string().as_bytes());
     rule["name"] = json!(format!("{}{revision}:{digest:x}", tool.prefix()));
@@ -244,17 +244,23 @@ impl Policy {
                 continue;
             };
             let tag = Tag::parse(name).ok_or(EDITED)?;
+            let saved = rule["condition"]["cel"].as_str().ok_or(EDITED)?;
+            let upgraded = Tool::upgrade(saved);
+            let expression = upgraded.as_deref().unwrap_or(saved);
             if tool != Tool::PiPython
                 && let Some(test) = ExactTest::ALL
                     .into_iter()
-                    .find(|&test| rule["condition"]["cel"] == tool.expression(Trigger::Exact(test)))
+                    .find(|&test| expression == tool.expression(Trigger::Exact(test)))
             {
                 trigger = Trigger::Exact(test);
+            }
+            if expression != tool.expression(trigger) {
+                return Err(EDITED.into());
             }
             message = rule["message"].as_str().ok_or(EDITED)?.to_owned();
             let stage = [Stage::Observe, Stage::Warn, Stage::Block, Stage::Disabled]
                 .into_iter()
-                .find(|&stage| entry(tool, trigger, stage, &message, tag.revision) == *rule)
+                .find(|&stage| entry(tool, saved, stage, &message, tag.revision) == *rule)
                 .ok_or(EDITED)?;
             if current.replace(stage).is_some() {
                 return Err(EDITED.into());
@@ -385,7 +391,8 @@ impl Policy {
                     .as_nanos(),
             )
             .map_err(|_| "Invalid clock")?;
-            let new = entry(self.tool, self.trigger, stage, &self.message, revision);
+            let expression = self.tool.expression(self.trigger);
+            let new = entry(self.tool, &expression, stage, &self.message, revision);
             if let Some(index) = self.index {
                 rules[index] = new;
             } else {
@@ -454,6 +461,85 @@ mod properties {
                 assert!(status.state == hooks::State::Configured);
                 assert!(status.mode == Some(Mode::Enforce));
                 assert_eq!(status.saas, connected, "{}", agent.name());
+            }
+        }
+    }
+
+    // Regression: a rule that an earlier version installed for Codex must not
+    // look edited, and changing its stage must save the form that matches.
+    #[test]
+    fn an_installed_codex_rule_is_recognized_and_updated() {
+        for trigger in [Trigger::Direct]
+            .into_iter()
+            .chain(ExactTest::ALL.map(Trigger::Exact))
+        {
+            let root = gentrail_core::test_home().unwrap();
+            let home = root.path();
+            let load = || Policy::load(home, &Scope::User, Tool::Codex);
+            let path = load().unwrap().path;
+            fs::create_dir_all(path.parent().unwrap()).unwrap();
+            let field = Tool::Codex.field(trigger);
+            let old = format!("e.tool_name == 'exec_command' && e.{field} == true");
+            let write = |cel: &str| {
+                let rule = entry(
+                    Tool::Codex,
+                    cel,
+                    Stage::Warn,
+                    Tool::Codex.default_message(),
+                    7,
+                );
+                fs::write(&path, json!({"rules": [rule]}).to_string()).unwrap();
+            };
+            write(&old);
+            let policy = load().unwrap();
+            assert!(policy.trigger == trigger && policy.current == Some(Stage::Warn));
+            policy.commit(Stage::Block, || Ok(())).unwrap();
+            let saved: Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+            assert_eq!(
+                saved["rules"][0]["condition"]["cel"],
+                Tool::Codex.expression(trigger)
+            );
+            assert!(load().unwrap().current == Some(Stage::Block));
+            write(&format!("{old} && true"));
+            assert!(load().is_err());
+        }
+    }
+
+    // A Codex call matches the rules for Claude Code and for Codex, because both
+    // call the tool `Bash`. Each rule still acts, in either order.
+    #[test]
+    fn a_codex_call_obeys_the_rules_for_both_agents() {
+        let root = gentrail_core::test_home().unwrap();
+        let home = root.path();
+        let path = Policy::load(home, &Scope::User, Tool::Codex).unwrap().path;
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        let event = json!({"hook_event_name":"PreToolUse","session_id":"s","turn_id":"t",
+            "tool_name":"Bash","tool_input":{"command":"cargo test"}})
+        .to_string();
+        let rule = |tool: Tool, stage, revision| {
+            entry(
+                tool,
+                &tool.expression(Trigger::Direct),
+                stage,
+                Tool::Codex.default_message(),
+                revision,
+            )
+        };
+        for (claude, codex) in [(Stage::Block, Stage::Warn), (Stage::Warn, Stage::Block)] {
+            let mut rules = [rule(Tool::Claude, claude, 1), rule(Tool::Codex, codex, 2)];
+            for _ in 0..2 {
+                fs::write(&path, json!({"rules": rules}).to_string()).unwrap();
+                let outcome = hook::run(
+                    &Scope::User,
+                    Some(home),
+                    Mode::Enforce,
+                    &mut event.as_bytes(),
+                );
+                assert!(matches!(outcome, Outcome::Block(_)));
+                let audit = fs::read_to_string(path.with_file_name("hook-events.jsonl")).unwrap();
+                let last: Value = serde_json::from_str(audit.lines().last().unwrap()).unwrap();
+                assert_eq!(last["nix_test"]["revision"], 2, "{last}");
+                rules.reverse();
             }
         }
     }
@@ -546,9 +632,15 @@ mod properties {
             _ => test.clone(),
         };
         let input = json!({"command":command});
-        let name = tool.name();
-        let event =
-            json!({"hook_event_name":"PreToolUse","session_id":"private-session","tool_name":name,"tool_input":input}).to_string();
+        let name = tool.hook_name();
+        let hook_event = |session: &str, input: Value| {
+            let mut event = json!({"hook_event_name":"PreToolUse","session_id":session,"tool_name":name,"tool_input":input});
+            if tool == Tool::Codex {
+                event["turn_id"] = json!("turn");
+            }
+            event.to_string()
+        };
+        let event = hook_event("private-session", input.clone());
         let matched = seed % 5 >= 3;
         let root = home.join(".pi/agent/sessions");
         fs::create_dir_all(&root).unwrap();
@@ -646,7 +738,10 @@ mod properties {
                 } else {
                     "other"
                 };
-                let retry=json!({"hook_event_name":"PreToolUse","session_id":session,"tool_name":name,"tool_input":{"command":format!("nix develop -c {target}")}}).to_string();
+                let retry = hook_event(
+                    session,
+                    json!({"command": format!("nix develop -c {target}")}),
+                );
                 assert!(matches!(
                     hook::run(&scope, Some(home), Mode::Enforce, &mut retry.as_bytes()),
                     Outcome::Allow
