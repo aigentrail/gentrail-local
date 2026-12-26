@@ -256,8 +256,12 @@ fn sessions(costs: &[Option<u64>]) -> Facts {
                     Source::Pi
                 },
                 project: format!("made-up-{index}"),
+                first: None,
                 date: NaiveDate::from_ymd_opt(2026, 1, 1),
                 cost_micros,
+                calls: BTreeMap::new(),
+                supporting: BTreeMap::new(),
+                models: BTreeSet::new(),
             })
             .collect(),
         ..Default::default()

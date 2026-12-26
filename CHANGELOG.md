@@ -25,6 +25,12 @@ and this project adheres to
   terminal UI. See
   [Tested after the last edit](docs/guide.md#tested-after-the-last-edit). The
   next scan reads your sessions again. Nothing of this is uploaded.
+- On the **Problems** page of the terminal UI, press `i` for "I did this" when
+  you have done something about a named problem, and `u` for "I changed it
+  back". Later scans show the failed calls, the cost, the denied requests or the
+  median cost of a session before and after. No setting of an agent changes, and
+  nothing of this is uploaded. See
+  [Before and after](docs/guide.md#before-and-after).
 - 30 days after you apply a suggestion that your workspace sent, the workspace
   gets the number of sessions before and after, and how many had a match.
 

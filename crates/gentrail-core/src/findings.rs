@@ -9,13 +9,14 @@
 #[path = "findings_tests.rs"]
 mod tests;
 
-use crate::agent::Diagnostics;
+use crate::agent::{Diagnostics, ToolApprovals};
+use crate::comparison::Measure;
 use crate::report::{CallOutcomes, ProjectMetrics, Report, Source, SupportingUsage, format_count};
 use crate::usage::{UNKNOWN_MODEL, usd, usd_number};
 use chrono::{DateTime, NaiveDate, Utc};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 const FAILING_CALLS_MIN: u64 = 50;
 const FAILING_FAILED_MIN: u64 = 10;
@@ -70,21 +71,69 @@ pub(crate) fn plain_name(name: &str) -> String {
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Facts {
     agents: BTreeMap<Source, ProjectMetrics>,
-    sessions: Vec<Session>,
+    pub(crate) sessions: Vec<Session>,
+    /// The approvals by tool in each session, with the time of its first event.
+    pub(crate) approvals: Vec<(Source, DateTime<Utc>, BTreeMap<String, ToolApprovals>)>,
     /// What each session file edited and tested.
     pub(crate) checks: Vec<(Source, crate::verification::Timeline)>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
-struct Session {
-    agent: Source,
+pub(crate) struct Session {
+    pub(crate) agent: Source,
     project: String,
+    pub(crate) first: Option<DateTime<Utc>>,
     date: Option<NaiveDate>,
     /// `None` when any part of the session has no known cost.
-    cost_micros: Option<u64>,
+    pub(crate) cost_micros: Option<u64>,
+    pub(crate) calls: BTreeMap<String, CallOutcomes>,
+    pub(crate) supporting: BTreeMap<String, SupportingUsage>,
+    models: BTreeSet<String>,
+}
+
+impl Session {
+    /// The list price of each model in the session, to see later if it changed.
+    pub(crate) fn prices(&self) -> impl Iterator<Item = (String, String)> {
+        self.models.iter().filter_map(|model| {
+            let price = crate::model_prices::lookup(model)?;
+            let rates = [
+                price.input,
+                price.output,
+                price.cache_read,
+                price.cache_write,
+            ];
+            Some((model.clone(), format!("{rates:?}")))
+        })
+    }
 }
 
 impl Facts {
+    /// Adds the approvals of one session file. Only its events have them.
+    pub(crate) fn add_approvals<'a>(
+        &mut self,
+        agent: Source,
+        events: impl Iterator<Item = &'a crate::history::Event>,
+    ) {
+        let mut first = DateTime::<Utc>::MAX_UTC;
+        let mut tools = BTreeMap::<String, ToolApprovals>::new();
+        for event in events {
+            first = first.min(event.timestamp);
+            for (name, seen) in event
+                .diagnostics
+                .approvals
+                .iter()
+                .flat_map(|all| &all.tools)
+            {
+                let tool = tools.entry(plain_name(name)).or_default();
+                tool.requests += seen.requests;
+                tool.denied_no_ui += seen.denied_no_ui;
+            }
+        }
+        if !tools.is_empty() {
+            self.approvals.push((agent, first, tools));
+        }
+    }
+
     /// Adds the part of one session file that is inside the report window.
     pub(crate) fn add(&mut self, agent: Source, projects: &crate::report::Projects) {
         for (project, metrics) in projects {
@@ -112,8 +161,12 @@ impl Facts {
             self.sessions.push(Session {
                 agent,
                 project: plain_name(project),
+                first: metrics.span.map(|(first, _)| first),
                 date: metrics.span.map(|(_, last)| last.date_naive()),
                 cost_micros: usage.cost_micros.filter(|_| !usage.partial_cost),
+                calls: metrics.call_outcomes.clone(),
+                supporting: metrics.supporting.clone(),
+                models: metrics.models.clone(),
             });
         }
     }
@@ -221,6 +274,46 @@ const DENIED_COST: &str = "A denied call records no cost of its own.";
 const NO_PRICE: &str = "Some requests have no list price.";
 
 impl Problem {
+    pub(crate) fn measure(&self) -> Measure {
+        match self {
+            Self::FailingModel { .. } => Measure::FailingModel,
+            Self::BackgroundSpend { .. } => Measure::BackgroundSpend,
+            Self::ApprovalDeadEnd { .. } => Measure::ApprovalDeadEnd,
+            Self::SessionCosts { .. } => Measure::SessionCosts,
+        }
+    }
+
+    fn kind(&self) -> &'static str {
+        match self {
+            Self::FailingModel { .. } => "failing_model",
+            Self::BackgroundSpend { .. } => "background_spend",
+            Self::ApprovalDeadEnd { .. } => "approval_dead_end",
+            Self::SessionCosts { .. } => "session_costs",
+        }
+    }
+
+    /// Empty when the problem is about all agents.
+    pub(crate) fn agents(&self) -> Vec<Source> {
+        match self {
+            Self::FailingModel { agents, .. } => agents.iter().map(|row| row.agent).collect(),
+            Self::BackgroundSpend { agents, .. } => agents.iter().map(|row| row.agent).collect(),
+            Self::ApprovalDeadEnd { agents, .. } => agents.iter().map(|row| row.agent).collect(),
+            Self::SessionCosts { .. } => Vec::new(),
+        }
+    }
+
+    /// The same for the same problem in a later scan. omp has its own steps, so
+    /// it has its own entries.
+    pub fn id(&self) -> String {
+        let step = if self.agents().contains(&Source::Omp) {
+            "omp"
+        } else {
+            "any"
+        };
+        let name = self.subject().map_or("", |(_, name)| name);
+        format!("{}/{step}/{name}", self.kind())
+    }
+
     pub fn title(&self) -> &'static str {
         match self {
             Self::FailingModel { .. } => "A model fails often",
@@ -374,7 +467,6 @@ impl Problem {
         let impact = |usd: Option<u64>, reason: Option<&str>| json!({"usd": usd.map(usd_number), "reason": reason});
         let mut entry = match self {
             Self::FailingModel { agents, others, .. } => json!({
-                "kind": "failing_model",
                 "agents": agents.iter().map(|row| json!({
                     "agent": row.agent,
                     "calls": row.calls,
@@ -395,7 +487,6 @@ impl Problem {
                 }
                 let known = (total.tokens > total.unpriced_tokens).then_some(total.cost_micros);
                 json!({
-                    "kind": "background_spend",
                     "agents": agents.iter().map(|row| json!({
                         "agent": row.agent,
                         "requests": row.usage.requests,
@@ -407,7 +498,6 @@ impl Problem {
                 })
             }
             Self::ApprovalDeadEnd { agents, .. } => json!({
-                "kind": "approval_dead_end",
                 "agents": agents.iter().map(|row| json!({
                     "agent": row.agent,
                     "requests": row.requests,
@@ -423,7 +513,6 @@ impl Problem {
                 top_micros,
                 sessions,
             } => json!({
-                "kind": "session_costs",
                 "priced_sessions": priced,
                 "unknown_cost_sessions": unknown,
                 "total_usd": usd_number(*total_micros),
@@ -439,6 +528,7 @@ impl Problem {
                 "impact": impact(Some(*top_micros), None),
             }),
         };
+        entry["kind"] = self.kind().into();
         entry["title"] = self.title().into();
         entry["action"] = self.action().into();
         entry["subject"] = self

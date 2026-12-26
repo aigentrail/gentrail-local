@@ -36,6 +36,7 @@ pub mod plan_limits;
 #[doc(hidden)]
 pub mod preferences;
 pub mod presidio;
+pub mod problem_changes;
 #[doc(hidden)]
 pub mod recommendation_state;
 #[doc(hidden)]

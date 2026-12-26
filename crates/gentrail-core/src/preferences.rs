@@ -142,6 +142,8 @@ pub struct Ranking {
     pub priorities: Option<Vec<Goal>>,
     affinity: [i16; GOALS.len()],
     pub applied: std::collections::BTreeSet<String>,
+    /// What the person did about named problems, by the ID of the problem.
+    pub changes: std::collections::BTreeMap<String, crate::problem_changes::Change>,
 }
 
 impl Ranking {

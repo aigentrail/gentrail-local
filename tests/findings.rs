@@ -2,7 +2,7 @@
 mod support;
 
 use gentrail_core::factory::{FactoryConfig, score_analysis};
-use gentrail_core::{llm_scan, recommendation_state};
+use gentrail_core::{llm_scan, problem_changes, recommendation_state};
 use gentrail_local::{
     analysis::{self, Analysis, Recommendation, State},
     fix,
@@ -171,7 +171,12 @@ fn names_never_reach_a_prompt_a_file_or_an_upload() {
     for name in [HOSTILE, long.as_str()] {
         let home = tempfile::tempdir().unwrap();
         history(home.path(), name, name, &format!("/work/{name}"));
+        let (end, user) = (END.parse().unwrap(), Scope::User);
+        for problem in &scan(home.path()).report.problems {
+            problem_changes::mark(home.path(), &user, problem, end, end).unwrap();
+        }
         let with = scan(home.path());
+        assert!(with.ranking.changes.len() >= 4);
         let problems = &with.report.problems;
         for subject in problems.iter().filter_map(|problem| problem.subject()) {
             assert!(!subject.1.chars().any(char::is_control));
@@ -180,6 +185,7 @@ fn names_never_reach_a_prompt_a_file_or_an_upload() {
         assert!(problems.len() >= 4, "{problems:?}");
         let mut without = with.clone();
         without.report.problems.clear();
+        without.ranking.changes.clear();
         let prompts = |analysis: &Analysis| {
             let scope = Scope::User;
             [

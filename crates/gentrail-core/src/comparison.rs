@@ -9,8 +9,11 @@
 mod tests;
 
 use crate::report::format_count;
+use crate::usage::usd;
 use chrono::{DateTime, Duration, Utc};
+use serde::{Deserialize, Serialize};
 use std::cmp::Ordering;
+use std::collections::BTreeMap;
 
 /// The numbers after a change show from this day, without a verdict.
 const EARLY_DAYS: i64 = 7;
@@ -26,28 +29,50 @@ const SEPARATED_MIN: f64 = 1.96;
 pub enum Measure {
     /// Sessions with a match of a suggestion.
     Matches,
+    /// Failed calls of one model.
+    FailingModel,
+    /// Cost of one purpose, for each day on which a session started.
+    BackgroundSpend,
+    /// Requests for one tool that nobody could answer.
+    ApprovalDeadEnd,
+    /// Median cost of a session.
+    SessionCosts,
 }
 
 impl Measure {
     /// Fewer than this in a window say nothing.
     fn minimum(self) -> u64 {
         match self {
-            Self::Matches => 10,
+            Self::Matches | Self::ApprovalDeadEnd => 10,
+            Self::FailingModel => 50,
+            Self::BackgroundSpend => 7,
+            Self::SessionCosts => 20,
         }
     }
 
     fn units(self, count: u64) -> String {
         let (one, many) = match self {
             Self::Matches => ("session", "sessions"),
+            Self::FailingModel => ("call", "calls"),
+            Self::BackgroundSpend => ("active day", "active days"),
+            Self::ApprovalDeadEnd => ("request", "requests"),
+            Self::SessionCosts => ("session with a known cost", "sessions with a known cost"),
         };
-        let unit = if count == 1 { one } else { many };
-        format!("{} {unit}", format_count(count))
+        match count {
+            0 => format!("no {many}"),
+            1 => format!("1 {one}"),
+            _ => format!("{} {many}", format_count(count)),
+        }
     }
 
     /// What follows the values of both windows.
     fn value_unit(self) -> &'static str {
         match self {
             Self::Matches => "of sessions",
+            Self::FailingModel => "of calls failed",
+            Self::BackgroundSpend => "per active day",
+            Self::ApprovalDeadEnd => "of requests denied",
+            Self::SessionCosts => "per session (median)",
         }
     }
 }
@@ -62,7 +87,7 @@ pub enum State {
 }
 
 /// Why there is no comparison.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub enum Reason {
     Under30Days,
     /// No scan has looked at the time after the change.
@@ -72,6 +97,8 @@ pub enum Reason {
     NoBaseline,
     TooFewBefore,
     TooFewAfter,
+    CostUnknown,
+    PriceChanged,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -81,20 +108,79 @@ pub enum Trend {
     NoClearChange,
 }
 
+/// `usd` shows less than a cent for nothing. Here nothing was counted.
+fn cost(micros: u64) -> String {
+    if micros == 0 {
+        "$0".into()
+    } else {
+        usd(micros)
+    }
+}
+
 /// The numbers of one window.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Window {
     pub start: DateTime<Utc>,
     /// Exclusive.
     pub end: DateTime<Utc>,
-    /// The part of `of` that counts.
+    /// The part of `of` that counts, or micro-dollars.
     pub amount: u64,
     pub of: u64,
-    /// Values for the rank test, each with the number of sessions that have it.
-    samples: Vec<(u64, u64)>,
+    /// Sessions left out because their cost is unknown.
+    pub unknown: u64,
+    /// The part of the spend in the most expensive tenth of the sessions.
+    pub top_percent: Option<u64>,
+    /// The list prices behind the amount, by model.
+    pub(crate) prices: BTreeMap<String, String>,
+    /// Values for the rank test, each with how often it was seen.
+    samples: BTreeMap<u64, u64>,
 }
 
 impl Window {
+    pub(crate) fn new(start: DateTime<Utc>, end: DateTime<Utc>) -> Self {
+        Self {
+            start,
+            end,
+            amount: 0,
+            of: 0,
+            unknown: 0,
+            top_percent: None,
+            prices: BTreeMap::new(),
+            samples: BTreeMap::new(),
+        }
+    }
+
+    /// Adds what one session had. A session without any of it says nothing.
+    pub(crate) fn add_share(&mut self, part: u64, of: u64) {
+        if let Some(share) = part.saturating_mul(1_000_000).checked_div(of) {
+            self.amount += part;
+            self.of += of;
+            *self.samples.entry(share).or_default() += 1;
+        }
+    }
+
+    /// Adds the cost of one day or session.
+    pub(crate) fn add_cost(&mut self, micros: u64) {
+        self.amount = self.amount.saturating_add(micros);
+        self.of += 1;
+        *self.samples.entry(micros).or_default() += 1;
+    }
+
+    /// Turns the total into the median, and keeps the share of the top tenth.
+    pub(crate) fn use_median(&mut self) {
+        let costs: Vec<u64> = self
+            .samples
+            .iter()
+            .flat_map(|(&cost, &count)| std::iter::repeat_n(cost, count as usize))
+            .collect();
+        let count = costs.len();
+        if count > 0 {
+            let top: u64 = costs[count - count.div_ceil(10)..].iter().sum();
+            self.top_percent = top.saturating_mul(100).checked_div(self.amount);
+            self.amount = costs[count / 2].midpoint(costs[(count - 1) / 2]);
+        }
+    }
+
     pub(crate) fn sessions(
         start: DateTime<Utc>,
         end: DateTime<Utc>,
@@ -103,26 +189,48 @@ impl Window {
     ) -> Self {
         let (matched, sessions) = (u64::from(matched), u64::from(sessions));
         Self {
-            start,
-            end,
             amount: matched,
             of: sessions,
-            samples: vec![(0, sessions.saturating_sub(matched)), (1, matched)],
+            samples: BTreeMap::from([(0, sessions.saturating_sub(matched)), (1, matched)]),
+            ..Self::new(start, end)
         }
     }
 
-    fn value(&self) -> f64 {
-        self.amount as f64 / self.of.max(1) as f64
+    fn value(&self, measure: Measure) -> f64 {
+        match measure {
+            Measure::SessionCosts => self.amount as f64,
+            _ => self.amount as f64 / self.of.max(1) as f64,
+        }
     }
 
-    fn value_text(&self) -> String {
-        format!("{:.0}%", self.value() * 100.)
+    fn value_text(&self, measure: Measure) -> String {
+        let value = self.value(measure);
+        match measure {
+            Measure::BackgroundSpend | Measure::SessionCosts => cost(value.round() as u64),
+            _ => format!("{:.0}%", value * 100.),
+        }
     }
 
     fn text(&self, measure: Measure) -> String {
+        if self.of == 0 {
+            return measure.units(0);
+        }
         let (amount, of) = (format_count(self.amount), measure.units(self.of));
         match measure {
             Measure::Matches => format!("{amount} of {of} had a match"),
+            Measure::FailingModel => format!("{amount} of {of} failed"),
+            Measure::BackgroundSpend => format!("{} on {of}", cost(self.amount)),
+            Measure::ApprovalDeadEnd => format!("{amount} of {of} denied"),
+            Measure::SessionCosts => {
+                let mut text = format!("median {} in {of}", cost(self.amount));
+                if let Some(top) = self.top_percent {
+                    text.push_str(&format!(", the top 10% made {top}% of the spend"));
+                }
+                if self.unknown > 0 {
+                    text.push_str(&format!(", {} left out", format_count(self.unknown)));
+                }
+                text
+            }
         }
     }
 }
@@ -153,11 +261,18 @@ pub(crate) fn compare(
 ) -> Comparison {
     let days = end.signed_duration_since(started).num_days();
     let few = |window: &Window| window.of < measure.minimum();
+    let repriced = |before: &Window, after: &Window| {
+        let mut prices = before.prices.iter();
+        prices.any(|(model, price)| after.prices.get(model).is_some_and(|now| now != price))
+    };
     let (state, reason) = match (&before, &after) {
         (Err(reason), _) => (State::Unknown, Some(*reason)),
         (Ok(before), _) if few(before) => (State::Unknown, Some(Reason::TooFewBefore)),
         (_, Err(reason)) if days < COMPARE_DAYS => (State::Collecting, Some(*reason)),
         (_, Err(reason)) => (State::Unknown, Some(*reason)),
+        (Ok(before), Ok(after)) if repriced(before, after) => {
+            (State::Unknown, Some(Reason::PriceChanged))
+        }
         _ if days < EARLY_DAYS => (State::Collecting, Some(Reason::Under30Days)),
         _ if days < COMPARE_DAYS => (State::Early, Some(Reason::Under30Days)),
         (_, Ok(after)) if few(after) => (State::Unknown, Some(Reason::TooFewAfter)),
@@ -165,7 +280,7 @@ pub(crate) fn compare(
     };
     let (before, after) = (before.ok(), after.ok());
     let trend = match (&before, &after) {
-        (Some(before), Some(after)) if state == State::Ready => Some(trend(before, after)),
+        (Some(before), Some(after)) if state == State::Ready => Some(trend(measure, before, after)),
         _ => None,
     };
     Comparison {
@@ -180,8 +295,8 @@ pub(crate) fn compare(
     }
 }
 
-fn trend(before: &Window, after: &Window) -> Trend {
-    let (earlier, later) = (before.value(), after.value());
+fn trend(measure: Measure, before: &Window, after: &Window) -> Trend {
+    let (earlier, later) = (before.value(measure), after.value(measure));
     if (later - earlier).abs() < earlier * DIFFERENCE_MIN {
         return Trend::NoClearChange;
     }
@@ -198,21 +313,17 @@ fn trend(before: &Window, after: &Window) -> Trend {
 
 /// Whether the later values rank lower or higher than the earlier ones, by the
 /// Mann-Whitney test with its normal approximation. `None` when it can't tell.
-fn separated(before: &[(u64, u64)], after: &[(u64, u64)]) -> Option<Ordering> {
-    let mut all: Vec<_> = before
-        .iter()
-        .map(|&(value, count)| (value, count as f64, 0.))
-        .chain(
-            after
-                .iter()
-                .map(|&(value, count)| (value, count as f64, count as f64)),
-        )
-        .collect();
-    all.sort_unstable_by_key(|(value, ..)| *value);
+fn separated(before: &BTreeMap<u64, u64>, after: &BTreeMap<u64, u64>) -> Option<Ordering> {
+    let mut all = BTreeMap::<u64, (f64, f64)>::new();
+    for (&value, &count) in before {
+        all.entry(value).or_default().0 += count as f64;
+    }
+    for (&value, &count) in after {
+        all.entry(value).or_default().1 += count as f64;
+    }
     let (mut seen, mut later, mut ranks, mut ties) = (0., 0., 0., 0.);
-    for equal in all.chunk_by(|a, b| a.0 == b.0) {
-        let size: f64 = equal.iter().map(|(_, count, _)| count).sum();
-        let ours: f64 = equal.iter().map(|(_, _, later)| later).sum();
+    for (theirs, ours) in all.into_values() {
+        let size: f64 = theirs + ours;
         ranks += ours * (seen + (size + 1.) / 2.);
         ties += size.powi(3) - size;
         later += ours;
@@ -240,8 +351,8 @@ impl Comparison {
                     } else {
                         "After the change"
                     },
-                    before.value_text(),
-                    after.value_text(),
+                    before.value_text(measure),
+                    after.value_text(measure),
                     measure.value_unit()
                 );
             }
@@ -257,11 +368,17 @@ impl Comparison {
             (_, Some(Reason::TooFewBefore), before, _) => {
                 format!("{} before, {minimum} needed", measure.units(of(before)))
             }
+            // The change itself can do this, such as another model instead of this one.
+            (_, Some(Reason::TooFewAfter), _, Some(after)) if after.of == 0 => {
+                format!("{} after the change", measure.units(0))
+            }
             (_, Some(Reason::TooFewAfter), _, after) => {
                 format!("{} after, {minimum} needed", measure.units(of(after)))
             }
             (_, Some(Reason::IncompleteScan), ..) => "the last scan was incomplete".to_owned(),
             (_, Some(Reason::NoBaseline), ..) => "no numbers from before the change".into(),
+            (_, Some(Reason::CostUnknown), ..) => "some requests have no list price".into(),
+            (_, Some(Reason::PriceChanged), ..) => "the list price of a model changed".into(),
             _ => "no scan since the change".into(),
         };
         let state = if self.state == State::Collecting {
@@ -281,6 +398,7 @@ impl Comparison {
         for (label, window) in [("Before", &self.before), ("After", &self.after)] {
             if let Some(window) = window
                 && self.state != State::Collecting
+                && self.reason != Some(Reason::PriceChanged)
             {
                 lines.push(format!(
                     "{label}: {}, {} to {}",

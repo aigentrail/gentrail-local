@@ -188,24 +188,37 @@ or commands. In suggestion details, `s` saves a draft without installing it.
 
 ## Before and after
 
-For each tracked change, Gentrail counts the sessions with a match in the 30
-days before it and in the time after it.
+For each tracked change, and for each [named problem](#named-problems) that you
+did something about, Gentrail counts the same thing in the 30 days before it and
+in the time after it.
 
-| State            | When                                                            | What you see                                          |
-| ---------------- | --------------------------------------------------------------- | ----------------------------------------------------- |
-| Collecting       | The first 7 days, or no complete scan since the change          | The number of sessions so far                         |
-| Early result     | From day 7                                                      | The counts, without a verdict                         |
-| After the change | From day 30, with 10 sessions or more in each window            | The share before and after, with the counts and dates |
-| No clear change  | The same, but the difference is small or could easily be chance | The same numbers                                      |
-| Unknown          | Too few sessions, an incomplete scan, or nothing from before it | The reason. An unknown number is never shown as 0     |
+| Change                                | What is compared                                     | Needed in each window         |
+| ------------------------------------- | ---------------------------------------------------- | ----------------------------- |
+| A suggestion                          | Sessions with a match                                | 10 sessions                   |
+| A model fails often                   | Failed calls of this model                           | 50 calls                      |
+| Requests beside the conversation      | Their cost per day on which a session started        | 7 of these active days        |
+| Approvals that nobody could answer    | Requests for this tool that were denied without a UI | 10 requests                   |
+| A few sessions hold most of the spend | Median cost of a session                             | 20 sessions with a known cost |
 
-A difference is small below 10% of the earlier share. Whether it could be chance
-comes from a rank test (Mann-Whitney, 5%). The later window is always the last
-30 days of your latest scan. A result never says that the change is the reason:
-other things may have changed too.
+| State            | When                                                            | What you see                                      |
+| ---------------- | --------------------------------------------------------------- | ------------------------------------------------- |
+| Collecting       | The first 7 days, or no complete scan since the change          | What was counted so far                           |
+| Early result     | From day 7                                                      | The counts, without a verdict                     |
+| After the change | From day 30, with enough in each window                         | Both numbers, with the counts and dates           |
+| No clear change  | The same, but the difference is small or could easily be chance | The same numbers                                  |
+| Unknown          | Too little to count, an incomplete scan, or no known cost       | The reason. An unknown number is never shown as 0 |
+
+A difference is small below 10% of the earlier number. Whether it could be
+chance comes from a rank test (Mann-Whitney, 5%). The later window is always the
+last 30 days of your latest scan. A result never says that the change is the
+reason: other things may have changed too.
 
 If you undo a change and apply it again, the time after it starts again. The
 numbers from before the first change stay.
+
+Some changes leave nothing to compare. If you stop using a model that fails,
+there are no calls of it after the change, and the result says so. If the list
+price of a model changed in between, costs are not compared.
 
 ## Suggestions from your workspace
 
@@ -307,6 +320,12 @@ A scan lists such problems first in `gentrail scan --text`, on the **Problems**
 page of the terminal UI (key `5`, or the **Problems** tab on a small screen) and
 under `findings` in `gentrail scan --json`. Each one has its counts and one
 step. Gentrail doesn't change any setting for you.
+
+When you have done the step, select the problem on the **Problems** page and
+press `i` for **I did this**. The page then shows the numbers
+[before and after](#before-and-after), also when a later scan no longer lists
+the problem. Press `u` for **I changed it back** to end it. Both are kept only
+in the local history.
 
 | Problem                               | Shown when, in the last 30 days                                                                                                                                |
 | ------------------------------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------- |
@@ -787,10 +806,10 @@ gentrail restore local.gt
 
 The file includes local history summaries, saved findings, work and priority
 preferences, recommendation tracking and user rules
-(`~/.config/gentrail/rules.json`). It is **not encrypted**. Rules can contain
-private text. The checksum detects corruption, not malicious changes. Only
-restore your own trusted files (up to 512 MiB). This format is separate from Go
-deployment snapshots.
+(`~/.config/gentrail/rules.json`), but not what you did about named problems. It
+is **not encrypted**. Rules can contain private text. The checksum detects
+corruption, not malicious changes. Only restore your own trusted files (up to
+512 MiB). This format is separate from Go deployment snapshots.
 
 Restore refuses to overwrite local data by default. Back up the destination
 before using `gentrail restore local.gt --replace`. This replaces the covered
