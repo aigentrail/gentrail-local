@@ -225,6 +225,13 @@ mod otlp_wire {
 
 impl MockServer {
     fn start(expected_key: &'static str, decide_mode: &'static str) -> Self {
+        // These tests save connections in this process. Without the setting, the
+        // keys would land in the real keychain. A temporary home doesn't help.
+        assert_eq!(
+            std::env::var("GENTRAIL_CREDSTORE").as_deref(),
+            Ok("file"),
+            "run these tests with GENTRAIL_CREDSTORE=file"
+        );
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let addr = format!("http://{}", listener.local_addr().unwrap());
         let received_otlp = Arc::new(Mutex::new(Vec::new()));
