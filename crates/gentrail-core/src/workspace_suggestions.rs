@@ -230,20 +230,23 @@ impl Entry {
         let Some(report) = &self.report else {
             return Status::Waiting;
         };
+        // A failure, a "no" or an undo from before the latest send does not
+        // answer it.
+        let answers = |at: Option<DateTime<Utc>>| at.is_some_and(|at| at >= self.request.at);
+        let checked_at = report
+            .implementation
+            .as_ref()
+            .and_then(|implementation| implementation.checked_at);
         match report.change() {
             Change::Applied => Status::Applied,
             Change::Changed => Status::Changed,
-            Change::Failed => Status::Failed,
+            Change::Failed if checked_at.is_none() || answers(checked_at) => Status::Failed,
             Change::Unsupported => Status::Unsupported,
-            // A "no" from before the latest send does not answer it.
-            _ if report
-                .dismissal
-                .is_some_and(|dismissal| dismissal.at >= self.request.at) =>
-            {
-                Status::Dismissed
+            _ if answers(report.dismissal.map(|dismissal| dismissal.at)) => Status::Dismissed,
+            Change::RolledBack if answers(report.rollback.map(|rollback| rollback.at)) => {
+                Status::RolledBack
             }
-            Change::RolledBack => Status::RolledBack,
-            Change::None => Status::Waiting,
+            _ => Status::Waiting,
         }
     }
 
@@ -282,6 +285,9 @@ impl Entry {
 
     /// The result of a change, for which there are no numbers yet.
     pub fn outcome_text(&self) -> Option<&'static str> {
+        if self.status() == Status::Waiting {
+            return None;
+        }
         let outcome = self.report.as_ref()?.outcome.as_ref()?;
         match (outcome.state, outcome.reason.as_deref()) {
             (Measured::Collecting, _) => Some("Collecting, no number yet"),
@@ -552,6 +558,9 @@ impl Store {
         now: DateTime<Utc>,
     ) -> Result<Option<Report>, String> {
         let earlier = entry.report.as_ref();
+        // An answer is never older than its request, also within one second or
+        // when this computer's clock is behind.
+        let answered = now.max(entry.request.at);
         let Some(item) = entry.recommendation() else {
             if let Some(report) = earlier.filter(|report| report.change() == Change::Unsupported) {
                 return Ok(Some(report.clone()));
@@ -640,9 +649,9 @@ impl Store {
             let removed = matches!(&file, Ok(preview) if !preview.installed);
             if removed && !tracked && before == Change::Applied {
                 next.state = Change::RolledBack;
-                next.at = Some(now);
-                next.checked_at = Some(now);
-                report.rollback = Some(At { at: now });
+                next.at = Some(answered);
+                next.checked_at = Some(answered);
+                report.rollback = Some(At { at: answered });
             } else {
                 let reason = match &file {
                     Ok(preview) if !preview.installed => "removed_by_hand",
@@ -659,10 +668,7 @@ impl Store {
         }
         match event {
             Some(Event::Dismissed) if !ours && next.state != Change::Changed => {
-                // Never before the request that it answers, also within one second.
-                report.dismissal = Some(At {
-                    at: now.max(entry.request.at),
-                });
+                report.dismissal = Some(At { at: answered });
                 report.approval = None;
             }
             Some(Event::Restored) => report.dismissal = None,
@@ -680,7 +686,7 @@ impl Store {
                 next = Implementation {
                     state: Change::Failed,
                     method: Some(method(&item)),
-                    checked_at: Some(now),
+                    checked_at: Some(answered),
                     reason: Some(reason.into()),
                     ..Implementation::default()
                 };

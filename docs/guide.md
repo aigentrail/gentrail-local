@@ -207,8 +207,8 @@ each. Add `--json` for scripts.
 Gentrail asks the workspace only when you open this view or run that command. It
 sends the state after you decide here, and after a later scan in the same
 session. If the workspace cannot be reached, your change still works, and the
-state is sent the next time you open the view. An old workspace answers that it
-does not support this yet.
+state is sent the next time you open the view or run the command. An old
+workspace answers that it does not support this yet.
 
 After a change, the result shows **Collecting**. Numbers before and after are
 not compared here yet.

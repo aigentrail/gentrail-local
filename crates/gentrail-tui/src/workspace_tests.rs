@@ -213,6 +213,15 @@ impl Fixture {
         self.press(KeyCode::Enter);
     }
 
+    /// The web sends it again, later than anything done here.
+    fn sent_again(&mut self) {
+        let later = (chrono::DateTime::<chrono::Utc>::from(std::time::SystemTime::now())
+            + chrono::Duration::minutes(1))
+        .to_rfc3339_opts(chrono::SecondsFormat::Secs, true);
+        self.server.lock().unwrap().suggestions = vec![item("sent", &later)];
+        self.press(KeyCode::Char('r'));
+    }
+
     fn file(&self) -> Option<String> {
         std::fs::read_to_string(self.home.path().join(".claude/CLAUDE.md")).ok()
     }
@@ -376,13 +385,29 @@ fn a_dismissal_is_sent_and_a_newer_request_shows_it_again() {
     assert!(report["dismissal"]["at"].is_string());
     assert_eq!(report["approval"], Value::Null);
     assert!(fixture.draw().contains("Dismissed"));
-    // Sent again on the web, later than the dismissal here.
-    let later = (chrono::DateTime::<chrono::Utc>::from(std::time::SystemTime::now())
-        + chrono::Duration::minutes(1))
-    .to_rfc3339_opts(chrono::SecondsFormat::Secs, true);
-    fixture.server.lock().unwrap().suggestions = vec![item("sent", &later)];
-    fixture.press(KeyCode::Char('r'));
+    fixture.sent_again();
     assert!(fixture.draw().contains("Waiting for your review"));
+}
+
+#[test]
+fn an_undone_change_that_is_sent_again_waits_for_review() {
+    let mut fixture = Fixture::new(sent(), 6, 90);
+    fixture.press(KeyCode::Char('w'));
+    fixture.approve();
+    fixture.press(KeyCode::Char('u'));
+    fixture.read_to_end();
+    fixture.press(KeyCode::Enter);
+    let screen = fixture.draw();
+    assert!(
+        screen.contains("Rolled back") && screen.contains("Result"),
+        "{screen}"
+    );
+    fixture.sent_again();
+    let screen = fixture.draw();
+    assert!(screen.contains("Waiting for your review"), "{screen}");
+    assert!(!screen.contains("Result"), "{screen}");
+    fixture.approve();
+    assert!(fixture.draw().contains("Applied, checked"));
 }
 
 #[test]
