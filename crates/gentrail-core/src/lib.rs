@@ -48,6 +48,7 @@ pub mod scan;
 pub mod scope;
 #[doc(hidden)]
 pub mod shell;
+mod side_check;
 mod sqlite_snapshot;
 pub mod structures;
 #[doc(hidden)]

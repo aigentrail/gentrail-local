@@ -1,0 +1,43 @@
+---
+source: crates/gentrail-tui/src/tests.rs
+expression: screen_text(&terminal)
+---
+                                                                                                                                                      
+   ══════  ███████ ███    ██ ████████ ██████   █████  ██ ██                                                                                           
+  ══       ██      ████   ██    ██    ██   ██ ██   ██ ██ ██                                                                                           
+  ══   ═══ █████   ██ ██  ██    ██    ██████  ███████ ██ ██                                                                                           
+  ══    ══ ██      ██  ██ ██    ██    ██   ██ ██   ██ ██ ██                                                                                           
+   ══════  ███████ ██   ████    ██    ██   ██ ██   ██ ██ ███████                                                                                      
+                                                                                                                                                      
+  1 See   2 Optimize   3 Control   4 Settings   5 Problems (1)                                                                  ✓ 54 logs · 0 sources 
+──────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────
+                                                                                                                                                      
+                                                                                                                                                      
+                                                                                                                                                      
+                                                                                                                                                      
+ ▌ Avoid repeating failed commands                                      ╭ Tracked change ───────────────────────────────────────────────────────────╮ 
+   omp · Tracking since 01 Feb 2026                                     │                                                                           │ 
+   After the change: 100% → 0% of sessions                              │  Avoid repeating failed commands                                          │ 
+                                                                        │  omp · Tracking since 01 Feb 2026                                         │ 
+                                                                        │                                                                           │ 
+                                                                        │  After the change: 100% → 0% of sessions                                  │ 
+   Set up rule hooks (3) →                                              │                                                                           │ 
+                                                                        │  Also in these sessions (24 before, 30 after):                            │ 
+                                                                        │  Cost: $1.06 → $0.49 per session (median)                                 │ 
+                                                                        │  Active time: 12 min → 7 min per session (median)                         │ 
+                                                                        │  Tested: no clear change, 24 of 24 → 30 of 30 verified                    │ 
+                                                                        │                                                                           │ 
+                                                                        │  APPLIED CHANGE                                                           │ 
+                                                                        │  + After two identical failures, check the first error and change one     │ 
+                                                                        │  input before retrying.                                                   │ 
+                                                                        │                                                                           │ 
+                                                                        │  ⏎ View / Undo                                                            │ 
+                                                                        │                                                                           │ 
+                                                                        ╰───────────────────────────────────────────────────────────────────────────╯ 
+                                                                                                                                                      
+                                                                                                                                                      
+                                                                                                                                                      
+                                                                                                                                                      
+                                                                                                                                                      
+──────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────
+ ↑↓ move  ←→ pages  ⏎ open  p scope  r rescan  ^K commands  q quit                                                                             ? Help

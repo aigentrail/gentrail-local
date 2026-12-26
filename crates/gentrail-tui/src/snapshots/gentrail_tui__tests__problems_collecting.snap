@@ -8,7 +8,7 @@ expression: show(&mut app)?
  Last 30 days                                                                             
                                                                                           
  ▌ A model fails often: made-up-large                                                     
-   omp: 80 of 230 calls failed (34%).                                                     
+   omp: 80 of 230 calls failed (35%).                                                     
    No other model to compare with.                                                        
    Cost of the failed calls: unknown. A failed call usually records no tokens.            
    Step: Set a fallback for this model in omp, under `retry.fallbackChains`.              

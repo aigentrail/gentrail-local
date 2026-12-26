@@ -14,12 +14,12 @@ expression: show(&mut app)?
    After the change: 40% → 0% of calls failed                                             
    Before: 80 of 200 calls failed, 2026-01-02 to 2026-02-01                               
    After: 0 of 300 calls failed, 2026-02-01 to 2026-03-03                                 
+   Also in these sessions (20 before, 30 after):                                          
+   Cost: $0.06 → $0.10 per session (median)                                               
+   Active time: no clear change, under 1 min → under 1 min per session (median)           
+   Tested: no sessions with edits.                                                        
    Other things may have changed too.                                                     
    u I changed it back                                                                    
-                                                                                          
-                                                                                          
-                                                                                          
-                                                                                          
                                                                                           
                                                                                           
  ↑↓ Select  PgUp/PgDn Page                                                                

@@ -111,6 +111,7 @@ impl Panel {
         let mut history = None;
         let mut detail_text = None;
         let mut selected_card: Option<(String, String, String, Color, Option<String>)> = None;
+        let mut selected_side = Vec::new();
         let mut rows = Vec::new();
         let mut has_results = false;
         for id in &analysis.ranking.applied {
@@ -133,8 +134,10 @@ impl Panel {
             let mut context = item
                 .map(|item| recommendations::display_text(&item.agent))
                 .unwrap_or_default();
+            let mut side: &[String] = &[];
             let (text, color) = match comparison {
                 Some(Ok(Some(result))) => {
+                    side = &result.side;
                     context.push_str(&format!(
                         " · Tracking since {}",
                         result.started.format("%d %b %Y")
@@ -182,6 +185,7 @@ impl Panel {
             };
             let selected = self.list.selected() == Some(rows.len());
             if selected {
+                selected_side = side.to_vec();
                 selected_card = Some((
                     title.clone(),
                     context.clone(),
@@ -250,6 +254,16 @@ impl Panel {
                     Style::default().fg(outcome_color),
                 ));
             }
+            let side_check = !selected_side.is_empty();
+            if side_check {
+                card_lines.push(Line::raw(""));
+                let style = Style::default().fg(palette.text);
+                card_lines.extend(
+                    selected_side
+                        .into_iter()
+                        .map(|line| Line::styled(line, style)),
+                );
+            }
             if let Some(change) = applied {
                 card_lines.push(Line::raw(""));
                 card_lines.push(Line::styled(
@@ -270,7 +284,23 @@ impl Panel {
                 Span::styled("⏎", bold),
                 Span::styled(" View / Undo", muted),
             ]));
-            let card_h = (card_lines.len() as u16 + 5).min(right.height);
+            let block = Block::new()
+                .borders(ratatui::widgets::Borders::ALL)
+                .padding(PANEL_PADDING);
+            let mut card_h = card_lines.len() as u16 + 5;
+            // The lines of the side check are long and wrap in a narrow card.
+            if side_check {
+                let area = Rect::new(0, 0, card_w, right.height);
+                let text = Paragraph::new(card_lines.clone()).wrap(Wrap { trim: true });
+                let rows = text.line_count(block.inner(area).width);
+                let frame_rows = area.height.saturating_sub(block.inner(area).height);
+                card_h = card_h.max(
+                    u16::try_from(rows)
+                        .unwrap_or(u16::MAX)
+                        .saturating_add(frame_rows),
+                );
+            }
+            let card_h = card_h.min(right.height);
             let card_rect = Rect {
                 width: card_w,
                 height: card_h,

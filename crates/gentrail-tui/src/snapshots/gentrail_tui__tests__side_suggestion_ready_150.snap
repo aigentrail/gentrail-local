@@ -1,0 +1,43 @@
+---
+source: crates/gentrail-tui/src/tests.rs
+expression: screen_text(&terminal)
+---
+                                                                                                                                                      
+   ══════  ███████ ███    ██ ████████ ██████   █████  ██ ██                                                                                           
+  ══       ██      ████   ██    ██    ██   ██ ██   ██ ██ ██                                                                                           
+  ══   ═══ █████   ██ ██  ██    ██    ██████  ███████ ██ ██                                                                                           
+  ══    ══ ██      ██  ██ ██    ██    ██   ██ ██   ██ ██ ██                                                                                           
+   ══════  ███████ ██   ████    ██    ██   ██ ██   ██ ██ ███████                                                                                      
+                                                                                                                                                      
+  Suggestions › Review                                                                                                                                
+──────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────
+                                                                                                                                                      
+ gentrail / Tracked changes / Results                                                                                                                 
+                                                                                                                                                      
+ Avoid repeating failed commands                                                                                                                      
+ omp                                                                                                                                                  
+                                                                                                                                                      
+ No verified file change. Gentrail only tracks session activity.                                                                                      
+                                                                                                                                                      
+ ╭ Results since the change ──────────────────────────────────────────────────╮                                                                       
+ │  After the change: 100% → 0% of sessions                                   │                                                                       
+ │  Before: 24 of 24 sessions had a match, 2026-01-02 to 2026-02-01           │                                                                       
+ │  After: 0 of 30 sessions had a match, 2026-02-01 to 2026-03-03             │                                                                       
+ │  Also in these sessions (24 before, 30 after):                             │                                                                       
+ │  Cost: $1.06 → $0.49 per session (median)                                  │                                                                       
+ │  Active time: 12 min → 7 min per session (median)                          │                                                                       
+ │  Tested: no clear change, 24 of 24 → 30 of 30 verified                     │                                                                       
+ │  Other things may have changed too.                                        │                                                                       
+ ╰────────────────────────────────────────────────────────────────────────────╯                                                                       
+                                                                                                                                                      
+ What counts as a match                                                                                                                               
+   We count repeated failures with identical tool inputs.                                                                                             
+                                                                                                                                                      
+ Stop tracking to end measurement without removing the change.                                                                                        
+                                                                                                                                                      
+                                                                                                                                                      
+                                                                                                                                                      
+                                                                                                                                                      
+                                                                                                                                                      
+ › Back to tracked changes                                                                                                                            
+ ↑↓ Move  PgDn  ^D Details  t Stop tracking  Esc                             ? Help

@@ -423,6 +423,33 @@ fn the_workspace_gets_numbers_only_from_a_finished_comparison() {
             complete,
         )
         .unwrap();
+        // Numbers of the side check, on this computer, for the same suggestion.
+        let time = report.window_end_exclusive.timestamp_millis();
+        let row = json!(["claude", 1, time, 5, 60, null, []]);
+        let sessions = json!({"prices": [], "rows": vec![row; 20]}).to_string();
+        history
+            .connection
+            .execute_batch(&format!(
+                "DELETE FROM side_scans; DELETE FROM side_baselines;
+                 INSERT INTO side_scans SELECT DISTINCT scope,{time},'{sessions}'
+                     FROM recommendation_progress;
+                 INSERT INTO side_baselines SELECT scope,id,'{sessions}'
+                     FROM recommendation_progress;"
+            ))
+            .unwrap();
+        let comparison = gentrail_core::impact::comparison(
+            &history,
+            &Scope::User,
+            ID,
+            report.window_end_exclusive,
+        )
+        .unwrap()
+        .unwrap();
+        let shows_side = matches!(
+            comparison.state,
+            gentrail_core::comparison::State::Early | gentrail_core::comparison::State::Ready
+        );
+        assert_eq!(!comparison.side.is_empty(), shows_side, "day {days}");
         drop(history);
         fixture.press(KeyCode::Char('r'));
         let outcome = fixture.last_report()["outcome"].clone();

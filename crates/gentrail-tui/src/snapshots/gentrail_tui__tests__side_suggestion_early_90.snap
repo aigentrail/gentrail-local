@@ -1,0 +1,43 @@
+---
+source: crates/gentrail-tui/src/tests.rs
+expression: screen_text(&terminal)
+---
+                                                                                          
+ gentrail / Tracked changes / Results                                                     
+                                                                                          
+ Avoid repeating failed commands                                                          
+ omp                                                                                      
+                                                                                          
+ No verified file change. Gentrail only tracks session activity.                          
+                                                                                          
+ ╭ Results since the change ──────────────────────────────────────────────────╮           
+ │  Early result: 0 of 22 sessions had a match                                │           
+ │  Before: 24 of 24 sessions had a match, 2026-01-02 to 2026-02-01           │           
+ │  After: 0 of 22 sessions had a match, 2026-02-01 to 2026-02-23             │           
+ │  Too early to compare. Rescan from 2026-03-03 on.                          │           
+ │  Also in these sessions (24 before, 22 after):                             │           
+ │  Cost: $1.06 → $0.49 per session (median)                                  │           
+ │  Active time: 12 min → 7 min per session (median)                          │           
+ │  Tested: 24 of 24 → 22 of 22 verified                                      │           
+ │  Other things may have changed too.                                        │           
+ ╰────────────────────────────────────────────────────────────────────────────╯           
+                                                                                          
+ What counts as a match                                                                   
+   We count repeated failures with identical tool inputs.                                 
+                                                                                          
+ Stop tracking to end measurement without removing the change.                            
+                                                                                          
+                                                                                          
+                                                                                          
+                                                                                          
+                                                                                          
+                                                                                          
+                                                                                          
+                                                                                          
+                                                                                          
+                                                                                          
+                                                                                          
+                                                                                          
+                                                                                          
+ › Back to tracked changes                                                                
+ ↑↓ Move  PgDn  ^D Details  t Stop tracking  Esc                             ? Help

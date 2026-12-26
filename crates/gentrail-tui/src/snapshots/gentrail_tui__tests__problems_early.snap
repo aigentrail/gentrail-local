@@ -17,11 +17,11 @@ expression: show(&mut app)?
    Before: 80 of 200 calls failed, 2026-01-02 to 2026-02-01                               
    After: 0 of 120 calls failed, 2026-02-01 to 2026-02-13                                 
    Too early to compare. Rescan from 2026-03-03 on.                                       
+   Also in these sessions (20 before, 12 after):                                          
+   Cost: Not enough sessions yet (12 of 20)                                               
+   Active time: Not enough sessions yet (12 of 20)                                        
+   Tested: no sessions with edits.                                                        
    Other things may have changed too.                                                     
-   u I changed it back                                                                    
-                                                                                          
-                                                                                          
-                                                                                          
  ↑↓ Select  PgUp/PgDn Page                                                                
 ──────────────────────────────────────────────────────────────────────────────────────────
  ↑↓ move  ←→ pages  ⏎ open  p scope  r rescan  ^K commands  q quit                 ? Help

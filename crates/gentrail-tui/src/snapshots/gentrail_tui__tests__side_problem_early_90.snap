@@ -1,0 +1,43 @@
+---
+source: crates/gentrail-tui/src/tests.rs
+expression: screen_text(&terminal)
+---
+  ◆  1 See  2 Optimize  3 Control  4 Settings  5 Problems (1)                    r Rescan 
+──────────────────────────────────────────────────────────────────────────────────────────
+                                                                                          
+ Last 30 days                                                                             
+                                                                                          
+ ▌ A model fails often: made-up-large                                                     
+   omp: 54 of 384 calls failed (14%).                                                     
+   No other model to compare with.                                                        
+   Cost of the failed calls: unknown. A failed call usually records no tokens.            
+   Step: Set a fallback for this model in omp, under `retry.fallbackChains`.              
+   You did this on 2026-02-01.                                                            
+   Early result: 22 of 264 calls failed                                                   
+   Before: 96 of 360 calls failed, 2026-01-02 to 2026-02-01                               
+   After: 22 of 264 calls failed, 2026-02-01 to 2026-02-23                                
+   Too early to compare. Rescan from 2026-03-03 on.                                       
+   Also in these sessions (24 before, 22 after):                                          
+   Cost: $1.06 → $0.49 per session (median)                                               
+   Active time: 12 min → 7 min per session (median)                                       
+   Tested: 24 of 24 → 22 of 22 verified                                                   
+   Other things may have changed too.                                                     
+   u I changed it back                                                                    
+                                                                                          
+                                                                                          
+                                                                                          
+                                                                                          
+                                                                                          
+                                                                                          
+                                                                                          
+                                                                                          
+                                                                                          
+                                                                                          
+                                                                                          
+                                                                                          
+                                                                                          
+                                                                                          
+                                                                                          
+ ↑↓ Select  PgUp/PgDn Page                                                                
+──────────────────────────────────────────────────────────────────────────────────────────
+ ↑↓ move  ←→ pages  ⏎ open  p scope  r rescan  ^K commands  q quit                 ? Help
