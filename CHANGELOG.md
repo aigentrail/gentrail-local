@@ -8,6 +8,15 @@ and this project adheres to
 
 ## [Unreleased]
 
+### Fixed
+
+- "Tested after the last edit" reads omp sessions better: it finds the files
+  inside an edit, so edits of documents count as such, and applied `ast_edit`
+  changes count. For all agents, a command that still runs in the background,
+  such as `cargo test &`, no longer counts as a passed test, and an edit of a
+  scratch file in a temporary folder needs no test. The next scan reads your
+  sessions again.
+
 ### Added
 
 - Below a result before and after a change, the terminal UI now shows what else

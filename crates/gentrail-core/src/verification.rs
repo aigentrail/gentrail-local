@@ -67,9 +67,7 @@ impl Act {
             name
         };
         if is_edit_tool(name, input) {
-            return Self::Edit {
-                docs: edits_only_docs(input),
-            };
+            return edit_of(edited_files(input));
         }
         // Claude Code and Codex keep a file for each subagent, so its edits are read.
         if matches!(
@@ -87,11 +85,7 @@ impl Act {
             .unwrap_or_default();
         let joined = match words.as_slice() {
             [] => None,
-            ["apply_patch", patch, ..] => {
-                return Self::Edit {
-                    docs: edits_only_docs(&Value::from(*patch)),
-                };
-            }
+            ["apply_patch", patch, ..] => return edit_of(patched_files(patch)),
             ["bash" | "sh" | "zsh", "-c" | "-lc", script] => Some(json!({"command": script})),
             words => Some(json!({"command": words.join(" ")})),
         };
@@ -100,7 +94,7 @@ impl Act {
         };
         let mut act = shell_act(command);
         if let Self::Shell { background, .. } = &mut act {
-            *background = input["run_in_background"] == true || input["async"] == true;
+            *background |= input["run_in_background"] == true || input["async"] == true;
         }
         act
     }
@@ -113,7 +107,61 @@ fn is_docs(path: &str) -> bool {
         .any(|end| path.ends_with(end))
 }
 
-fn edits_only_docs(input: &Value) -> bool {
+/// Not a file of the project's work: a file in a temporary folder or in omp's
+/// `local://` space, or an omp address that sends a message (`agent://`),
+/// controls a job (`proc://`) or changes a setting (`cfg://`). A relative path
+/// never is one.
+fn is_scratch(path: &str) -> bool {
+    [
+        "/tmp/",
+        "/private/tmp/",
+        "/var/folders/",
+        "/private/var/folders/",
+        "local://",
+        "agent://",
+        "proc://",
+        "cfg://",
+    ]
+    .iter()
+    .any(|start| path.starts_with(start))
+        && !path.contains("/../")
+}
+
+/// The path in omp's header `[PATH]` or `[PATH#TAG]`. Other text stays as it is.
+fn unwrap_header(path: &str) -> &str {
+    let path = path.trim();
+    let Some(inner) = path.strip_prefix('[').and_then(|it| it.strip_suffix(']')) else {
+        return path;
+    };
+    match inner.rsplit_once('#') {
+        Some((name, tag)) if tag.len() == 4 && tag.bytes().all(|b| b.is_ascii_hexdigit()) => name,
+        Some(_) => path,
+        None => inner,
+    }
+}
+
+/// What a change of these files is. Without a name it counts as an edit of code.
+pub(crate) fn edit_of<'a>(files: impl IntoIterator<Item = &'a str>) -> Act {
+    let (mut named, mut project, mut docs) = (false, false, true);
+    for file in files {
+        named = true;
+        let file = unwrap_header(file);
+        if !is_scratch(file) {
+            project = true;
+            docs &= is_docs(file);
+        }
+    }
+    if named && !project {
+        Act::Nothing
+    } else {
+        Act::Edit {
+            docs: project && docs,
+        }
+    }
+}
+
+/// The files that the input of an edit tool names.
+fn edited_files(input: &Value) -> Vec<&str> {
     let path = [
         "file_path",
         "path",
@@ -126,21 +174,53 @@ fn edits_only_docs(input: &Value) -> bool {
     .iter()
     .find_map(|key| input[*key].as_str());
     if let Some(path) = path {
-        return is_docs(path);
+        // omp's patch mode can give the file another name.
+        let renames = input["edits"].as_array().into_iter().flatten();
+        return std::iter::once(input)
+            .chain(renames)
+            .filter_map(|edit| edit["rename"].as_str())
+            .chain([path])
+            .collect();
     }
     let patch = input
         .as_str()
         .or_else(|| input["input"].as_str())
         .or_else(|| input["patch"].as_str())
         .unwrap_or_default();
-    let mut files = patch.lines().filter_map(|line| {
-        ["*** Update File: ", "*** Add File: ", "*** Delete File: "]
+    patched_files(patch)
+}
+
+/// The files that a patch names, in the format of its first line: omp's
+/// `[PATH#TAG]` or `@@:open PATH`, or `apply_patch`.
+fn patched_files(patch: &str) -> Vec<&str> {
+    let first = patch
+        .lines()
+        .find(|line| !line.trim().is_empty() && !line.starts_with("*** Begin Patch"))
+        .unwrap_or_default();
+    let files = patch.lines().filter_map(|line| {
+        if first.starts_with('[') {
+            // A header that we can't read stays whole, so it counts as code.
+            line.starts_with('[')
+                .then_some(line)
+                .or_else(|| line.trim().strip_prefix("MV ").map(unquote))
+        } else if first.starts_with("@@:open ") {
+            line.strip_prefix("@@:open ")
+        } else {
+            [
+                "*** Update File: ",
+                "*** Add File: ",
+                "*** Delete File: ",
+                "*** Move to: ",
+            ]
             .iter()
             .find_map(|head| line.strip_prefix(head))
+        }
     });
-    files
-        .next()
-        .is_some_and(|first| is_docs(first) && files.all(is_docs))
+    files.collect()
+}
+
+fn unquote(path: &str) -> &str {
+    path.trim().trim_matches(['"', '\''])
 }
 
 /// One command and the operator that follows it.
@@ -182,9 +262,9 @@ fn segments(command: &str, depth: u8, out: &mut Vec<Segment>) {
                 then: "",
             }),
         }
-        // A line break after an operator doesn't replace it.
+        // A line break or the end after an operator doesn't replace it.
         if let Some(last) = out.last_mut()
-            && (last.then.is_empty() || (words.is_empty() && then != ";"))
+            && (last.then.is_empty() || (words.is_empty() && !matches!(then, ";" | "")))
         {
             last.then = then;
         }
@@ -204,7 +284,7 @@ fn ships(words: &[String]) -> bool {
 
 fn rewrites(words: &[String]) -> bool {
     let code = |path: &str| {
-        !path.starts_with("/tmp/")
+        !is_scratch(path)
             && path.rsplit_once('.').is_some_and(|(_, end)| {
                 matches!(
                     end,
@@ -309,7 +389,8 @@ fn shell_act(command: &str) -> Act {
         weaker,
         ships: shipped,
         rewrites: rewritten,
-        background: false,
+        // A commit or push in the same call still counts.
+        background: !shipped && all.last().is_some_and(|last| last.then == "&"),
     }
 }
 
