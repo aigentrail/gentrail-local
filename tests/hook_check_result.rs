@@ -269,18 +269,45 @@ fn codex_text_results() -> TestResult {
         (codex("cargo test", CARGO_PASS), true),
         (codex("cargo test 2>&1 | tail -20", CARGO_PASS), true),
         (codex("cargo test", CARGO_FAIL), false),
-        (codex("cargo test", ""), false),
+        (codex("cargo test", ""), true),
         (codex("cargo test", &header(1, CARGO_FAIL)), false),
         (codex("cargo build", &header(1, "")), false),
         (codex("cargo build", &header(0, "")), true),
-        (codex("cargo build", ""), false),
+        (codex("cargo build", ""), true),
         (codex("cargo test | tail", &header(0, "")), false),
-        (codex("cargo build", "Output:\nExit code: 0\n"), false),
+        (codex("cargo build", "Output:\nExit code: 0\n"), true),
         (
             codex("cargo test", "Process exited with code 101\nOutput:\n"),
             false,
         ),
     ])?;
+    // A check that runs alone always counts, whatever it prints.
+    let mut cases = Vec::new();
+    for command in ["tsc", "eslint .", "cargo build", "make test"] {
+        cases.push((codex(command, "done\n"), true));
+        cases.push((codex(&format!("{command} | tail"), "done\n"), false));
+    }
+    cases.extend([
+        (codex("tsc", "src/a.ts(3,5): error TS2322: no\n"), false),
+        (codex("tsc", "src/a.ts:3:5 - error TS2322: no\n"), false),
+        (
+            codex("tsc", "error TS18003: No inputs were found.\n"),
+            false,
+        ),
+        (
+            codex("eslint .", "\u{2716} 3 problems (3 errors, 0 warnings)\n"),
+            false,
+        ),
+        (
+            codex("eslint .", "\u{2716} 2 problems (0 errors, 2 warnings)\n"),
+            true,
+        ),
+        (
+            codex("cargo test", "Process running with session ID 4\nOutput:\n"),
+            false,
+        ),
+    ]);
+    check(&cases)?;
     // An agent that isn't named but answers with text is read the same way.
     let text = |out: &str| {
         let mut call = claude("cargo test", "");

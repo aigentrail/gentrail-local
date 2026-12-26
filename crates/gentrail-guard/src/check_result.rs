@@ -17,12 +17,15 @@ pub struct Finished {
     failed: bool,
     /// The agent says that the command ended with status 0.
     exit_zero: bool,
+    /// The command still runs in the background, or was interrupted.
+    unfinished: bool,
     text: String,
 }
 
 impl Finished {
     /// From the result hook. Codex, and any agent that answers with text only,
     /// gives no exit status.
+    #[must_use]
     pub fn hook(event_failed: bool, codex: bool, input: &Value, response: &Value) -> Self {
         let failed = event_failed || gentrail_saas::saas::tool_failed(response);
         let code = ["exit_code", "exitCode"]
@@ -35,16 +38,20 @@ impl Finished {
         Self {
             failed,
             exit_zero: !failed && !unfinished && (code || !text_only),
+            unfinished,
             text: output_text(response),
         }
     }
 
     /// From a history record.
-    pub fn history(failed: bool, codex: bool, output: Value) -> Self {
+    #[must_use]
+    pub fn history(failed: bool, codex: bool, input: &Value, output: &Value) -> Self {
+        let unfinished = input["run_in_background"] == true;
         Self {
             failed,
-            exit_zero: !failed && !codex,
-            text: output_text(&output),
+            exit_zero: !failed && !unfinished && !codex,
+            unfinished,
+            text: output_text(output),
         }
     }
 
@@ -99,9 +106,18 @@ pub(crate) fn outcome(command: &str, finished: &Finished) -> Outcome {
     if lines().any(|line| exit_code(line).is_some_and(|code| code != 0) || failure_line(line)) {
         return Outcome::Failed;
     }
+    // Codex answers so while the command goes on.
+    if finished.unfinished
+        || header(&text)
+            .lines()
+            .any(|line| line.starts_with("Process running with session ID "))
+    {
+        return Outcome::Unknown;
+    }
+    // A check that nothing hides passed unless we can read that it failed, also
+    // when the agent gives no exit status. So running it alone always counts.
     let passed = checks.iter().any(|check| {
-        (exit_zero && check.own_status)
-            || (!check.cut && lines().any(|line| pass_line(check.runner, line)))
+        check.own_status || (!check.cut && lines().any(|line| pass_line(check.runner, line)))
     });
     if passed {
         Outcome::Passed
@@ -293,10 +309,12 @@ fn exit_code(line: &str) -> Option<i64> {
 /// The exit code above the output of a text answer. The output itself can
 /// print anything.
 fn header_code(text: &str) -> Option<i64> {
-    let header = text
-        .split_once("\nOutput:")
-        .map_or_else(|| text.lines().next().unwrap_or_default(), |(head, _)| head);
-    header.lines().find_map(exit_code)
+    header(text).lines().find_map(exit_code)
+}
+
+fn header(text: &str) -> &str {
+    text.split_once("\nOutput:")
+        .map_or_else(|| text.lines().next().unwrap_or_default(), |(head, _)| head)
 }
 
 /// Whether `line` counts more than zero of `what`, as in `1 failed`.
@@ -308,6 +326,26 @@ fn counts(line: &str, what: &str) -> bool {
             let found = number > 0 && word == what;
             number = word.parse().unwrap_or(0);
             found
+        })
+}
+
+/// A tsc error, such as `a.ts(1,2): error TS2322: ...`.
+fn tsc_error(line: &str) -> bool {
+    line.split_once("error TS").is_some_and(|(before, after)| {
+        (before.is_empty() || before.ends_with("): ") || before.ends_with(" - "))
+            && after
+                .split_once(':')
+                .is_some_and(|(code, _)| code.parse::<u32>().is_ok())
+    })
+}
+
+/// The eslint total with errors, such as `3 problems (2 errors, 1 warning)`.
+fn eslint_errors(line: &str) -> bool {
+    line.trim_start_matches(['\u{2716}', ' '])
+        .split_once(" (")
+        .is_some_and(|(total, by_kind)| {
+            (counts(total, "problems") || counts(total, "problem"))
+                && (counts(by_kind, "errors") || counts(by_kind, "error"))
         })
 }
 
@@ -369,7 +407,7 @@ fn failure_line(line: &str) -> bool {
     let js = trimmed.starts_with("FAIL  ")
         || js_summary(line).is_some_and(|c| counts(c, "failed"))
         || trimmed.starts_with("Errors ") && counts(trimmed, "error");
-    go || cargo || pytest || js
+    go || cargo || pytest || js || tsc_error(line) || eslint_errors(line)
 }
 
 fn pass_line(runner: Runner, line: &str) -> bool {
@@ -436,9 +474,12 @@ mod tests {
             "tests/a.py::test_error PASSED",
         ]));
         let claude = Finished::hook(false, false, &json!({}), &json!({"stdout": noise}));
+        let codex = Finished::hook(false, true, &json!({}), &json!(noise));
         let command = format!("{check}{after}");
-        assert_eq!(outcome(&command, &claude), Outcome::Unknown, "{command}");
-        assert_eq!(outcome(check, &claude), Outcome::Passed, "{check}");
+        for finished in [claude, codex] {
+            assert_eq!(outcome(&command, &finished), Outcome::Unknown, "{command}");
+            assert_eq!(outcome(check, &finished), Outcome::Passed, "{check}");
+        }
     }
 
     #[hegel::test]

@@ -12,11 +12,11 @@ and this project adheres to
 
 - The rule that stops a commit or push after unchecked edits no longer takes a
   failed test for a passed one when the command hides its exit status, such as
-  `cargo test | tail -5`, `cargo test || true` or `cargo test; echo done`, or
-  when the agent answers with text only, as Codex does. Gentrail then reads the
-  summary of the test runner. If the output doesn't show the result, the edits
-  stay unverified: run the test alone, without a pipe or a command after it. A
-  build or lint behind a pipe no longer counts. Run
+  `cargo test | tail -5`, `cargo test || true` or `cargo test; echo done`.
+  Gentrail then reads the summary of the test runner. If the output doesn't show
+  a pass, the edits stay unverified: run the check alone, without a pipe or a
+  command after it. A build or lint behind a pipe no longer counts. Codex gives
+  no exit status, so Gentrail now also reads its output for failures. Run
   `gentrail rules install-pack` again to get the new block message.
 - Connected hooks now apply the three controls that you turn on in the web app:
   stop the 4th identical call in a row, pause a tool that keeps failing, and

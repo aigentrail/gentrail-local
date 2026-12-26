@@ -315,11 +315,11 @@ that fails while it runs, for example because it uses a field that the call
 doesn't have, still switches off all local rules for that call.
 
 For the `trust` and `verification` rule packs, a test, build, lint or type check
-command that passes counts as a check, but not when a pipe or another command
-hides its exit status, or the agent reports none: then only the summary of
-`cargo test`, nextest, `go test`, pytest, Jest or Vitest, or an `Exit code:`
-line, can show the result. A file that a shell command changes, for example with
-`sed -i`, isn't seen as an edit.
+command that passes counts as a check. When a pipe or another command hides its
+exit status, only the summary of `cargo test`, nextest, `go test`, pytest, Jest
+or Vitest can show that it passed. When the agent reports no status, as Codex
+does, a check that runs alone counts unless its output shows a failure. A file
+that a shell command changes, for example with `sed -i`, isn't seen as an edit.
 
 Patterns in rules use a subset of the syntax of Go's `regexp`. The only flag is
 `(?i)` at the start of a pattern, which ignores upper and lower case.

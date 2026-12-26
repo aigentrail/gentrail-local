@@ -242,7 +242,7 @@ fn replay_dir(dir: &Path, rule: &Rule, result: &mut ReplayResult, depth: u8) {
                     }
                     Record::Result { id, failed, output } => {
                         if let Some((codex, tool_name, tool_input)) = pending.remove(&id) {
-                            let finished = Finished::history(failed, codex, output);
+                            let finished = Finished::history(failed, codex, &tool_input, &output);
                             session.post(&tool_name, &tool_input, &finished);
                         }
                     }
@@ -449,6 +449,46 @@ mod tests {
         assert_eq!(retries.matched_calls, 1);
         assert_eq!(retries.matched_sessions, 1);
         assert_eq!(retries.total_calls, res.total_calls);
+        Ok(())
+    }
+
+    // Integration: a Codex check that ran alone verifies the edits in a replay,
+    // unless its output shows that it failed.
+    #[test]
+    fn replays_codex_checks_like_the_hook() -> Result<(), Box<dyn std::error::Error>> {
+        let dir = TempDir::new()?;
+        let home = dir.path();
+        let sessions = home.join(".codex/sessions/2026/01/05");
+        fs::create_dir_all(&sessions)?;
+        let item = |payload: Value| json!({"type": "response_item", "payload": payload});
+        let run = |id: &str, command: &str, output: &str| {
+            [
+                item(
+                    json!({"type": "function_call", "call_id": id, "name": "exec_command",
+                        "arguments": json!({"cmd": command}).to_string()}),
+                ),
+                item(json!({"type": "function_call_output", "call_id": id, "output": output})),
+            ]
+        };
+        for (name, command, output) in [
+            ("passed", "tsc", "Output:\n"),
+            ("failed", "tsc", "Output:\na.ts(1,2): error TS2322: x\n"),
+            ("hidden", "tsc | tail", "Output:\n"),
+        ] {
+            let mut lines = vec![item(json!({"type": "custom_tool_call", "call_id": "edit",
+                    "name": "apply_patch", "input": "*** Begin Patch"}))];
+            lines.extend(run("check", command, output));
+            lines.extend(run("push", "git push", ""));
+            let text: String = lines.iter().map(|line| format!("{line}\n")).collect();
+            fs::write(sessions.join(format!("rollout-{name}.jsonl")), text)?;
+        }
+
+        let res = replay_cel(
+            home,
+            "e.session.is_shipping_command == true && e.session.unverified_edits == true",
+        )?;
+        assert_eq!(res.files_scanned, 3);
+        assert_eq!(res.matched_calls, 2);
         Ok(())
     }
 

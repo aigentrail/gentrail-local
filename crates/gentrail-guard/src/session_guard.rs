@@ -1242,7 +1242,7 @@ mod tests {
             if matches!(step, Step::Ship) && expected_unverified {
                 continue;
             }
-            let finished = Finished::history(failed, false, Value::Null);
+            let finished = Finished::history(failed, false, &input, &Value::Null);
             state.observe_post_in_memory(now, tool, &input, &finished);
             if failed {
                 expected_fail_streak += 1;
@@ -1287,7 +1287,7 @@ mod tests {
             Some(&session),
             "Bash",
             &json!({"command": cmd}),
-            &Finished::history(true, false, Value::Null),
+            &Finished::history(true, false, &Value::Null, &Value::Null),
         );
         let raw = std::fs::read_to_string(home.join(STATE_FILE)).unwrap();
         assert!(!raw.contains(&canary), "raw state leaked canary: {raw}");
