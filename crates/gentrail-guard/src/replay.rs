@@ -1,6 +1,7 @@
 //! Replay a proposed CEL rule against local agent session history to measure
 //! its exact match count and blast radius before approving or installing it.
 
+use crate::check_result::Finished;
 use gentrail_cel as cel;
 use gentrail_core::compressed;
 use gentrail_core::harness::{HarnessRegistry, SessionFormat};
@@ -208,7 +209,7 @@ fn replay_dir(dir: &Path, rule: &Rule, result: &mut ReplayResult, depth: u8) {
         result.files_scanned += 1;
         let mut session_matched = false;
         let mut session = crate::session_guard::ReplaySession::default();
-        let mut pending: BTreeMap<String, (String, Value)> = BTreeMap::new();
+        let mut pending: BTreeMap<String, (bool, String, Value)> = BTreeMap::new();
         for line in BufReader::new(file).split(b'\n') {
             // A damaged compressed file returns the same error on every read.
             let Ok(line) = line else {
@@ -236,12 +237,13 @@ fn replay_dir(dir: &Path, rule: &Rule, result: &mut ReplayResult, depth: u8) {
                             if pending.len() >= PENDING_CALLS_MAX {
                                 pending.clear();
                             }
-                            pending.insert(id, (tool_name, tool_input));
+                            pending.insert(id, (codex, tool_name, tool_input));
                         }
                     }
-                    Record::Result { id, failed } => {
-                        if let Some((tool_name, tool_input)) = pending.remove(&id) {
-                            session.post(&tool_name, &tool_input, failed);
+                    Record::Result { id, failed, output } => {
+                        if let Some((codex, tool_name, tool_input)) = pending.remove(&id) {
+                            let finished = Finished::history(failed, codex, output);
+                            session.post(&tool_name, &tool_input, &finished);
                         }
                     }
                 }
@@ -263,6 +265,7 @@ enum Record {
     Result {
         id: String,
         failed: bool,
+        output: Value,
     },
 }
 
@@ -283,6 +286,7 @@ fn codex_record(val: &Value) -> Option<Record> {
             return Some(Record::Result {
                 id: id?,
                 failed: false,
+                output: item["output"].clone(),
             });
         }
         "local_shell_call" => shell_call(&item["action"]["command"])?,
@@ -355,6 +359,7 @@ fn extract_records(val: &Value) -> Vec<Record> {
         records.push(Record::Result {
             id: id.to_owned(),
             failed: message.get("isError").and_then(Value::as_bool) == Some(true),
+            output: message.get("content").cloned().unwrap_or_default(),
         });
         return records;
     }
@@ -385,6 +390,7 @@ fn extract_records(val: &Value) -> Vec<Record> {
                 records.push(Record::Result {
                     id: id.to_owned(),
                     failed: block.get("is_error").and_then(Value::as_bool) == Some(true),
+                    output: block.get("content").cloned().unwrap_or_default(),
                 });
             }
         }

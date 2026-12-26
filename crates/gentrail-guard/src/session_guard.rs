@@ -1,6 +1,7 @@
 //! Live per-session proof-of-work verification gate and thrash / retry-loop tracker.
 //! Stores only SHA-256 digests and bounded counters in 0600 local state. Never persists
 //! raw file paths, shell commands, session IDs, tool output, or PII.
+use crate::check_result::{self, Finished, Outcome};
 use crate::fix::ToolClass;
 use gentrail_core::analysis::{Operation, TestEnvironment};
 use gentrail_core::scope::Scope;
@@ -131,14 +132,20 @@ impl SessionState {
         now_epoch: i64,
         tool_name: &str,
         tool_input: &Value,
-        failed: bool,
+        finished: &Finished,
     ) {
         self.last_seen_epoch = now_epoch;
         let is_shipping = is_shipping_command(tool_name, tool_input);
         let is_verify = !is_shipping && is_verify_command(tool_name, tool_input);
         let sig = call_signature_hash(tool_name, tool_input);
+        // Exit status 0 isn't the check's result when another command set it.
+        let outcome = match shell_command(tool_name, tool_input) {
+            Some(command) if is_verify => check_result::outcome(command, finished),
+            _ if finished.failed() => Outcome::Failed,
+            _ => Outcome::Unknown,
+        };
 
-        if failed {
+        if outcome == Outcome::Failed {
             self.consecutive_failures = self.consecutive_failures.saturating_add(1);
             if self.last_failed_sig.as_deref() == Some(sig.as_str()) {
                 self.last_failed_streak = self.last_failed_streak.saturating_add(1);
@@ -150,7 +157,7 @@ impl SessionState {
             self.consecutive_failures = 0;
             self.last_failed_sig = None;
             self.last_failed_streak = 0;
-            if is_verify {
+            if outcome == Outcome::Passed {
                 self.unverified_edits = false;
                 self.edits_since_verify = 0;
                 self.file_edits.clear();
@@ -184,7 +191,7 @@ pub fn observe_post(
     session_id: Option<&str>,
     tool_name: &str,
     tool_input: &Value,
-    failed: bool,
+    finished: &Finished,
 ) {
     let Some(home) = home else {
         return;
@@ -192,7 +199,7 @@ pub fn observe_post(
     let now = now_epoch();
     let key = session_key(session_id);
     let _ = update_store(home, now, &key, |state| {
-        state.observe_post_in_memory(now, tool_name, tool_input, failed);
+        state.observe_post_in_memory(now, tool_name, tool_input, finished);
     });
 }
 
@@ -293,7 +300,7 @@ pub fn is_edit_tool(tool_name: &str, tool_input: &Value) -> bool {
         )
 }
 
-fn shell_command<'a>(tool_name: &str, tool_input: &'a Value) -> Option<&'a str> {
+pub(crate) fn shell_command<'a>(tool_name: &str, tool_input: &'a Value) -> Option<&'a str> {
     let lower = tool_name.trim().to_ascii_lowercase();
     let is_shell = ToolClass::from_name(tool_name) == ToolClass::Shell
         || matches!(
@@ -375,7 +382,21 @@ fn push_unwrapped_segment(words: Vec<String>, depth: u8, out: &mut Vec<Vec<Strin
     if depth >= UNWRAP_DEPTH_MAX || out.len() >= 64 {
         return;
     }
-    let mut slice: &[String] = &words;
+    match unwrap_wrappers(&words) {
+        Unwrapped::Script(script) => collect_command_segments(script, depth + 1, out),
+        Unwrapped::Words(words) if !words.is_empty() => out.push(words.to_vec()),
+        Unwrapped::Words(_) => {}
+    }
+}
+
+/// What runs after the wrappers around one command.
+pub(crate) enum Unwrapped<'a> {
+    Words(&'a [String]),
+    Script(&'a str),
+}
+
+pub(crate) fn unwrap_wrappers(words: &[String]) -> Unwrapped<'_> {
+    let mut slice = words;
     // Strip leading env assignments and transparent wrappers.
     loop {
         match slice {
@@ -396,31 +417,29 @@ fn push_unwrapped_segment(words: Vec<String>, depth: u8, out: &mut Vec<Vec<Strin
                 }
             }
             [first, _, rest @ ..] if basename(first) == "timeout" => slice = rest,
+            // Unwrap `nix develop ... -c|--command <cmd...>`
+            [first, second, ..]
+                if basename(first) == "nix"
+                    && second == "develop"
+                    && let Some(pos) = slice
+                        .iter()
+                        .position(|w| matches!(w.as_str(), "-c" | "--command"))
+                    && pos + 1 < slice.len() =>
+            {
+                slice = &slice[pos + 1..];
+            }
             _ => break,
         }
     }
-    if slice.is_empty() {
-        return;
-    }
-    let first = basename(&slice[0]);
-    // Unwrap `nix develop ... -c|--command <cmd...>`
-    if first == "nix"
-        && slice.get(1).map(String::as_str) == Some("develop")
-        && let Some(pos) = slice
-            .iter()
-            .position(|w| matches!(w.as_str(), "-c" | "--command"))
-        && pos + 1 < slice.len()
-    {
-        push_unwrapped_segment(slice[pos + 1..].to_vec(), depth + 1, out);
-        return;
-    }
+    let Some(first) = slice.first().map(|word| basename(word)) else {
+        return Unwrapped::Words(slice);
+    };
     // Unwrap `nix-shell ... --run <script>`
     if first == "nix-shell"
         && let Some(pos) = slice.iter().position(|w| w == "--run")
         && let Some(script) = slice.get(pos + 1)
     {
-        collect_command_segments(script, depth + 1, out);
-        return;
+        return Unwrapped::Script(script);
     }
     // Unwrap `bash|sh|zsh -c|-lc|-euo ... <script>`
     if matches!(first, "bash" | "sh" | "zsh")
@@ -428,10 +447,9 @@ fn push_unwrapped_segment(words: Vec<String>, depth: u8, out: &mut Vec<Vec<Strin
         && slice[1].starts_with('-')
         && slice[1].contains('c')
     {
-        collect_command_segments(&slice[2], depth + 1, out);
-        return;
+        return Unwrapped::Script(&slice[2]);
     }
-    out.push(slice.to_vec());
+    Unwrapped::Words(slice)
 }
 
 fn segment_is_shipping(words: &[String]) -> bool {
@@ -492,7 +510,7 @@ fn segment_is_shipping(words: &[String]) -> bool {
     }
 }
 
-fn segment_is_verify(words: &[String]) -> bool {
+pub(crate) fn segment_is_verify(words: &[String]) -> bool {
     let Some((first, rest)) = words.split_first() else {
         return false;
     };
@@ -545,7 +563,7 @@ fn segment_is_verify(words: &[String]) -> bool {
     }
 }
 
-fn basename(token: &str) -> &str {
+pub(crate) fn basename(token: &str) -> &str {
     token.rsplit('/').next().unwrap_or(token)
 }
 
@@ -558,62 +576,98 @@ fn is_env_assignment(word: &str) -> bool {
 }
 
 fn tokenize_shell(command: &str) -> Vec<String> {
+    shell_tokens(command, false)
+        .into_iter()
+        .map(|token| token.text)
+        .collect()
+}
+
+pub(crate) struct Token {
+    pub(crate) text: String,
+    /// A control operator that isn't inside quotes.
+    pub(crate) operator: bool,
+    /// Some part of the word was inside quotes.
+    pub(crate) quoted: bool,
+}
+
+fn operator(text: &str) -> Token {
+    Token {
+        text: text.to_owned(),
+        operator: true,
+        quoted: false,
+    }
+}
+
+/// `skip_heredocs` leaves out the text of here-documents, which is input and
+/// not a command.
+pub(crate) fn shell_tokens(command: &str, skip_heredocs: bool) -> Vec<Token> {
     let mut tokens = Vec::new();
     let mut chars = command.chars().peekable();
+    let mut heredocs: Vec<String> = Vec::new();
     while let Some(&ch) = chars.peek() {
         if tokens.len() >= COMMAND_TOKENS_MAX {
             break;
         }
-        if ch == '\n' {
-            chars.next();
-            tokens.push("\n".to_owned());
+        if ch == '\n' || ch == '#' {
+            // A comment ends at the end of its line.
+            if !chars.by_ref().any(|c| c == '\n') {
+                continue;
+            }
+            tokens.push(operator("\n"));
+            for end in heredocs.drain(..) {
+                let mut line = String::new();
+                for c in chars.by_ref() {
+                    if c != '\n' {
+                        line.push(c);
+                    } else if line.trim_start_matches('\t') == end {
+                        break;
+                    } else {
+                        line.clear();
+                    }
+                }
+            }
             continue;
         }
         if ch.is_ascii_whitespace() {
             chars.next();
             continue;
         }
-        if ch == '#' {
-            for c in chars.by_ref() {
-                if c == '\n' {
-                    tokens.push("\n".to_owned());
-                    break;
-                }
-            }
-            continue;
-        }
         if ch == ';' {
             chars.next();
-            tokens.push(";".to_owned());
+            tokens.push(operator(";"));
             continue;
         }
-        if ch == '&' {
+        let mut ahead = chars.clone();
+        ahead.next();
+        // `&>` is a redirection and part of a word.
+        if (ch == '&' && ahead.peek() != Some(&'>')) || ch == '|' {
             chars.next();
-            if chars.peek() == Some(&'&') {
-                chars.next();
-                tokens.push("&&".to_owned());
+            if chars.next_if_eq(&ch).is_some() {
+                tokens.push(operator(if ch == '&' { "&&" } else { "||" }));
             } else {
-                tokens.push("&".to_owned());
-            }
-            continue;
-        }
-        if ch == '|' {
-            chars.next();
-            if chars.peek() == Some(&'|') {
-                chars.next();
-                tokens.push("||".to_owned());
-            } else {
-                tokens.push("|".to_owned());
+                // `|&` is a pipe too.
+                if ch == '|' {
+                    chars.next_if_eq(&'&');
+                }
+                tokens.push(operator(if ch == '&' { "&" } else { "|" }));
             }
             continue;
         }
         let mut word = String::new();
+        let mut quoted = false;
+        let mut redirect = false;
         while let Some(&c) = chars.peek() {
-            if c.is_ascii_whitespace() || matches!(c, ';' | '&' | '|') {
+            // `2>&1` and `>|` are redirections.
+            if c.is_ascii_whitespace()
+                || c == ';'
+                || (matches!(c, '&' | '|') && !redirect && !(word.is_empty() && c == '&'))
+            {
                 break;
             }
+            redirect = matches!(c, '<' | '>');
             if c == '\'' || c == '"' {
                 let quote = c;
+                quoted = true;
                 chars.next();
                 while let Some(inner) = chars.next() {
                     if inner == quote {
@@ -630,19 +684,46 @@ fn tokenize_shell(command: &str) -> Vec<String> {
                 }
             } else if c == '\\' {
                 chars.next();
-                if let Some(escaped) = chars.next() {
+                // A backslash at the end of a line joins the two lines.
+                if let Some(escaped) = chars.next()
+                    && escaped != '\n'
+                {
                     word.push(escaped);
                 }
             } else {
                 word.push(c);
                 chars.next();
+                if skip_heredocs
+                    && c == '<'
+                    && chars.next_if_eq(&'<').is_some()
+                    && chars.next_if_eq(&'<').is_none()
+                {
+                    heredocs.extend(heredoc_end(&mut chars));
+                }
             }
         }
         if !word.is_empty() {
-            tokens.push(word);
+            tokens.push(Token {
+                text: word,
+                operator: false,
+                quoted,
+            });
         }
     }
     tokens
+}
+
+/// The word after `<<` that ends a here-document.
+fn heredoc_end(chars: &mut std::iter::Peekable<std::str::Chars<'_>>) -> Option<String> {
+    chars.next_if_eq(&'-');
+    while chars.next_if(|c| matches!(c, ' ' | '\t')).is_some() {}
+    let mut end = String::new();
+    while let Some(c) = chars.next_if(|c| !c.is_ascii_whitespace() && !";&|<>()".contains(*c)) {
+        if !matches!(c, '\'' | '"' | '\\') {
+            end.push(c);
+        }
+    }
+    (!end.is_empty()).then_some(end)
 }
 
 fn update_store<R>(
@@ -731,7 +812,7 @@ impl RulePack {
                 "name": RULE_REQUIRE_VERIFICATION,
                 "action": action,
                 "enabled": true,
-                "message": "Unverified edits detected in this session. Run your tests, typecheck, or linter and confirm it passes before committing, pushing, or shipping.",
+                "message": "Unverified edits detected in this session. Run your tests, typecheck, or linter and confirm it passes before committing, pushing, or shipping. Run it alone, without a pipe or a command after it, so that its result can be seen.",
                 "condition": {
                     "cel": "e.session.is_shipping_command == true && e.session.unverified_edits == true"
                 }
@@ -843,9 +924,9 @@ impl ReplaySession {
         self.state.observe_pre_in_memory(0, tool_name, tool_input)
     }
 
-    pub fn post(&mut self, tool_name: &str, tool_input: &Value, failed: bool) {
+    pub fn post(&mut self, tool_name: &str, tool_input: &Value, finished: &Finished) {
         self.state
-            .observe_post_in_memory(0, tool_name, tool_input, failed);
+            .observe_post_in_memory(0, tool_name, tool_input, finished);
     }
 }
 
@@ -1161,7 +1242,8 @@ mod tests {
             if matches!(step, Step::Ship) && expected_unverified {
                 continue;
             }
-            state.observe_post_in_memory(now, tool, &input, failed);
+            let finished = Finished::history(failed, false, Value::Null);
+            state.observe_post_in_memory(now, tool, &input, &finished);
             if failed {
                 expected_fail_streak += 1;
                 if last_failed_kind == Some(kind) {
@@ -1205,7 +1287,7 @@ mod tests {
             Some(&session),
             "Bash",
             &json!({"command": cmd}),
-            true,
+            &Finished::history(true, false, Value::Null),
         );
         let raw = std::fs::read_to_string(home.join(STATE_FILE)).unwrap();
         assert!(!raw.contains(&canary), "raw state leaked canary: {raw}");

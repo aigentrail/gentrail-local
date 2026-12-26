@@ -3,6 +3,7 @@
 
 pub mod activity;
 pub mod backup;
+pub mod check_result;
 pub mod connect;
 pub mod doctor;
 pub mod feedback;
