@@ -14,7 +14,7 @@ use crate::agent::{Diagnostics, RiskPattern, ToolClass};
 use crate::pii::Match;
 use crate::report::{Counts, Coverage, Report, Source};
 use crate::usage::{Response, Tokens};
-use crate::verification::{Act, At, Timeline};
+use crate::verification::{Act, At, Timeline, edit_of};
 
 use crate::scan::RECORD_BYTES_MAX;
 const PENDING_MAX: usize = 4096;
@@ -131,6 +131,9 @@ pub struct RecordState {
     stretches: Vec<(i64, i64)>,
     saw_sidechain: bool,
     checks: Timeline,
+    /// The calls of omp whose commands still run, by the ID of the job.
+    #[serde(default)]
+    jobs: std::collections::BTreeMap<String, (Act, At)>,
     /// Orders calls with the same time.
     calls_ordered: u32,
     session_metrics: crate::report::ProjectMetrics,
@@ -327,6 +330,8 @@ struct Message<'a> {
     tool_call_id: Option<Cow<'a, str>>,
     #[serde(rename = "isError")]
     is_error: Option<bool>,
+    #[serde(borrow)]
+    details: Option<&'a RawValue>,
     #[serde(rename = "stopReason", borrow)]
     stop_reason: Option<Cow<'a, str>>,
 }
@@ -413,6 +418,8 @@ struct Entry<'a> {
     custom_type: Option<&'a RawValue>,
     #[serde(borrow)]
     data: Option<&'a RawValue>,
+    #[serde(borrow)]
+    details: Option<&'a RawValue>,
 }
 
 /// Leaves room for a model name with every route prefix. A name cut before its end
@@ -516,6 +523,9 @@ impl RecordState {
         open.sort_by_key(|call| call.at);
         for call in open {
             checks.add(&call.act, call.at, None, "");
+        }
+        for (act, at) in self.jobs.values() {
+            checks.add(act, *at, None, "");
         }
         if self.active || metrics.tool_calls > 0 || counted {
             metrics.sessions = 1;
@@ -711,6 +721,8 @@ impl RecordState {
                 self.pi_message(message, content.as_ref(), counts, &mut report.coverage)?;
             } else if source == Source::Omp && entry.kind.as_deref() == Some("custom") {
                 self.observe_approval(&entry);
+            } else if source == Source::Omp && entry.kind.as_deref() == Some("custom_message") {
+                self.observe_jobs(&entry);
             }
             return Ok(());
         }
@@ -1005,6 +1017,104 @@ impl RecordState {
         }
     }
 
+    /// omp moves a long command to the background. Its result only says that the
+    /// command runs, so the check waits for the message that names how it ended.
+    fn hold_job(&mut self, id: &str, details: &Value) {
+        // A later job can get the ID of an older one that never ended.
+        for job in details["backgroundJobs"].as_array().into_iter().flatten() {
+            if let Some((act, at)) = self.jobs.remove(job["id"].as_str().unwrap_or_default()) {
+                self.checks.add(&act, at, None, "");
+            }
+        }
+        let job = details["async"]["jobId"]
+            .as_str()
+            .filter(|_| details["async"]["state"] == "running");
+        // A named service also returns before its command ends.
+        if job.is_none() && !details["service"].is_object() {
+            return;
+        }
+        let key: [u8; 32] = Sha256::digest(id.as_bytes()).into();
+        let Some(call) = self.pending.get_mut(&key) else {
+            return;
+        };
+        let Act::Shell { background, .. } = &mut call.act else {
+            return;
+        };
+        match job {
+            Some(job) if self.jobs.len() < PENDING_MAX => {
+                *background = false;
+                let act = std::mem::take(&mut call.act);
+                if let Some((act, at)) = self.jobs.insert(job.to_owned(), (act, call.at)) {
+                    self.checks.add(&act, at, None, "");
+                }
+            }
+            _ => *background = true,
+        }
+    }
+
+    /// Reads omp's message about the jobs that ended.
+    fn observe_jobs(&mut self, entry: &Entry) {
+        let custom_type = raw_value(entry.custom_type);
+        if custom_type.as_ref().and_then(Value::as_str) != Some("async-result") {
+            return;
+        }
+        let Some(details) = raw_value(entry.details) else {
+            return;
+        };
+        for job in details["jobs"].as_array().into_iter().flatten() {
+            self.end_job(job);
+        }
+    }
+
+    /// `wait`, or a `read` of `proc://<id>`, can hand over how a job ended. omp
+    /// sends no message about a job that `wait` handed over.
+    fn observe_collected(&mut self, details: &Value) {
+        for result in own_and_commands(details) {
+            let waited = matches!(result["op"].as_str(), Some("wait" | "cancel"));
+            let listed = result["jobs"].as_array().filter(|_| waited);
+            for job in listed.into_iter().flatten() {
+                self.end_job(job);
+            }
+            self.end_job(&result["proc"]["job"]);
+        }
+    }
+
+    /// Judges the call of a job that ended. The message calls the ID `jobId`,
+    /// a tool result `id`. omp marks a command `completed` only on exit code 0.
+    fn end_job(&mut self, job: &Value) {
+        let failed = match job["status"].as_str() {
+            Some("completed") if job["exitCode"].as_i64().unwrap_or(0) == 0 => false,
+            Some("failed") => true,
+            _ => return,
+        };
+        let id = job["jobId"].as_str().or_else(|| job["id"].as_str());
+        if job["type"] == "bash"
+            && let Some((act, at)) = self.jobs.remove(id.unwrap_or_default())
+        {
+            self.checks.add(&act, at, Some(failed), "");
+        }
+    }
+
+    /// omp's `ast_edit` only proposes a change. `resolve`, as a tool or as a
+    /// command in `bash`, applies it.
+    fn observe_applied(&mut self, id: &str, details: &Value) {
+        let key: [u8; 32] = Sha256::digest(id.as_bytes()).into();
+        let Some(at) = self.pending.get(&key).map(|call| call.at) else {
+            return;
+        };
+        for resolved in own_and_commands(details) {
+            let proposed = &resolved["sourceResultDetails"];
+            if resolved["action"] == "apply"
+                && resolved["sourceToolName"] == "ast_edit"
+                && proposed["totalReplacements"] != 0
+            {
+                let files = proposed["files"].as_array().into_iter().flatten();
+                let act = edit_of(files.filter_map(Value::as_str));
+                self.checks.add(&act, at, Some(false), "");
+            }
+        }
+    }
+
     /// Counts how a pi or omp call ended, once if two records describe it.
     fn count_outcome(
         &mut self,
@@ -1200,6 +1310,13 @@ impl RecordState {
             Some("toolResult") => {
                 let id = message.tool_call_id.as_deref().unwrap_or_default();
                 self.count_output_size(id, raw_characters(message.content));
+                if self.source == Some(Source::Omp)
+                    && let Some(details) = raw_value(message.details)
+                {
+                    self.hold_job(id, &details);
+                    self.observe_applied(id, &details);
+                    self.observe_collected(&details);
+                }
                 self.tool_output(id, message.is_error, &text(), counts, coverage)?;
             }
             _ => {}
@@ -1599,6 +1716,12 @@ fn present_raw<'de, D: serde::Deserializer<'de>>(
     deserializer: D,
 ) -> Result<Option<&'de RawValue>, D::Error> {
     <&RawValue>::deserialize(deserializer).map(Some)
+}
+
+/// The details of an omp result and of each tool that ran as a command in it.
+fn own_and_commands(details: &Value) -> impl Iterator<Item = &Value> {
+    let commands = details["toolCommands"].as_array().into_iter().flatten();
+    std::iter::once(details).chain(commands.map(|command| &command["inner"]))
 }
 
 /// Builds a DOM only for the small values rules inspect, such as tool inputs.

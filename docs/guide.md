@@ -396,7 +396,15 @@ on the **See** page of the terminal UI, such as
 A percentage is shown only when unknown is at most half. It is the share of
 verified among verified and not verified.
 
-An edit of documents after a passing test changes nothing.
+An edit of documents after a passing test changes nothing. Neither does an edit
+of a file under `/tmp`, `/private/tmp` or `/var/folders`, or at omp's `local://`
+addresses, which needs no test, and neither does a write to omp's `agent://`,
+`proc://` or `cfg://` addresses, which changes no file of the project.
+
+A command that ends in `&` has no result. A command that omp moved to the
+background has none until omp records that its job completed or failed, in a
+message or in the result of `wait`. An omp `ast_edit` counts as an edit when it
+is applied, not when it is proposed.
 
 Limits: Gentrail knows a list of test, build and lint commands, also when
 `uv run`, `npx` or a similar command starts them, and scripts of the project

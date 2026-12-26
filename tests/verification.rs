@@ -124,6 +124,11 @@ fn table() -> Vec<Case> {
             &[CODE, Run("true || cargo test")],
             unknown(Hidden),
         ),
+        case(
+            "left in the background",
+            &[CODE, Run("cargo test > test.log 2>&1 &\n")],
+            unknown(NoResult),
+        ),
         case("after cd", &[CODE, Run("cd /work && cargo test")], VERIFIED),
         case(
             "after a line break",
@@ -676,4 +681,218 @@ fn scan_output_shows_three_counts_that_add_up() {
     write(home.path(), Agent::Omp, "d", &json!({}), &[CODE]);
     write(home.path(), Agent::Omp, "e", &json!({}), &[CODE]);
     assert!(text(false).contains("3 unknown\n"));
+}
+
+/// One call of omp with what its result record holds, or a message of omp's own.
+enum Omp {
+    Call(&'static str, Value),
+    Result(&'static str, Value, Value),
+    /// The message about a background job that ended.
+    Ended(&'static str),
+}
+
+fn omp_judge(steps: &[Omp]) -> Summary {
+    let mut records = vec![json!({"type":"session","version":3,"id":"s","cwd":"/work"})];
+    for (index, step) in steps.iter().enumerate() {
+        let at = |place| format!("2026-01-10T10:{index:02}:{place:02}Z");
+        let (name, arguments, details) = match step {
+            Omp::Call(name, arguments) => (name, arguments, Value::Null),
+            Omp::Result(name, arguments, details) => (name, arguments, details.clone()),
+            Omp::Ended(status) => {
+                records.push(json!({"type":"custom_message","customType":"async-result",
+                    "timestamp":at(0),"content":"<system-notice>","display":true,
+                    "details":{"jobs":[{"jobId":"cargo-test","type":"bash","status":status}]}}));
+                continue;
+            }
+        };
+        let id = format!("call-{index}");
+        records.push(
+            json!({"type":"message","timestamp":at(0),"message":{"role":"assistant",
+            "content":[{"type":"toolCall","id":id,"name":name,"arguments":arguments}]}}),
+        );
+        records.push(
+            json!({"type":"message","timestamp":at(1),"message":{"role":"toolResult",
+            "toolCallId":id,"toolName":name,"isError":false,"details":details,
+            "content":[{"type":"text","text":"ok"}]}}),
+        );
+    }
+    let home = TempDir::new().unwrap();
+    let file = path(home.path(), Agent::Omp, "s");
+    fs::create_dir_all(file.parent().unwrap()).unwrap();
+    let lines: Vec<_> = records.iter().map(Value::to_string).collect();
+    fs::write(&file, lines.join("\n") + "\n").unwrap();
+    let found = summary(home.path());
+    let cached = scan::scan_cached(home.path(), end(), &Scope::User).unwrap();
+    assert_eq!(cached.verification.unwrap(), found);
+    found
+}
+
+fn omp_edit(input: &str) -> Omp {
+    Omp::Call("edit", json!({ "input": input }))
+}
+
+fn omp_test() -> Omp {
+    Omp::Call("bash", json!({"command":"cargo test"}))
+}
+
+fn one(expected: Expected) -> Summary {
+    Summary {
+        verified: u64::from(expected == VERIFIED),
+        not_verified: 0,
+        unknown: expected
+            .flatten()
+            .map(|reason| (reason, 1))
+            .into_iter()
+            .collect(),
+    }
+}
+
+#[test]
+fn omp_names_the_files_of_an_edit_inside_its_input() {
+    let docs = unknown(Reason::OnlyDocsEdited);
+    let code = unknown(Reason::NoCheckSeen);
+    let cases = [
+        ("[/work/a.md#1A2B]\nPUT 1.=1:\n+x", docs),
+        (
+            "*** Begin Patch\n[a.md]\nPUT >$:\n+[b.rs]\n*** End Patch",
+            docs,
+        ),
+        ("[a.md#1A2B]\nPUT >$:\n+x\n[docs/b.md#0F0F]\nREM", docs),
+        ("@@:open a.md\n@@:find\n[package]\n@@:rep\nx", docs),
+        ("[a.md#1A2B]\nPUT >$:\n+x\n[src/b.rs#0F0F]\nREM", code),
+        ("[a.md#1A2B]\nMV src/b.rs", code),
+        ("@@:open a.md\n@@:find\nx\n@@:open b.rs\n@@:find\ny", code),
+        (
+            "*** Begin Patch\n*** Update File: a.md\n*** Move to: b.rs",
+            code,
+        ),
+        ("[a.md#1A2B]\n[src/b.rs#0F0F\nPUT >$:\n+x", code),
+        ("no file named here", code),
+    ];
+    for (input, expected) in cases {
+        assert_eq!(omp_judge(&[omp_edit(input)]), one(expected), "{input}");
+    }
+    let write = json!({"path":"[a.md#1A2B]","content":"x"});
+    assert_eq!(omp_judge(&[Omp::Call("write", write)]), one(docs));
+    let moved = json!({"path":"a.md","edits":[{"op":"update","rename":"b.rs","diff":"@@"}]});
+    assert_eq!(omp_judge(&[Omp::Call("edit", moved)]), one(code));
+    // Docs after a passing test don't hide it.
+    let after = [
+        omp_edit("[src/b.rs#0F0F]\nREM"),
+        omp_test(),
+        omp_edit("[a.md#1A2B]\nREM"),
+    ];
+    assert_eq!(omp_judge(&after), one(VERIFIED));
+}
+
+#[test]
+fn a_scratch_file_needs_no_test() {
+    let edit = || omp_edit("[src/b.rs#0F0F]\nREM");
+    for file in [
+        "/tmp/x.py",
+        "/private/tmp/a/x.py",
+        "/var/folders/ab/x.py",
+        "local://plan.py",
+    ] {
+        let scratch = || Omp::Call("write", json!({"path": file, "content": "x"}));
+        let steps = [edit(), omp_test(), scratch()];
+        assert_eq!(omp_judge(&steps), one(VERIFIED), "{file}");
+        assert_eq!(omp_judge(&[scratch()]).sessions(), 0, "{file}");
+    }
+    // These send a message, control a job or change a setting.
+    for address in ["agent://Fix", "proc://cargo-test/kill", "cfg://theme"] {
+        let write = Omp::Call("write", json!({"path": address, "content": "x"}));
+        let steps = [edit(), omp_test(), write];
+        assert_eq!(omp_judge(&steps), one(VERIFIED), "{address}");
+    }
+    // A relative path is part of the work.
+    let relative = Omp::Call("write", json!({"path":"tmp/x.py","content":"x"}));
+    let steps = [edit(), omp_test(), relative];
+    assert_eq!(omp_judge(&steps), one(unknown(Reason::NoCheckSeen)));
+}
+
+#[test]
+fn a_command_that_still_runs_has_not_passed() {
+    let edit = || omp_edit("[src/b.rs#0F0F]\nREM");
+    let test = |details| Omp::Result("bash", json!({"command":"cargo test"}), details);
+    let running = || test(json!({"async":{"state":"running","jobId":"cargo-test","type":"bash"}}));
+    let lost = one(unknown(Reason::NoResultRecorded));
+    assert_eq!(omp_judge(&[edit(), running()]), lost);
+    let service = test(json!({"service":{"name":"tests","state":"running"}}));
+    assert_eq!(omp_judge(&[edit(), service]), lost);
+    // The later message says how the job ended.
+    let steps = [edit(), running(), Omp::Ended("completed")];
+    assert_eq!(omp_judge(&steps), one(VERIFIED));
+    let steps = [edit(), running(), Omp::Ended("failed")];
+    assert_eq!(omp_judge(&steps).not_verified, 1);
+    let steps = [edit(), running(), Omp::Ended("cancelled")];
+    assert_eq!(omp_judge(&steps), lost);
+    // `wait` or a read of the job can hand over the result instead.
+    let waited = |status: &str, exit: Option<i32>| {
+        let mut job = json!({"id":"cargo-test","type":"bash","status":status});
+        if let Some(exit) = exit {
+            job["exitCode"] = json!(exit);
+        }
+        Omp::Result("wait", json!({}), json!({"op":"wait","jobs":[job]}))
+    };
+    let steps = [edit(), running(), waited("completed", None)];
+    assert_eq!(omp_judge(&steps), one(VERIFIED));
+    let steps = [edit(), running(), waited("failed", Some(101))];
+    assert_eq!(omp_judge(&steps).not_verified, 1);
+    for open in [waited("running", None), waited("completed", Some(1))] {
+        assert_eq!(omp_judge(&[edit(), running(), open]), lost);
+    }
+    // A wait that timed out leaves the job open for a later one.
+    let timed_out = waited("running", None);
+    let steps = [edit(), running(), timed_out, waited("completed", None)];
+    assert_eq!(omp_judge(&steps), one(VERIFIED));
+    let job = json!({"id":"cargo-test","type":"bash","status":"completed"});
+    let read = Omp::Result(
+        "read",
+        json!({"path":"proc://cargo-test"}),
+        json!({"proc":{"job":job.clone()}}),
+    );
+    let in_bash = Omp::Result(
+        "bash",
+        json!({"command":"wait"}),
+        json!({"toolCommands":[{"inner":{"op":"wait","jobs":[job]}}]}),
+    );
+    for collected in [read, in_bash] {
+        let steps = [edit(), running(), collected];
+        assert_eq!(omp_judge(&steps), one(VERIFIED));
+    }
+    // The job ran the code from before this edit.
+    let steps = [edit(), running(), edit(), Omp::Ended("completed")];
+    assert_eq!(omp_judge(&steps), one(unknown(Reason::NoCheckSeen)));
+    // Another job got the same ID.
+    let reused = Omp::Result(
+        "bash",
+        json!({"command":"sleep 9 &"}),
+        json!({"backgroundJobs":[{"id":"cargo-test"}]}),
+    );
+    let steps = [edit(), running(), reused, Omp::Ended("completed")];
+    assert_eq!(omp_judge(&steps), lost);
+}
+
+#[test]
+fn an_applied_ast_edit_is_an_edit() {
+    let edit = || omp_edit("[src/b.rs#0F0F]\nREM");
+    let preview = Omp::Result(
+        "ast_edit",
+        json!({"ops":[],"paths":["src"]}),
+        json!({"applied":false,"totalReplacements":1}),
+    );
+    let applied = json!({"action":"apply","sourceToolName":"ast_edit",
+        "sourceResultDetails":{"applied":true,"totalReplacements":1,"files":["src/b.rs"]}});
+    let resolve = Omp::Result("resolve", json!({"reason":"ok"}), applied.clone());
+    let in_bash = Omp::Result(
+        "bash",
+        json!({"command":"resolve ok"}),
+        json!({"toolCommands":[{"tool":"resolve","mode":"execute","exitCode":0,"inner":applied}]}),
+    );
+    assert_eq!(omp_judge(&[edit(), omp_test(), preview]), one(VERIFIED));
+    for apply in [resolve, in_bash] {
+        let steps = [edit(), omp_test(), apply];
+        assert_eq!(omp_judge(&steps), one(unknown(Reason::NoCheckSeen)));
+    }
 }
