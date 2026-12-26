@@ -372,6 +372,8 @@ pub struct Report {
 pub struct AgentDetail {
     pub coverage: Coverage,
     pub diagnostics: crate::agent::Diagnostics,
+    /// What the Claude Code status line kept. Its session files have no limits.
+    pub plan_limit: Option<PlanLimit>,
 }
 
 impl PartialEq for Report {

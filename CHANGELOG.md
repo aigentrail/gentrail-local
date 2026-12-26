@@ -138,7 +138,15 @@ and this project adheres to
   is `null` for agents that don't record approvals.
 - `scan --json` now has `usage.plan_limits`, the plan and the limits that Codex
   last recorded in its session files, with the part used and the time of the
-  reset. It is `null` if Codex recorded none. Gentrail does not upload it.
+  reset. It is `null` if Codex recorded none.
+- A connected Codex or Claude Code now also sends how much of your plan limits
+  is used, so that you see it on your own Home. Nobody else can see it. It never
+  sends a credit balance, an account or a prompt. `gentrail plan-limits off`
+  stops it, and `gentrail plan-limits status` shows when it was last sent.
+- `gentrail status-line install` lets Claude Code give your plan limits to
+  Gentrail, which then also shows them in `usage.plan_limits`. Your own status
+  line command keeps running, and `gentrail status-line remove` puts it back.
+  Nothing else in Gentrail turns this on.
 - `history-import` and connected hooks now also send how many characters of text
   a tool's output had, never the text. The size is left out if the history or
   the hook doesn't show the whole text that the model got. Importing again fills

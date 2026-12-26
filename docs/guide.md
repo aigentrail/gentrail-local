@@ -283,14 +283,17 @@ tool, as in `risky_action_tools`. A tool that Gentrail doesn't recognize is
 `unknown`. It leaves out outputs of unknown size, such as images and output that
 Antigravity cut off. It is `null` if no size is known.
 
-`usage.plan_limits` has the plan and limits that Codex last recorded in its
-session files: how much of each window was used, how long the window is and when
-it resets. It describes the moment in `recorded_at`, so the part used no longer
-applies once `resets_at` has passed. If you use several accounts, only the
-newest record of each limit is shown, because the files don't say which account
-it was. It is `null` if there is no such record. That doesn't mean that you use
-an API key. Credit balances and spending limits are left out, and `connect` and
-`history-import` don't send any of this.
+`usage.plan_limits` has the plan limits that Codex and Claude Code last
+reported: how much of each window was used, how long the window is and when it
+resets. Codex records them in its session files. Claude Code gives them only to
+its status line, so they are missing until you [turn that on](#plan-limits), and
+`plan` is `null` because it doesn't name your plan. An entry describes the
+moment in `recorded_at`, so the part used no longer applies once `resets_at` has
+passed. If you use several accounts, only the newest record of each limit is
+shown, because the agents don't say which account it was. It is `null` if there
+is no such record. That doesn't mean that you use an API key. Credit balances
+and spending limits are left out. A connected agent also
+[sends these limits to your own Home](#plan-limits). `gentrail connect` doesn't.
 
 Rule hooks observe Claude Code, Codex, pi, omp and Antigravity (agy) tool calls
 locally. Choose one agent or use `--agent all` for all five:
@@ -555,6 +558,74 @@ instead, connect with an API key and
 `gentrail saas connect --when-unreachable block`. A refusal from Gentrail, such
 as a used-up quota, blocks the call with either setting.
 
+## Plan limits
+
+Codex and Claude Code can say how much of your plan you have used, for example
+42% of a 5-hour window. `gentrail scan --json` shows it in `usage.plan_limits`.
+If the agent is connected to a workspace, Gentrail also sends it to your own
+Gentrail Home. For this you have to connect by signing in, with
+`gentrail saas login` or `gentrail setup`. An API key that somebody created by
+hand doesn't belong to a person, so the server can't tell whose Home to use and
+keeps nothing. `gentrail plan-limits status` says if that is the case.
+
+**What is sent:** the name of the agent, the name of the limit and the plan if
+the agent has one, when it was recorded, and for each window its length, the
+part used and the time of the reset. A credit balance, a spending amount, an
+account, a prompt or a path is never sent.
+
+**Who can see it:** only you, on your own Home. It isn't on the Home of your
+organization, and admins don't get it.
+
+**When it is sent:**
+
+- Codex: when a connected hook runs, and at the end of a `history-import`,
+  `saas sync` or `gentrail setup --import yes` that includes Codex.
+- Claude Code: when it updates the status line, after you turned on the one
+  below. Its history files don't have the limits, so an import sends nothing.
+
+While you work, Gentrail sends the limits only if they changed, and at most once
+a minute for each agent. A separate process does this, so your agent doesn't
+wait for the network. If the server doesn't answer, refuses the limits or
+doesn't know this feature, your agent shows nothing and works as before. On
+Windows, only an import sends limits for now.
+
+**To stop sending,** run `gentrail plan-limits off`. It applies to all agents on
+this computer, and scans still show the limits. `gentrail plan-limits on` starts
+again, and `gentrail plan-limits status` shows when each agent last sent them.
+Limits that were already sent stay on your Home.
+
+### Status line for Claude Code
+
+Claude Code gives your plan limits only to its status line command. It does so
+for Claude Pro, Max and Ultra plans, after the first answer in a session.
+Gentrail never reads your Claude login. To let Gentrail keep the limits, run
+
+```sh
+gentrail status-line install --dry-run
+gentrail status-line install
+```
+
+The first command shows the change without making it. Claude Code has a single
+status line, so nothing else in Gentrail turns this on.
+
+If you already have a status line command, it still runs with the same input,
+and Claude Code shows its output as before. If not, you see a short line such as
+`5h 42% · week 12%`. On Windows, Gentrail can't run an existing command yet and
+refuses to install over it.
+
+The default is your user settings. `--scope repo` and `--scope dir` use the
+local settings of a project instead. Gentrail refuses if the settings file isn't
+valid JSON, if `disableAllHooks` is on, or if your organization manages the
+status line.
+
+```sh
+gentrail status-line status
+gentrail status-line remove
+```
+
+`remove` puts your earlier status line back. If you have changed the status line
+since, your change stays.
+
 ## Back up and restore Local
 
 Close the TUI first. Back up to a **new file** in a private directory:
@@ -680,7 +751,9 @@ Gentrail runs offline by default. These actions have separate opt-in boundaries:
   text and paths can still contain sensitive data. Use `--strip-args` on
   `history-import` or `saas sync` to omit arguments. Hosted setup installs
   hooks. History upload during setup requires `--import yes`. Use `--import no`
-  to skip the history scan. Omitting the flag previews history locally.
+  to skip the history scan. Omitting the flag previews history locally. For
+  Codex and Claude Code it also sends how much of your plan limits is used,
+  which only you can see. `gentrail plan-limits off` [stops that](#plan-limits).
 - **Summary upload:** `gentrail connect` saves and previews aggregate JSON
   locally. Upload requires an explicit HTTPS endpoint and confirmation, or
   `--yes`. `gentrail connect --dry-run --output summary.json` writes a preview

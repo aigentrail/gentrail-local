@@ -321,6 +321,11 @@ fn scan_impl(
             crate::report::AgentDetail {
                 coverage: c.clone(),
                 diagnostics: report.diagnostics.clone(),
+                plan_limit: (source == Source::Claude)
+                    .then(|| crate::plan_limits::claude(&canonical_home))
+                    .flatten()
+                    // Both are whole seconds, and this one can be from just now.
+                    .filter(|limit| (report.window_start..=end).contains(&limit.recorded_at)),
             },
         );
         diagnostics.merge(std::mem::take(&mut report.diagnostics));
