@@ -75,6 +75,9 @@ pub(super) struct FastLine<'a> {
     /// field with the same name can't make a line unreadable.
     #[serde(default, borrow)]
     pub usage: Option<&'a RawValue>,
+    /// Only on omp's `model_usage` records, and raw for the same reason.
+    #[serde(rename = "stopReason", default, borrow)]
+    pub stop_reason: Option<&'a RawValue>,
     #[serde(
         rename = "parentToolCallId",
         default,

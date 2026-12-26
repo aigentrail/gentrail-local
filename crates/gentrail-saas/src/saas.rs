@@ -2758,9 +2758,7 @@ fn process_jsonl_file(
             let at_ns = rec.timestamp_ns(fallback_ns);
             let selected = at_ns >= start_ns && at_ns <= end_ns;
             contains_future |= at_ns > end_ns;
-            let outcome_attrs = rec.message.as_ref().map_or_else(Vec::new, |msg| {
-                call_outcomes.observe(agent, rec.model_of(msg), msg)
-            });
+            let outcome_attrs = call_outcomes.observe(agent, &rec, at_ns);
             if !selected {
                 continue;
             }

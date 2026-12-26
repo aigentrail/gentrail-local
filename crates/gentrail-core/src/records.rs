@@ -98,6 +98,8 @@ pub struct RecordState {
     rollout: crate::codex_rollout::Rollout,
     /// The latest responses. More records can still add to them.
     responses: std::collections::VecDeque<Response>,
+    /// Keys of the latest calls whose outcome was counted.
+    outcomes: std::collections::VecDeque<u64>,
 }
 
 /// Records of the same response are close together, even with parallel subagents.
@@ -358,6 +360,8 @@ struct Entry<'a> {
     usage: Option<&'a RawValue>,
     #[serde(borrow)]
     purpose: Option<&'a RawValue>,
+    #[serde(rename = "stopReason", borrow)]
+    stop_reason: Option<&'a RawValue>,
 }
 
 /// Leaves room for a model name with every route prefix. A name cut before its end
@@ -757,12 +761,23 @@ impl RecordState {
                 .usage
                 .and_then(|raw| serde_json::from_str::<Usage>(raw.get()).ok())
                 .unwrap_or_default();
+            let text = |raw| match raw_value(raw) {
+                Some(Value::String(text)) => Some(text),
+                _ => None,
+            };
+            let model = model_name(text(entry.model).as_deref());
+            let empty = usage.tokens().total() == 0;
+            self.count_outcome(
+                entry_key(),
+                model.as_deref(),
+                text(entry.stop_reason).as_deref(),
+                empty,
+            );
             // A model on this computer reports zero tokens.
-            if usage.tokens().total() > 0 {
-                let model = raw_value(entry.model);
+            if !empty {
                 self.respond(Response {
                     key: entry_key(),
-                    model: model_name(model.as_ref().and_then(Value::as_str)),
+                    model,
                     tokens: usage.tokens(),
                     recorded_micros: usage.recorded_micros(),
                     routine: None,
@@ -787,13 +802,8 @@ impl RecordState {
         let tokens = usage.map(Usage::tokens).unwrap_or_default();
         let reason = message.stop_reason.as_deref();
         let empty = tokens.total() == 0;
-        // The user stops a call with `aborted`. The model didn't fail then.
-        if native
-            && let Some(reason) = reason
-            && !(empty && reason == "aborted")
-        {
-            self.session_metrics
-                .count_call(model.as_deref(), reason == "error");
+        if native {
+            self.count_outcome(entry_key(), model.as_deref(), reason, empty);
         }
         // A request that failed before the first token has no usage to count.
         if empty && matches!(reason, Some("aborted" | "error")) {
@@ -853,6 +863,33 @@ impl RecordState {
                 ..Response::default()
             });
         }
+    }
+
+    /// Counts how a pi or omp call ended, once if two records describe it.
+    fn count_outcome(
+        &mut self,
+        key: Option<u64>,
+        model: Option<&str>,
+        reason: Option<&str>,
+        empty: bool,
+    ) {
+        let Some(reason) = reason else {
+            return;
+        };
+        // The user stops a call with `aborted`. The model didn't fail then.
+        if empty && reason == "aborted" {
+            return;
+        }
+        if let Some(key) = key {
+            if self.outcomes.contains(&key) {
+                return;
+            }
+            if self.outcomes.len() == RESPONSES_MAX {
+                self.outcomes.pop_front();
+            }
+            self.outcomes.push_back(key);
+        }
+        self.session_metrics.count_call(model, reason == "error");
     }
 
     fn respond(&mut self, response: Response) {
