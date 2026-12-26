@@ -2105,6 +2105,31 @@ fn see_page_always_explains_projects_spend_and_savings() -> Result<(), Box<dyn s
         assert!(text.contains("est. spend $0.45  ·  savings $0.00"));
     }
 
+    // Reads on an expensive model: the parts are on every page and add up to the total.
+    let session_text = std::fs::read_to_string(&session)?;
+    std::fs::write(
+        &session,
+        session_text
+            .replace("claude-sonnet-4-6", "claude-opus-5-6")
+            .replace(
+                r#""output_tokens":10000"#,
+                r#""output_tokens":10000,"cache_creation_input_tokens":100000"#,
+            ),
+    )?;
+    let end = "2026-02-01T00:00:00Z".parse()?;
+    let expensive = || gentrail_core::analysis::scan(home.path(), end, &Scope::User);
+    let parts = [
+        "$0.48  Unused cache writes  100.0% of $0.48 · low confidence",
+        "$0.31  Simple reads         50.0% of $1.10, minus $0.24 counted above",
+        "$0.00  Failed tool calls    0.0% of $1.10",
+    ];
+    let text = page(expensive()?, 48)?;
+    assert!(text.contains("Potential savings $0.79 (71% recoverable)"));
+    for text in [text, page(expensive()?, 24)?] {
+        assert!(text.contains("est. spend $1.10  ·  savings $0.79"));
+        assert!(parts.iter().all(|part| text.contains(part)), "{text}");
+    }
+
     let text = page(scan("")?, 48)?;
     assert!(text.contains("PROJECTS · Est. spend unknown · Potential savings unknown"));
     assert!(text.contains("shop                          1    unknown   unknown"));

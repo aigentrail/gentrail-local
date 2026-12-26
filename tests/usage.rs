@@ -724,3 +724,221 @@ fn unknown_totals_are_never_reported_as_zero() {
     assert_eq!(sent("lab"), [true, false]);
     assert_eq!(sent("old"), [false, false]);
 }
+
+/// A turn with one tool call and its result.
+fn finished_turn(second: u32, model: &str, tool: &str, usage: Value, failed: bool) -> Vec<Value> {
+    let at = format!("2026-01-10T10:00:{second:02}Z");
+    let mut turn = claude_turn(&at, &second.to_string(), model, Some(usage)).to_vec();
+    turn[1]["message"]["content"][0]["name"] = json!(tool);
+    turn.push(
+        json!({"type":"user","cwd":"/work/shop","timestamp":at,"message":{"role":"user",
+            "content":[{"type":"tool_result","tool_use_id":format!("call-{second}"),
+                "is_error":failed,"content":"synthetic result"}]}}),
+    );
+    turn
+}
+
+/// The amounts of each part of the savings.
+fn amounts(usage: &Value) -> Vec<[Value; 8]> {
+    let parts = usage["potential_savings_parts"].as_array().unwrap();
+    let keys = [
+        "id",
+        "eligible_cost_usd",
+        "rate",
+        "before_overlap_usd",
+        "already_counted_usd",
+        "overlap_usd",
+        "net_usd",
+        "confidence",
+    ];
+    let row = |part: &Value| keys.map(|key| part[key].clone());
+    parts.iter().map(row).collect()
+}
+
+#[test]
+fn savings_in_several_parts_count_once() {
+    let usage = |input, output, write, read| {
+        json!({"input_tokens":input,"output_tokens":output,
+            "cache_creation_input_tokens":write,"cache_read_input_tokens":read})
+    };
+    // The two reads cost $1.11 each and $0.555 on the cheaper model. $0.48 of each is
+    // what writing to the cache costs beyond reading from it. The edit costs $3.02 and
+    // the failed command $4.50.
+    let read = || usage(100_000, 10_000, 100_000, 50_000);
+    let turns = [
+        finished_turn(1, "claude-opus-5-6", "Read", read(), false),
+        finished_turn(2, "us.anthropic.claude-opus-5-6", "Grep", read(), false),
+        finished_turn(
+            3,
+            "claude-opus-5-6",
+            "Edit",
+            usage(500_000, 50_000, 0, 100_000),
+            false,
+        ),
+        finished_turn(
+            4,
+            "claude-sonnet-4-6",
+            "Bash",
+            usage(1_000_000, 100_000, 0, 0),
+            true,
+        ),
+    ];
+    let home = tempfile::tempdir().unwrap();
+    let path = ".claude/projects/shop/session.jsonl";
+    write(home.path(), path, &turns.concat());
+    let report = scan_all_ways(home.path(), END);
+    let usage = report.usage_json();
+    assert_eq!(usage["estimated_cost_usd"], 9.74);
+    // Adding up the amounts before the overlap would give $4.025.
+    assert_eq!(usage["potential_savings_usd"], 3.4475);
+    assert_eq!(
+        json!(amounts(&usage)),
+        json!([
+            ["cache_writes", 0.96, 0.5, 0.48, 0.0, 0.0, 0.48, "low"],
+            ["routine_turns", 2.22, 0.5, 1.11, 0.48, 0.24, 0.87, "medium"],
+            [
+                "failed_tool_calls",
+                9.74,
+                0.25,
+                2.435,
+                1.35,
+                0.3375,
+                2.0975,
+                "low"
+            ],
+        ])
+    );
+    let parts = &usage["potential_savings_parts"];
+    assert_eq!(
+        parts[0]["eligible_usage"],
+        json!({"cache_write_tokens":200_000,"cache_read_tokens":200_000,
+            "left_out_cache_write_tokens":0})
+    );
+    assert_eq!(
+        parts[1]["eligible_usage"],
+        json!({"turns":2,"models":["claude-opus-5-6"],"input_tokens":200_000,
+            "output_tokens":20_000,"cache_read_tokens":100_000,"cache_write_tokens":200_000,
+            "cache_write_1h_tokens":0,"cache_write_extra_cost_usd":0.96,"left_out_turns":0})
+    );
+    assert_eq!(
+        parts[1]["compared_with"],
+        json!({"model":"claude-sonnet-5-6","cost_usd":1.11,"usd_per_million_tokens":
+            {"input":2.0,"output":10.0,"cache_read":0.1,"cache_write":2.5}})
+    );
+    assert_eq!(
+        parts[2]["eligible_usage"],
+        json!({"failed_tool_calls":1,"tool_calls":4})
+    );
+    assert!(parts.as_array().unwrap().iter().all(|part| {
+        let assumption = part["assumption"].as_str().unwrap();
+        !assumption.is_empty()
+            && part.get("compared_with").is_some() == (part["id"] == "routine_turns")
+    }));
+    assert_eq!(usage["notes"], json!([]));
+
+    let text = report.plain_text(&Scope::User);
+    let (_, savings) = text.split_once("Potential savings: ").unwrap();
+    let (savings, _) = savings.split_once("\n\n").unwrap();
+    insta::assert_snapshot!(savings);
+    // The prompt of `fix` contains the same text.
+    let prompt = gentrail_local::fix::prompt(&report, &Scope::User);
+    assert!(prompt.contains(savings));
+}
+
+#[test]
+fn savings_leave_out_usage_without_a_price_and_say_so() {
+    let day = "2026-01-10T10:00:00Z";
+    let writes = json!({"input_tokens":1000,"output_tokens":100,
+        "cache_creation_input_tokens":2000});
+    let unpriced = claude_turn(day, "1", "acme-coder-9", Some(writes)).to_vec();
+    let failed = finished_turn(
+        2,
+        "claude-sonnet-4-6",
+        "Bash",
+        json!({"input_tokens":1_000_000,"output_tokens":0}),
+        true,
+    );
+    // omp records what a model without a list price cost.
+    let recorded = |second, id, model| {
+        let usage = json!({"input":1000,"output":100,"cacheWrite":2000,"cost":{"total":4.0}});
+        let mut answer = omp_answer(second, id, model, usage);
+        answer["message"]["content"] =
+            json!([{"type":"toolCall","id":format!("call-{id}"),"name":"read","arguments":{}}]);
+        answer
+    };
+    let recorded = vec![
+        recorded(1, "a", "acme-coder-9"),
+        recorded(2, "b", "gpt-5-pro"),
+    ];
+    const CLAUDE: &str = ".claude/projects/shop/session.jsonl";
+    const OMP: &str = ".omp/agent/sessions/shop/session.jsonl";
+    let scan = |files: &[(&str, &Vec<Value>)]| {
+        let home = tempfile::tempdir().unwrap();
+        for (path, records) in files {
+            write(home.path(), path, records);
+        }
+        scan_all_ways(home.path(), END)
+    };
+    let unknown = |id, confidence| {
+        let mut row = vec![Value::Null; 8];
+        row[0] = json!(id);
+        row[7] = json!(confidence);
+        Value::Array(row)
+    };
+
+    // No price at all: the savings are as unknown as the spend.
+    let usage = scan(&[(CLAUDE, &unpriced)]).usage_json();
+    for key in [
+        "estimated_cost_usd",
+        "potential_savings_usd",
+        "potential_savings_parts",
+    ] {
+        assert_eq!(usage.get(key), Some(&Value::Null), "{key}");
+    }
+
+    // Half of the calls failed, and the spend of the unpriced one is unknown.
+    let report = scan(&[(CLAUDE, &[unpriced.clone(), failed.clone()].concat())]);
+    let usage = report.usage_json();
+    assert_eq!(usage["potential_savings_usd"], 1.5);
+    assert_eq!(
+        json!(amounts(&usage)),
+        json!([
+            unknown("cache_writes", "low"),
+            unknown("routine_turns", "medium"),
+            ["failed_tool_calls", 3.0, 0.5, 1.5, 0.0, 0.0, 1.5, "low"],
+        ])
+    );
+    assert_eq!(report.usage().savings_text(), "$1.50+");
+    assert_eq!(
+        usage["notes"],
+        json!(["Spend and savings leave out 3,100 tokens: no list price for acme-coder-9."])
+    );
+
+    // The spend is complete, but two parts have nothing to compare it with.
+    let report = scan(&[(CLAUDE, &failed), (OMP, &recorded)]);
+    let usage = report.usage_json();
+    assert_eq!(usage["estimated_cost_usd"], 11.0);
+    assert_eq!(usage["cost_complete"], true);
+    assert_eq!(usage["potential_savings_usd"], 3.666_667);
+    let parts = &usage["potential_savings_parts"];
+    assert_eq!(
+        parts[0]["eligible_usage"]["left_out_cache_write_tokens"],
+        4000
+    );
+    assert_eq!(parts[1]["eligible_usage"]["left_out_turns"], 1);
+    assert_eq!(parts[0]["net_usd"], Value::Null);
+    assert_eq!(parts[1]["net_usd"], Value::Null);
+    assert_eq!(
+        usage["notes"],
+        json!([
+            "Savings leave out 4,000 cache write tokens and 1 turn of simple reads: no list price to compare with."
+        ])
+    );
+    let text = report.plain_text(&Scope::User);
+    assert!(text.contains("Potential savings: $3.67+ (33% of the known spend)"));
+    assert!(text.contains(" unknown  Simple reads"), "{text}");
+    // Without any savings the rest stays unknown too.
+    let usage = scan(&[(OMP, &recorded)]).usage_json();
+    assert_eq!(usage["estimated_cost_usd"], 8.0);
+    assert_eq!(usage["potential_savings_usd"], Value::Null);
+}

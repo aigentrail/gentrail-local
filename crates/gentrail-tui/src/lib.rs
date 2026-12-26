@@ -2633,6 +2633,25 @@ fn usage_totals(
     ]
 }
 
+/// How the savings add up to the total above them. Empty without savings.
+fn savings_lines(palette: &Palette, usage: &gentrail_core::usage::Usage) -> Vec<Line<'static>> {
+    let muted = Style::default().fg(palette.muted);
+    let line = |row: gentrail_core::savings::SavingsRow| {
+        Line::from(vec![
+            Span::styled(
+                format!("{:>8}  ", row.net),
+                Style::default().fg(palette.success),
+            ),
+            Span::styled(
+                format!("{:<19}  ", row.label),
+                Style::default().fg(palette.text),
+            ),
+            Span::styled(row.how, muted),
+        ])
+    };
+    usage.savings_rows().into_iter().map(line).collect()
+}
+
 /// At most `limit` rows, by spend, but never none for a report with projects. The
 /// last row adds up the projects left out, so the rows always match the total.
 fn project_rows(
@@ -2784,19 +2803,30 @@ fn draw_overview_dashboard(
         + u16::from(findings_height > 0)
         + ctrl_height
         + 3;
-    let fitting = |spare: u16| {
+    let fitting = |spare: u16, text_height: u16| {
         (1..=6)
             .rev()
             .map(|rows| project_rows(&analysis.report, rows))
-            .find(|rows| used + 3 + rows.len() as u16 + note_height <= area.height + spare)
-            .map(|rows| (rows, spare))
+            .find(|rows| used + 3 + rows.len() as u16 + text_height <= area.height + spare)
+            .map(|rows| (rows, spare, text_height))
     };
-    let projects = fitting(0).or_else(|| fitting(3));
-    let see_height = see_height - projects.as_ref().map_or(0, |(_, spare)| *spare);
-    let projects = projects.map(|(rows, _)| rows);
+    let mut savings = savings_lines(palette, &usage);
+    let full_height = savings.len() as u16 + note_height;
+    // Scan details always has the parts of the savings, so here they are the first to go.
+    let projects = [full_height, note_height]
+        .into_iter()
+        .find_map(|text_height| fitting(0, text_height).or_else(|| fitting(3, text_height)));
+    let (projects, spare, text_height) = match projects {
+        Some((rows, spare, text_height)) => (Some(rows), spare, text_height),
+        None => (None, 0, 0),
+    };
+    if text_height < full_height {
+        savings.clear();
+    }
+    let see_height = see_height - spare;
     let projects_height = projects
         .as_ref()
-        .map_or(0, |rows| 3 + rows.len() as u16 + note_height);
+        .map_or(0, |rows| 3 + rows.len() as u16 + text_height);
     // The totals and the reason move up when the projects have no room.
     let stats_height = stats_height + if projects.is_none() { note_height } else { 0 };
     let hidden = projects.is_none();
@@ -3144,7 +3174,7 @@ fn draw_overview_dashboard(
             usage.cost_text(),
             usage.savings_text(),
         );
-        if let Some(savings) = usage.savings {
+        if let Some(savings) = &usage.savings {
             p_title.push_str(&format!(" ({}% recoverable)", savings.recoverable_pct));
         }
         let p_card = section_panel(palette, &p_title);
@@ -3191,6 +3221,7 @@ fn draw_overview_dashboard(
                 Span::styled(models, muted),
             ]));
         }
+        p_lines.extend(savings);
         p_lines.extend(
             usage
                 .notes
@@ -3325,6 +3356,7 @@ fn scan_details(
     let usage = analysis.report.usage();
     if sessions > 0 {
         lines.extend(usage_totals(palette, analysis, &usage).map(Line::from));
+        lines.extend(savings_lines(palette, &usage));
         lines.extend(
             usage
                 .notes

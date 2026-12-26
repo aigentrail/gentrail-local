@@ -51,9 +51,22 @@ and this project adheres to
   records only one output count, so their tokens now count as having no list
   price. `gemini-3-pro-preview` now has the price of `gemini-3.1-pro-preview`,
   the model that Google says it points to.
+- Potential savings no longer count the same dollar twice. The three parts of
+  the estimate overlapped, so the total could be too high. Each part now leaves
+  out what the parts before it already count, and they add up to the total.
+- Potential savings for simple reads on an expensive model now use the list
+  price of a named cheaper model for the same tokens, instead of a flat 70% for
+  every model. Turns without a model to compare with are left out, and a note
+  says so. Sessions already scanned are scanned again.
+- Amounts of exactly half a cent now always round up.
 
 ### Added
 
+- The scan now explains the potential savings. `scan --text`, the prompt of
+  `fix` and the terminal UI show the rate, the cost it applies to, the overlap
+  and the confidence of each part. `scan --json` also has the usage, prices and
+  assumptions behind it in `usage.potential_savings_parts`, so you can work out
+  the total yourself.
 - `scan --json` now has `coverage.by_agent`, with the coverage gaps of each
   scanned agent. Files of custom harnesses are under `custom`. The `connect`
   upload is unchanged.

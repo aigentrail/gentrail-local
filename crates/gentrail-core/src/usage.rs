@@ -1,11 +1,12 @@
 //! Token and spend totals. Every page and the JSON output read them here. A total
 //! that the logs don't support is `None` with a reason, never zero.
 use crate::agent::{Approvals, Denial, Diagnostics, RiskPattern, ToolClass};
-use crate::model_prices::{self, ModelPrice};
+use crate::model_prices;
 use crate::report::{
-    CallOutcomes, CostSavingsSummary, Counts, Coverage, LARGE_OUTPUT_CHARACTERS, OutputSizes,
-    PlanLimit, ProjectMetrics, Report, Source, SupportingUsage, format_count,
+    CallOutcomes, Counts, Coverage, LARGE_OUTPUT_CHARACTERS, OutputSizes, PlanLimit,
+    ProjectMetrics, Report, Source, SupportingUsage, format_count,
 };
+use crate::savings::{Savings, SavingsRow};
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value, json};
@@ -30,7 +31,7 @@ impl Tokens {
             .saturating_add(self.cache_write)
     }
 
-    fn combine(self, other: Self, with: fn(u64, u64) -> u64) -> Self {
+    pub(crate) fn combine(self, other: Self, with: fn(u64, u64) -> u64) -> Self {
         Self {
             input: with(self.input, other.input),
             output: with(self.output, other.output),
@@ -139,32 +140,20 @@ impl Response {
             return;
         };
         session.estimated_cost_micros = session.estimated_cost_micros.saturating_add(cost);
-        let premium = price.map_or(0, |price: ModelPrice| {
-            price.cache_write_premium_micros(&self.tokens)
-        });
-        session.cache_write_premium_micros =
-            session.cache_write_premium_micros.saturating_add(premium);
-        if self.routine == Some(true) && is_frontier_model(model) {
-            session.frontier_routine_turns = session.frontier_routine_turns.saturating_add(1);
-            session.frontier_routine_cost_micros =
-                session.frontier_routine_cost_micros.saturating_add(cost);
-        }
+        session.savings_basis.get_or_insert_default().add(
+            model,
+            &self.tokens,
+            cost,
+            price,
+            self.routine == Some(true),
+        );
     }
-}
-
-fn is_frontier_model(model: &str) -> bool {
-    let lower = model.to_ascii_lowercase();
-    lower.contains("opus")
-        || lower.contains("o1")
-        || lower.contains("o3-pro")
-        || lower.contains("gpt-5-pro")
-        || lower.contains("ultra")
 }
 
 pub struct Usage {
     pub tokens: Option<Tokens>,
     pub cost_micros: Option<u64>,
-    pub savings: Option<CostSavingsSummary>,
+    pub savings: Option<Savings>,
     /// Some responses have no token counts, so `tokens` is a minimum.
     pub partial_tokens: bool,
     /// Some responses have no price, so `cost_micros` is a minimum.
@@ -186,23 +175,28 @@ impl Usage {
     }
 
     pub fn savings_text(&self) -> String {
-        let savings = self
-            .savings
-            .map(|savings| usd(savings.total_savings_micros));
-        text(savings, self.partial_cost)
+        let savings = self.savings.as_ref();
+        text(
+            savings.map(|savings| usd(savings.total_micros)),
+            savings.is_some_and(|savings| savings.partial),
+        )
+    }
+
+    pub fn savings_rows(&self) -> Vec<SavingsRow> {
+        self.savings.as_ref().map(Savings::rows).unwrap_or_default()
     }
 
     pub(crate) fn json(&self) -> Value {
         let tokens = |count: fn(&Tokens) -> u64| self.tokens.as_ref().map(count);
-        let usd = |micros: u64| micros as f64 / 1_000_000.0;
         json!({
             "tokens": tokens(Tokens::total),
             "input_tokens": tokens(|t| t.input),
             "output_tokens": tokens(|t| t.output),
             "cache_read_tokens": tokens(|t| t.cache_read),
             "cache_write_tokens": tokens(|t| t.cache_write),
-            "estimated_cost_usd": self.cost_micros.map(usd),
-            "potential_savings_usd": self.savings.map(|s| usd(s.total_savings_micros)),
+            "estimated_cost_usd": self.cost_micros.map(usd_number),
+            "potential_savings_usd": self.savings.as_ref().map(|s| usd_number(s.total_micros)),
+            "potential_savings_parts": self.savings.as_ref().map(Savings::parts_json),
             "tokens_complete": self.tokens.is_some() && !self.partial_tokens,
             "cost_complete": self.cost_micros.is_some() && !self.partial_cost,
             "prices_as_of": model_prices::as_of(),
@@ -222,8 +216,33 @@ pub fn usd(micros: u64) -> String {
     if (1..10_000).contains(&micros) {
         "<$0.01".into()
     } else {
-        format!("${:.2}", micros as f64 / 1_000_000.0)
+        dollars(cents(micros))
     }
+}
+
+/// Half a cent rounds up.
+pub(crate) fn cents(micros: u64) -> u64 {
+    micros.saturating_add(5_000) / 10_000
+}
+
+pub(crate) fn dollars(cents: u64) -> String {
+    format!("${}.{:02}", cents / 100, cents % 100)
+}
+
+/// An amount for JSON output, which doesn't round it.
+pub(crate) fn usd_number(micros: u64) -> f64 {
+    micros as f64 / 1_000_000.0
+}
+
+/// The first two names and how many more there are.
+pub(crate) fn short_list<'a>(names: impl IntoIterator<Item = &'a str>) -> String {
+    let mut names: Vec<_> = names.into_iter().collect();
+    let more = names.split_off(names.len().min(2)).len();
+    let mut names = names.join(", ");
+    if more > 0 {
+        names.push_str(&format!(" and {more} more"));
+    }
+    names
 }
 
 impl SupportingUsage {
@@ -234,7 +253,7 @@ impl SupportingUsage {
         json.insert("tokens".to_owned(), self.tokens.into());
         json.insert(
             "estimated_cost_usd".to_owned(),
-            json!(priced.then_some(self.cost_micros as f64 / 1_000_000.0)),
+            json!(priced.then_some(usd_number(self.cost_micros))),
         );
         json.insert(
             "cost_complete".to_owned(),
@@ -371,7 +390,7 @@ impl ProjectMetrics {
         // Zero savings on a part of the spend says nothing about the rest.
         let savings = cost_micros
             .map(|_| self.cost_savings())
-            .filter(|savings| !partial_cost || savings.total_savings_micros > 0);
+            .filter(|savings| !savings.partial || savings.total_micros > 0);
         let mut notes = Vec::new();
         if tokens.is_none() {
             notes.push(if partial_tokens {
@@ -392,27 +411,25 @@ impl ProjectMetrics {
             ));
         }
         if self.unpriced_tokens > 0 {
-            let mut names: Vec<_> = self
-                .unpriced_models
-                .iter()
-                .map(|model| match model.as_str() {
-                    "" => "an unnamed model",
-                    name => name,
-                })
-                .collect();
-            let more = names.split_off(names.len().min(2)).len();
-            let mut names = names.join(", ");
-            if more > 0 {
-                names.push_str(&format!(" and {more} more"));
-            }
+            let names = short_list(
+                self.unpriced_models
+                    .iter()
+                    .map(|model| match model.as_str() {
+                        "" => "an unnamed model",
+                        name => name,
+                    }),
+            );
             notes.push(if cost_micros.is_some() {
                 format!(
-                    "Spend leaves out {} tokens: no list price for {names}.",
+                    "Spend and savings leave out {} tokens: no list price for {names}.",
                     format_count(self.unpriced_tokens)
                 )
             } else {
                 format!("No list price for {names}.")
             });
+        }
+        if cost_micros.is_some() {
+            notes.extend(self.savings_note());
         }
         Usage {
             tokens,

@@ -37,6 +37,7 @@ pub mod recommendation_state;
 pub mod records;
 pub mod report;
 pub mod result_size;
+pub mod savings;
 pub mod scan;
 pub mod scope;
 mod sqlite_snapshot;
