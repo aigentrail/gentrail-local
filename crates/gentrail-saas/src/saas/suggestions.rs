@@ -377,3 +377,68 @@ fn view(home: &Path, logins: &[Login], problem: Option<Problem>) -> Result<View,
         problem,
     })
 }
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    /// The answer in the contract, with fields that this version does not know.
+    #[test]
+    fn a_list_gives_a_kind_an_agent_and_numbers_only() {
+        let (item, seq) = listed(json!({
+            "schema_version": 1, "id": "claude-unchanged-retries", "kind": "unchanged-retries",
+            "agent": "claude", "scope": "user", "params": {"command": "anything"},
+            "title": "anything", "action": "anything",
+            "request": {"state": "sent", "at": "2026-12-26T17:00:00Z"},
+            "evidence": {"rule_version": 1, "from": "2026-11-26", "to": "<anything>", "count": 9,
+                "sessions": null, "covers": "all_agents", "reason": "sessions_not_counted"},
+            "impact": {"usd_per_month": null, "reason": "cannot_be_priced"},
+            "confidence": "high", "reports": []
+        }))
+        .unwrap();
+        assert_eq!(seq, 0);
+        assert_eq!(item.kind, Some(SharedKind::UnchangedRetries));
+        assert_eq!(item.agent, Some(Source::Claude));
+        assert!(item.reported.is_none());
+        let theirs = item.theirs.unwrap();
+        assert_eq!((theirs.count, theirs.to), (Some(9), None));
+        // An ID that is not the local one is not this suggestion.
+        assert!(
+            listed(json!({"id": "codex-other", "kind": "unchanged-retries",
+            "agent": "claude", "request": {"state": "sent", "at": "2026-12-26T17:00:00Z"}}))
+            .is_none()
+        );
+    }
+
+    /// The two reports in the contract, read and written again.
+    #[test]
+    fn reports_are_the_bodies_of_the_contract() {
+        for example in [
+            r#"{"schema_version":1,"seq":1798305001000,"evidence":{"rule_version":1,"from":"2026-11-26","to":"2026-12-26","count":6,"sessions":4,"covers":"agent","reason":null},"confidence":"high","approval":{"at":"2026-12-26T17:10:00Z"},"dismissal":null,"implementation":{"state":"applied","method":"agent_instruction","text":"standard","at":"2026-12-26T17:10:00Z","checked_at":"2026-12-26T17:10:01Z","reason":null},"rollback":null,"outcome":{"state":"collecting","since":"2026-12-26T17:10:00Z","before":null,"after":null,"reason":"under_30_days"}}"#,
+            r#"{"schema_version":1,"seq":1798308001000,"evidence":{"rule_version":1,"from":null,"to":null,"count":null,"sessions":null,"covers":"agent","reason":"not_scanned"},"confidence":null,"approval":{"at":"2026-12-26T17:10:00Z"},"implementation":{"state":"rolled_back","method":"agent_instruction","text":"standard","at":"2026-12-26T18:00:00Z","checked_at":"2026-12-26T18:00:01Z"},"rollback":{"at":"2026-12-26T18:00:00Z"},"outcome":{"state":"unknown","reason":"under_30_days"}}"#,
+        ] {
+            let mut expected: Value = serde_json::from_str(example).unwrap();
+            let report: Report = serde_json::from_value(expected.clone()).unwrap();
+            let written = serde_json::to_value(Body {
+                schema_version: 1,
+                seq: expected["seq"].as_i64().unwrap(),
+                report: &report,
+            })
+            .unwrap();
+            // A field left out is the same as null.
+            fill(&mut expected, &written);
+            assert_eq!(written, expected);
+        }
+    }
+
+    fn fill(expected: &mut Value, written: &Value) {
+        if let (Value::Object(expected), Value::Object(written)) = (expected, written) {
+            for (name, value) in written {
+                let entry = expected.entry(name).or_insert(Value::Null);
+                fill(entry, value);
+            }
+        }
+    }
+}

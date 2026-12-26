@@ -8,6 +8,15 @@ and this project adheres to
 
 ## [Unreleased]
 
+### Added
+
+- A suggestion that you send from your workspace's web app now shows in the
+  terminal UI under **Suggestions**, key `w`. You approve it on your computer,
+  with the same ID on both sides, and the web app sees that it is applied,
+  rolled back or dismissed. `gentrail recommendations --workspace` lists them.
+  See
+  [Suggestions from your workspace](docs/guide.md#suggestions-from-your-workspace).
+
 ### Fixed
 
 - The rule that stops a commit or push after unchecked edits no longer takes a
@@ -19,9 +28,9 @@ and this project adheres to
   no exit status, so Gentrail now also reads its output for failures. Run
   `gentrail rules install-pack` again to get the new block message.
 - The suggestion about repeating unchanged inputs now counts only failures in a
-  row. A successful call ends the run, also a read or an edit between two
-  failed commands. A new request no longer ends it. Scans read your sessions
-  again, so its counts can change.
+  row. A successful call ends the run, also a read or an edit between two failed
+  commands. A new request no longer ends it. Scans read your sessions again, so
+  its counts can change.
 - Connected hooks now apply the three controls that you turn on in the web app:
   stop the 4th identical call in a row, pause a tool that keeps failing, and
   alert when a task costs more than the limit. Before, `gentrail` ignored them.
