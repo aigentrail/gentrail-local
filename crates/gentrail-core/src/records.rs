@@ -28,7 +28,7 @@ pub enum CallPhase {
 #[derive(Clone, Serialize, Deserialize)]
 struct PendingCall {
     signature: [u8; 32],
-    risk: Option<RiskPattern>,
+    risks: Vec<RiskPattern>,
     tool: ToolClass,
     tool_name: String,
     pii: PiiInput,
@@ -1230,7 +1230,7 @@ impl RecordState {
         fingerprint.update(name.as_bytes());
         fingerprint.update([0]);
         fingerprint.update(normalized.as_bytes());
-        let risk = RiskPattern::detect(&normalized);
+        let risks = crate::risk::detect(name, input);
         let history_index = self
             .pending
             .get(&key)
@@ -1247,7 +1247,7 @@ impl RecordState {
                 self.modified_history_indices.push(index);
             }
             diagnostics = &mut event.diagnostics;
-            let adjustment = i64::from(risk.is_some()) - i64::from(previous.risk.is_some());
+            let adjustment = i64::from(!risks.is_empty()) - i64::from(!previous.risks.is_empty());
             event.counts.potentially_risky_actions = event
                 .counts
                 .potentially_risky_actions
@@ -1257,15 +1257,16 @@ impl RecordState {
         }
         if let Some(previous) = self.pending.get(&key) {
             // Executed arguments may differ from the planner's proposal.
-            debug_assert!(counts.potentially_risky_actions >= u64::from(previous.risk.is_some()));
-            counts.potentially_risky_actions -= u64::from(previous.risk.is_some());
-            diagnostics.risk_remove(previous.risk, previous.tool);
+            let was_risky = u64::from(!previous.risks.is_empty());
+            debug_assert!(counts.potentially_risky_actions >= was_risky);
+            counts.potentially_risky_actions -= was_risky;
+            diagnostics.risk_remove(&previous.risks, previous.tool);
         } else {
             counts.tool_calls += 1;
         }
-        counts.potentially_risky_actions += u64::from(risk.is_some());
+        counts.potentially_risky_actions += u64::from(!risks.is_empty());
         let tool_class = ToolClass::from_name(name);
-        diagnostics.risk_add(risk, tool_class);
+        diagnostics.risk_add(&risks, tool_class);
         let operation = crate::analysis::Operation::detect(tool_class, input);
         use crate::test_signal::{self, Tool};
         let tool = Tool::for_call(self.source, name);
@@ -1330,7 +1331,7 @@ impl RecordState {
             key,
             PendingCall {
                 signature: fingerprint.finalize().into(),
-                risk,
+                risks,
                 tool: tool_class,
                 tool_name,
                 pii,

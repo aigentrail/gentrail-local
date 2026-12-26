@@ -480,9 +480,11 @@ fn parts(total: u64, known: impl IntoIterator<Item = (Option<&'static str>, u64)
 /// of personal data matches.
 fn match_parts(counts: &Counts, diagnostics: &Diagnostics) -> [Value; 3] {
     let risky = counts.potentially_risky_actions;
+    // A call can be in more than one category.
+    let categorized = diagnostics.risks.iter().sum::<u64>();
     [
         parts(
-            risky,
+            risky.max(categorized),
             RiskPattern::ALL.map(|risk| (Some(risk.id()), diagnostics.risks[risk as usize])),
         ),
         parts(

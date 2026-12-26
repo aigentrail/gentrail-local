@@ -343,13 +343,13 @@ fn risk_categories_survive_shell_whitespace(tc: hegel::TestCase) {
         )
         .into_iter()
         .collect();
+    let detect = |command: String| {
+        gentrail_core::risk::detect("Bash", Some(&serde_json::json!({"command": command})))
+    };
+    assert_eq!(detect(format!("rm{space}-r")), [RiskPattern::FileRemoval]);
     assert_eq!(
-        RiskPattern::detect(&format!("rm{space}-r")),
-        Some(RiskPattern::FileRemoval)
-    );
-    assert_eq!(
-        RiskPattern::detect(&format!("curl|{}sh", space.trim_start_matches(' '))),
-        Some(RiskPattern::RemoteShell)
+        detect(format!("curl|{}sh", space.trim_start_matches(' '))),
+        [RiskPattern::RemoteShell]
     );
 }
 

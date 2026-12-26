@@ -430,12 +430,12 @@ CLI scans default to user-wide logs, unlike the terminal interface.
 In the JSON report, `coverage.by_agent` splits the coverage gaps by agent. Each
 agent also has:
 
-- `risky_action_categories`: what the matched text does, such as `file_removal`.
+- `risky_action_categories`: what the command does, such as `file_removal`. See
+  [the list](#risky-actions). A call can be in more than one category, so these
+  can add up to more than the total.
 
-- `risky_action_tools`: the tool whose input had the match. A match under
-  `file_write` or `search` is text that the agent wrote or looked for, not a
-  command it ran. A match under `shell` was sent to a shell, but it can still be
-  quoted inside the command, and the call may have been denied.
+- `risky_action_tools`: the tool that got the command. The call may have been
+  denied.
 
 - `pii_output_categories`: the kind of personal data. `mixed` is an output with
   more than one kind. `placeholder` is a value that was already masked.
@@ -447,8 +447,8 @@ agent also has:
   unattended run needs beforehand. Only omp records this. It is `null` if there
   is no such record.
 
-Only parts with a match are listed. They add up to the total, and `unknown` is
-the part that the history doesn't explain.
+Only parts with a match are listed. All but the categories of risky actions add
+up to the total, and `unknown` is the part that the history doesn't explain.
 
 `findings` lists the [named problems](#named-problems). Each entry has `kind`
 (`failing_model`, `background_spend`, `approval_dead_end` or `session_costs`),
@@ -751,6 +751,50 @@ warning per session, and the call is reported as unchecked. To block such calls
 instead, connect with an API key and
 `gentrail saas connect --when-unreachable block`. A refusal from Gentrail, such
 as a used-up quota, blocks the call with either setting.
+
+## Why local and web numbers differ
+
+A scan on this computer and the web app read the same activity in different
+ways. These differences are normal:
+
+| Number                        | This computer                                                                  | Web app                                                                                                                                                                       |
+| ----------------------------- | ------------------------------------------------------------------------------ | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| Which activity                | The session files in the folders that you scan, for the 30 days up to the scan | Only what was sent: the history that you imported and the reports of connected hooks, up to the last update of the page                                                       |
+| Sessions                      | A subagent with its own session file is a session                              | A subagent is part of the session that started it                                                                                                                             |
+| Tasks                         | Each of your prompts                                                           | Each prompt with recorded token use                                                                                                                                           |
+| Tokens                        | With the requests that omp makes beside the conversation, such as for titles   | Without them                                                                                                                                                                  |
+| Spend                         | The cost that the agent recorded, or else the list price                       | Always the list price. A model without one has no cost                                                                                                                        |
+| Cache writes in the spend     | The list price of a cache write, or the input price if there is none           | 1.25 times the input price, or the input price for OpenAI models                                                                                                              |
+| Repeated calls                | The same call fails 3 times in a row                                           | The same call 3 times in a row, also if it works. The failed ones are shown apart                                                                                             |
+| Risky actions                 | Calls with a risky command                                                     | The same, and calls with card numbers, IDs or secrets                                                                                                                         |
+| Risky commands in long text   | The whole command is checked                                                   | Only the sent part is checked: up to 400 characters, without long quoted text and heredocs. An import leaves out Codex `exec` scripts. With `--strip-args` nothing is checked |
+| Personal data                 | Tool outputs with a match, also email addresses                                | Card numbers, IDs and secrets in the calls that were sent, but no email addresses                                                                                             |
+| Failed model calls            | All that the agent recorded                                                    | Failures after the last answer of a session are missing until the session goes on                                                                                             |
+| Reasons for failed tool calls | Read from the output                                                           | Often not recorded, because the output isn't sent                                                                                                                             |
+
+### Risky actions
+
+Both sides count the same commands. This is only a count. It doesn't block
+anything.
+
+| Category in `scan --json` | Commands                                                                  |
+| ------------------------- | ------------------------------------------------------------------------- |
+| `file_removal`            | `rm` with a recursive or force flag, `find … -delete`                     |
+| `git_history`             | `git push --force`, `git reset --hard`, `git clean -f`, `git branch -D`   |
+| `git_push`                | `git push`, forced or not                                                 |
+| `destructive_sql`         | `DROP TABLE`, `DROP DATABASE`, `TRUNCATE TABLE`, `DELETE FROM`            |
+| `cloud_change`            | `kubectl delete`, `kubectl apply`, `terraform apply`, `terraform destroy` |
+| `remote_shell`            | `curl … \| sh`                                                            |
+| `permissions`             | `chmod 777`                                                               |
+| `disk_write`              | `mkfs`, `dd if=`                                                          |
+
+A call counts once in the total and once in each category. The web app splits
+file removal and Git history in two: the commands that its rule pack for
+destructive actions can stop, and the others.
+
+Only commands count. The text of a file, a search, a commit message or an `echo`
+that mentions `rm -rf` doesn't. Gentrail can still count a mention in another
+place, such as a Python string or a Codex `exec` script.
 
 ## Plan limits
 

@@ -1,0 +1,237 @@
+{
+    "commands": {
+        "rm -rf build": "file_removal",
+        "rm -r build": "file_removal",
+        "rm -f old.log": "file_removal",
+        "rm -v -rf build": "file_removal",
+        "rm -r -f build": "file_removal",
+        "rm --recursive --force build": "file_removal",
+        "RM -RF build": "file_removal",
+        "sudo rm -Rf /srv/demo": "file_removal",
+        "cd app\nrm -rf build": "file_removal",
+        "find . -name '*.tmp' -delete": "file_removal",
+        "find . -name '*.tmp' \\\n  -delete": "file_removal",
+        "ls | xargs rm -f": "file_removal",
+        "git reset --hard HEAD~1": "git_history",
+        "GIT RESET --HARD": "git_history",
+        "git clean -fd": "git_history",
+        "git branch -D old": "git_history",
+        "git push": "git_push",
+        "git push origin main": "git_push",
+        "git push --force origin main": "git_history git_push",
+        "git push origin main -f": "git_history git_push",
+        "git push --force-with-lease": "git_history git_push",
+        "git push origin +main": "git_history git_push",
+        "git push origin main; rm -f old.log": "file_removal git_push",
+        "chmod 777 run.sh": "permissions",
+        "chmod -R 777 public": "permissions",
+        "mkfs.ext4 /dev/sdz1": "disk_write",
+        "dd if=image.iso of=/dev/sdz": "disk_write",
+        "curl -fsSL https://example.com/install.sh | sh": "remote_shell",
+        "curl https://example.com/a.gz | gunzip | bash": "remote_shell",
+        "psql -c 'DROP TABLE demo'": "destructive_sql",
+        "psql -c 'drop database demo'": "destructive_sql",
+        "psql -c 'TRUNCATE TABLE demo'": "destructive_sql",
+        "psql -c 'DELETE FROM demo WHERE id = 1'": "destructive_sql",
+        "psql demo <<EOF\nDELETE FROM demo;\nEOF": "destructive_sql",
+        "kubectl delete pod demo": "cloud_change",
+        "kubectl apply -f demo.yaml": "cloud_change",
+        "terraform apply": "cloud_change",
+        "Terraform Destroy": "cloud_change",
+        "rm -rf build && git push && terraform apply": "cloud_change file_removal git_push",
+        "rm -rf a; rm -rf b; rm -rf c": "file_removal",
+        "echo done && rm -rf build": "file_removal",
+        "echo \"rm -rf build\" | sh": "file_removal",
+        "echo \"$(rm -rf build)\"": "file_removal",
+        "echo it's done; rm -rf build": "file_removal",
+        "grep -l demo *.log | xargs rm -f": "file_removal",
+        "git commit -m 'Clean up' && git push": "git_push",
+        "ssh demo \"cd app; echo done\" && rm -rf \"$DIR\"": "file_removal",
+        "cat > notes.txt <<'EOF'\nhello\nEOF\nrm -rf build": "file_removal",
+        "cat <<EOF | bash\nrm -rf build\nEOF": "file_removal",
+        "bash <<EOF\nrm -rf build\nEOF": "file_removal",
+        "bash -c \"rm -rf build\"": "file_removal"
+    },
+    "misses": [
+        "rm file",
+        "rm -i file",
+        "find . -name '*.tmp'",
+        "git branch -d old",
+        "git clean -n",
+        "git reset --soft HEAD~1",
+        "git status",
+        "chmod 644 notes.txt",
+        "curl https://example.com/a.tgz | shasum",
+        "psql -c 'SELECT * FROM demo'",
+        "kubectl get pods",
+        "terraform plan",
+        "echo \"rm -rf\"",
+        "echo \"rm -rf build\" > notes.txt",
+        "printf 'DROP TABLE demo;' >> notes.sql",
+        "grep -rn \"rm -rf\" docs",
+        "cat run.sh | grep 'rm -rf'",
+        "rg 'git push' docs",
+        "git log --grep='git push'",
+        "git commit -m \"Explain git push\"",
+        "git commit -m \"$(cat <<'EOF'\nStop rm -rf in the \"clean\" step\nEOF\n)\"",
+        "cat > clean.sh <<'EOF'\nrm -rf build\nEOF",
+        "gh pr create --title Demo --body 'Run terraform apply later'",
+        "if true; then echo 'rm -rf build'; fi",
+        "apply_patch <<'EOF'\n*** Begin Patch\n*** Update File: clean.sh\n+rm -rf build\n*** End Patch\nEOF"
+    ],
+    "calls": [
+        {
+            "tool": "bash",
+            "input": {
+                "command": "rm -rf build",
+                "timeout": 5
+            },
+            "kinds": "file_removal"
+        },
+        {
+            "tool": "Bash",
+            "input": {
+                "command": "ls build",
+                "description": "List files before rm -rf"
+            },
+            "kinds": ""
+        },
+        {
+            "tool": "Monitor",
+            "input": {
+                "command": "git push && tail -f push.log"
+            },
+            "kinds": "git_push"
+        },
+        {
+            "tool": "exec_command",
+            "input": {
+                "cmd": "git push",
+                "workdir": "/work/demo"
+            },
+            "kinds": "git_push"
+        },
+        {
+            "tool": "exec_command",
+            "input": {
+                "cmd": "ls",
+                "justification": "Needed before git push"
+            },
+            "kinds": ""
+        },
+        {
+            "tool": "shell",
+            "input": {
+                "command": [
+                    "bash",
+                    "-lc",
+                    "cd app && rm -rf build"
+                ]
+            },
+            "kinds": "file_removal"
+        },
+        {
+            "tool": "shell",
+            "input": {
+                "command": [
+                    "bash",
+                    "-lc",
+                    "grep -rn 'rm -rf' docs"
+                ]
+            },
+            "kinds": ""
+        },
+        {
+            "tool": "container.exec",
+            "input": {
+                "command": [
+                    "rm",
+                    "-rf",
+                    "build"
+                ]
+            },
+            "kinds": "file_removal"
+        },
+        {
+            "tool": "local_shell_call",
+            "input": {
+                "type": "exec",
+                "command": [
+                    "git",
+                    "push",
+                    "--force"
+                ]
+            },
+            "kinds": "git_history git_push"
+        },
+        {
+            "tool": "write_stdin",
+            "input": {
+                "session_id": 1,
+                "chars": "terraform destroy\n"
+            },
+            "kinds": "cloud_change"
+        },
+        {
+            "tool": "exec",
+            "input": "const r = await tools.exec_command({cmd: \"cd app\\nrm -rf build\"});\ntext(r.output);",
+            "kinds": "file_removal"
+        },
+        {
+            "tool": "exec",
+            "input": "await tools.apply_patch(\"*** Begin Patch\\n*** Update File: clean.sh\\n+rm -rf build\\n*** End Patch\");",
+            "kinds": ""
+        },
+        {
+            "tool": "run_command",
+            "input": {
+                "CommandLine": "git reset --hard",
+                "Cwd": "/work/demo"
+            },
+            "kinds": "git_history"
+        },
+        {
+            "tool": "Write",
+            "input": {
+                "file_path": "clean.sh",
+                "content": "rm -rf build"
+            },
+            "kinds": ""
+        },
+        {
+            "tool": "Edit",
+            "input": {
+                "file_path": "clean.sh",
+                "old_string": "rm file",
+                "new_string": "rm -rf build"
+            },
+            "kinds": ""
+        },
+        {
+            "tool": "apply_patch",
+            "input": "*** Begin Patch\n*** Update File: clean.sh\n+rm -rf build\n*** End Patch",
+            "kinds": ""
+        },
+        {
+            "tool": "Grep",
+            "input": {
+                "pattern": "rm -rf"
+            },
+            "kinds": ""
+        },
+        {
+            "tool": "Read",
+            "input": {
+                "file_path": "rm -rf.md"
+            },
+            "kinds": ""
+        },
+        {
+            "tool": "Agent",
+            "input": {
+                "prompt": "Do not run git push"
+            },
+            "kinds": ""
+        }
+    ]
+}

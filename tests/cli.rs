@@ -336,7 +336,7 @@ fn scan_json_splits_risky_actions_and_personal_data_matches()
             json!({"command": remove}),
             "jane@example.com",
         ),
-        // Only quotes the command, and nothing ran it.
+        // Text of a file, so not a command.
         (
             "2026-01-03",
             "Write",
@@ -346,13 +346,13 @@ fn scan_json_splits_risky_actions_and_personal_data_matches()
         (
             "2026-01-03",
             "Bash",
-            json!({"command":"git reset --hard"}),
+            json!({"command":"git reset --hard && git push"}),
             "[PHONE]",
         ),
         (
             "2026-01-03",
             "deploy",
-            json!({"run":"chmod 777 x"}),
+            json!({"command":"chmod 777 x"}),
             "clean",
         ),
     ]
@@ -375,19 +375,20 @@ fn scan_json_splits_risky_actions_and_personal_data_matches()
         }
     }
     fs::write(path, lines)?;
-    let categories = json!({"file_removal":2, "git_history":1, "permissions":1});
-    let tools = json!({"shell":2, "file_write":1, "unknown":1});
+    // The second command is in two categories, but it counts once in the total.
+    let categories = json!({"file_removal":1, "git_history":1, "git_push":1, "permissions":1});
+    let tools = json!({"shell":2, "unknown":1});
     let kinds = json!({"email":1, "mixed":1, "placeholder":1});
     for report in scans(home.path())? {
         let claude = &report["claude"];
-        assert_eq!(claude["potentially_risky_actions"], 4);
+        assert_eq!(claude["potentially_risky_actions"], 3);
         assert_eq!(claude["risky_action_categories"], categories);
         assert_eq!(claude["risky_action_tools"], tools);
         assert_eq!(claude["potential_pii_outputs"], 3);
         assert_eq!(claude["pii_output_categories"], kinds);
         assert_eq!(report["omp"]["risky_action_categories"], json!({}));
         if let Some(summary) = report.get("summary") {
-            assert_eq!(summary["risky_commands"], 4);
+            assert_eq!(summary["risky_commands"], 3);
             assert_eq!(summary["risky_command_categories"], categories);
             assert_eq!(summary["risky_command_tools"], tools);
             assert_eq!(summary["pii_matches"], 3);
