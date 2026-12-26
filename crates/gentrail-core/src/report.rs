@@ -531,7 +531,29 @@ impl Report {
             })
     }
 
+    /// The tool with the most failed calls, for the savings from failed calls.
+    pub fn most_failed_tool(&self) -> Option<String> {
+        let total = self.totals();
+        let (name, stats) = total
+            .tool_stats
+            .iter()
+            .filter(|(_, stats)| stats.failures > 0)
+            .max_by_key(|(name, stats)| (stats.failures, std::cmp::Reverse(*name)))?;
+        Some(format!(
+            "Most failed tool calls: `{}`, {} of {}",
+            crate::findings::plain_name(name),
+            format_count(stats.failures),
+            format_count(total.failed_tool_calls)
+        ))
+    }
+
+    /// The report without names, so that it can go into a prompt for an agent.
     pub fn plain_text(&self, scope: &Scope) -> String {
+        self.text(scope, None)
+    }
+
+    /// `most_failed` is a line with the name of a tool, for a person to read.
+    pub(crate) fn text(&self, scope: &Scope, most_failed: Option<String>) -> String {
         let mut output = format!(
             "gentrail / local scan\n{} — {} · UTC, end exclusive\nScope: {} · last 30 days · source logs read-only\n\n",
             self.window_start.format("%Y-%m-%d"),
@@ -622,8 +644,12 @@ impl Report {
                 }
                 output.push('\n');
             }
-            for row in usage.savings_rows() {
+            let rows = usage.savings_rows();
+            for row in &rows {
                 output.push_str(&format!("  {row}\n"));
+            }
+            if let Some(line) = most_failed.filter(|_| !rows.is_empty()) {
+                output.push_str(&format!("  {line}\n"));
             }
         }
 

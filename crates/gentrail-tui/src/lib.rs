@@ -22,7 +22,7 @@ use crossterm::event::{
     Event, KeyCode, KeyEvent, KeyEventKind, KeyModifiers, MouseButton, MouseEvent, MouseEventKind,
 };
 use gentrail_core::analysis::Analysis;
-use gentrail_core::report::{Counts, Source, format_count};
+use gentrail_core::report::{Counts, Report, Source, format_count};
 use gentrail_core::scan;
 use gentrail_core::scope::{Mode, Scope};
 use gentrail_guard::fix;
@@ -2743,7 +2743,11 @@ fn usage_totals(
 }
 
 /// How the savings add up to the total above them. Empty without savings.
-fn savings_lines(palette: &Palette, usage: &gentrail_core::usage::Usage) -> Vec<Line<'static>> {
+fn savings_lines(
+    palette: &Palette,
+    report: &Report,
+    usage: &gentrail_core::usage::Usage,
+) -> Vec<Line<'static>> {
     let muted = Style::default().fg(palette.muted);
     let line = |row: gentrail_core::savings::SavingsRow| {
         Line::from(vec![
@@ -2758,7 +2762,11 @@ fn savings_lines(palette: &Palette, usage: &gentrail_core::usage::Usage) -> Vec<
             Span::styled(row.how, muted),
         ])
     };
-    usage.savings_rows().into_iter().map(line).collect()
+    let mut lines: Vec<_> = usage.savings_rows().into_iter().map(line).collect();
+    if let Some(most) = report.most_failed_tool().filter(|_| !lines.is_empty()) {
+        lines.push(Line::styled(most, muted));
+    }
+    lines
 }
 
 /// At most `limit` rows, by spend, but never none for a report with projects. The
@@ -2924,7 +2932,7 @@ fn draw_overview_dashboard(
             .find(|rows| used + 3 + rows.len() as u16 + text_height <= area.height + spare)
             .map(|rows| (rows, spare, text_height))
     };
-    let mut savings = savings_lines(palette, &usage);
+    let mut savings = savings_lines(palette, &analysis.report, &usage);
     let full_height = savings.len() as u16 + note_height;
     // Scan details always has the parts of the savings, so here they are the first to go.
     let projects = [full_height, note_height]
@@ -3471,7 +3479,7 @@ fn scan_details(
     let usage = analysis.report.usage();
     if sessions > 0 {
         lines.extend(usage_totals(palette, analysis, &usage).map(Line::from));
-        lines.extend(savings_lines(palette, &usage));
+        lines.extend(savings_lines(palette, &analysis.report, &usage));
         lines.extend(
             usage
                 .notes

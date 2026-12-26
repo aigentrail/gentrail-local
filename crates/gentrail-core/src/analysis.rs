@@ -241,7 +241,7 @@ impl Analysis {
             ));
         }
         output.push('\n');
-        output.push_str(&self.report.plain_text(scope));
+        output.push_str(&self.report.text(scope, self.report.most_failed_tool()));
         output
     }
 }

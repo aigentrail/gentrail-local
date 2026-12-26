@@ -364,3 +364,51 @@ fn a_thank_you_after_a_failed_call_is_not_called_a_correction() {
             .all(|item| !item.id.contains("corrections"))
     );
 }
+
+// Regression: these texts gave a number without saying of what.
+#[test]
+fn counts_say_what_was_counted_and_only_a_person_gets_the_tool_name() {
+    let home = tempfile::tempdir().unwrap();
+    let records: Vec<_> = ["a", "b", "c"]
+        .into_iter()
+        .flat_map(|id| {
+            [
+                json!({"type":"message","message":{"role":"assistant","model":"made-up-small",
+                    "usage":{"input":100,"output":10,"cost":{"total":3.0}},
+                    "content":[{"type":"toolCall","id":id,"name":"made_up\u{1b}_tool",
+                        "arguments":{"target":id}}]}}),
+                json!({"type":"message","message":{"role":"toolResult","toolCallId":id,
+                    "toolName":"made_up\u{1b}_tool","isError":true,"content":[]}}),
+            ]
+        })
+        .collect();
+    write(home.path(), "omp", "one", "/work/api", &records);
+    let text = gentrail(home.path(), &["scan", "--text"]);
+    let line = text.lines().find(|line| line.contains("Most failed"));
+    let line = line.unwrap_or_else(|| panic!("{text}"));
+    assert!(
+        line.contains("_tool`, 3 of 3") && !line.contains('\u{1b}'),
+        "{line:?}"
+    );
+
+    let mut analysis = scan(home.path());
+    analysis.report.omp.frustration.rapid_aborts = 2;
+    let shown: Vec<_> = score_analysis(&analysis, &FactoryConfig::default())
+        .into_iter()
+        .map(|finding| finding.signal_summary)
+        .collect();
+    for expected in [
+        "3 failed calls in a row: 1 time · 3 failed calls",
+        "A tool failed 3 times in a row with different input: 1 time",
+        "You stopped the agent within 10 seconds: 2 times",
+    ] {
+        assert!(shown.iter().any(|summary| summary == expected), "{shown:?}");
+    }
+    for prompt in [
+        llm_scan::build_evidence_packet(&analysis, home.path()),
+        fix::prompt(&analysis.report, &Scope::User),
+        fix::workflow_prompt(&analysis, &Scope::User),
+    ] {
+        assert!(!prompt.contains("Most failed"), "{prompt}");
+    }
+}

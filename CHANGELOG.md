@@ -10,6 +10,11 @@ and this project adheres to
 
 ### Added
 
+- The savings from failed calls name the tool that failed most, in
+  `gentrail scan --text` and the terminal UI. The name never goes into a prompt
+  for an agent.
+- The scorer summaries say what they counted, such as "You stopped the agent
+  within 10 seconds: 2 times" instead of "2 occurrences".
 - Scans show how often a test passed after the last edit of a session:
   `gentrail scan --text`, `scan --json` (`verification`) and the See page of the
   terminal UI. See
