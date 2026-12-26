@@ -350,6 +350,50 @@ impl Recommendation {
     }
 }
 
+/// The suggestions that a workspace can ask this computer to review. A workspace
+/// names only the kind and the agent. Every word of the suggestion is built in.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SharedKind {
+    UnchangedRetries,
+}
+
+impl SharedKind {
+    pub const fn name(self) -> &'static str {
+        match self {
+            Self::UnchangedRetries => "unchanged-retries",
+        }
+    }
+
+    pub fn from_name(name: &str) -> Option<Self> {
+        (name == Self::UnchangedRetries.name()).then_some(Self::UnchangedRetries)
+    }
+
+    const fn pattern(self) -> Pattern {
+        match self {
+            Self::UnchangedRetries => Pattern::UnchangedRetries,
+        }
+    }
+}
+
+impl Recommendation {
+    /// The suggestion as a local scan writes it, with no matches yet. It takes
+    /// only two fixed words, so text from elsewhere cannot reach a file.
+    pub fn for_kind(source: Source, kind: SharedKind) -> Self {
+        let (agent_id, agent) = source.identity();
+        let (suffix, title, action) = kind.pattern().details();
+        Self {
+            id: format!("{agent_id}-{suffix}"),
+            title: title.into(),
+            agent: agent.into(),
+            action: action.into(),
+            count: 0,
+            sessions: 0,
+            evidence: Vec::new(),
+            state: State::Open,
+        }
+    }
+}
+
 /// Only this fixed vocabulary crosses the transcript/history boundary.
 #[derive(
     Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, serde::Serialize, serde::Deserialize,
@@ -800,6 +844,10 @@ pub(crate) struct Sequence {
     failed: Option<FailedRun>,
     failed_tests: Option<([u8; 32], u32, Option<crate::test_signal::ExactTest>)>,
     large_output: Option<(Operation, [u8; 32], [u8; 32])>,
+    /// Failures in a row of one tool with one input. Another call or a success
+    /// ends the run. A new request does not.
+    #[serde(default)]
+    identical: Option<([u8; 32], u32)>,
     pub(crate) matches: Vec<Pattern>,
 }
 
@@ -930,9 +978,14 @@ impl Sequence {
                     previous.operation == operation && previous.signature == signature
                 })
                 .map_or(1, |previous| previous.attempts.saturating_add(1));
-            if attempts == 3 {
+            let run = self
+                .identical
+                .filter(|(previous, _)| *previous == signature)
+                .map_or(1, |(_, run)| run.saturating_add(1));
+            if run == 3 {
                 self.matches.push(Pattern::UnchangedRetries);
             }
+            self.identical = Some((signature, run));
             self.failed = Some(FailedRun {
                 operation,
                 signature,
@@ -942,6 +995,7 @@ impl Sequence {
             self.workflow = Workflow::Idle;
             return None;
         }
+        self.identical = None;
         // Large means at least 16 KiB of actual returned text, not a token or
         // monetary estimate. Fingerprints remain transient and session-local.
         if matches!(operation, Operation::Read | Operation::Search)
@@ -1014,7 +1068,15 @@ impl Sequence {
         recovered
     }
 
+    /// A new request starts other work. Only the run of identical failures goes on.
+    pub(crate) fn new_request(&mut self) {
+        let identical = self.identical;
+        self.break_chain();
+        self.identical = identical;
+    }
+
     pub(crate) fn break_chain(&mut self) {
+        self.identical = None;
         self.workflow = Workflow::Idle;
         self.failed = None;
         self.failed_tests = None;

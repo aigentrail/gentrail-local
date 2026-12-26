@@ -1020,7 +1020,7 @@ impl RecordState {
 
     fn observe_prompt(&mut self, text: &str, timestamp: DateTime<Utc>, counts: &mut Counts) {
         if !text.trim().is_empty() {
-            self.sequence.break_chain();
+            self.sequence.new_request();
             self.turn_calls = 0;
             self.turn_errors = 0;
             self.last_failed_tool = None;

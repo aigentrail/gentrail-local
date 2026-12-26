@@ -489,3 +489,50 @@ fn wrapped_successes_preserve_positive_workflows_without_promoting_decoys(tc: Te
         analysis::scan(home.path(), end, &Scope::User).unwrap()
     );
 }
+
+/// The shared rule: the same tool with the same input fails 3 or more times in a
+/// row. Another call or a success ends the run, and a run counts once.
+#[test]
+fn unchanged_retries_follow_the_shared_rule() {
+    let cases: Vec<serde_json::Value> =
+        serde_json::from_str(include_str!("fixtures/repeat_loops.json")).unwrap();
+    let mut wrong = Vec::new();
+    for case in cases {
+        let home = tempfile::tempdir().unwrap();
+        let root = home.path().join(".pi/agent/sessions");
+        fs::create_dir_all(&root).unwrap();
+        let mut records = Vec::new();
+        for (index, call) in case["calls"].as_array().unwrap().iter().enumerate() {
+            if let Some(text) = call["request"].as_str() {
+                records.push(json!({"type":"message","timestamp":"2026-01-10T00:00:01Z",
+                    "message":{"role":"user","content":[{"type":"text","text":text}]}}).to_string());
+                continue;
+            }
+            let outcome = call["outcome"].as_str().unwrap();
+            tool(
+                &mut records,
+                index,
+                call["tool"].as_str().unwrap(),
+                call["input"].clone(),
+                (outcome != "unknown").then_some(outcome == "failed"),
+                "synthetic output",
+            );
+        }
+        // A suggestion needs two sessions, so the same calls run twice.
+        for session in 0..2 {
+            fs::write(root.join(format!("session-{session}.jsonl")), records.join("\n")).unwrap();
+        }
+        let end = "2026-02-01T00:00:00Z".parse().unwrap();
+        let found = analysis::scan(home.path(), end, &Scope::User)
+            .unwrap()
+            .recommendations
+            .iter()
+            .find(|item| item.id == "pi-unchanged-retries")
+            .map_or(0, |item| item.count);
+        let expected = 2 * case["loops"].as_u64().unwrap();
+        if found != expected {
+            wrong.push(format!("{}: {found}, want {expected}", case["name"]));
+        }
+    }
+    assert!(wrong.is_empty(), "{wrong:#?}");
+}
