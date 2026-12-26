@@ -123,5 +123,85 @@
         "pattern": "^secret$",
         "text": "unsecret",
         "expect": false
+    },
+    {
+        "pattern": "(?i)secret",
+        "text": "my SeCrEt",
+        "expect": true
+    },
+    {
+        "pattern": "(?i)secret",
+        "text": "secre",
+        "expect": false
+    },
+    {
+        "pattern": "secret",
+        "text": "SECRET",
+        "expect": false
+    },
+    {
+        "pattern": "(?i)s",
+        "text": "ſ",
+        "expect": true
+    },
+    {
+        "pattern": "(?i)\\w",
+        "text": "K",
+        "expect": true
+    },
+    {
+        "pattern": "(?i)\\W",
+        "text": "K",
+        "expect": false
+    },
+    {
+        "pattern": "(?i)[^\\w]",
+        "text": "ſ",
+        "expect": false
+    },
+    {
+        "pattern": "\\w",
+        "text": "K",
+        "expect": false
+    },
+    {
+        "pattern": "(?i)\\bſ",
+        "text": "ſ",
+        "expect": false
+    },
+    {
+        "pattern": "(?i)[^a-z]",
+        "text": "Q",
+        "expect": false
+    },
+    {
+        "pattern": "(?i)[[:upper:]]",
+        "text": "q",
+        "expect": true
+    },
+    {
+        "pattern": "(?i)É",
+        "text": "é",
+        "expect": true
+    },
+    {
+        "pattern": "(?i)ß",
+        "text": "SS",
+        "expect": false
+    },
+    {
+        "pattern": "(?i)^drop|table$",
+        "text": "a TABLE",
+        "expect": true
+    },
+    {
+        "pattern": "(?i)\\x41",
+        "text": "a",
+        "expect": true
+    },
+    {
+        "pattern": "(?i)",
+        "text": "",
+        "expect": true
     }
 ]

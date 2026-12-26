@@ -314,6 +314,9 @@ is skipped, and `gentrail doctor` counts them. `rules install-pack` and
 that fails while it runs, for example because it uses a field that the call
 doesn't have, still switches off all local rules for that call.
 
+Patterns in rules use a subset of the syntax of Go's `regexp`. The only flag is
+`(?i)` at the start of a pattern, which ignores upper and lower case.
+
 ## Workspace sync
 
 You can save credentials, import past activity and install a live hook

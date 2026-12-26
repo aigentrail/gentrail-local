@@ -77,6 +77,9 @@ and this project adheres to
   rules with the reason, `rules list --json` has it as `error`, and `doctor`
   counts them. **If your file has such a rule, its other rules start to apply
   again.**
+- A pattern in a local rule or in `eval` can now start with `(?i)` to ignore
+  upper and lower case, as in Go's `regexp`. Gentrail rejected it before. Other
+  flags, and `(?i)` further into a pattern, are still rejected.
 - Antigravity tool calls no longer count twice in the project totals.
   Antigravity records a call when the model proposes it and again when it runs,
   and only the totals of each agent counted it once. The share of failed calls
