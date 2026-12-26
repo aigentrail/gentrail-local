@@ -241,9 +241,17 @@ fn run_checked(
             let session_id = raw_json["session_id"].as_str();
             let tool_input = raw_json.get("tool_input").unwrap_or(&Value::Null);
             let tool_response = raw_json.get("tool_response").unwrap_or(&Value::Null);
-            let failed = event_name == "PostToolUseFailure"
-                || gentrail_saas::saas::tool_failed(tool_response);
-            crate::session_guard::observe_post(home, session_id, tool_name, tool_input, failed);
+            // As for the other rules, only Codex sends a turn ID.
+            let codex = agent.map_or(raw_json["turn_id"].is_string(), |agent| {
+                agent == crate::fix::Agent::Codex
+            });
+            let finished = crate::check_result::Finished::hook(
+                event_name == "PostToolUseFailure",
+                codex,
+                tool_input,
+                tool_response,
+            );
+            crate::session_guard::observe_post(home, session_id, tool_name, tool_input, &finished);
         }
         if let Some((home, agent, event)) = &connected
             && let Ok(Some(conn)) = gentrail_saas::saas::Connection::load(home, *agent)
