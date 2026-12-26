@@ -29,10 +29,18 @@ struct PendingCall {
     risk: Option<RiskPattern>,
     tool: ToolClass,
     tool_name: String,
+    pii: PiiInput,
     history_index: Option<usize>,
     operation: crate::analysis::Operation,
     replay: [Option<(crate::test_signal::Tool, bool)>; 2],
     exact_test: Option<crate::test_signal::ExactTest>,
+}
+
+/// What the PII checks found in the input of a call.
+#[derive(Clone, Copy, Default, Serialize, Deserialize)]
+struct PiiInput {
+    any: bool,
+    combined: bool,
 }
 
 mod pending_map {
@@ -1185,14 +1193,46 @@ impl RecordState {
                 row.exact[test as usize].matches += 1;
             }
         }
-        if let Some(serialized) = raw_serialized.as_deref() {
-            if crate::pii::contains_pii(serialized).unwrap_or(false) {
-                counts.tool_call_pii_inputs += 1;
-            }
-            if crate::pii::has_combined_signal(serialized) {
-                counts.combined_pii_signals += 1;
-            }
-        }
+        let found = raw_serialized
+            .as_deref()
+            .map_or_else(PiiInput::default, |input| PiiInput {
+                any: crate::pii::contains_pii(input).unwrap_or(false),
+                combined: crate::pii::has_combined_signal(input),
+            });
+        let (tool_name, pii) = if let Some(proposed) = self.pending.get(&key) {
+            // Still the same call. It counts once if either input had a match.
+            let either = PiiInput {
+                any: proposed.pii.any || found.any,
+                combined: proposed.pii.combined || found.combined,
+            };
+            counts.tool_call_pii_inputs += u64::from(either.any && !proposed.pii.any);
+            counts.combined_pii_signals += u64::from(either.combined && !proposed.pii.combined);
+            (proposed.tool_name.clone(), either)
+        } else {
+            counts.tool_call_pii_inputs += u64::from(found.any);
+            counts.combined_pii_signals += u64::from(found.combined);
+            (self.count_new_call(name, tool_class, counts), found)
+        };
+        self.pending.insert(
+            key,
+            PendingCall {
+                signature: fingerprint.finalize().into(),
+                risk,
+                tool: tool_class,
+                tool_name,
+                pii,
+                history_index,
+                operation,
+                replay,
+                exact_test,
+            },
+        );
+        debug_assert!(self.pending.len() <= PENDING_MAX);
+        Ok(())
+    }
+
+    /// Counts a call that is not known yet and returns the name to report it with.
+    fn count_new_call(&mut self, name: &str, class: ToolClass, counts: &mut Counts) -> String {
         self.session_metrics.tool_calls = self.session_metrics.tool_calls.saturating_add(1);
         if matches!(
             name.trim().to_ascii_lowercase().as_str(),
@@ -1201,7 +1241,7 @@ impl RecordState {
             self.session_metrics.sub_agents = self.session_metrics.sub_agents.saturating_add(1);
         }
         let raw_tool: String = name.trim().chars().take(32).collect();
-        let tool_name = sanitize_tool_name(&raw_tool, tool_class);
+        let tool_name = sanitize_tool_name(&raw_tool, class);
         if !tool_name.is_empty() {
             counts
                 .tool_stats
@@ -1213,21 +1253,7 @@ impl RecordState {
         if self.turn_calls == 50 {
             counts.turns_with_fifty_plus_calls += 1;
         }
-        self.pending.insert(
-            key,
-            PendingCall {
-                signature: fingerprint.finalize().into(),
-                risk,
-                tool: tool_class,
-                tool_name,
-                history_index,
-                operation,
-                replay,
-                exact_test,
-            },
-        );
-        debug_assert!(self.pending.len() <= PENDING_MAX);
-        Ok(())
+        tool_name
     }
 
     /// Adds the size of a call's result. Call this before `result`, which forgets

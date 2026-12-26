@@ -59,6 +59,11 @@ and this project adheres to
   every model. Turns without a model to compare with are left out, and a note
   says so. Sessions already scanned are scanned again.
 - Amounts of exactly half a cent now always round up.
+- Antigravity tool calls no longer count twice in the project totals.
+  Antigravity records a call when the model proposes it and again when it runs,
+  and only the totals of each agent counted it once. The share of failed calls
+  behind the potential savings, the calls of each tool and the number of
+  subagents were affected too. Sessions already scanned are scanned again.
 
 ### Added
 
