@@ -8,28 +8,7 @@ and this project adheres to
 
 ## [Unreleased]
 
-### Fixed
-
-- Rules in the hooks no longer stop working when the local record of hook events
-  (`hook-events.jsonl`) reaches 8 MB. The full file becomes
-  `hook-events.old.jsonl` and a new one starts. A rule also no longer misses a
-  call when many hooks run at the same moment.
-- "Tested after the last edit" finds more test runs. It and the hooks now know
-  `node --test`, `tsx --test`, `node node_modules/vitest/vitest.mjs`,
-  `python3.12` and the like, and flags of Python before `-m`, and they read the
-  summaries of unittest and `node --test`. When the scan can't follow how a test
-  was started, as with `ssh` or a shell function, a clear summary of the runner
-  that the command names now counts. The next scan reads your sessions again.
-- "Tested after the last edit" now reads the output of a test when another
-  command sets the exit status, such as `cargo test | tail`, instead of saying
-  "result hidden". It and the hooks now also read the summary of `bun test`. The
-  next scan reads your sessions again.
-- "Tested after the last edit" reads omp sessions better: it finds the files
-  inside an edit, so edits of documents count as such, and applied `ast_edit`
-  changes count. For all agents, a command that still runs in the background,
-  such as `cargo test &`, no longer counts as a passed test, and an edit of a
-  scratch file in a temporary folder needs no test. The next scan reads your
-  sessions again.
+## [0.8.14] - 2026-12-26
 
 ### Added
 
@@ -61,6 +40,67 @@ and this project adheres to
   [Before and after](docs/guide.md#before-and-after).
 - 30 days after you apply a suggestion that your workspace sent, the workspace
   gets the number of sessions before and after, and how many had a match.
+- A scan now names what to look at: a model whose calls often fail, what omp
+  spends on requests beside the conversation, a tool whose approvals nobody
+  could answer, and the sessions that hold most of the spend. Each has its
+  counts and one step. See them in `gentrail scan --text`, on the **Problems**
+  page of the terminal UI, and under `findings` in `gentrail scan --json`. They
+  stay on your computer. See [Named problems](docs/guide.md#named-problems).
+- A suggestion that you send from your workspace's web app now shows in the
+  terminal UI under **Suggestions**, key `w`. You approve it on your computer,
+  with the same ID on both sides, and the web app sees that it is applied,
+  rolled back or dismissed. `gentrail recommendations --workspace` lists them.
+  See
+  [Suggestions from your workspace](docs/guide.md#suggestions-from-your-workspace).
+- The scan now explains the potential savings. `scan --text`, the prompt of
+  `fix` and the terminal UI show the rate, the cost it applies to, the overlap
+  and the confidence of each part. `scan --json` also has the usage, prices and
+  assumptions behind it in `usage.potential_savings_parts`, so you can work out
+  the total yourself.
+- `scan --json` now has `coverage.by_agent`, with the coverage gaps of each
+  scanned agent. Files of custom harnesses are under `custom`. The `connect`
+  upload is unchanged.
+- `scan --json` now splits risky actions by category and by the tool whose input
+  had the match, and personal data matches by kind. The parts add up to the
+  totals, with `unknown` for what the history doesn't show. Sessions already
+  scanned are scanned again.
+- `scan --json` now has `usage.supporting_requests`, the part of the tokens and
+  spend that omp used beside the conversation, such as for titles and recaps. It
+  is split by the purpose that omp recorded and was already in the totals.
+- `scan --json` now has `usage.failed_model_calls`, the model calls of pi and
+  omp that ended in an error, by model. The requests that omp makes beside the
+  conversation, such as for titles, count too. It is `null` for agents that
+  don't record how a call ended. The other totals are unchanged. Sessions
+  already scanned are scanned again.
+- `history-import` and the usage reports of the pi and omp extension now also
+  say how many model calls failed, including those beside the conversation. Only
+  the model name and the counts are sent, never the error. The next usage record
+  of the session carries them, so failures after the last answer are sent once
+  the session goes on. Importing again fills in sessions that were already
+  imported and counts nothing twice.
+- `scan --json` now has `usage.tool_output_sizes`, the number of tool outputs
+  with a known size, their characters and how many had more than 20,000
+  characters, in total and by the kind of tool. The other totals are unchanged.
+- `scan --json` now has `tool_approvals` for each agent: how many tool calls of
+  omp waited for approval, how many were denied, by whom and for which kind of
+  tool. It shows runs without an interactive UI, where nobody could approve. It
+  is `null` for agents that don't record approvals.
+- `scan --json` now has `usage.plan_limits`, the plan and the limits that Codex
+  last recorded in its session files, with the part used and the time of the
+  reset. It is `null` if Codex recorded none.
+- A connected Codex or Claude Code now also sends how much of your plan limits
+  is used, so that you see it on your own Home. Nobody else can see it. It never
+  sends a credit balance, an account or a prompt. `gentrail plan-limits off`
+  stops it, and `gentrail plan-limits status` shows when it was last sent.
+- `gentrail status-line install` lets Claude Code give your plan limits to
+  Gentrail, which then also shows them in `usage.plan_limits`. Your own status
+  line command keeps running, and `gentrail status-line remove` puts it back.
+  Nothing else in Gentrail turns this on.
+- `history-import` and connected hooks now also send how many characters of text
+  a tool's output had, never the text. The size is left out if the history or
+  the hook doesn't show the whole text that the model got. Importing again fills
+  in the size of tool calls that were already imported. Run `gentrail setup`
+  again for pi and omp to report sizes live.
 
 ### Changed
 
@@ -89,6 +129,26 @@ and this project adheres to
 
 ### Fixed
 
+- Rules in the hooks no longer stop working when the local record of hook events
+  (`hook-events.jsonl`) reaches 8 MB. The full file becomes
+  `hook-events.old.jsonl` and a new one starts. A rule also no longer misses a
+  call when many hooks run at the same moment.
+- "Tested after the last edit" finds more test runs. It and the hooks now know
+  `node --test`, `tsx --test`, `node node_modules/vitest/vitest.mjs`,
+  `python3.12` and the like, and flags of Python before `-m`, and they read the
+  summaries of unittest and `node --test`. When the scan can't follow how a test
+  was started, as with `ssh` or a shell function, a clear summary of the runner
+  that the command names now counts. The next scan reads your sessions again.
+- "Tested after the last edit" now reads the output of a test when another
+  command sets the exit status, such as `cargo test | tail`, instead of saying
+  "result hidden". It and the hooks now also read the summary of `bun test`. The
+  next scan reads your sessions again.
+- "Tested after the last edit" reads omp sessions better: it finds the files
+  inside an edit, so edits of documents count as such, and applied `ast_edit`
+  changes count. For all agents, a command that still runs in the background,
+  such as `cargo test &`, no longer counts as a passed test, and an edit of a
+  scratch file in a temporary folder needs no test. The next scan reads your
+  sessions again.
 - "Tested after the last edit" counts the edits and tests of omp subagents for
   the session that started them. Each subagent counted as a session of its own,
   so its edits showed as unknown even when the main session tested them. The
@@ -198,70 +258,6 @@ and this project adheres to
   and only the totals of each agent counted it once. The share of failed calls
   behind the potential savings, the calls of each tool and the number of
   subagents were affected too. Sessions already scanned are scanned again.
-
-### Added
-
-- A scan now names what to look at: a model whose calls often fail, what omp
-  spends on requests beside the conversation, a tool whose approvals nobody
-  could answer, and the sessions that hold most of the spend. Each has its
-  counts and one step. See them in `gentrail scan --text`, on the **Problems**
-  page of the terminal UI, and under `findings` in `gentrail scan --json`. They
-  stay on your computer. See [Named problems](docs/guide.md#named-problems).
-- A suggestion that you send from your workspace's web app now shows in the
-  terminal UI under **Suggestions**, key `w`. You approve it on your computer,
-  with the same ID on both sides, and the web app sees that it is applied,
-  rolled back or dismissed. `gentrail recommendations --workspace` lists them.
-  See
-  [Suggestions from your workspace](docs/guide.md#suggestions-from-your-workspace).
-- The scan now explains the potential savings. `scan --text`, the prompt of
-  `fix` and the terminal UI show the rate, the cost it applies to, the overlap
-  and the confidence of each part. `scan --json` also has the usage, prices and
-  assumptions behind it in `usage.potential_savings_parts`, so you can work out
-  the total yourself.
-- `scan --json` now has `coverage.by_agent`, with the coverage gaps of each
-  scanned agent. Files of custom harnesses are under `custom`. The `connect`
-  upload is unchanged.
-- `scan --json` now splits risky actions by category and by the tool whose input
-  had the match, and personal data matches by kind. The parts add up to the
-  totals, with `unknown` for what the history doesn't show. Sessions already
-  scanned are scanned again.
-- `scan --json` now has `usage.supporting_requests`, the part of the tokens and
-  spend that omp used beside the conversation, such as for titles and recaps. It
-  is split by the purpose that omp recorded and was already in the totals.
-- `scan --json` now has `usage.failed_model_calls`, the model calls of pi and
-  omp that ended in an error, by model. The requests that omp makes beside the
-  conversation, such as for titles, count too. It is `null` for agents that
-  don't record how a call ended. The other totals are unchanged. Sessions
-  already scanned are scanned again.
-- `history-import` and the usage reports of the pi and omp extension now also
-  say how many model calls failed, including those beside the conversation. Only
-  the model name and the counts are sent, never the error. The next usage record
-  of the session carries them, so failures after the last answer are sent once
-  the session goes on. Importing again fills in sessions that were already
-  imported and counts nothing twice.
-- `scan --json` now has `usage.tool_output_sizes`, the number of tool outputs
-  with a known size, their characters and how many had more than 20,000
-  characters, in total and by the kind of tool. The other totals are unchanged.
-- `scan --json` now has `tool_approvals` for each agent: how many tool calls of
-  omp waited for approval, how many were denied, by whom and for which kind of
-  tool. It shows runs without an interactive UI, where nobody could approve. It
-  is `null` for agents that don't record approvals.
-- `scan --json` now has `usage.plan_limits`, the plan and the limits that Codex
-  last recorded in its session files, with the part used and the time of the
-  reset. It is `null` if Codex recorded none.
-- A connected Codex or Claude Code now also sends how much of your plan limits
-  is used, so that you see it on your own Home. Nobody else can see it. It never
-  sends a credit balance, an account or a prompt. `gentrail plan-limits off`
-  stops it, and `gentrail plan-limits status` shows when it was last sent.
-- `gentrail status-line install` lets Claude Code give your plan limits to
-  Gentrail, which then also shows them in `usage.plan_limits`. Your own status
-  line command keeps running, and `gentrail status-line remove` puts it back.
-  Nothing else in Gentrail turns this on.
-- `history-import` and connected hooks now also send how many characters of text
-  a tool's output had, never the text. The size is left out if the history or
-  the hook doesn't show the whole text that the model got. Importing again fills
-  in the size of tool calls that were already imported. Run `gentrail setup`
-  again for pi and omp to report sizes live.
 
 ## [0.8.13] - 2026-12-24
 
