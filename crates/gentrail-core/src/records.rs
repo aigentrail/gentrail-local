@@ -13,6 +13,7 @@ use crate::agent::{Diagnostics, RiskPattern, ToolClass};
 use crate::pii::Match;
 use crate::report::{Counts, Coverage, Report, Source};
 use crate::usage::{Response, Tokens};
+use crate::verification::{Act, At, Timeline};
 
 use crate::scan::RECORD_BYTES_MAX;
 const PENDING_MAX: usize = 4096;
@@ -34,6 +35,8 @@ struct PendingCall {
     operation: crate::analysis::Operation,
     replay: [Option<(crate::test_signal::Tool, bool)>; 2],
     exact_test: Option<crate::test_signal::ExactTest>,
+    act: Act,
+    at: At,
 }
 
 /// What the PII checks found in the input of a call.
@@ -101,6 +104,9 @@ pub struct RecordState {
     first_ts: Option<DateTime<Utc>>,
     last_ts: Option<DateTime<Utc>>,
     saw_sidechain: bool,
+    checks: Timeline,
+    /// Orders calls with the same time.
+    calls_ordered: u32,
     session_metrics: crate::report::ProjectMetrics,
     /// Codex reports usage as running totals.
     rollout: crate::codex_rollout::Rollout,
@@ -326,6 +332,9 @@ struct Payload<'a> {
     source: Option<&'a RawValue>,
     #[serde(borrow)]
     parent_thread_id: Option<Cow<'a, str>>,
+    // Raw: another kind of payload can give `id` any shape.
+    #[serde(borrow)]
+    id: Option<&'a RawValue>,
     #[serde(borrow)]
     cwd: Option<&'a RawValue>,
 }
@@ -358,6 +367,9 @@ struct Entry<'a> {
     message: Option<Message<'a>>,
     #[serde(borrow)]
     payload: Option<Payload<'a>>,
+    // Claude Code gives a subagent's records the ID of the session above it.
+    #[serde(rename = "sessionId", borrow)]
+    session_id: Option<&'a RawValue>,
     // Only on the messages and `model_usage` records of pi and omp. They stay raw,
     // so another agent's field with the same name can't make a record invalid.
     #[serde(borrow)]
@@ -455,6 +467,12 @@ impl RecordState {
         Ok(())
     }
 
+    /// A record that we can't read can hold an edit.
+    pub(crate) fn mark_unreadable(&mut self) {
+        let time = self.last_ts.map_or(0, |time| time.timestamp_millis());
+        self.checks.unseen((time, self.calls_ordered));
+    }
+
     pub(crate) fn mark_subagent(&mut self) {
         self.saw_sidechain = true;
     }
@@ -467,6 +485,12 @@ impl RecordState {
             response.add_to(&mut metrics);
         }
         let counted = metrics.usage().tokens.is_some();
+        let mut checks = self.checks.clone();
+        let mut open: Vec<_> = self.pending.values().collect();
+        open.sort_by_key(|call| call.at);
+        for call in open {
+            checks.add(&call.act, call.at, None, "");
+        }
         if self.active || metrics.tool_calls > 0 || counted {
             metrics.sessions = 1;
             // Antigravity and old Codex versions leave out the counts altogether. The
@@ -488,7 +512,9 @@ impl RecordState {
                 .project_name
                 .clone()
                 .unwrap_or_else(|| "other".to_owned());
-            report.projects.entry(name).or_default().merge(&metrics);
+            let project = report.projects.entry(name).or_default();
+            project.merge(&metrics);
+            project.checks.push(checks);
         }
     }
 
@@ -566,6 +592,7 @@ impl RecordState {
             .map(Option::unwrap_or_default);
         let Some(entry) = entry else {
             report.coverage.invalid_records += 1;
+            self.mark_unreadable();
             self.frustration = Default::default();
             self.sequence.break_chain();
             return Ok(());
@@ -579,6 +606,7 @@ impl RecordState {
             return Ok(());
         };
         self.timestamp = Some(timestamp);
+        self.identify(&entry, source);
         let in_window = timestamp >= report.window_start && timestamp < report.window_end_exclusive;
         // Running totals need the records before the window as their baseline.
         if source == Source::Codex {
@@ -707,6 +735,7 @@ impl RecordState {
                 }
                 Content::InvalidBlocks | Content::Other => {
                     report.coverage.invalid_records += 1;
+                    self.mark_unreadable();
                     return Ok(());
                 }
             }
@@ -880,6 +909,48 @@ impl RecordState {
                 tokens,
                 ..Response::default()
             });
+        }
+    }
+
+    /// Which session this record belongs to, and whether a subagent wrote it.
+    fn identify(&mut self, entry: &Entry, source: Source) {
+        let text = |raw: Option<&RawValue>| {
+            raw_value(raw).and_then(|value| value.as_str().map(str::to_owned))
+        };
+        let kind = entry.kind.as_deref();
+        match source {
+            Source::Claude if matches!(kind, Some("user" | "assistant")) => {
+                let id = text(entry.session_id);
+                let parent = (entry.is_sidechain == Some(true)).then(|| id.clone());
+                self.checks.identify(
+                    id.as_deref(),
+                    parent.as_ref().map(|id| id.as_deref().unwrap_or_default()),
+                );
+            }
+            Source::Codex if kind == Some("session_meta") => {
+                let Some(payload) = &entry.payload else {
+                    return;
+                };
+                self.checks.identify(text(payload.id).as_deref(), None);
+                let spawned = raw_value(payload.source).and_then(|source| {
+                    source["subagent"]["thread_spawn"]["parent_thread_id"]
+                        .as_str()
+                        .map(str::to_owned)
+                });
+                let parent = payload.parent_thread_id.as_deref();
+                if let Some(parent) = parent.or(spawned.as_deref()) {
+                    self.checks.mark_subagent(parent);
+                }
+            }
+            Source::Pi | Source::Omp
+                if kind == Some("session")
+                    && (entry.is_sidechain == Some(true)
+                        || entry.is_subagent == Some(true)
+                        || entry.parent_tool_call_id.is_some()) =>
+            {
+                self.checks.mark_subagent("");
+            }
+            _ => {}
         }
     }
 
@@ -1168,6 +1239,15 @@ impl RecordState {
         use crate::test_signal::{self, Tool};
         let tool = Tool::for_call(self.source, name);
         let exact_test = test_signal::ExactTest::detect(operation, input);
+        let act = Act::of(self.source, name, input);
+        let at = match self.pending.get(&key) {
+            Some(previous) => previous.at,
+            None => {
+                self.calls_ordered = self.calls_ordered.saturating_add(1);
+                let time = self.timestamp.map_or(0, |time| time.timestamp_millis());
+                (time, self.calls_ordered - 1)
+            }
+        };
         let replay = [
             tool.map(|tool| (tool, test_signal::direct(operation))),
             (tool == Some(Tool::Pi)).then(|| (Tool::PiPython, test_signal::python3(input))),
@@ -1226,6 +1306,8 @@ impl RecordState {
                 operation,
                 replay,
                 exact_test,
+                act,
+                at,
             },
         );
         debug_assert!(self.pending.len() <= PENDING_MAX);
@@ -1332,6 +1414,9 @@ impl RecordState {
         // A result can be both unmatched and missing a status. Neither is a success.
         coverage.unmatched_tool_results += u64::from(pending.is_none());
         coverage.unknown_tool_outcomes += u64::from(failed.is_none());
+        if let Some(call) = &pending {
+            self.checks.add(&call.act, call.at, failed, output);
+        }
         let (Some(pending), Some(failed)) = (pending, failed) else {
             self.sequence.break_chain();
             self.frustration.outcome(false, &mut counts.frustration);
@@ -1648,6 +1733,7 @@ mod tests {
             by_agent: Default::default(),
             facts: Default::default(),
             problems: Vec::new(),
+            verification: None,
         }
     }
 

@@ -1,5 +1,5 @@
 ---
-source: src/tui_recommendations_tests.rs
+source: crates/gentrail-tui/src/recommendations_tests.rs
 expression: terminal.backend().buffer()
 ---
 Buffer {
@@ -15,7 +15,7 @@ Buffer {
         " ▌     HIGH    AGENTS.md      Claude Code  48 matches                 ",
         "                                                                      ",
         "   [ ] Ask before sensitive operations                                ",
-        "       Corrections requested approval for sensitive operations.       ",
+        "       Messages after a failed call mentioned approval or secrets.    ",
         "       MEDIUM  AGENTS.md      Codex       7 matches                   ",
         "                                                                      ",
         "   [ ] Automate your edit-and-test routine                            ",
@@ -23,7 +23,7 @@ Buffer {
         "       MEDIUM  Skill          pi          7 matches                   ",
         "                                                                      ",
         "   [ ] Limit changes to the requested scope                           ",
-        "       Corrections requested a smaller change scope.                  ",
+        "       Messages after a failed call mentioned the change scope.       ",
         "       LOW     AGENTS.md      omp         2 matches                   ",
         "                                                                      ",
         " ^D Details  Space Toggle  a All/none                                 ",
@@ -53,7 +53,7 @@ Buffer {
         x: 3, y: 9, fg: Rgb(200, 202, 210), bg: Reset, modifier: NONE,
         x: 7, y: 9, fg: Rgb(242, 243, 246), bg: Reset, modifier: NONE,
         x: 1, y: 10, fg: Rgb(200, 202, 210), bg: Reset, modifier: NONE,
-        x: 63, y: 10, fg: Rgb(242, 243, 246), bg: Reset, modifier: NONE,
+        x: 66, y: 10, fg: Rgb(242, 243, 246), bg: Reset, modifier: NONE,
         x: 1, y: 11, fg: Rgb(200, 202, 210), bg: Reset, modifier: NONE,
         x: 7, y: 11, fg: Rgb(255, 194, 0), bg: Reset, modifier: BOLD,
         x: 13, y: 11, fg: Rgb(96, 118, 255), bg: Reset, modifier: NONE,
@@ -71,7 +71,7 @@ Buffer {
         x: 3, y: 17, fg: Rgb(200, 202, 210), bg: Reset, modifier: NONE,
         x: 7, y: 17, fg: Rgb(242, 243, 246), bg: Reset, modifier: NONE,
         x: 1, y: 18, fg: Rgb(200, 202, 210), bg: Reset, modifier: NONE,
-        x: 52, y: 18, fg: Rgb(242, 243, 246), bg: Reset, modifier: NONE,
+        x: 63, y: 18, fg: Rgb(242, 243, 246), bg: Reset, modifier: NONE,
         x: 1, y: 19, fg: Rgb(200, 202, 210), bg: Reset, modifier: NONE,
         x: 7, y: 19, fg: Rgb(200, 202, 210), bg: Reset, modifier: BOLD,
         x: 13, y: 19, fg: Rgb(96, 118, 255), bg: Reset, modifier: NONE,

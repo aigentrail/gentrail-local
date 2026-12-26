@@ -83,6 +83,10 @@ pub struct ProjectMetrics {
     /// Times of the first and last record that these totals include.
     #[serde(default)]
     pub span: Option<(DateTime<Utc>, DateTime<Utc>)>,
+    /// What each session file in these totals edited and tested. `merge` leaves
+    /// it out, so only the totals of one file hold it, and `Facts` reads it.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub checks: Vec<crate::verification::Timeline>,
 }
 
 #[derive(Clone, Copy, Default, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -373,6 +377,10 @@ pub struct Report {
     /// output shows them.
     #[serde(skip)]
     pub problems: Vec<crate::findings::Problem>,
+    /// Sessions with edits, by whether a test passed after the last one. Only a
+    /// scan with local history fills it, and only local output shows it.
+    #[serde(skip)]
+    pub verification: Option<crate::verification::Summary>,
 }
 
 #[derive(Clone, Default, Debug, PartialEq, Eq)]
@@ -523,7 +531,29 @@ impl Report {
             })
     }
 
+    /// The tool with the most failed calls, for the savings from failed calls.
+    pub fn most_failed_tool(&self) -> Option<String> {
+        let total = self.totals();
+        let (name, stats) = total
+            .tool_stats
+            .iter()
+            .filter(|(_, stats)| stats.failures > 0)
+            .max_by_key(|(name, stats)| (stats.failures, std::cmp::Reverse(*name)))?;
+        Some(format!(
+            "Most failed tool calls: `{}`, {} of {}",
+            crate::findings::plain_name(name),
+            format_count(stats.failures),
+            format_count(total.failed_tool_calls)
+        ))
+    }
+
+    /// The report without names, so that it can go into a prompt for an agent.
     pub fn plain_text(&self, scope: &Scope) -> String {
+        self.text(scope, None)
+    }
+
+    /// `most_failed` is a line with the name of a tool, for a person to read.
+    pub(crate) fn text(&self, scope: &Scope, most_failed: Option<String>) -> String {
         let mut output = format!(
             "gentrail / local scan\n{} — {} · UTC, end exclusive\nScope: {} · last 30 days · source logs read-only\n\n",
             self.window_start.format("%Y-%m-%d"),
@@ -578,6 +608,14 @@ impl Report {
                 output.push('\n');
             }
         }
+        if let Some(verification) = &self.verification {
+            output.push('\n');
+            for (index, line) in verification.lines().iter().enumerate() {
+                output.push_str(if index == 0 { "" } else { "  " });
+                output.push_str(line);
+                output.push('\n');
+            }
+        }
         if !self.projects.is_empty() {
             let usage = self.usage();
             output.push_str("\nTokens & spend: ");
@@ -606,8 +644,12 @@ impl Report {
                 }
                 output.push('\n');
             }
-            for row in usage.savings_rows() {
+            let rows = usage.savings_rows();
+            for row in &rows {
                 output.push_str(&format!("  {row}\n"));
+            }
+            if let Some(line) = most_failed.filter(|_| !rows.is_empty()) {
+                output.push_str(&format!("  {line}\n"));
             }
         }
 

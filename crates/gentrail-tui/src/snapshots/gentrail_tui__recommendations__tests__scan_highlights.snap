@@ -1,5 +1,5 @@
 ---
-source: src/tui_recommendations_tests.rs
+source: crates/gentrail-tui/src/recommendations_tests.rs
 expression: terminal.backend().buffer()
 ---
 Buffer {
@@ -14,7 +14,7 @@ Buffer {
         " ▌     HIGH    AGENTS.md      Claude Code  48 matches                 ",
         "                                                                      ",
         "   [ ] Ask before sensitive operations                                ",
-        "       Corrections requested approval for sensitive operations.       ",
+        "       Messages after a failed call mentioned approval or secrets.    ",
         "       MEDIUM  AGENTS.md      Codex       7 matches                   ",
         "                                                                      ",
         "                                                                      ",
@@ -47,7 +47,7 @@ Buffer {
         x: 3, y: 8, fg: Rgb(200, 202, 210), bg: Reset, modifier: NONE,
         x: 7, y: 8, fg: Rgb(242, 243, 246), bg: Reset, modifier: NONE,
         x: 1, y: 9, fg: Rgb(200, 202, 210), bg: Reset, modifier: NONE,
-        x: 63, y: 9, fg: Rgb(242, 243, 246), bg: Reset, modifier: NONE,
+        x: 66, y: 9, fg: Rgb(242, 243, 246), bg: Reset, modifier: NONE,
         x: 1, y: 10, fg: Rgb(200, 202, 210), bg: Reset, modifier: NONE,
         x: 7, y: 10, fg: Rgb(255, 194, 0), bg: Reset, modifier: BOLD,
         x: 13, y: 10, fg: Rgb(96, 118, 255), bg: Reset, modifier: NONE,

@@ -40,6 +40,11 @@ fn dry_run_and_decline_keep_exact_redacted_summary_local() -> Result<(), Box<dyn
         .as_object_mut()
         .and_then(|scan| scan.remove("findings"));
     assert_eq!(findings, Some(serde_json::json!([])));
+    // Nor whether the work was tested.
+    let tested = counts
+        .as_object_mut()
+        .and_then(|scan| scan.remove("verification"));
+    assert!(tested.is_some());
     // Nor the coverage of each agent.
     let agents = counts["coverage"]
         .as_object_mut()

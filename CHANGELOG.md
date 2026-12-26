@@ -8,6 +8,19 @@ and this project adheres to
 
 ## [Unreleased]
 
+### Added
+
+- The savings from failed calls name the tool that failed most, in
+  `gentrail scan --text` and the terminal UI. The name never goes into a prompt
+  for an agent.
+- The scorer summaries say what they counted, such as "You stopped the agent
+  within 10 seconds: 2 times" instead of "2 occurrences".
+- Scans show how often a test passed after the last edit of a session:
+  `gentrail scan --text`, `scan --json` (`verification`) and the See page of the
+  terminal UI. See
+  [Tested after the last edit](docs/guide.md#tested-after-the-last-edit). The
+  next scan reads your sessions again. Nothing of this is uploaded.
+
 ### Changed
 
 - `gentrail scan --text` shows one entry when two agents get the same advice,
@@ -15,9 +28,16 @@ and this project adheres to
 - "Correction turns" is now called "Messages after a failed call", which is what
   it counts. The six suggestions that came from it are off until the count is
   right. Saved decisions about them stay.
+- The scorer summary, the AI reviewer packet and the fix prompt give that count
+  as "your messages after a failed call", and no text calls those messages
+  corrections.
 
 ### Fixed
 
+- The rule that stops a commit or push after unchecked edits now knows tests
+  that `uv run`, `npx`, `poetry run`, `pnpm exec` and similar commands start,
+  more test programs such as `swift test`, and scripts such as
+  `scripts/test.sh`.
 - The rule that stops a commit or push after unchecked edits no longer takes a
   failed test for a passed one when the command hides its exit status, such as
   `cargo test | tail -5`, `cargo test || true` or `cargo test; echo done`.

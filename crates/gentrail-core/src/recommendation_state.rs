@@ -71,6 +71,8 @@ struct ReportEnrichments {
     projects: BTreeMap<String, crate::report::ProjectMetrics>,
     #[serde(default)]
     problems: Vec<crate::findings::Problem>,
+    #[serde(default)]
+    verification: Option<crate::verification::Summary>,
 }
 
 impl ReportEnrichments {
@@ -83,6 +85,7 @@ impl ReportEnrichments {
             agy: CountEnrichments::from_counts(&report.agy),
             projects: report.projects.clone(),
             problems: report.problems.clone(),
+            verification: report.verification.clone(),
         }
     }
 
@@ -94,6 +97,7 @@ impl ReportEnrichments {
         self.agy.apply_to(&mut report.agy);
         report.projects = self.projects;
         report.problems = self.problems;
+        report.verification = self.verification;
     }
 }
 

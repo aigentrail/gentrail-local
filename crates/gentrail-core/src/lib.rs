@@ -43,11 +43,14 @@ pub mod result_size;
 pub mod savings;
 pub mod scan;
 pub mod scope;
+#[doc(hidden)]
+pub mod shell;
 mod sqlite_snapshot;
 pub mod structures;
 #[doc(hidden)]
 pub mod test_signal;
 pub mod usage;
+pub mod verification;
 pub mod workspace_suggestions;
 
 /// Version for people, with the exact build unless this is a release, such as

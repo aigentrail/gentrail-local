@@ -204,6 +204,11 @@ pub struct ScoredFinding {
     pub proposed_gate: GateAction,
 }
 
+fn times(count: u64) -> String {
+    let unit = if count == 1 { "time" } else { "times" };
+    format!("{} {unit}", format_count(count))
+}
+
 /// Evaluate all enabled scorers in `config` against `analysis` (historical simulation).
 pub fn score_analysis(analysis: &Analysis, config: &FactoryConfig) -> Vec<ScoredFinding> {
     let total = analysis.totals();
@@ -216,16 +221,16 @@ pub fn score_analysis(analysis: &Analysis, config: &FactoryConfig) -> Vec<Scored
             ScorerMetric::ToolFailureStreaks => (
                 total.frustration.tool_failure_streaks,
                 format!(
-                    "{} sequences · {} failed calls",
-                    format_count(total.frustration.tool_failure_streaks),
+                    "3 failed calls in a row: {} · {} failed calls",
+                    times(total.frustration.tool_failure_streaks),
                     format_count(total.failed_tool_calls)
                 ),
             ),
             ScorerMetric::RapidAborts => (
                 total.frustration.rapid_aborts,
                 format!(
-                    "{} occurrences",
-                    format_count(total.frustration.rapid_aborts)
+                    "You stopped the agent within 10 seconds: {}",
+                    times(total.frustration.rapid_aborts)
                 ),
             ),
             ScorerMetric::TurnsWithFiftyPlusCalls => (
@@ -237,12 +242,15 @@ pub fn score_analysis(analysis: &Analysis, config: &FactoryConfig) -> Vec<Scored
             ),
             ScorerMetric::RepeatedToolApproaches => (
                 total.repeated_tool_approaches,
-                format!("{} sequences", format_count(total.repeated_tool_approaches)),
+                format!(
+                    "A tool failed 3 times in a row with different input: {}",
+                    times(total.repeated_tool_approaches)
+                ),
             ),
             ScorerMetric::CorrectionTurns => (
                 total.frustration.correction_turns,
                 format!(
-                    "{} messages",
+                    "your messages after a failed call: {}",
                     format_count(total.frustration.correction_turns)
                 ),
             ),
@@ -372,6 +380,7 @@ mod tests {
                 by_agent: Default::default(),
                 facts: Default::default(),
                 problems: Vec::new(),
+                verification: None,
             })
         };
 
@@ -478,6 +487,7 @@ mod tests {
             by_agent: Default::default(),
             facts: Default::default(),
             problems: Vec::new(),
+            verification: None,
         });
         let findings = score_analysis(&analysis, &config);
         let expected = (failures * 100 / calls) >= u64::from(min_rate_pct) && failures >= threshold;

@@ -1,6 +1,7 @@
 #![allow(clippy::unwrap_used)]
 mod support;
 
+use gentrail_core::factory::{FactoryConfig, score_analysis};
 use gentrail_core::{llm_scan, recommendation_state};
 use gentrail_local::{
     analysis::{self, Analysis, Recommendation, State},
@@ -232,6 +233,8 @@ fn uploads_do_not_carry_the_new_fields() {
             "composer-prediction",
             "findings",
             "problems",
+            "verification",
+            "unchecked_ship",
         ] {
             assert!(!sent.contains(local), "{local}: {sent}");
         }
@@ -316,4 +319,96 @@ fn a_report_saved_by_an_older_version_still_opens() {
         .unwrap()
         .unwrap();
     assert!(saved.problems.is_empty());
+}
+
+// Regression: a thank-you after a failed call was shown as a correction.
+#[test]
+fn a_thank_you_after_a_failed_call_is_not_called_a_correction() {
+    let home = tempfile::tempdir().unwrap();
+    for session in ["one", "two"] {
+        write(
+            home.path(),
+            "omp",
+            session,
+            "/work/made-up-shop",
+            &[
+                json!({"type":"message","message":{"role":"user",
+                    "content":[{"type":"text","text":"start"}]}}),
+                json!({"type":"message","message":{"role":"assistant","model":"made-up-small",
+                    "content":[{"type":"toolCall","id":"a","name":"bash",
+                        "arguments":{"command":"ls"}}]}}),
+                json!({"type":"message","message":{"role":"toolResult","toolCallId":"a",
+                    "toolName":"bash","isError":true,"content":[]}}),
+                json!({"type":"message","message":{"role":"user",
+                    "content":[{"type":"text","text":"Perfect, thank you. The tests look great"}]}}),
+            ],
+        );
+    }
+    let analysis = scan(home.path());
+    let scored = score_analysis(&analysis, &FactoryConfig::default());
+    let shown = scored
+        .iter()
+        .find(|finding| finding.scorer_id == "user-corrections")
+        .unwrap();
+    assert_eq!(shown.rule_name, "Messages after a failed call");
+    assert_eq!(shown.signal_summary, "your messages after a failed call: 2");
+    let packet = llm_scan::build_evidence_packet(&analysis, home.path());
+    assert!(
+        packet.contains("your messages after a failed call: 2"),
+        "{packet}"
+    );
+    assert!(
+        analysis
+            .recommendations
+            .iter()
+            .all(|item| !item.id.contains("corrections"))
+    );
+}
+
+// Regression: these texts gave a number without saying of what.
+#[test]
+fn counts_say_what_was_counted_and_only_a_person_gets_the_tool_name() {
+    let home = tempfile::tempdir().unwrap();
+    let records: Vec<_> = ["a", "b", "c"]
+        .into_iter()
+        .flat_map(|id| {
+            [
+                json!({"type":"message","message":{"role":"assistant","model":"made-up-small",
+                    "usage":{"input":100,"output":10,"cost":{"total":3.0}},
+                    "content":[{"type":"toolCall","id":id,"name":"made_up\u{1b}_tool",
+                        "arguments":{"target":id}}]}}),
+                json!({"type":"message","message":{"role":"toolResult","toolCallId":id,
+                    "toolName":"made_up\u{1b}_tool","isError":true,"content":[]}}),
+            ]
+        })
+        .collect();
+    write(home.path(), "omp", "one", "/work/api", &records);
+    let text = gentrail(home.path(), &["scan", "--text"]);
+    let line = text.lines().find(|line| line.contains("Most failed"));
+    let line = line.unwrap_or_else(|| panic!("{text}"));
+    assert!(
+        line.contains("_tool`, 3 of 3") && !line.contains('\u{1b}'),
+        "{line:?}"
+    );
+
+    let mut analysis = scan(home.path());
+    analysis.report.omp.frustration.rapid_aborts = 2;
+    let shown: Vec<_> = score_analysis(&analysis, &FactoryConfig::default())
+        .into_iter()
+        .map(|finding| finding.signal_summary)
+        .collect();
+    for expected in [
+        "3 failed calls in a row: 1 time · 3 failed calls",
+        "A tool failed 3 times in a row with different input: 1 time",
+        "You stopped the agent within 10 seconds: 2 times",
+    ] {
+        assert!(shown.iter().any(|summary| summary == expected), "{shown:?}");
+    }
+    for prompt in [
+        llm_scan::build_evidence_packet(&analysis, home.path()),
+        fix::prompt(&analysis.report, &Scope::User),
+        fix::workflow_prompt(&analysis, &Scope::User),
+    ] {
+        assert!(!prompt.contains("Most failed"), "{prompt}");
+    }
 }

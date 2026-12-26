@@ -14,6 +14,7 @@ pub(super) fn report() -> Report {
         by_agent: Default::default(),
         facts: Default::default(),
         problems: Vec::new(),
+        verification: None,
         window_start: end - chrono::Duration::days(30),
         window_end_exclusive: end,
         claude: Counts {

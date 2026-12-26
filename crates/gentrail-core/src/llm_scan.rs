@@ -51,7 +51,7 @@ pub fn build_evidence_packet(analysis: &Analysis, home: &Path) -> String {
         }
     ));
     out.push_str(&format!(
-        "- Friction: {} messages after a failed call, {} repeated prompts, {} rapid aborts, {} failure streaks\n",
+        "- Friction: your messages after a failed call: {}, {} repeated prompts, {} rapid aborts, {} failure streaks\n",
         total.frustration.correction_turns,
         total.frustration.repeated_prompts,
         total.frustration.rapid_aborts,

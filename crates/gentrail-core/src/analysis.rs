@@ -241,7 +241,7 @@ impl Analysis {
             ));
         }
         output.push('\n');
-        output.push_str(&self.report.plain_text(scope));
+        output.push_str(&self.report.text(scope, self.report.most_failed_tool()));
         output
     }
 }
@@ -520,12 +520,12 @@ impl Pattern {
 
     fn reason(self) -> &'static str {
         match self {
-            Self::Tests => "Corrections requested tests or verification.",
-            Self::Formatting => "Corrections requested formatting or lint fixes.",
-            Self::Scope => "Corrections requested a smaller change scope.",
-            Self::Context => "Corrections requested narrower searches or less context.",
-            Self::Safety => "Corrections requested approval for sensitive operations.",
-            Self::Team => "Corrections requested documentation or handoff details.",
+            Self::Tests => "Messages after a failed call mentioned tests.",
+            Self::Formatting => "Messages after a failed call mentioned formatting or lint.",
+            Self::Scope => "Messages after a failed call mentioned the change scope.",
+            Self::Context => "Messages after a failed call mentioned context or output.",
+            Self::Safety => "Messages after a failed call mentioned approval or secrets.",
+            Self::Team => "Messages after a failed call mentioned docs or a handoff.",
             Self::EditTest => "File reads and edits were followed by passing tests.",
             Self::GenerateTest => "Tests passed after generating project artifacts.",
             Self::FormatTest => "Tests passed after formatting changes.",

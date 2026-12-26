@@ -276,10 +276,49 @@ Names come from your session files, so Gentrail treats them as text only. It
 shows them shortened and on one line, never writes them into an instruction file
 or a prompt for an agent, and doesn't upload these entries.
 
-Six suggestions that came from "corrections" are off for now. That count is of
-the messages that you sent after a failed call, so a thank-you counted too. The
-reports now call it by that name. Decisions that you saved about these
-suggestions stay, and a change that you applied from one stays tracked.
+Six suggestions are off for now. They came from the messages that you sent after
+a failed call, so a thank-you counted too. The reports call that count by this
+name and don't call those messages corrections. Decisions that you saved about
+these suggestions stay, and a change that you applied from one stays tracked.
+
+## Tested after the last edit
+
+For each session of the last 30 days that edited code, Gentrail looks at what
+came after its last edit. The result is one line in `gentrail scan --text` and
+on the **See** page of the terminal UI, such as
+`Tested after the last edit: 18 verified, 6 not verified, 11 unknown`.
+
+- **Verified:** a test passed, and Gentrail could read that result.
+- **Not verified:** the last check failed, or the agent committed or pushed with
+  no check that we know after the edit.
+- **Unknown:** everything else, with one reason.
+
+| Reason               | In the JSON          | Meaning                                                                                   |
+| -------------------- | -------------------- | ----------------------------------------------------------------------------------------- |
+| no check seen        | `no_check_seen`      | No check ran after the last edit of code, or a commit came before the test.               |
+| result hidden        | `result_hidden`      | The command hides the exit status of the check, such as `cargo test \| tail`.             |
+| only a build or lint | `weaker_check_only`  | A build, lint or type check passed, but no test ran.                                      |
+| no result recorded   | `no_result_recorded` | The call has no result, such as one that was stopped or left running in the background.   |
+| only docs edited     | `only_docs_edited`   | Only documents such as Markdown files were edited.                                        |
+| incomplete data      | `incomplete_data`    | A record can't be read, a subagent may have edited, or a shell command rewrote code late. |
+
+A percentage is shown only when unknown is at most half. It is the share of
+verified among verified and not verified.
+
+An edit of documents after a passing test changes nothing.
+
+Limits: Gentrail knows a list of test, build and lint commands, also when
+`uv run`, `npx` or a similar command starts them, and scripts of the project
+whose name says that they test, such as `scripts/test.sh`. Another command
+counts as no check. It doesn't look at output to find a result that the command
+hides. It finds the edits of a subagent only for Claude Code and Codex; for the
+others a subagent call after the last test gives unknown. It reads Codex
+commands from shell calls, not from scripts of its `exec` tool.
+
+`gentrail scan --json` has the counts under `verification`:
+`sessions_with_edits`, `verified`, `not_verified`, `unknown`, `unknown_reasons`
+and `verified_percent` (`null` when no percentage is shown). Without a session
+with edits it has only `sessions_with_edits`. This stays on your computer.
 
 ## Command-line tools
 
@@ -383,6 +422,9 @@ exit status, only the summary of `cargo test`, nextest, `go test`, pytest, Jest
 or Vitest can show that it passed. When the agent reports no status, as Codex
 does, a check that runs alone counts unless its output shows a failure. A file
 that a shell command changes, for example with `sed -i`, isn't seen as an edit.
+Tests that `uv run`, `npx` or a similar command starts count too, and so do
+scripts of the project whose name says that they test, such as
+`scripts/test.sh`.
 
 Patterns in rules use a subset of the syntax of Go's `regexp`. The only flag is
 `(?i)` at the start of a pattern, which ignores upper and lower case.

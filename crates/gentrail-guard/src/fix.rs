@@ -494,7 +494,7 @@ fn append_evidence_sections(
         }
     }
     output.push_str(&format!(
-        "\nTurn & behavioral signals:\n- Main user messages: {} ({} internal advisor messages excluded)\n- Turns with errors: {}, Turns with 3+ errors: {}, Turns with 50+ calls: {}\n- Failure streaks: {}, Rapid aborts: {}, Repeated prompts: {}, Post-failure turns: {}, Repeated tool approaches: {}\n",
+        "\nTurn & behavioral signals:\n- Main user messages: {} ({} internal advisor messages excluded)\n- Turns with errors: {}, Turns with 3+ errors: {}, Turns with 50+ calls: {}\n- Failure streaks: {}, Rapid aborts: {}, Repeated prompts: {}, Your messages after a failed call: {}, Repeated tool approaches: {}\n",
         totals.tasks,
         totals.internal_advisor_messages,
         totals.turns_with_errors,
