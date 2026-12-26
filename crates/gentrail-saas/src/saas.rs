@@ -8,6 +8,7 @@ mod call_outcomes;
 mod conversations;
 mod coverage;
 mod fast_jsonl;
+pub mod guard_controls;
 pub mod live;
 pub mod live_usage;
 mod multi;
