@@ -662,7 +662,6 @@ mod claude {
         let home = new_home();
         let binary = home.path().join("it's here/gentrail");
         fs::create_dir(binary.parent().unwrap()).unwrap();
-        fs::copy(support::gentrail_bin(), &binary).unwrap();
         let earlier = "cat; exit 4 # end";
         for before in [
             json!({}),
