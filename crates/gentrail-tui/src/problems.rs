@@ -21,6 +21,8 @@ pub(super) fn entries(analysis: &Analysis) -> Vec<&Problem> {
 pub(super) struct Panel {
     selected: usize,
     moved: bool,
+    /// `u` was pressed once. It ends the time after the change, so it asks again.
+    ending: bool,
     pager: Pager,
 }
 
@@ -78,7 +80,12 @@ impl Panel {
                 }
             }
             if selected {
-                let (key, label) = if change.is_some() {
+                let (key, label) = if change.is_some() && self.ending {
+                    (
+                        "u",
+                        "Press again if you changed it back. Any other key keeps it.",
+                    )
+                } else if change.is_some() {
                     ("u", "I changed it back")
                 } else {
                     ("i", "I did this")
@@ -107,6 +114,7 @@ impl Panel {
         configuration: &Configuration,
     ) -> Result<(), String> {
         let entries = entries(analysis);
+        let ending = std::mem::take(&mut self.ending);
         match code {
             KeyCode::Down | KeyCode::Char('j') if self.selected + 1 < entries.len() => {
                 self.selected += 1;
@@ -122,10 +130,15 @@ impl Panel {
                 };
                 let (home, scope) = (&configuration.home, &configuration.scope);
                 let end = analysis.window_end_exclusive;
+                let now = SystemTime::now().into();
+                let marked = analysis.ranking.changes.contains_key(&problem.id());
                 if key == 'i' {
-                    problem_changes::mark(home, scope, problem, end, SystemTime::now().into())?;
+                    problem_changes::mark(home, scope, problem, end, now)?;
+                } else if marked && ending {
+                    problem_changes::unmark(home, scope, problem, now)?;
                 } else {
-                    problem_changes::unmark(home, scope, problem)?;
+                    self.ending = marked;
+                    return Ok(());
                 }
                 let history = gentrail_core::history::History::open(home)?;
                 analysis.ranking.changes = problem_changes::list(&history, scope, end)?;

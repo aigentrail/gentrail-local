@@ -9,7 +9,7 @@ use crate::history::History;
 use crate::recommendation_state::scope_key;
 use crate::report::{CallOutcomes, Report};
 use crate::scope::Scope;
-use chrono::{DateTime, Utc};
+use chrono::{DateTime, Duration, Utc};
 use rusqlite::{Connection, TransactionBehavior, params};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
@@ -214,30 +214,55 @@ pub fn mark(
     if end > started {
         return Err("cannot track a future scan".into());
     }
-    let history = History::open(home)?;
-    let id = problem.id();
-    let mut row = load(&history.connection, scope)?
-        .remove(&id)
-        .unwrap_or_else(|| Row::new(problem));
-    if row.started.is_some() {
-        return Ok(());
-    }
-    if row.before.is_none() && row.end == end {
-        row.before = Some(row.counted.clone());
-    }
-    row.started = Some(started);
-    save(&history.connection, scope, &id, &row)
+    update(home, scope, problem, |row| {
+        if row.started.is_some() {
+            return;
+        }
+        if row.before.is_none() && row.end == end {
+            row.before = Some(row.counted.clone());
+        }
+        row.started = Some(started);
+    })
 }
 
-/// "I changed it back".
-pub fn unmark(home: &Path, scope: &Scope, problem: &Problem) -> Result<(), String> {
-    let history = History::open(home)?;
+/// "I changed it back". When it was a slip, corrected before the next scan, a
+/// later change takes new numbers from before.
+pub fn unmark(
+    home: &Path,
+    scope: &Scope,
+    problem: &Problem,
+    now: DateTime<Utc>,
+) -> Result<(), String> {
+    update(home, scope, problem, |row| {
+        let slip = row
+            .started
+            .is_some_and(|started| row.end <= started && now - started < Duration::days(1));
+        if slip {
+            row.before = None;
+        }
+        row.started = None;
+    })
+}
+
+fn update(
+    home: &Path,
+    scope: &Scope,
+    problem: &Problem,
+    change: impl FnOnce(&mut Row),
+) -> Result<(), String> {
+    let mut history = History::open(home)?;
+    // A scan can finish at the same time.
+    let db = history
+        .connection
+        .transaction_with_behavior(TransactionBehavior::Immediate)
+        .map_err(|_| ERROR)?;
     let id = problem.id();
-    let Some(mut row) = load(&history.connection, scope)?.remove(&id) else {
-        return Ok(());
-    };
-    row.started = None;
-    save(&history.connection, scope, &id, &row)
+    let mut row = load(&db, scope)?
+        .remove(&id)
+        .unwrap_or_else(|| Row::new(problem));
+    change(&mut row);
+    save(&db, scope, &id, &row)?;
+    db.commit().map_err(|_| ERROR.into())
 }
 
 /// The changes that the person has made, by the ID of the problem.

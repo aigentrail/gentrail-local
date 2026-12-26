@@ -132,13 +132,33 @@ fn a_failing_model_goes_from_collecting_to_a_comparison_and_back() {
     assert_eq!(saved[&problem.id()].comparison, ready);
     drop(history);
 
-    problem_changes::unmark(home, USER, &problem).unwrap();
+    problem_changes::unmark(home, USER, &problem, day(30)).unwrap();
     assert!(scan(home, day(31)).ranking.changes.is_empty());
     // Again: a new time after it, with the same numbers from before.
     problem_changes::mark(home, USER, &problem, day(31), day(31)).unwrap();
     let again = result(home, 31);
     assert_eq!((again.state, again.started), (State::Collecting, day(31)));
     assert_eq!(again.before, ready.before);
+}
+
+// Regression: a key pressed by mistake must not fix the numbers from before.
+#[test]
+fn a_slip_leaves_no_numbers_from_before() {
+    let home = tempfile::tempdir().unwrap();
+    let home = home.path();
+    for days in 1..=20 {
+        session(home, &format!("before-{days}"), -days, 1, &calls(4));
+    }
+    scan(home, day(0));
+    let problem = marked(home, "A model fails often");
+    problem_changes::unmark(home, USER, &problem, day(0)).unwrap();
+    for days in 0..20 {
+        session(home, &format!("later-{days}"), days, 1, &calls(1));
+    }
+    scan(home, day(30));
+    problem_changes::mark(home, USER, &problem, day(30), day(30)).unwrap();
+    let before = result(home, 30).before.unwrap();
+    assert_eq!((before.start, before.end), (day(0), day(30)));
 }
 
 #[test]

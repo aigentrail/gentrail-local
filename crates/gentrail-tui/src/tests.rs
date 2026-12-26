@@ -2561,6 +2561,12 @@ fn a_person_says_what_they_did_about_a_problem() -> Result<(), Box<dyn std::erro
         "{screen}"
     );
     assert!(screen.contains("u I changed it back"));
+    // One press asks, and another key keeps the change.
+    press(&mut app, KeyCode::Char('u'));
+    assert!(show(&mut app)?.contains("u Press again if you changed it back."));
+    press(&mut app, KeyCode::Char('k'));
+    assert!(show(&mut app)?.contains("u I changed it back"));
+    press(&mut app, KeyCode::Char('u'));
     press(&mut app, KeyCode::Char('u'));
     assert!(!show(&mut app)?.contains("You did this"));
 
@@ -2576,6 +2582,7 @@ fn a_person_says_what_they_did_about_a_problem() -> Result<(), Box<dyn std::erro
         insta::assert_snapshot!(format!("problems_{name}"), show(&mut app)?);
         if name == "ready" {
             // Nothing else is on the page once it is changed back.
+            press(&mut app, KeyCode::Char('u'));
             press(&mut app, KeyCode::Char('u'));
             assert!(app.view == View::ScanDetails);
         }

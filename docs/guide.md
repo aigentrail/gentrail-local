@@ -324,8 +324,8 @@ step. Gentrail doesn't change any setting for you.
 When you have done the step, select the problem on the **Problems** page and
 press `i` for **I did this**. The page then shows the numbers
 [before and after](#before-and-after), also when a later scan no longer lists
-the problem. Press `u` for **I changed it back** to end it. Both are kept only
-in the local history.
+the problem. Press `u` twice for **I changed it back** to end it. Both are kept
+only in the local history.
 
 | Problem                               | Shown when, in the last 30 days                                                                                                                                |
 | ------------------------------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------- |
