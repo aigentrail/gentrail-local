@@ -70,6 +70,13 @@ and this project adheres to
   with `…`, so that half of a `DELETE` with a condition no longer looks like one
   without. A long text that only mentions such a command, such as a commit
   message, is now judged like a short one. Imported history doesn't change.
+- One rule that Gentrail can't read no longer switches off all rules in
+  `rules.json` without a word. An enforcing hook skips only that rule and shows
+  a warning once in each session. It also shows one if it can't read the whole
+  file, in which case calls still run. `gentrail rules list` marks the skipped
+  rules with the reason, `rules list --json` has it as `error`, and `doctor`
+  counts them. **If your file has such a rule, its other rules start to apply
+  again.**
 - Antigravity tool calls no longer count twice in the project totals.
   Antigravity records a call when the model proposes it and again when it runs,
   and only the totals of each agent counted it once. The share of failed calls

@@ -637,6 +637,11 @@ pub fn should_warn_unreachable_once(home: &Path, session_id: &str) -> bool {
     } else {
         session_id
     };
+    warn_once(home, key)
+}
+
+/// Returns `true` at most once per `key`.
+pub fn warn_once(home: &Path, key: &str) -> bool {
     let dir = home.join(".gentrail").join("state");
     if std::fs::create_dir_all(&dir).is_err() {
         return false;

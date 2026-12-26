@@ -304,6 +304,16 @@ Restart the agent and review its native trust prompt. Remove with
 mode does not block calls. Enforcement requires rules, fails open on operational
 errors, and is not a sandbox.
 
+If Gentrail can't read a rule in `rules.json`, an enforcing hook skips that rule
+and still applies the others. If it can't read the file at all, no local rule
+applies and calls run. Either way, the first call in each session that isn't
+blocked shows a warning with the reason. Antigravity can only show it as a
+question, so approve that one call. `gentrail rules list` marks every rule that
+is skipped, and `gentrail doctor` counts them. `rules install-pack` and
+`restore` don't touch or add a file until every rule in it can be read. A rule
+that fails while it runs, for example because it uses a field that the call
+doesn't have, still switches off all local rules for that call.
+
 ## Workspace sync
 
 You can save credentials, import past activity and install a live hook

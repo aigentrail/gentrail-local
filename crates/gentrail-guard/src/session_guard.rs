@@ -716,9 +716,11 @@ impl RulePack {
 
     /// A pack counts as installed only when every one of its rules is present and enabled.
     pub fn installed(self, rules: &[RuleSummary]) -> bool {
-        self.rule_names()
-            .iter()
-            .all(|name| rules.iter().any(|rule| rule.name == *name && rule.enabled))
+        self.rule_names().iter().all(|name| {
+            rules
+                .iter()
+                .any(|rule| rule.name == *name && rule.enabled && rule.error.is_none())
+        })
     }
 
     fn rules(self, action_override: Option<PackAction>) -> Vec<Value> {
@@ -873,6 +875,9 @@ pub struct RuleSummary {
     pub enabled: bool,
     pub condition: Value,
     pub message: String,
+    /// Why the hook can't read this rule. It applies the others.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub error: Option<String>,
 }
 
 pub fn rules_path(home: &Path, scope: &Scope) -> PathBuf {
@@ -1022,6 +1027,7 @@ pub fn install_rule(home: &Path, scope: &Scope, rule: &LocalRule) -> Result<Rule
     })
 }
 
+/// Lists every rule, also those that the hook can't read.
 pub fn list_rules(home: &Path, scope: &Scope) -> Result<(PathBuf, Vec<RuleSummary>), String> {
     let path = canonical_rules_path(home, scope)?;
     let Some(target) = gentrail_core::hook_files::Target::open(&path, false, false)? else {
@@ -1030,19 +1036,21 @@ pub fn list_rules(home: &Path, scope: &Scope) -> Result<(PathBuf, Vec<RuleSummar
     let Some(bytes) = target.read()? else {
         return Ok((path, Vec::new()));
     };
-    crate::hook::validate(&bytes)?;
+    let errors = crate::hook::unreadable(&bytes)?;
     let document: Value = serde_json::from_slice(&bytes).map_err(|_| "invalid rules.json")?;
     let rules = document["rules"]
         .as_array()
         .ok_or("rules.json is missing a rules array")?;
     let summaries = rules
         .iter()
-        .map(|item| RuleSummary {
+        .zip(errors)
+        .map(|(item, error)| RuleSummary {
             name: item["name"].as_str().unwrap_or_default().to_owned(),
-            action: item["action"].as_str().unwrap_or("ALLOW").to_owned(),
+            action: item["action"].as_str().unwrap_or_default().to_owned(),
             enabled: item["enabled"].as_bool().unwrap_or(true),
             condition: item["condition"].clone(),
             message: item["message"].as_str().unwrap_or_default().to_owned(),
+            error,
         })
         .collect();
     Ok((path, summaries))

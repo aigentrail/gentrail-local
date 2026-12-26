@@ -186,33 +186,46 @@ fn hook_modes(home: &Path, scope: &Scope, explicit_home: bool) -> Vec<DoctorChec
 /// Counts the rules on this machine. An unreadable file is never counted as empty.
 fn local_rules(home: &Path, scope: &Scope, explicit_home: bool) -> DoctorCheck {
     let name = scope.name();
+    let list = || {
+        let explicit = explicit_home.then(|| hooks::quote(home).ok()).flatten();
+        let explicit = explicit.map_or_else(String::new, |home| format!(" --home {home}"));
+        Some(format!("gentrail rules list --scope {name}{explicit}"))
+    };
     let (status, summary, fix_command) = match session_guard::list_rules(home, scope) {
         Ok((_, rules)) => {
-            let enabled = rules.iter().filter(|rule| rule.enabled).count();
-            let disabled = rules.len() - enabled;
+            let unread = rules
+                .iter()
+                .filter(|rule| rule.enabled && rule.error.is_some())
+                .count();
+            let disabled = rules.iter().filter(|rule| !rule.enabled).count();
+            let enabled = rules.len() - disabled - unread;
             let count = match (enabled, disabled) {
                 (0, 0) => "none".to_owned(),
                 (0, _) => format!("none enabled ({disabled} disabled)"),
                 (_, 0) => format!("{enabled} enabled"),
                 _ => format!("{enabled} enabled ({disabled} disabled)"),
             };
-            (
-                CheckStatus::Info,
-                format!(
-                    "Local rules: {count} in the {name} scope. Policies from the web app aren't listed here."
+            let (status, unread, fix_command) = match unread {
+                0 => (CheckStatus::Info, String::new(), None),
+                _ => (
+                    CheckStatus::Warn,
+                    format!(" Skipped because they can't be read: {unread}."),
+                    list(),
                 ),
-                None,
-            )
-        }
-        Err(error) => {
-            let explicit = explicit_home.then(|| hooks::quote(home).ok()).flatten();
-            let explicit = explicit.map_or_else(String::new, |home| format!(" --home {home}"));
+            };
             (
-                CheckStatus::Warn,
-                format!("Local rules: could not read the {name} rules file ({error})."),
-                Some(format!("gentrail rules list --scope {name}{explicit}")),
+                status,
+                format!(
+                    "Local rules: {count} in the {name} scope.{unread} Policies from the web app aren't listed here."
+                ),
+                fix_command,
             )
         }
+        Err(error) => (
+            CheckStatus::Warn,
+            format!("Local rules: could not read the {name} rules file ({error})."),
+            list(),
+        ),
     };
     DoctorCheck {
         id: "local_rules",
