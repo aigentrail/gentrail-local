@@ -830,10 +830,9 @@ place, such as a Python string or a Codex `exec` script.
 
 omp makes requests beside the conversation, such as for titles and predictions,
 and records how each approval of a tool call ended. Scans count both on your
-computer. Starting with the next release after 0.8.14, Gentrail also sends these
-counts to your workspace, so that your own Gentrail Home can name a purpose that
-costs a lot or a tool whose approvals nobody could answer. Earlier versions send
-none of this.
+computer. Starting with 0.8.15, Gentrail also sends these counts to your
+workspace, so that your own Gentrail Home can name a purpose that costs a lot or
+a tool whose approvals nobody could answer. Earlier versions send none of this.
 
 **What is sent:**
 

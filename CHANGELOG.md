@@ -8,6 +8,8 @@ and this project adheres to
 
 ## [Unreleased]
 
+## [0.8.15] - 2026-12-26
+
 ### Added
 
 - **New data is uploaded for omp.** If omp is connected to a workspace, its live
