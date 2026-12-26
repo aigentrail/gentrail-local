@@ -43,6 +43,8 @@ pub mod result_size;
 pub mod savings;
 pub mod scan;
 pub mod scope;
+#[doc(hidden)]
+pub mod shell;
 mod sqlite_snapshot;
 pub mod structures;
 #[doc(hidden)]

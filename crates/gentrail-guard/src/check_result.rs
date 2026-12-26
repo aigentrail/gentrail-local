@@ -1,7 +1,7 @@
 //! Whether a check passed, from what a result hook or a history record gives.
 //! The exit status of `cargo test | tail` is the one of `tail`, so the result
 //! of such a check is read from the output. Nothing here is stored.
-use crate::session_guard::{
+use gentrail_core::shell::{
     Token, Unwrapped, basename, segment_is_verify, shell_tokens, unwrap_wrappers,
 };
 use serde_json::Value;
