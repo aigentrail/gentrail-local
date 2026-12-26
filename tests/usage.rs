@@ -406,6 +406,14 @@ fn failed_model_calls_are_counted_by_model_and_apart_from_the_totals() {
         record["message"]["stopReason"] = json!(reason);
         record
     };
+    let support = |second: u32, id: &str, reason: Option<&str>, tokens: u64| {
+        let mut record = json!({"type":"model_usage","purpose":"title","model":"neon",
+            "usage":{"input":tokens,"output":0}});
+        if let Some(reason) = reason {
+            record["stopReason"] = json!(reason);
+        }
+        omp(second, id, record)
+    };
     let mut before = call(1, "neon", Some("error"), 0);
     before["timestamp"] = json!("2025-12-20T10:00:00Z");
     let records = [
@@ -423,6 +431,14 @@ fn failed_model_calls_are_counted_by_model_and_apart_from_the_totals() {
         call(6, "chat", Some("toolUse"), 50),
         // Without a reason nobody knows whether it failed.
         call(7, "old", None, 30),
+        // Requests beside the conversation count too, but only once each.
+        support(8, "title-1", Some("error"), 0),
+        support(9, "title-2", Some("stop"), 7),
+        support(10, "title-3", Some("aborted"), 0),
+        support(11, "title-4", None, 3),
+        support(4, "call-4", Some("error"), 100),
+        support(12, "call-12", Some("stop"), 5),
+        call(12, "neon", Some("stop"), 5),
     ];
     for root in [".omp/agent/sessions/shop", ".pi/agent/sessions/shop"] {
         let home = tempfile::tempdir().unwrap();
@@ -435,12 +451,12 @@ fn failed_model_calls_are_counted_by_model_and_apart_from_the_totals() {
         let usage = report.usage_json();
         assert_eq!(
             usage["failed_model_calls"],
-            json!({"calls":4,"failed":2,"by_model":{
-                "chat":{"calls":1,"failed":0},"neon":{"calls":3,"failed":2}}}),
+            json!({"calls":7,"failed":3,"by_model":{
+                "chat":{"calls":1,"failed":0},"neon":{"calls":6,"failed":3}}}),
             "{root}"
         );
         // The totals are the same as without the calls that recorded no tokens.
-        assert_eq!(usage["tokens"], 1080);
+        assert_eq!(usage["tokens"], 1095);
         assert_eq!(usage["tokens_complete"], true);
     }
 

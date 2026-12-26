@@ -6928,6 +6928,17 @@ mod live_usage {
         }))
     }
 
+    /// A request beside the conversation as omp saves it.
+    fn supporting_call(id: &str, at: u64, reason: &str, tokens: u64) -> String {
+        let saved = chrono::DateTime::from_timestamp_millis(at as i64).unwrap();
+        session_line(json!({
+            "type": "model_usage", "id": id, "timestamp": saved.to_rfc3339(),
+            "purpose": "PRIVATE_PURPOSE", "model": "demo-small", "stopReason": reason,
+            "errorMessage": "PRIVATE_ERROR", "completion": {"prompt": "PRIVATE_PROMPT"},
+            "usage": {"input": tokens, "output": 0, "cacheRead": 0, "cacheWrite": 0}
+        }))
+    }
+
     /// Failed calls of one usage record: its own, then those that recorded no tokens.
     fn failed_calls(span: &Value) -> (Option<i64>, Vec<(String, i64, i64)>) {
         let list = |key: &str| -> Vec<Value> {
@@ -6992,6 +7003,23 @@ mod live_usage {
                 (now - 16 * DAY, "demo-local", "stop", 0),
                 (now - DAY, "demo-neon", "error", 40),
             ] {
+                if at == now - DAY {
+                    // Requests beside the conversation have no usage record, not
+                    // even with tokens. One repeats an answer.
+                    for (id, at, reason, tokens) in [
+                        (1, now - 15 * DAY, "error", 0),
+                        (2, now - 14 * DAY, "stop", 30),
+                        (3, now - 13 * DAY, "aborted", 0),
+                        (4, now - 20 * DAY, "stop", 100),
+                    ] {
+                        let id = if id == 4 {
+                            format!("entry-{at}")
+                        } else {
+                            format!("title-{id}")
+                        };
+                        append(&main, &supporting_call(&id, at, reason, tokens));
+                    }
+                }
                 append(&main, &ended_call(at, model, reason, tokens));
             }
             let first = (Some(0), vec![]);
@@ -7000,6 +7028,7 @@ mod live_usage {
                 vec![
                     ("demo-local".to_owned(), 1, 0),
                     ("demo-neon".to_owned(), 2, 2),
+                    ("demo-small".to_owned(), 2, 1),
                 ],
             );
             let mut stored = StoredUsage::default();

@@ -226,9 +226,10 @@ such records. Requests to a model that reports zero tokens aren't counted.
 
 `usage.failed_model_calls` has the model calls that ended in an error, by model,
 next to all calls whose outcome is known. Calls that the user stopped don't
-count as failed. Most failed calls record no tokens, so the other totals leave
-them out. Only pi and omp record how a call ended. For other agents the number
-is `null`, which means unknown and not zero.
+count as failed. It includes the requests that omp makes beside the
+conversation, such as for titles. Most failed calls record no tokens, so the
+other totals leave them out. Only pi and omp record how a call ended. For other
+agents the number is `null`, which means unknown and not zero.
 
 `usage.tool_output_sizes` has the number of tool outputs, their characters of
 text and how many had more than 20,000 characters, in total and by the kind of
@@ -340,9 +341,11 @@ report shows `project_names` as `sent`, `hidden` or `unsupported`. If the
 setting can’t be checked, nothing is uploaded.
 
 For pi and omp, a usage record also says how many model calls failed. Most
-failed calls record no tokens and have no record of their own, so the next usage
-record of the same session carries them, by model. Failures after the last
-answer are sent once the session goes on. The error itself is never sent.
+failed calls record no tokens and have no record of their own. The supporting
+requests of omp have none either. The next usage record of the same session says
+how many of these calls there were and how many failed, by model. Calls after
+the last answer are sent once the session goes on. The error itself is never
+sent, and neither is the purpose of a supporting request.
 
 A tool call also says how many characters of text its output had, but never the
 text. The number is left out if the history doesn't show the whole text, for
