@@ -16,6 +16,7 @@ mod otlp_proto;
 pub mod plan_limits;
 mod progress;
 mod receipts;
+mod side_counts;
 pub mod suggestions;
 mod upload;
 
@@ -2725,6 +2726,7 @@ fn process_jsonl_file(
     let mut session_usage_count = 0usize;
     let mut noted = live_usage::Noted::default();
     let mut call_outcomes = call_outcomes::CallOutcomes::default();
+    let mut side_counts = side_counts::SideCounts::default();
 
     let use_fast = agent != Agent::Codex;
     let parse_args = ctx.collect_spans && !ctx.strip_args;
@@ -2809,7 +2811,8 @@ fn process_jsonl_file(
             let at_ns = rec.timestamp_ns(fallback_ns);
             let selected = at_ns >= start_ns && at_ns <= end_ns;
             contains_future |= at_ns > end_ns;
-            let outcome_attrs = call_outcomes.observe(agent, &rec, at_ns);
+            let mut extra_attrs = call_outcomes.observe(agent, &rec, at_ns);
+            extra_attrs.extend(side_counts.observe(agent, &rec, at_ns));
             if !selected {
                 continue;
             }
@@ -2923,7 +2926,7 @@ fn process_jsonl_file(
                                 project.clone(),
                             );
                             if let Some(attrs) = span["attributes"].as_array_mut() {
-                                attrs.extend(outcome_attrs);
+                                attrs.extend(extra_attrs);
                             }
                             if live_usage::supports(agent)
                                 && let Some(entry) = rec.id.as_deref().filter(|id| !id.is_empty())

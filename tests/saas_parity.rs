@@ -6391,6 +6391,324 @@ fn supporting_requests_are_matched_by_id_and_never_added_to_usage() {
     );
 }
 
+/// The only fields about omp's requests beside the conversation and approvals.
+const SIDE_FIELDS: [&str; 7] = [
+    "gentrail.approvals.denied_no_ui",
+    "gentrail.approvals.requests",
+    "gentrail.approvals.tools",
+    "gentrail.usage.supporting.cost_micros",
+    "gentrail.usage.supporting.purposes",
+    "gentrail.usage.supporting.requests",
+    "gentrail.usage.supporting.unpriced",
+];
+
+fn attribute_keys(spans: &[Value]) -> BTreeSet<String> {
+    let attributes = spans
+        .iter()
+        .flat_map(|s| s["attributes"].as_array().unwrap());
+    attributes
+        .map(|a| a["key"].as_str().unwrap().to_owned())
+        .collect()
+}
+
+/// Adds up the records. By purpose: requests, cost and requests without a price.
+/// By tool: approvals, and those that nobody could answer.
+type SideCounts = (BTreeMap<String, [i64; 3]>, BTreeMap<String, [i64; 2]>);
+
+fn side_counts(spans: &[Value]) -> SideCounts {
+    fn add<const N: usize>(
+        to: &mut BTreeMap<String, [i64; N]>,
+        span: &Value,
+        names: &str,
+        keys: [&str; N],
+    ) {
+        let list = |key: &str| {
+            let found = span["attributes"].as_array().unwrap().iter();
+            let found = found.filter(|a| a["key"] == key).collect::<Vec<_>>();
+            assert_eq!(found.len(), 1, "{key} in {span}");
+            found[0]["value"]["arrayValue"]["values"]
+                .as_array()
+                .unwrap()
+                .clone()
+        };
+        let names = list(names);
+        for (index, key) in keys.into_iter().enumerate() {
+            let numbers = list(key);
+            assert_eq!(numbers.len(), names.len());
+            for (name, number) in names.iter().zip(numbers) {
+                let number = &number["intValue"];
+                let number = number.as_i64().or_else(|| number.as_str()?.parse().ok());
+                let name = name["stringValue"].as_str().unwrap().to_owned();
+                to.entry(name).or_insert([0; N])[index] += number.unwrap();
+            }
+        }
+    }
+    let mut counts = SideCounts::default();
+    for span in spans {
+        let keys = attribute_keys(std::slice::from_ref(span));
+        if keys.iter().any(|key| SIDE_FIELDS.contains(&key.as_str())) {
+            assert!(keys.contains("gentrail.usage.record"));
+            add(
+                &mut counts.0,
+                span,
+                SIDE_FIELDS[4],
+                [SIDE_FIELDS[5], SIDE_FIELDS[3], SIDE_FIELDS[6]],
+            );
+            add(
+                &mut counts.1,
+                span,
+                SIDE_FIELDS[2],
+                [SIDE_FIELDS[1], SIDE_FIELDS[0]],
+            );
+        }
+    }
+    counts
+}
+
+fn side_request(id: &str, purpose: &str, model: &str, usd: f64) -> Value {
+    json!({"type": "model_usage", "id": id, "purpose": purpose, "model": model,
+        "completion": {"prompt": "PRIVATE_PROMPT", "reply": "PRIVATE_REPLY"},
+        "errorMessage": "PRIVATE_ERROR",
+        "usage": {"input": 1000, "output": 100, "cost": {"total": usd}}})
+}
+
+fn approval(tool: &str, approved: bool, reason: &str) -> Value {
+    json!({"type": "custom", "customType": "tool_approval_resolved", "data": {
+        "toolCallId": "PRIVATE_CALL", "toolName": tool, "approved": approved, "by": "local",
+        "command": "PRIVATE_COMMAND", "path": "/PRIVATE/file", "reason": reason}})
+}
+
+fn side_answer(id: &str) -> Value {
+    json!({"type": "message", "id": id, "message": {"role": "assistant", "model": "chat-model",
+        "usage": {"input": 10, "output": 5}, "content": []}})
+}
+
+fn side_time(second: usize) -> Value {
+    json!(format!("2026-12-24T00:00:{second:02}Z"))
+}
+
+/// Writes one omp or pi session. Record `n` is from second `n` if it has no time.
+fn write_side_session(home: &std::path::Path, agent: &str, header: &Value, records: &[Value]) {
+    let folder = home.join(format!(".{agent}/agent/sessions/-demo-"));
+    fs::create_dir_all(&folder).unwrap();
+    let mut text = format!("{header}\n");
+    for (second, record) in records.iter().enumerate() {
+        let mut record = record.clone();
+        if record["timestamp"].is_null() {
+            record["timestamp"] = side_time(second);
+        }
+        text.push_str(&format!("{record}\n"));
+    }
+    fs::write(folder.join("session.jsonl"), text).unwrap();
+}
+
+const NO_UI: &str = "no interactive UI available";
+
+#[test]
+fn a_person_gets_the_counts_of_the_scan_and_nothing_else_about_a_request() {
+    let server = MockServer::start("side-key", "allow");
+    let temp = tempfile::tempdir().unwrap();
+    let home = temp.path();
+    connect(&server, home, Agent::Omp, "side-key");
+    let header = json!({"type": "session", "id": "main", "timestamp": "2026-12-24T00:00:00Z"});
+    let at = |second: usize, mut record: Value| {
+        record["timestamp"] = side_time(second);
+        record
+    };
+    let records = [
+        side_request("a", "title", "small-model", 0.001),
+        side_answer("answer-1"),
+        side_request("b", "composer-prediction", "small-model", 1.25),
+        side_request("c", "composer-prediction", "small-model", 0.5),
+        // No recorded cost. One model has a list price.
+        side_request("d", "recap", "claude-haiku-4-5", 0.0),
+        side_request("e", "recap", "unpriced-model", 0.0),
+        // Not a purpose of omp, so the text stays on this computer.
+        side_request("f", "PRIVATE purpose", "small-model", 0.25),
+        approval("bash", false, NO_UI),
+        approval("bash", true, ""),
+        side_answer("answer-2"),
+        // The request behind the next answer, and one that is written twice.
+        at(17, side_request("answer-3", "title", "chat-model", 0.5)),
+        side_request("g", "title", "small-model", 0.002),
+        at(11, side_request("g", "title", "small-model", 0.002)),
+        approval("mcp__demo__run", false, NO_UI),
+        approval("mcp__demo__run", false, "denied by user"),
+        approval("mcp__demo__run", false, "PRIVATE_REASON"),
+        at(17, side_answer("answer-3")),
+        side_request("h", "title", "small-model", 0.004),
+        approval("bash", false, NO_UI),
+    ];
+    let send = |records: &[Value]| {
+        write_side_session(home, "omp", &header, records);
+        import_history_with_options(home, Agent::Omp, &whole_history(), None).unwrap();
+        let first = uploaded_spans(&server);
+        import_history_with_options(home, Agent::Omp, &whole_history(), None).unwrap();
+        assert_eq!(first, uploaded_spans(&server), "a second import differs");
+        first
+    };
+    let scanned = || {
+        let output = isolated_command(support::gentrail_bin(), home)
+            .args(["scan", "--json", "--as-of", "2026-12-25T00:00:00Z"])
+            .args(["--home", home.to_str().unwrap()])
+            .output()
+            .unwrap();
+        let report: Value = serde_json::from_slice(&output.stdout).unwrap();
+        let purposes = report["usage"]["supporting_requests"]["by_purpose"].as_object();
+        let purposes = purposes.into_iter().flatten().map(|(purpose, usage)| {
+            let known = purpose != "unknown";
+            let name = if known { purpose } else { "other" };
+            let usd = usage["estimated_cost_usd"].as_f64().unwrap_or(0.0);
+            let requests = usage["requests"].as_i64().unwrap();
+            (name.to_owned(), [requests, (usd * 1e6).round() as i64])
+        });
+        purposes.collect::<BTreeMap<_, _>>()
+    };
+
+    // A run can be killed after any record. Then the numbers are too low.
+    for end in 0..=records.len() {
+        let (sent, tools) = side_counts(&send(&records[..end]));
+        let scanned = scanned();
+        let known = |purpose: &String| scanned.get(purpose).copied().unwrap_or_default();
+        for (purpose, [requests, cost, _]) in &sent {
+            // The scan can't know yet that this one belongs to an answer.
+            assert!(
+                *requests <= known(purpose)[0] && *cost <= known(purpose)[1],
+                "{purpose} {sent:?} {scanned:?}"
+            );
+        }
+        let denials = |tool: &str| {
+            let of_tool =
+                |r: &&Value| r["data"]["toolName"] == tool && r["data"]["reason"] == NO_UI;
+            records[..end].iter().filter(of_tool).count() as i64
+        };
+        assert!(
+            tools
+                .iter()
+                .all(|(tool, counts)| counts[1] <= denials(tool))
+        );
+        if end > 0 && records[end - 1]["type"] == "message" {
+            let sent: BTreeMap<_, _> = sent.into_iter().map(|(p, n)| (p, [n[0], n[1]])).collect();
+            assert_eq!(sent, scanned);
+        }
+    }
+
+    let spans = send(&records);
+    let (purposes, tools) = side_counts(&spans);
+    // 1,000 input tokens for $1 and 100 output tokens for $5 per million.
+    let expected = [
+        ("composer-prediction", [2, 1_750_000, 0]),
+        ("other", [1, 250_000, 0]),
+        ("recap", [2, 1_500, 1]),
+        ("title", [2, 3_000, 0]),
+    ];
+    assert_eq!(
+        purposes,
+        expected.map(|(purpose, n)| (purpose.to_owned(), n)).into()
+    );
+    let expected = [("bash", [2, 1]), ("mcp__demo__run", [3, 1])];
+    assert_eq!(tools, expected.map(|(tool, n)| (tool.to_owned(), n)).into());
+
+    let payload = serde_json::to_string(&spans).unwrap();
+    assert!(!payload.contains("PRIVATE"), "{payload}");
+    let answers: Vec<_> = records.iter().filter(|r| r["type"] == "message").collect();
+    let without = send(&answers.into_iter().cloned().collect::<Vec<_>>());
+    assert_eq!(side_counts(&without), SideCounts::default());
+    let new: BTreeSet<_> = attribute_keys(&spans)
+        .difference(&attribute_keys(&without))
+        .cloned()
+        .collect();
+    assert_eq!(new, SIDE_FIELDS.map(str::to_owned).into());
+}
+
+#[test]
+fn copied_odd_and_other_records_are_left_out_of_the_side_counts() {
+    let server = MockServer::start("side-odd", "allow");
+    let temp = tempfile::tempdir().unwrap();
+    let home = temp.path();
+    connect(&server, home, Agent::Omp, "side-odd");
+    connect(&server, home, Agent::Pi, "side-odd");
+    let counts = |agent: Agent, header: Value, records: &[Value]| {
+        write_side_session(home, agent.name(), &header, records);
+        let report = import_history_with_options(home, agent, &whole_history(), None).unwrap();
+        assert_eq!(report.coverage.lines_not_read, 0);
+        let answers = records.iter().filter(|r| r["type"] == "message").count();
+        assert_eq!(report.usage_records_found, answers);
+        side_counts(&uploaded_spans(&server))
+    };
+    let one = |requests: i64, denied: i64| -> SideCounts {
+        (
+            [("title".to_owned(), [requests, 2_000 * requests, 0])].into(),
+            [("bash".to_owned(), [denied, denied])].into(),
+        )
+    };
+    let title = |id: &str| side_request(id, "title", "small-model", 0.002);
+    let session = [
+        title("a"),
+        approval("bash", false, NO_UI),
+        side_answer("answer-1"),
+        title("b"),
+        approval("bash", false, NO_UI),
+        side_answer("answer-2"),
+    ];
+    let header = |extra: Value| {
+        let mut header = json!({"type": "session", "id": "main"});
+        let extra = extra.as_object().unwrap().clone();
+        header.as_object_mut().unwrap().extend(extra);
+        header
+    };
+    assert_eq!(counts(Agent::Omp, header(json!({})), &session), one(2, 2));
+    // pi doesn't write such records.
+    let none = SideCounts::default();
+    assert_eq!(counts(Agent::Pi, header(json!({})), &session), none);
+
+    // A fork starts with a copy of its parent, which has reported it already.
+    let forked = |time: &str| header(json!({"parentSession": "parent", "timestamp": time}));
+    let third = "2026-12-24T00:00:03Z";
+    assert_eq!(counts(Agent::Omp, forked(third), &session), one(1, 1));
+    // A subagent has a parent too, but copies nothing.
+    let first = "2026-12-24T00:00:00Z";
+    assert_eq!(counts(Agent::Omp, forked(first), &session), one(2, 2));
+    // Without a time, nothing tells which records are copies.
+    let unknown = header(json!({"parentSession": "parent"}));
+    assert_eq!(counts(Agent::Omp, unknown, &session), none);
+
+    // Damaged records count nothing and don't hide the others.
+    let mut odd = vec![title("a"), approval("bash", false, NO_UI)];
+    for (field, value) in [
+        ("customType", json!(7)),
+        ("customType", json!("PRIVATE")),
+        ("data", json!("PRIVATE")),
+        ("data", json!({"toolName": "PRIVATE"})),
+        (
+            "data",
+            json!({"toolName": " \u{200b}\n", "approved": false}),
+        ),
+        ("data", Value::Null),
+    ] {
+        let mut record = approval("bash", false, NO_UI);
+        record[field] = value;
+        odd.push(record);
+    }
+    let mut free = title("free");
+    free["usage"] = json!({"input": 0, "output": 0});
+    odd.extend([free, side_answer("answer")]);
+    assert_eq!(counts(Agent::Omp, header(json!({})), &odd), one(1, 1));
+
+    // The server refuses a record with longer lists or a larger amount.
+    let mut many: Vec<_> = (10..50)
+        .map(|n| approval(&format!("tool-{n}\u{202e}"), false, NO_UI))
+        .collect();
+    let mut dear = side_request("a", "title", "small-model", 1e300);
+    dear["purpose"] = json!(7);
+    many.extend([dear, side_answer("answer")]);
+    let (purposes, tools) = counts(Agent::Omp, header(json!({})), &many);
+    let other = [("other".to_owned(), [1, 1_000_000_000_000, 0])];
+    assert_eq!(purposes, other.into());
+    assert_eq!(tools.len(), 32);
+    assert_eq!(tools["tool-10"], [1, 1]);
+}
+
 /// Home opens one task for each turn that the main agent's usage names.
 fn main_turns_and_subagent_calls(spans: &[Value]) -> (usize, usize) {
     let of = |span: &Value, key: &str| {
@@ -7192,7 +7510,14 @@ mod live_usage {
             let mut stored = StoredUsage::default();
             report_response(&home, name, &main, now - DAY);
             assert_eq!(stored.receive(&server), (1, 1));
-            assert_eq!(failed_calls(stored.0.values().next().unwrap()), second);
+            let live = stored.0.values().next().unwrap();
+            assert_eq!(failed_calls(live), second);
+            // Only omp has requests beside the conversation. One has tokens.
+            let mut beside = SideCounts::default();
+            if agent == Agent::Omp {
+                beside.0.insert("other".to_owned(), [1, 0, 1]);
+            }
+            assert_eq!(side_counts(std::slice::from_ref(live)), beside);
 
             // The window leaves out the failed calls but not the record that
             // reports them, so every import sends the same record.

@@ -197,7 +197,8 @@ pub struct SupportingRequests {
     pub included_copies: RequestTotals,
     /// Supporting requests already counted under the same ID.
     pub overlapping: RequestTotals,
-    /// Supporting requests that no upload contains.
+    /// Supporting requests that no usage record stands for. Only their number and
+    /// cost by purpose are sent, see `side_counts`.
     pub excluded: RequestTotals,
 }
 

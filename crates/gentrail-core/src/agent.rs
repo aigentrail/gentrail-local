@@ -229,7 +229,7 @@ impl Denial {
 
     /// Reads the reason that omp records. Other reasons are free text, such as
     /// the error of a call that stopped before an answer.
-    fn from_reason(reason: &str) -> Option<Self> {
+    pub fn from_reason(reason: &str) -> Option<Self> {
         match reason {
             "no interactive UI available" => Some(Self::NoInteractiveUi),
             "denied by user" => Some(Self::User),
