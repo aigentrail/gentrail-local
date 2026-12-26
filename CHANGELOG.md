@@ -10,6 +10,11 @@ and this project adheres to
 
 ### Added
 
+- Below a result before and after a change, the terminal UI now shows what else
+  changed in the same sessions: median cost, median active time, and how often a
+  test passed after the last edit. Only similar work is compared, and nothing of
+  it is uploaded. The next scan reads your sessions again. See
+  [What else changed](docs/guide.md#what-else-changed).
 - Suggestions about repeated calls, missing tools, recoveries and workflows say
   which tool, command, file or project they are about, how often, and one step.
   The names stay on your computer. The next scan reads your sessions again. A

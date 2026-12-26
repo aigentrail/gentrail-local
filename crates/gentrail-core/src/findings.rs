@@ -81,7 +81,7 @@ pub struct Facts {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct Session {
     pub(crate) agent: Source,
-    project: String,
+    pub(crate) project: String,
     pub(crate) first: Option<DateTime<Utc>>,
     date: Option<NaiveDate>,
     /// `None` when any part of the session has no known cost.
@@ -89,6 +89,9 @@ pub(crate) struct Session {
     pub(crate) calls: BTreeMap<String, CallOutcomes>,
     pub(crate) supporting: BTreeMap<String, SupportingUsage>,
     models: BTreeSet<String>,
+    pub(crate) active_ms: u64,
+    /// The place of this file in [`Facts::checks`].
+    pub(crate) check: Option<usize>,
 }
 
 impl Session {
@@ -137,6 +140,7 @@ impl Facts {
     /// Adds the part of one session file that is inside the report window.
     pub(crate) fn add(&mut self, agent: Source, projects: &crate::report::Projects) {
         for (project, metrics) in projects {
+            let check = (!metrics.checks.is_empty()).then_some(self.checks.len());
             let checks = metrics.checks.iter().cloned();
             self.checks.extend(checks.map(|checks| (agent, checks)));
             let known = self.agents.entry(agent).or_default();
@@ -167,6 +171,8 @@ impl Facts {
                 calls: metrics.call_outcomes.clone(),
                 supporting: metrics.supporting.clone(),
                 models: metrics.models.clone(),
+                active_ms: metrics.active_ms,
+                check,
             });
         }
     }

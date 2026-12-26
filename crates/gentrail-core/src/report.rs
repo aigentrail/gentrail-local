@@ -64,6 +64,9 @@ pub struct ProjectMetrics {
     #[serde(default)]
     pub savings_basis: Option<crate::savings::SavingsBasis>,
     pub duration_ms: u64,
+    /// The time between records, without pauses over 30 minutes.
+    #[serde(default)]
+    pub active_ms: u64,
     pub sub_agents: u32,
     pub models: std::collections::BTreeSet<String>,
     /// Requests beside the conversation, by the purpose that omp recorded. The
@@ -186,6 +189,7 @@ impl ProjectMetrics {
             self.savings_basis.get_or_insert_default().merge(basis);
         }
         self.duration_ms = self.duration_ms.saturating_add(other.duration_ms);
+        self.active_ms = self.active_ms.saturating_add(other.active_ms);
         self.sub_agents = self.sub_agents.saturating_add(other.sub_agents);
         self.models.extend(other.models.iter().cloned());
         for (purpose, usage) in &other.supporting {

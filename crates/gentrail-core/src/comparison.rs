@@ -109,7 +109,7 @@ pub enum Trend {
 }
 
 /// `usd` shows less than a cent for nothing. Here nothing was counted.
-fn cost(micros: u64) -> String {
+pub(crate) fn cost(micros: u64) -> String {
     if micros == 0 {
         "$0".into()
     } else {
@@ -253,6 +253,9 @@ pub struct Comparison {
     pub after: Option<Window>,
     /// Only with [`State::Ready`].
     pub trend: Option<Trend>,
+    /// What else the same sessions show, one line each. Empty before
+    /// [`State::Early`] and when nothing was kept from before the change.
+    pub side: Vec<String>,
 }
 
 pub(crate) fn compare(
@@ -295,10 +298,11 @@ pub(crate) fn compare(
         before,
         after,
         trend,
+        side: Vec::new(),
     }
 }
 
-fn trend(measure: Measure, before: &Window, after: &Window) -> Trend {
+pub(crate) fn trend(measure: Measure, before: &Window, after: &Window) -> Trend {
     let (earlier, later) = (before.value(measure), after.value(measure));
     if (later - earlier).abs() < earlier * DIFFERENCE_MIN {
         return Trend::NoClearChange;
@@ -423,6 +427,7 @@ impl Comparison {
             )),
             State::Ready | State::Unknown => {}
         }
+        lines.extend(self.side.iter().cloned());
         if matches!(self.state, State::Early | State::Ready) {
             lines.push("Other things may have changed too.".into());
         }

@@ -489,8 +489,8 @@ impl Timeline {
     }
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum State {
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub(crate) enum State {
     Verified,
     NotVerified,
     Unknown(Reason),
@@ -508,7 +508,7 @@ pub enum Reason {
 }
 
 impl Reason {
-    fn text(self) -> &'static str {
+    pub(crate) fn text(self) -> &'static str {
         match self {
             Self::NoCheckSeen => "no check seen",
             Self::ResultHidden => "result hidden",
@@ -528,30 +528,49 @@ pub struct Summary {
     pub unknown: BTreeMap<Reason, u64>,
 }
 
-pub(crate) fn summarize<'a>(
+/// The state of each session with an edit, at the place of its own file in
+/// `timelines`. The files of its subagents add to it. A subagent without a
+/// session above it is at its own place.
+pub(crate) fn states<'a>(
     timelines: impl Iterator<Item = (Source, &'a Timeline)> + Clone,
-) -> Summary {
-    let mut sessions = Vec::<Timeline>::new();
+) -> BTreeMap<usize, State> {
+    let mut sessions = BTreeMap::<usize, Timeline>::new();
     let mut ids = BTreeMap::new();
-    for (source, timeline) in timelines.clone() {
+    for (index, (source, timeline)) in timelines.clone().enumerate() {
         if !timeline.is_subagent() {
             if let Some(id) = timeline.id {
-                ids.insert((source, id), sessions.len());
+                ids.insert((source, id), index);
             }
-            sessions.push(timeline.clone());
+            sessions.insert(index, timeline.clone());
         }
     }
-    let mut summary = Summary::default();
-    for (source, timeline) in timelines.filter(|(_, timeline)| timeline.is_subagent()) {
-        match timeline.parent.and_then(|id| ids.get(&(source, id))) {
-            Some(&index) => sessions[index].merge(timeline),
+    let mut states = BTreeMap::new();
+    for (index, (source, timeline)) in timelines
+        .enumerate()
+        .filter(|(_, (_, timeline))| timeline.is_subagent())
+    {
+        let above = timeline.parent.and_then(|id| ids.get(&(source, id)));
+        match above.and_then(|above| sessions.get_mut(above)) {
+            Some(session) => session.merge(timeline),
             None if timeline.edit.is_some() || timeline.docs => {
-                *summary.unknown.entry(Reason::IncompleteData).or_default() += 1;
+                states.insert(index, State::Unknown(Reason::IncompleteData));
             }
             None => {}
         }
     }
-    for state in sessions.iter().filter_map(Timeline::state) {
+    states.extend(
+        sessions
+            .iter()
+            .filter_map(|(&index, session)| Some((index, session.state()?))),
+    );
+    states
+}
+
+pub(crate) fn summarize<'a>(
+    timelines: impl Iterator<Item = (Source, &'a Timeline)> + Clone,
+) -> Summary {
+    let mut summary = Summary::default();
+    for state in states(timelines).into_values() {
         match state {
             State::Verified => summary.verified += 1,
             State::NotVerified => summary.not_verified += 1,

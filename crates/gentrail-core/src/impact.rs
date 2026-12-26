@@ -170,12 +170,20 @@ pub fn track_at(
                 matches: agent.matches.get(&item.id).copied().unwrap_or(0),
             })
         });
+    let has_baseline = baseline.is_some();
     let baseline = baseline
         .map(|value| serde_json::to_string(&value))
         .transpose()
         .map_err(|_| ERROR)?;
     let transaction = history.connection.transaction().map_err(|_| ERROR)?;
     initialize(&transaction)?;
+    let tracked_before: bool = transaction
+        .query_row(
+            "SELECT EXISTS(SELECT 1 FROM recommendation_progress WHERE scope=? AND id=?)",
+            params![scope_key(scope), item.id],
+            |row| row.get(0),
+        )
+        .map_err(|_| ERROR)?;
     // Keep the original table and counts intact, including on legacy databases.
     // Legacy rows deliberately do not acquire a fabricated session denominator.
     let started_now = transaction
@@ -197,6 +205,10 @@ pub fn track_at(
         "INSERT INTO recommendation_progress VALUES(?,?,?,1) ON CONFLICT(scope,id) DO UPDATE SET active=1",
         params![scope_key(scope), item.id, if started_now == 1 { baseline } else { None }],
     ).map_err(|_| ERROR)?;
+    // Only with the first baseline, which is the one that stays.
+    if started_now == 1 && has_baseline && !tracked_before {
+        crate::side_check::keep_before(&transaction, scope, &item.id, end)?;
+    }
     transaction.commit().map_err(|_| ERROR.into())
 }
 
@@ -304,7 +316,17 @@ pub fn comparison(
         return Err(ERROR.into());
     }
     let after = after(history, scope, id, started, end)?;
-    Ok(Some(compare(Measure::Matches, started, end, before, after)))
+    let mut comparison = compare(Measure::Matches, started, end, before, after);
+    let agent = id.split('-').next().unwrap_or_default();
+    let agents: Vec<_> = Source::ALL
+        .into_iter()
+        .filter(|source| source.identity().0 == agent)
+        .collect();
+    // Without an agent there is no telling which sessions count.
+    if !agents.is_empty() {
+        comparison.add_side(&history.connection, scope, id, &agents);
+    }
+    Ok(Some(comparison))
 }
 
 fn baseline(history: &History, scope: &Scope, id: &str) -> Result<Result<Window, Reason>, String> {

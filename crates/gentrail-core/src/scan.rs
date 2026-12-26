@@ -14,7 +14,7 @@ use std::path::Path;
 use std::time::SystemTime;
 
 pub(crate) const RECORD_BYTES_MAX: usize = crate::pii::RECORD_BYTES_MAX;
-const ANALYSIS_VERSION: &str = "analysis-v30";
+const ANALYSIS_VERSION: &str = "analysis-v31";
 const PREFIX_HASH_WINDOW: usize = 4096;
 const LINE_READER_CAPACITY: usize = 64 * 1024;
 const DEPTH_MAX: u32 = 32;
@@ -394,6 +394,9 @@ fn scan_impl(
             &analysis.report,
             all_sources && !coverage.has_read_gaps(),
         )?;
+        if all_sources && !coverage.has_read_gaps() {
+            crate::side_check::record(&history, scope, &analysis.report)?;
+        }
         analysis.about = observations.about();
         analysis.recommendations = observations.recommendations();
         analysis.ranking = crate::recommendation_state::reconcile(

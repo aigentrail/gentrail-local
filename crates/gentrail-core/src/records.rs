@@ -77,6 +77,21 @@ pub(crate) struct ScanDetector {
     pub partial: std::sync::Arc<std::sync::atomic::AtomicBool>,
 }
 
+/// A longer pause is not active time.
+const PAUSE_MS_MAX: i64 = 30 * 60 * 1000;
+
+/// Records are not always in order of time, so a time can fall anywhere.
+fn add_to_stretches(stretches: &mut Vec<(i64, i64)>, at: i64) {
+    let first = stretches.partition_point(|&(_, to)| to < at - PAUSE_MS_MAX);
+    let (mut from, mut to, mut end) = (at, at, first);
+    while let Some(&(next_from, next_to)) = stretches.get(end)
+        && next_from <= at + PAUSE_MS_MAX
+    {
+        (from, to, end) = (from.min(next_from), to.max(next_to), end + 1);
+    }
+    stretches.splice(first..end, [(from, to)]);
+}
+
 #[derive(Default, Clone, Serialize, Deserialize)]
 pub struct RecordState {
     #[serde(skip)]
@@ -110,6 +125,10 @@ pub struct RecordState {
     active: bool,
     first_ts: Option<DateTime<Utc>>,
     last_ts: Option<DateTime<Utc>>,
+    /// The times of the records, in milliseconds, joined when no pause over
+    /// `PAUSE_MS_MAX` parts them. In order of time.
+    #[serde(default)]
+    stretches: Vec<(i64, i64)>,
     saw_sidechain: bool,
     checks: Timeline,
     /// Orders calls with the same time.
@@ -510,6 +529,8 @@ impl RecordState {
                 metrics.sub_agents = metrics.sub_agents.max(1);
             }
             metrics.span = self.first_ts.zip(self.last_ts);
+            let active: i64 = self.stretches.iter().map(|(from, to)| to - from).sum();
+            metrics.active_ms = u64::try_from(active).unwrap_or(0);
             if let Some((first, last)) = metrics.span {
                 let elapsed = (last - first).num_milliseconds().max(0) as u64;
                 // Cap single-session wall span at 24h so resumed week-old logs don't skew totals.
@@ -570,6 +591,7 @@ impl RecordState {
                 .map_or(timestamp, |first| first.min(timestamp)),
         );
         self.last_ts = Some(self.last_ts.map_or(timestamp, |last| last.max(timestamp)));
+        add_to_stretches(&mut self.stretches, timestamp.timestamp_millis());
     }
 
     pub(crate) fn record(
@@ -1768,6 +1790,29 @@ mod tests {
             problems: Vec::new(),
             verification: None,
         }
+    }
+
+    // Property: The order of the records doesn't change the active time.
+    #[hegel::test]
+    fn active_time_is_the_sum_of_the_short_gaps(tc: hegel::TestCase) {
+        use hegel::generators as gs;
+        let mut times = tc.draw(gs::vecs(
+            gs::integers::<i64>().min_value(0).max_value(100_000_000),
+        ));
+        let mut stretches = Vec::new();
+        for &time in &times {
+            add_to_stretches(&mut stretches, time);
+        }
+        times.sort_unstable();
+        let short: i64 = times
+            .windows(2)
+            .map(|pair| pair[1] - pair[0])
+            .filter(|gap| *gap <= PAUSE_MS_MAX)
+            .sum();
+        assert_eq!(
+            stretches.iter().map(|(from, to)| to - from).sum::<i64>(),
+            short
+        );
     }
 
     fn record(state: &mut RecordState, report: &mut Report, source: Source, entry: Value) {

@@ -214,14 +214,16 @@ pub fn mark(
     if end > started {
         return Err("cannot track a future scan".into());
     }
-    update(home, scope, problem, |row| {
+    update(home, scope, problem, |db, row| {
         if row.started.is_some() {
-            return;
+            return Ok(());
         }
         if row.before.is_none() && row.end == end {
             row.before = Some(row.counted.clone());
+            crate::side_check::keep_before(db, scope, &problem.id(), end)?;
         }
         row.started = Some(started);
+        Ok(())
     })
 }
 
@@ -233,7 +235,7 @@ pub fn unmark(
     problem: &Problem,
     now: DateTime<Utc>,
 ) -> Result<(), String> {
-    update(home, scope, problem, |row| {
+    update(home, scope, problem, |_, row| {
         let slip = row
             .started
             .is_some_and(|started| row.end <= started && now - started < Duration::days(1));
@@ -241,6 +243,7 @@ pub fn unmark(
             row.before = None;
         }
         row.started = None;
+        Ok(())
     })
 }
 
@@ -248,7 +251,7 @@ fn update(
     home: &Path,
     scope: &Scope,
     problem: &Problem,
-    change: impl FnOnce(&mut Row),
+    change: impl FnOnce(&Connection, &mut Row) -> Result<(), String>,
 ) -> Result<(), String> {
     let mut history = History::open(home)?;
     // A scan can finish at the same time.
@@ -260,7 +263,7 @@ fn update(
     let mut row = load(&db, scope)?
         .remove(&id)
         .unwrap_or_else(|| Row::new(problem));
-    change(&mut row);
+    change(&db, &mut row)?;
     save(&db, scope, &id, &row)?;
     db.commit().map_err(|_| ERROR.into())
 }
@@ -281,7 +284,7 @@ pub fn list(
             } else {
                 Err(Reason::NotScanned)
             };
-            let comparison = compare(
+            let mut comparison = compare(
                 row.problem.measure(),
                 started,
                 end,
@@ -292,6 +295,7 @@ pub fn list(
                 after,
             );
             let problem = row.problem;
+            comparison.add_side(&history.connection, scope, &id, &problem.agents());
             Some((
                 id,
                 Change {

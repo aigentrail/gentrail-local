@@ -2590,6 +2590,87 @@ fn a_person_says_what_they_did_about_a_problem() -> Result<(), Box<dyn std::erro
     Ok(())
 }
 
+/// Adds an edit and a passing test to each session of [`failing_days`], with
+/// this many minutes between them. `retries` adds one call that fails three times.
+fn tested_days(
+    home: &std::path::Path,
+    days: std::ops::Range<i64>,
+    failed: usize,
+    minutes: i64,
+    retries: bool,
+) -> std::io::Result<()> {
+    failing_days(home, days.clone(), failed)?;
+    for day in days {
+        let start = change_day() + chrono::Duration::days(day) + chrono::Duration::hours(12);
+        let commands = if retries { 3 } else { 0 };
+        let calls = std::iter::once(("edit", serde_json::json!({"path":"src/a.rs"}), false))
+            .chain((0..commands).map(|_| ("bash", serde_json::json!({"command":"make it"}), true)))
+            .chain([("bash", serde_json::json!({"command":"cargo test"}), false)]);
+        let mut text = String::new();
+        for (index, (tool, arguments, error)) in calls.enumerate() {
+            let id = format!("day{day}-tool{index}");
+            let time = start + chrono::Duration::minutes(minutes);
+            let call = serde_json::json!({"type":"message","id":format!("{id}-call"),
+                "timestamp":time,"message":{"role":"assistant","model":"made-up-large",
+                "stopReason":"toolUse","usage":{"input":1,"output":1,"cost":{"total":0.2}},
+                "content":[{"type":"toolCall","id":id,"name":tool,"arguments":arguments}]}});
+            let result = serde_json::json!({"type":"message","id":format!("{id}-result"),
+                "timestamp":time,"message":{"role":"toolResult","toolCallId":id,
+                "isError":error,"content":[{"type":"text","text":"done"}]}});
+            text.push_str(&format!("{call}\n{result}\n"));
+        }
+        let path = home.join(format!(".omp/agent/sessions/work/day{day}.jsonl"));
+        let mut file = std::fs::OpenOptions::new().append(true).open(path)?;
+        std::io::Write::write_all(&mut file, text.as_bytes())?;
+    }
+    Ok(())
+}
+
+// Integration: The side check below a named problem and a tracked suggestion.
+#[test]
+fn the_side_check_shows_below_a_result() -> Result<(), Box<dyn std::error::Error>> {
+    let home = tempfile::tempdir()?;
+    let home = home.path();
+    tested_days(home, -24..0, 4, 12, true)?;
+    let app = problems_page(home, 0)?;
+    let ScanState::Ready(analysis) = &app.scan else {
+        unreachable!("ready fixture")
+    };
+    let (scope, start) = (&app.configuration.scope, change_day());
+    gentrail_core::problem_changes::mark(home, scope, &analysis.report.problems[0], start, start)?;
+    let retries = analysis
+        .recommendations
+        .iter()
+        .find(|item| item.id == "omp-unchanged-retries")
+        .ok_or("no suggestion for the repeated call")?;
+    gentrail_core::impact::track_at(home, scope, retries, start, start)?;
+    tested_days(home, 0..30, 1, 7, false)?;
+    for (state, day) in [("early", 22), ("ready", 30)] {
+        for width in [90, 150] {
+            let mut app = problems_page(home, day)?;
+            let mut terminal = Terminal::new(TestBackend::new(width, 40))?;
+            terminal.draw(|frame| app.draw(frame))?;
+            insta::assert_snapshot!(
+                format!("side_problem_{state}_{width}"),
+                screen_text(&terminal)
+            );
+            app.view = View::Progress;
+            terminal.draw(|frame| app.draw(frame))?;
+            insta::assert_snapshot!(
+                format!("side_progress_{state}_{width}"),
+                screen_text(&terminal)
+            );
+            press(&mut app, KeyCode::Enter);
+            terminal.draw(|frame| app.draw(frame))?;
+            insta::assert_snapshot!(
+                format!("side_suggestion_{state}_{width}"),
+                screen_text(&terminal)
+            );
+        }
+    }
+    Ok(())
+}
+
 #[test]
 fn the_selection_moves_to_the_next_problem() -> Result<(), Box<dyn std::error::Error>> {
     let mut app = app_with_problems();

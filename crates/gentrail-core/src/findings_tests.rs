@@ -262,6 +262,8 @@ fn sessions(costs: &[Option<u64>]) -> Facts {
                 calls: BTreeMap::new(),
                 supporting: BTreeMap::new(),
                 models: BTreeSet::new(),
+                active_ms: 0,
+                check: None,
             })
             .collect(),
         ..Default::default()
