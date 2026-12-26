@@ -1,0 +1,8 @@
+---
+source: tests/usage.rs
+expression: savings
+---
+$3.45 (35% of the known spend)
+     $0.48  Unused cache writes  50.0% of $0.96 · low confidence
+     $0.87  Simple reads         50.0% of $2.22, minus $0.24 counted above · medium confidence · 2 turns, claude-opus-5-6 → claude-sonnet-5-6
+     $2.10  Failed tool calls    25.0% of $9.74, minus $0.34 counted above · low confidence · 1 of 4 calls

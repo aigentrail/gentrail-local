@@ -58,8 +58,45 @@ by calls.
 uses the cost that the agent recorded, or else the list price of the model.
 Discounts and subscriptions aren’t included. `unknown` means that the logs have
 no token counts or that the model has no list price. A `+` after a total marks a
-minimum, and a note says what is missing. Potential savings add up avoidable
-cache writes, simple reads on expensive models and failed tool calls.
+minimum, and a note says what is missing.
+
+**Potential savings have three parts that you can check.** The text output, the
+terminal UI and `usage.potential_savings_parts` in `scan --json` list them. They
+are worked out in this order:
+
+1. **Unused cache writes** (`cache_writes`, low confidence): what writing to the
+   prompt cache cost beyond reading the same tokens from it. The rate is the
+   share of the written tokens beyond half of the tokens read from the cache. It
+   assumes that a write pays off when its tokens are read twice.
+2. **Simple reads** (`routine_turns`, medium confidence): turns on a Claude Opus
+   model that only read or searched. The rate is how much less the same tokens
+   cost at the list price of `claude-sonnet-5-6`. It assumes that the cheaper
+   model needs the same tokens and does the job as well.
+3. **Failed tool calls** (`failed_tool_calls`, low confidence): the whole spend
+   times the share of tool calls that failed. It assumes that every call costs
+   the same and that the failed ones could have been avoided.
+
+The same dollar can qualify for more than one part, so each part leaves out what
+the parts above it already count:
+
+```text
+before_overlap_usd = eligible_cost_usd × rate
+overlap_usd        = already_counted_usd × rate
+net_usd            = before_overlap_usd − overlap_usd
+```
+
+For example, two simple reads cost $2.22, and the same tokens cost $1.11 on the
+cheaper model. That is a rate of 50% and $1.11 before the overlap. If the first
+part already counts $0.48 of these $2.22, the overlap is $0.24 and $0.87 is
+left. The three net amounts add up to `potential_savings_usd`, which is never
+more than the spend. JSON amounts are exact to a millionth of a dollar. The
+other outputs show cents and round the running sum, so their rows add up to the
+total they show.
+
+Medium confidence means that the logs show which turns it was, and only the
+result of the change is assumed. Low confidence means that the amount is a share
+of a total. Usage without a list price is left out. A note says how much, and a
+part with nothing else to go by is `unknown`, or `null` in JSON.
 
 | Choice                                     | What happens                                                                                                                                                      |
 | ------------------------------------------ | ----------------------------------------------------------------------------------------------------------------------------------------------------------------- |

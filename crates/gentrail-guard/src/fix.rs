@@ -5,7 +5,6 @@ mod tests;
 
 use gentrail_core::report::Report;
 use gentrail_core::scope::Scope;
-use gentrail_core::usage::usd;
 use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -766,15 +765,6 @@ pub fn prompt(report: &Report, scope: &Scope) -> String {
             "\nEstimated cost & recoverable savings:\n- Estimated spend: {}\n- Potential savings: {}\n",
             usage.cost_text(),
             usage.savings_text(),
-        ));
-    }
-    if let Some(savings) = usage.savings {
-        output.push_str(&format!(
-            "- Recoverable share of the known spend: {}%\n- Prompt cache-write waste: {}\n- Over-provisioned frontier model turns: {}\n- Failed/retry tool call waste: {}\n",
-            savings.recoverable_pct,
-            usd(savings.cache_write_waste_micros),
-            usd(savings.overprovisioned_savings_micros),
-            usd(savings.retry_waste_micros),
         ));
     }
     for (heading, values) in [

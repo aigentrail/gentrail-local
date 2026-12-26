@@ -59,13 +59,10 @@ pub struct ProjectMetrics {
     /// Sessions that miss the token counts of at least one response.
     #[serde(default)]
     pub sessions_without_usage: u32,
-    /// What cache writes cost beyond reading the same tokens from the cache.
+    /// What the savings estimate needs. `None` before the first response with a cost,
+    /// and in a report that an older version saved.
     #[serde(default)]
-    pub cache_write_premium_micros: u64,
-    #[serde(default)]
-    pub frontier_routine_turns: u64,
-    #[serde(default)]
-    pub frontier_routine_cost_micros: u64,
+    pub savings_basis: Option<crate::savings::SavingsBasis>,
     pub duration_ms: u64,
     pub sub_agents: u32,
     pub models: std::collections::BTreeSet<String>,
@@ -157,16 +154,6 @@ pub struct LimitWindow {
 
 pub(crate) type Projects = std::collections::BTreeMap<String, ProjectMetrics>;
 
-#[derive(Clone, Copy, Default, Debug, PartialEq, Eq)]
-pub struct CostSavingsSummary {
-    pub total_cost_micros: u64,
-    pub cache_write_waste_micros: u64,
-    pub overprovisioned_savings_micros: u64,
-    pub retry_waste_micros: u64,
-    pub total_savings_micros: u64,
-    pub recoverable_pct: u64,
-}
-
 impl ProjectMetrics {
     pub fn merge(&mut self, other: &Self) {
         self.sessions = self.sessions.saturating_add(other.sessions);
@@ -191,15 +178,9 @@ impl ProjectMetrics {
         self.sessions_without_usage = self
             .sessions_without_usage
             .saturating_add(other.sessions_without_usage);
-        self.cache_write_premium_micros = self
-            .cache_write_premium_micros
-            .saturating_add(other.cache_write_premium_micros);
-        self.frontier_routine_turns = self
-            .frontier_routine_turns
-            .saturating_add(other.frontier_routine_turns);
-        self.frontier_routine_cost_micros = self
-            .frontier_routine_cost_micros
-            .saturating_add(other.frontier_routine_cost_micros);
+        if let Some(basis) = &other.savings_basis {
+            self.savings_basis.get_or_insert_default().merge(basis);
+        }
         self.duration_ms = self.duration_ms.saturating_add(other.duration_ms);
         self.sub_agents = self.sub_agents.saturating_add(other.sub_agents);
         self.models.extend(other.models.iter().cloned());
@@ -228,45 +209,6 @@ impl ProjectMetrics {
             (Some(a), Some(b)) => Some((a.0.min(b.0), a.1.max(b.1))),
             (a, b) => a.or(b),
         };
-    }
-
-    /// Estimates recoverable savings from prompt cache writes that are not amortized
-    /// by cache reads (when `cache_write_tokens > cache_read_tokens / 2`) and from
-    /// routing routine read/search turns off frontier models (~70% cheaper on mid-tier).
-    pub fn cost_savings(&self) -> CostSavingsSummary {
-        let excess_writes = self
-            .cache_write_tokens
-            .saturating_sub(self.cache_read_tokens / 2);
-        let cache_write_waste_micros = if self.cache_write_tokens == 0 {
-            0
-        } else {
-            let share = excess_writes as f64 / self.cache_write_tokens as f64;
-            (self.cache_write_premium_micros as f64 * share).round() as u64
-        };
-        let overprovisioned_savings_micros = self.frontier_routine_cost_micros * 7 / 10;
-        let retry_waste_micros = self
-            .estimated_cost_micros
-            .saturating_mul(self.failed_tool_calls.min(self.tool_calls))
-            .checked_div(self.tool_calls)
-            .unwrap_or(0);
-        let total_savings_micros = cache_write_waste_micros
-            .saturating_add(overprovisioned_savings_micros)
-            .saturating_add(retry_waste_micros)
-            .min(self.estimated_cost_micros);
-        let recoverable_pct = total_savings_micros
-            .saturating_mul(100)
-            .checked_div(self.estimated_cost_micros)
-            .unwrap_or(0);
-        debug_assert!(total_savings_micros <= self.estimated_cost_micros);
-        debug_assert!(recoverable_pct <= 100);
-        CostSavingsSummary {
-            total_cost_micros: self.estimated_cost_micros,
-            cache_write_waste_micros,
-            overprovisioned_savings_micros,
-            retry_waste_micros,
-            total_savings_micros,
-            recoverable_pct,
-        }
     }
 }
 
@@ -645,6 +587,19 @@ impl Report {
             for note in &usage.notes {
                 output.push_str(&format!("  {note}\n"));
             }
+            if usage.cost_micros.is_some() {
+                output.push_str(&format!("Potential savings: {}", usage.savings_text()));
+                if let Some(savings) = &usage.savings {
+                    output.push_str(&format!(
+                        " ({}% of the known spend)",
+                        savings.recoverable_pct
+                    ));
+                }
+                output.push('\n');
+            }
+            for row in usage.savings_rows() {
+                output.push_str(&format!("  {row}\n"));
+            }
         }
 
         if total.potentially_risky_actions == 0 && total.potential_pii_outputs == 0 {
@@ -741,23 +696,104 @@ pub(crate) fn serialize_timestamp<S: serde::Serializer>(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::usage::{Response, Tokens, cents};
+
+    fn draw_metrics(tc: &hegel::TestCase) -> ProjectMetrics {
+        use hegel::generators as gs;
+        let mut metrics = ProjectMetrics {
+            tool_calls: tc.draw(gs::integers::<u64>().max_value(100)),
+            failed_tool_calls: tc.draw(gs::integers::<u64>().max_value(100)),
+            sessions_without_usage: u32::from(tc.draw(gs::booleans())),
+            ..ProjectMetrics::default()
+        };
+        for _ in 0..tc.draw(gs::integers::<usize>().max_value(6)) {
+            let tokens = || tc.draw(gs::integers::<u64>().max_value(1_000_000));
+            let tokens = Tokens {
+                input: tokens(),
+                output: tokens(),
+                cache_read: tokens(),
+                cache_write: tokens(),
+                cache_write_1h: tokens(),
+            };
+            let model = tc.draw(gs::sampled_from(vec![
+                "claude-opus-5-6",
+                "us.anthropic.claude-opus-4-8",
+                "claude-sonnet-4-6",
+                "claude-haiku-5-5",
+                "gpt-5-pro",
+                "acme-coder-9",
+            ]));
+            // Most agents record no cost. A recorded one can be below the list price.
+            let recorded = tc.draw(gs::booleans());
+            let response = Response {
+                model: Some(model.into()),
+                tokens,
+                recorded_micros: u64::from(recorded)
+                    * tc.draw(gs::integers::<u64>().max_value(50_000_000)),
+                routine: Some(tc.draw(gs::booleans())),
+                ..Response::default()
+            };
+            response.add_to(&mut metrics);
+        }
+        metrics
+    }
+
+    fn assert_savings_add_up(metrics: &ProjectMetrics) {
+        let spend = metrics.estimated_cost_micros;
+        let savings = metrics.cost_savings();
+        assert!(savings.total_micros <= spend);
+        assert!(savings.recoverable_pct <= 100);
+        let mut sum = 0;
+        for amounts in savings.parts.iter().filter_map(|part| part.amounts) {
+            assert!(amounts.eligible <= spend && amounts.already_counted <= amounts.eligible);
+            assert_eq!(
+                amounts.net() + amounts.overlap(),
+                amounts.before_overlap(),
+                "{amounts:?}"
+            );
+            assert!(amounts.net() <= spend - sum);
+            sum += amounts.net();
+        }
+        assert_eq!(sum, savings.total_micros);
+        // Failed calls are spread over the whole spend, so they overlap all of the rest.
+        let [cache, routine, failed] = &savings.parts;
+        let before = [cache, routine].map(|part| part.amounts.map_or(0, |a| a.net()));
+        assert_eq!(
+            failed.amounts.map(|a| a.already_counted),
+            Some(before.iter().sum())
+        );
+        // The amounts that people see add up too.
+        let shown = savings.rows().into_iter().filter_map(|row| {
+            let digits = row.net.strip_prefix('$')?.replace('.', "");
+            digits.parse::<u64>().ok()
+        });
+        let total = if sum < 10_000 { 0 } else { cents(sum) };
+        assert_eq!(shown.sum::<u64>(), total);
+    }
 
     #[hegel::test]
     fn cost_savings_bounds_and_combined_pii_signals(tc: hegel::TestCase) {
-        use hegel::generators as gs;
-        let metrics = ProjectMetrics {
-            tool_calls: tc.draw(gs::integers::<u64>().max_value(100_000)),
-            failed_tool_calls: tc.draw(gs::integers::<u64>().max_value(100_000)),
-            cache_read_tokens: tc.draw(gs::integers::<u64>().max_value(10_000_000)),
-            cache_write_tokens: tc.draw(gs::integers::<u64>().max_value(10_000_000)),
-            cache_write_premium_micros: tc.draw(gs::integers::<u64>().max_value(1_000_000_000)),
-            estimated_cost_micros: tc.draw(gs::integers::<u64>().max_value(1_000_000_000)),
-            frontier_routine_cost_micros: tc.draw(gs::integers::<u64>().max_value(1_000_000_000)),
-            ..ProjectMetrics::default()
-        };
-        let summary = metrics.cost_savings();
-        assert!(summary.total_savings_micros <= summary.total_cost_micros);
-        assert!(summary.recoverable_pct <= 100);
+        let [mut one, other] = [draw_metrics(&tc), draw_metrics(&tc)];
+        for metrics in [&one, &other] {
+            assert_savings_add_up(metrics);
+            // Only the cache writes in the same turns overlap with the first part.
+            let savings = metrics.cost_savings();
+            let [cache, routine, _] = &savings.parts;
+            if let (Some(cache), Some(routine), Some(basis)) =
+                (cache.amounts, routine.amounts, &metrics.savings_basis)
+            {
+                assert!(routine.already_counted <= basis.routine.cache_write_premium_micros);
+                assert!(routine.already_counted <= cache.net());
+            }
+        }
+        let mut reversed = other.clone();
+        reversed.merge(&one);
+        one.merge(&other);
+        assert_savings_add_up(&one);
+        assert_eq!(one.cost_savings(), reversed.cost_savings());
+        // Saved numbers that don't fit together must not break the limit.
+        one.estimated_cost_micros /= 1 + tc.draw(hegel::generators::integers::<u64>().max_value(9));
+        assert_savings_add_up(&one);
         assert!(crate::pii::has_combined_signal(
             "Order #4821 shipped to postcode SW1A 1AA"
         ));
