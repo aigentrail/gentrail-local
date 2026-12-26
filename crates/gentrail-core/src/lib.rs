@@ -53,6 +53,8 @@ mod side_check;
 mod sqlite_snapshot;
 pub mod structures;
 #[doc(hidden)]
+pub mod test_output;
+#[doc(hidden)]
 pub mod test_signal;
 pub mod usage;
 pub mod verification;

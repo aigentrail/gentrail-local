@@ -40,12 +40,14 @@ enum Step {
     /// A command whose result the session never got.
     Lost(&'static str),
     Missing(&'static str),
+    /// A command, whether its call failed, and what it printed.
+    Says(&'static str, bool, &'static str),
     /// A call to a subagent.
     Task,
     Damaged,
 }
 
-use Step::{Damaged, Edit, Fail, FailedEdit, Lost, Missing, Run, Task};
+use Step::{Damaged, Edit, Fail, FailedEdit, Lost, Missing, Run, Says, Task};
 
 /// `None` without an edit.
 type Expected = Option<Option<Reason>>;
@@ -270,6 +272,7 @@ fn lines(agent: Agent, session: &str, header: &Value, steps: &[Step]) -> Vec<Str
             Fail(command) => (Err(command), Some((true, "test failed"))),
             Lost(command) => (Err(command), None),
             Missing(command) => (Err(command), Some((true, "sh: command not found"))),
+            Says(command, error, text) => (Err(command), Some((error, text))),
             Task => (Err(""), Some((false, ""))),
             Damaged => {
                 damaged = true;
@@ -388,6 +391,7 @@ fn conversation(path: &Path, steps: &[Step]) {
             Run(command) => (Err(command), false, false),
             Fail(command) | Missing(command) => (Err(command), true, false),
             Lost(command) => (Err(command), false, true),
+            Says(command, error, _) => (Err(command), error, false),
             Task => (Err(""), false, false),
             Damaged => continue,
         };
@@ -895,4 +899,139 @@ fn an_applied_ast_edit_is_an_edit() {
         let steps = [edit(), omp_test(), apply];
         assert_eq!(omp_judge(&steps), one(unknown(Reason::NoCheckSeen)));
     }
+}
+
+const CARGO_OK: &str = "test result: ok. 2 passed; 0 failed; 0 ignored";
+const CARGO_BAD: &str = "test result: FAILED. 1 passed; 1 failed; 0 ignored";
+const BOTH: &str = "test result: ok. 2 passed; 0 failed\ntest result: FAILED. 0 passed; 1 failed\n\
+                    test result: ok. 3 passed; 0 failed";
+const BUN_OK: &str = "bun test v1.2.20\n\n 12 pass\n 0 fail\n 24 expect() calls\n\
+                      Ran 12 tests across 3 files. [45.00ms]";
+const BUN_BAD: &str = "\u{1b}[0m\u{1b}[32m 11 pass\u{1b}[0m\n\u{1b}[31m 1 fail\u{1b}[0m\n\
+                       Ran 12 tests across 3 files. [45.00ms]";
+
+#[test]
+fn a_hidden_result_of_a_test_is_read_from_its_output() {
+    let hidden = unknown(Reason::ResultHidden);
+    let piped = "cargo test 2>&1 | tail -5";
+    let chained = "rm x && cargo test";
+    let bun = "bun test 2>&1 | tail -5";
+    // The command, whether its call failed, the output, and the state.
+    // `None` is not verified.
+    let cases: &[(&str, bool, &str, Option<Expected>)] = &[
+        (piped, false, CARGO_OK, Some(VERIFIED)),
+        (piped, false, CARGO_BAD, None),
+        (piped, false, BOTH, None),
+        (piped, false, "running 2 tests", Some(hidden)),
+        (
+            piped,
+            false,
+            "\u{1b}[32mtest result: ok.\u{1b}[0m 2 passed",
+            Some(VERIFIED),
+        ),
+        ("cargo test | head -20", false, CARGO_OK, Some(hidden)),
+        ("cargo test | head -20", false, CARGO_BAD, None),
+        ("cargo test || true", false, CARGO_BAD, None),
+        ("cargo test; echo done", false, CARGO_OK, Some(VERIFIED)),
+        ("go test ./... | tail", false, CARGO_OK, Some(hidden)),
+        // What starts the runner doesn't matter.
+        (
+            "uv run pytest -q | tail -3",
+            false,
+            "== 2 passed in 0.10s ==",
+            Some(VERIFIED),
+        ),
+        (
+            "npx vitest run | tail",
+            false,
+            "      Tests  2 passed (2)",
+            Some(VERIFIED),
+        ),
+        (
+            "cargo +nightly test | tail",
+            false,
+            CARGO_OK,
+            Some(VERIFIED),
+        ),
+        ("scripts/test.sh | tail", false, CARGO_OK, Some(VERIFIED)),
+        ("scripts/test.sh | tail", false, CARGO_BAD, None),
+        ("npm run test:unit | tail", false, "all good", Some(hidden)),
+        (chained, true, CARGO_BAD, None),
+        (chained, true, CARGO_OK, Some(hidden)),
+        // A status that the call shows decides.
+        ("cargo test", false, CARGO_BAD, Some(VERIFIED)),
+        (bun, false, BUN_OK, Some(VERIFIED)),
+        (bun, false, BUN_BAD, None),
+        (bun, false, " 3 fail\n 2 pass", Some(hidden)),
+        (
+            bun,
+            false,
+            " 0 pass\n 0 fail\nRan 0 tests across 1 file.",
+            Some(hidden),
+        ),
+        (
+            bun,
+            false,
+            " 1 pass\n 0 fail\n 1 error\nRan 1 test across 1 file.",
+            Some(hidden),
+        ),
+        // Claude Code keeps only the start of a long output.
+        (
+            piped,
+            false,
+            "<persisted-output>\ntest result: ok. 2 passed",
+            Some(hidden),
+        ),
+        // Nothing prints a pass line of a lint that is read.
+        (
+            "cargo clippy | tail",
+            false,
+            "error: could not compile `a`",
+            Some(hidden),
+        ),
+        (
+            "cargo test &",
+            false,
+            CARGO_OK,
+            Some(unknown(Reason::NoResultRecorded)),
+        ),
+    ];
+    let mut wrong = Vec::new();
+    for agent in [Agent::Claude, Agent::Codex, Agent::Pi, Agent::Omp] {
+        for &(command, error, output, expected) in cases {
+            let home = TempDir::new().unwrap();
+            let steps = [CODE, Says(command, error, output)];
+            write(home.path(), agent, "one", &json!({}), &steps);
+            let expected = expected.map_or_else(
+                || Summary {
+                    not_verified: 1,
+                    ..one(None)
+                },
+                one,
+            );
+            let found = summary(home.path());
+            if found != expected {
+                wrong.push(format!(
+                    "{} · {command} · {output:?}: {found:?}",
+                    agent as u8
+                ));
+            }
+        }
+    }
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+}
+
+#[test]
+fn an_older_codex_record_wraps_the_output_in_json() {
+    let home = TempDir::new().unwrap();
+    let steps = [CODE, Run("cargo test | tail")];
+    let mut all = lines(Agent::Codex, "one", &json!({}), &steps);
+    let mut last: Value = serde_json::from_str(all.last().unwrap()).unwrap();
+    let wrapped = json!({"output": format!("running\n{CARGO_OK}\n"), "metadata": {"exit_code": 0}});
+    last["payload"]["output"] = json!(wrapped.to_string());
+    *all.last_mut().unwrap() = last.to_string();
+    let file = path(home.path(), Agent::Codex, "one");
+    fs::create_dir_all(file.parent().unwrap()).unwrap();
+    fs::write(file, all.join("\n") + "\n").unwrap();
+    assert_eq!(summary(home.path()), one(VERIFIED));
 }

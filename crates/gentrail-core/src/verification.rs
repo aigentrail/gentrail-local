@@ -1,15 +1,17 @@
 //! Whether the work of a session was tested after its last edit.
 //!
 //! A session is verified when a test passed after its last edit. A build, lint
-//! or type check alone is not enough, and neither is a result that another
-//! command hid. Whatever can't be read is unknown. Only counts leave this
-//! module, and they stay on this computer.
+//! or type check alone is not enough. When another command hides the result of a
+//! test, its output is read for the summary of the runner. Whatever can't be
+//! read is unknown. Only counts leave this module, and they stay on this
+//! computer.
 
 use crate::report::Source;
 use crate::shell::{
     CheckKind, Unwrapped, basename, check_kind, is_edit_tool, segment_is_shipping, shell_command,
     shell_tokens, unwrap_wrappers,
 };
+use crate::test_output::{Runner, runner, shows_failure, shows_pass, without_colors};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
@@ -28,6 +30,9 @@ pub(crate) struct Check {
     hidden: bool,
     /// A failed call can only mean that this check failed.
     blamed: bool,
+    runner: Runner,
+    /// `head` drops the end of the output, where a later failure shows.
+    cut: bool,
 }
 
 /// What one tool call does that matters here.
@@ -375,6 +380,10 @@ fn shell_act(command: &str) -> Act {
                 .any(|other| !matches!(other.then, "&&" | ""))
                 || (start > 0 && all[start - 1].then == "||"),
             blamed: all[start..].iter().all(|other| harmless(&other.words)),
+            runner: runner(&segment.words),
+            cut: all[index + 1..]
+                .iter()
+                .any(|other| basename(&other.words[0]) == "head"),
         };
         *(match kind {
             CheckKind::Test => &mut test,
@@ -398,6 +407,30 @@ const PASSED: usize = 0;
 const FAILED: usize = 1;
 const HIDDEN: usize = 2;
 const NO_RESULT: usize = 3;
+
+/// What the output shows about a test when the status of its call doesn't.
+fn read_test(check: Check, call_failed: bool, output: &str) -> usize {
+    // Older Codex records wrap the output in JSON.
+    let wrapped = output
+        .starts_with('{')
+        .then(|| serde_json::from_str::<Value>(output).ok())
+        .flatten();
+    let output = wrapped
+        .as_ref()
+        .and_then(|value| value["output"].as_str())
+        .unwrap_or(output);
+    let text = without_colors(output);
+    // Claude Code keeps only the start of a long output, as `head` does.
+    let cut =
+        check.cut || text.contains("<persisted-output>") || text.contains(" lines truncated] ...");
+    if shows_failure(&text) {
+        FAILED
+    } else if !call_failed && !cut && shows_pass(check.runner, &text) {
+        PASSED
+    } else {
+        HIDDEN
+    }
+}
 
 /// What one session file recorded, as the latest time of each kind of event.
 /// The files of a session and of its subagents add up in any order.
@@ -525,7 +558,11 @@ impl Timeline {
                     Some(true) => HIDDEN,
                 };
                 if let Some(check) = test {
-                    let slot = &mut self.test[outcome(check)];
+                    let mut found = outcome(check);
+                    if found == HIDDEN {
+                        found = read_test(check, failed == Some(true), output);
+                    }
+                    let slot = &mut self.test[found];
                     *slot = (*slot).max(Some(at));
                 }
                 if let Some(check) = weaker {
