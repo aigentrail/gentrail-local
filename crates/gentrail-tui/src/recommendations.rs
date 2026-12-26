@@ -1855,8 +1855,6 @@ impl Panel {
                 } else {
                     5
                 };
-                let show_inline_evidence =
-                    show_inline_evidence && right.height >= 26 + (head_h - 5);
 
                 let diff_lines: Vec<Line<'static>> = display_text(proposal)
                     .lines()
@@ -1869,11 +1867,18 @@ impl Panel {
                 let diff_h = (diff_para.line_count(diff_w) as u16)
                     .saturating_add(2)
                     .clamp(4, inner.height.saturating_sub(9 + head_h).clamp(4, 16));
-                let ev_h = if show_inline_evidence {
+                let mut ev_h = if show_inline_evidence {
                     (finding.evidence().count() + 2).clamp(3, 8) as u16
                 } else {
                     0
                 };
+                // With names the head is taller. The evidence gives up the rows,
+                // so that the proposed change stays whole.
+                if named {
+                    let room = inner.height.saturating_sub(head_h + 6 + diff_h);
+                    ev_h = if room < 3 { 0 } else { ev_h.min(room) };
+                }
+                let show_inline_evidence = ev_h > 0;
 
                 let [head, metrics_area, _, diff_area, _, ev_area, _] = Layout::vertical([
                     Constraint::Length(head_h),
