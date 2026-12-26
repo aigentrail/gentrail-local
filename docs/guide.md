@@ -100,7 +100,7 @@ part with nothing else to go by is `unknown`, or `null` in JSON.
 
 | Choice                                     | What happens                                                                                                                                                      |
 | ------------------------------------------ | ----------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| Local analysis (default)                   | Gentrail finds patterns such as repeated failed commands, recurring corrections and possible personal data in tool output. No AI provider is involved.            |
+| Local analysis (default)                   | Gentrail finds patterns such as repeated failed commands, recurring workflows and possible personal data in tool output. No AI provider is involved.              |
 | Message agent                              | You choose an installed CLI to discuss one proposal. Its provider can receive your message, the evidence and project context. This doesn’t enable future reviews. |
 | Local analysis + [reviewer](#ai-reviewers) | Each subsequent scan sends aggregate findings to that reviewer’s provider with tools disabled. Switch back to **Local analysis** in Settings to stop.             |
 
@@ -254,6 +254,33 @@ output or input. If a required Presidio check fails, scans and text commands
 report an error instead of returning incomplete results. Uncheck a use and save
 to stop future requests for it.
 
+## Named problems
+
+Some advice is only useful with a name: which model, which tool, which project.
+A scan lists such problems first in `gentrail scan --text`, on the **Problems**
+page of the terminal UI (key `5`, or the **Problems** tab on a small screen) and
+under `findings` in `gentrail scan --json`. Each one has its counts and one
+step. Gentrail doesn't change any setting for you.
+
+| Problem                               | Shown when, in the last 30 days                                                                                                                                |
+| ------------------------------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| A model fails often                   | At least 50 calls of the model, of which at least 10 and at least 10% ended in an error. Only pi and omp record this.                                          |
+| Requests beside the conversation      | One purpose of omp's extra requests, such as `composer-prediction`, cost at least $1. Without any list price, at least 50 requests; the cost is then unknown.  |
+| Approvals that nobody could answer    | At least 5 requests for one tool were denied because there was no interactive UI. Only omp records this. Allowing a tool lets the agent run it without asking. |
+| A few sessions hold most of the spend | At least 20 sessions with a known cost that add up to at least $25, of which the top 10% made at least half.                                                   |
+
+A cost that Gentrail doesn't know is shown as unknown, never as $0. Two agents
+share an entry when the name and the step are the same, with the counts of each.
+
+Names come from your session files, so Gentrail treats them as text only. It
+shows them shortened and on one line, never writes them into an instruction file
+or a prompt for an agent, and doesn't upload these entries.
+
+Six suggestions that came from "corrections" are off for now. That count is of
+the messages that you sent after a failed call, so a thank-you counted too. The
+reports now call it by that name. Decisions that you saved about these
+suggestions stay, and a change that you applied from one stays tracked.
+
 ## Command-line tools
 
 CLI scans default to user-wide logs, unlike the terminal interface.
@@ -291,6 +318,13 @@ agent also has:
 
 Only parts with a match are listed. They add up to the total, and `unknown` is
 the part that the history doesn't explain.
+
+`findings` lists the [named problems](#named-problems). Each entry has `kind`
+(`failing_model`, `background_spend`, `approval_dead_end` or `session_costs`),
+`title`, `action`, `subject` (the `type` and `name` of the model, purpose or
+tool, or `null`) and `impact`: `usd`, or `null` with the `reason` that the cost
+is unknown. The other fields have the counts. It is an empty list if no problem
+reached its limit.
 
 `usage.supporting_requests` is the part of the tokens and spend that omp used
 beside the conversation, split by purpose. It is `null` when the logs have no
