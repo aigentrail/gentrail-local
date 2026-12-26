@@ -166,6 +166,10 @@ pub fn upgrade(row: &Status, home: &Path, explicit_home: bool) -> Option<Upgrade
         format!(
             "The {scope} hook for {label} works, but an earlier Gentrail version wrote it. It reports tool calls live, but not token usage."
         )
+    } else if row.saas && row.outdated {
+        format!(
+            "The {scope} hook for {label} works, but an earlier Gentrail version wrote it. It reports tool calls live, but can't alert on an expensive task."
+        )
     } else if row.saas {
         format!(
             "The {scope} hook for {label} was written by an earlier Gentrail version and misses newer reporting."
@@ -504,6 +508,24 @@ fn run_binding(
                     plan.state = State::Modified;
                 }
                 plan.bytes = post.bytes;
+            }
+            // Only a connected hook needs the end of a task, for the alert on
+            // an expensive one.
+            if matches!(agent, Agent::Claude | Agent::Codex) {
+                let stop_action = match action {
+                    Action::Install if !requested.is_saas() => Action::Remove,
+                    other => other,
+                };
+                let stop = settings(stop_action, requested, plan.bytes.as_deref(), "Stop")?;
+                if action == Action::Status {
+                    if stop.state != State::Absent && stop.mode != plan.mode {
+                        plan.state = State::Modified;
+                    }
+                    outdated = stop.state == State::Absent
+                        && plan.state == State::Configured
+                        && plan.mode.is_some_and(Binding::is_saas);
+                }
+                plan.bytes = stop.bytes;
             }
             plan
         };
