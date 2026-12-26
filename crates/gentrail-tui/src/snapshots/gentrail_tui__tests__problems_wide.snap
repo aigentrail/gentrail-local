@@ -16,7 +16,7 @@ expression: screen_text(&terminal)
                                                                                                                                                       
  ▌ A model fails often: made-up-large                                                                                                                 
    omp: 36 of 120 calls failed (30%).                                                                                                                 
-   Your other models: 12 of 480 calls failed (2%).                                                                                                    
+   Your other models: 12 of 480 calls failed (3%).                                                                                                    
    Cost of the failed calls: unknown. A failed call usually records no tokens.                                                                        
    Step: Set a fallback for this model in omp, under `retry.fallbackChains`.                                                                          
    i I did this                                                                                                                                       
@@ -30,7 +30,7 @@ expression: screen_text(&terminal)
    Step: Decide on this one tool in omp's `tools.approval` setting, or run the job where you can answer. Allowing it lets omp run it without asking.  
                                                                                                                                                       
    A few sessions hold most of the spend                                                                                                              
-   2 of 20 sessions with a known cost (the top 10%) made 76% of $52.00 ($40.00).                                                                      
+   2 of 20 sessions with a known cost (the top 10%) made 77% of $52.00 ($40.00).                                                                      
    Left out, because their cost is unknown: 1 session.                                                                                                
      $25.00  2026-01-20  pi  made-up-shop                                                                                                             
      $15.00  2026-01-20  pi  made-up-api                                                                                                              

@@ -26,7 +26,7 @@ and this project adheres to
   [Tested after the last edit](docs/guide.md#tested-after-the-last-edit). The
   next scan reads your sessions again. Nothing of this is uploaded.
 - On the **Problems** page of the terminal UI, press `i` for "I did this" when
-  you have done something about a named problem, and `u` for "I changed it
+  you have done something about a named problem, and `u` twice for "I changed it
   back". Later scans show the failed calls, the cost, the denied requests or the
   median cost of a session before and after. No setting of an agent changes, and
   nothing of this is uploaded. See
@@ -52,6 +52,7 @@ and this project adheres to
 
 ### Fixed
 
+- The percentages of named problems are rounded. 69.95% was shown as 69%.
 - A suggestion that you undo and apply again gets a new start date. It kept the
   first one, so sessions without the change counted as sessions after it, and
   the workspace could only show "applied again".

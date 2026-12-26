@@ -230,7 +230,11 @@ pub enum Problem {
 }
 
 fn percent(part: u64, total: u64) -> u64 {
-    part.saturating_mul(100).checked_div(total).unwrap_or(0)
+    // Rounded, as in the comparison before and after a change.
+    part.saturating_mul(100)
+        .saturating_add(total / 2)
+        .checked_div(total)
+        .unwrap_or(0)
 }
 
 fn label(agent: Source) -> &'static str {

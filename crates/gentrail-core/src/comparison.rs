@@ -176,7 +176,10 @@ impl Window {
         let count = costs.len();
         if count > 0 {
             let top: u64 = costs[count - count.div_ceil(10)..].iter().sum();
-            self.top_percent = top.saturating_mul(100).checked_div(self.amount);
+            self.top_percent = top
+                .saturating_mul(100)
+                .saturating_add(self.amount / 2)
+                .checked_div(self.amount);
             self.amount = costs[count / 2].midpoint(costs[(count - 1) / 2]);
         }
     }
