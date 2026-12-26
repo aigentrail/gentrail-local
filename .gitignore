@@ -61,6 +61,7 @@
 !/tests/snapshots/*.snap
 !/tests/fixtures/*.json
 !/tests/fixtures/*.jsonl
+!/tests/fixtures/*.jsonl.zst
 !/tests/fixtures/*.sql
 !/tests/fixtures/README.md
 !/tools/dst-query.sh

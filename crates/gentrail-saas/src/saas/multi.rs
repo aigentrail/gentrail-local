@@ -7,6 +7,7 @@ use super::{
 use chrono::{DateTime, Utc};
 use gentrail_core::{
     agent::Agent,
+    compressed,
     harness::{HarnessRegistry, SessionFormat},
     scope::Scope,
 };
@@ -187,7 +188,8 @@ pub fn discover_local_session_counts(home: &Path, window_days: Option<u32>) -> V
                 continue;
             }
             for rel in &spec.sessions.roots {
-                count += count_session_files(&home.join(rel), &spec.sessions.format, cutoff, 0);
+                count +=
+                    count_session_files(&home.join(rel), agent, &spec.sessions.format, cutoff, 0);
             }
         }
         if count > 0 {
@@ -237,6 +239,7 @@ pub fn empty_import_hint(
 
 fn count_session_files(
     dir: &Path,
+    agent: Agent,
     format: &SessionFormat,
     cutoff: Option<SystemTime>,
     depth: u8,
@@ -256,13 +259,17 @@ fn count_session_files(
         let path = entry.path();
         if kind.is_dir() {
             if *format == SessionFormat::Jsonl {
-                count += count_session_files(&path, format, cutoff, depth + 1);
+                count += count_session_files(&path, agent, format, cutoff, depth + 1);
             }
             continue;
         }
         let ext = path.extension().and_then(|e| e.to_str());
         let matches = match format {
-            SessionFormat::Jsonl => ext == Some("jsonl"),
+            SessionFormat::Jsonl => {
+                ext == Some("jsonl")
+                    || agent == Agent::Codex
+                        && compressed::plain_path(&path).is_some_and(|plain| !plain.exists())
+            }
             SessionFormat::Sqlite => matches!(ext, Some("db" | "jsonl")),
         };
         if !kind.is_file() || !matches {

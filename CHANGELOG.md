@@ -10,6 +10,12 @@ and this project adheres to
 
 ### Fixed
 
+- Scans, `history-import` and `saas sync` now read the sessions that Codex has
+  compressed. Codex turns a session into a `.jsonl.zst` file a week after its
+  last change. Scans left these out without saying so, and imports listed them
+  as unsupported, so most older Codex usage was missing. A session keeps its
+  identity when it is compressed, so importing it again counts nothing twice. A
+  damaged compressed file is skipped and reported.
 - `history-import` and `saas sync` no longer fail when there is nothing to send
   and Gentrail can't say whether your organization allows folder names. If there
   is something to send, they still stop before uploading anything.

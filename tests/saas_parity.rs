@@ -6,8 +6,8 @@ use gentrail_local::{
     fix::Agent,
     saas::{
         Connection, DecideRequest, Decision, ImportOptions, OtlpWireFormat, WhenUnreachable,
-        decide, import_custom_history_in_scope, import_history_with_options, sync_sessions,
-        verify_access,
+        decide, discover_local_session_counts, import_custom_history_in_scope,
+        import_history_with_options, sync_sessions, verify_access,
     },
     scope::Scope,
 };
@@ -5846,6 +5846,16 @@ fn write_rollout(path: &std::path::Path, session: &str) {
     fs::write(path, text).unwrap();
 }
 
+/// What Codex does to a session a week after its last change.
+fn compress(path: &std::path::Path) {
+    let packed = ruzstd::encoding::compress_to_vec(
+        fs::File::open(path).unwrap(),
+        ruzstd::encoding::CompressionLevel::Fastest,
+    );
+    fs::write(path.with_extension("jsonl.zst"), packed).unwrap();
+    fs::remove_file(path).unwrap();
+}
+
 fn usage_trace_ids(server: &MockServer) -> BTreeMap<String, String> {
     uploaded_spans(server)
         .iter()
@@ -5872,11 +5882,15 @@ fn import_coverage_accounts_for_every_history_file_once() {
     write_rollout(&active.join(moved), "moved");
     // Codex compresses old sessions. A twin of a readable file isn't another
     // session, and neither is a second copy in the archive.
+    let old = "rollout-2026-12-20T03-00-00-old.jsonl";
+    write_rollout(&active.join(old), "old");
+    compress(&active.join(old));
     fs::write(
-        active.join("rollout-2026-12-20T03-00-00-old.jsonl.zst"),
-        b"zstd",
+        active.join("rollout-2026-12-20T06-00-00-cut.jsonl.zst"),
+        b"",
     )
     .unwrap();
+    fs::write(active.join("rollout-2026-12-20T07-00-00-x.jsonl.gz"), b"gz").unwrap();
     fs::write(active.join(format!("{kept}.zst")), b"zstd").unwrap();
     write_rollout(&archived.join(kept), "kept");
     // A session that never called a model, and one that can't be parsed.
@@ -5906,20 +5920,45 @@ fn import_coverage_accounts_for_every_history_file_once() {
     let first = import(&options);
     assert_eq!(
         first["coverage"],
-        json!({"found": 6, "imported": 2, "already_imported": 0, "excluded": 2,
-            "unsupported": 1, "failed": 1, "lines_not_read": 2, "folders_not_read": 0})
+        json!({"found": 8, "imported": 3, "already_imported": 0, "excluded": 2,
+            "unsupported": 1, "failed": 2, "lines_not_read": 2, "folders_not_read": 0})
     );
     let before = usage_trace_ids(&server);
-    assert_eq!(before.len(), 2);
+    assert_eq!(before.len(), 3);
+    assert_eq!(
+        discover_local_session_counts(home, None),
+        [(Agent::Codex, 7)],
+        "all but the twin and the unsupported file"
+    );
 
     // Codex moves a session here when it is archived. It stays one session.
     fs::rename(active.join(moved), archived.join(moved)).unwrap();
     let second = import(&options);
-    assert_eq!(second["coverage"]["found"], 6);
-    assert_eq!(second["coverage"]["already_imported"], 1);
+    assert_eq!(second["coverage"]["found"], 8);
+    assert_eq!(second["coverage"]["already_imported"], 2);
     assert_eq!(second["coverage"]["imported"], 1);
     let after = usage_trace_ids(&server);
     assert_eq!(after.get("moved-model"), before.get("moved-model"));
+
+    // Compressing a session doesn't make it another one, in either folder.
+    compress(&active.join(kept));
+    compress(&archived.join(moved));
+    let third = import(&options);
+    assert_eq!(third["coverage"]["found"], 8);
+    assert_eq!(third["coverage"]["already_imported"], 1);
+    assert_eq!(third["coverage"]["imported"], 2);
+    assert_eq!(
+        third["coverage"]["excluded"], 2,
+        "the archived copy of kept"
+    );
+    let after = usage_trace_ids(&server);
+    assert_eq!(after.len(), 2);
+    assert!(
+        after
+            .iter()
+            .all(|(model, id)| before.get(model) == Some(id))
+    );
+    assert_eq!(import(&options)["coverage"]["already_imported"], 3);
 
     let output = isolated_command(support::gentrail_bin(), home)
         .args(["history-import", "--agent", "codex", "--all", "--dry-run"])
@@ -5928,7 +5967,7 @@ fn import_coverage_accounts_for_every_history_file_once() {
     let text = String::from_utf8(output.stdout).unwrap();
     assert!(
         text.contains(
-            "History files (codex): 6 found, 2 ready to import, 2 excluded (no model usage or tool calls in this window and scope, or a duplicate), 1 unsupported (compressed or unknown format), 1 failed. 2 line(s) could not be read.\n"
+            "History files (codex): 8 found, 3 ready to import, 2 excluded (no model usage or tool calls in this window and scope, or a duplicate), 1 unsupported (compressed or unknown format), 2 failed. 2 line(s) could not be read.\n"
         ),
         "{text}"
     );
@@ -6076,7 +6115,7 @@ fn an_agent_with_only_unsupported_history_is_still_reported() {
     let agy = home.join(".gemini/antigravity-cli/conversations");
     fs::create_dir_all(&codex).unwrap();
     fs::create_dir_all(&agy).unwrap();
-    fs::write(codex.join("rollout-1.jsonl.zst"), b"zstd").unwrap();
+    fs::write(codex.join("rollout-1.jsonl.gz"), b"gz").unwrap();
     fs::write(agy.join("one.other"), b"unknown").unwrap();
     fs::write(agy.join("two.db-wal"), b"log").unwrap();
     let output = isolated_command(support::gentrail_bin(), home)

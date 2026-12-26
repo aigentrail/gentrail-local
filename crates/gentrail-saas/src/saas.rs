@@ -28,7 +28,9 @@ pub use progress::ImportProgress;
 use attribution::{ProjectNames, project_attr};
 use chrono::{DateTime, Utc};
 use coverage::Outcome;
-use gentrail_core::{agent::Agent, report::Report, result_size::result_characters, scope::Scope};
+use gentrail_core::{
+    agent::Agent, compressed, report::Report, result_size::result_characters, scope::Scope,
+};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
@@ -1809,7 +1811,7 @@ fn collect(
         for (root, format) in &roots {
             match format {
                 gentrail_core::harness::SessionFormat::Jsonl => {
-                    collect_jsonl_paths(root, 0, &mut paths, &mut files);
+                    collect_jsonl_paths(root, ctx.target, 0, &mut paths, &mut files);
                 }
                 gentrail_core::harness::SessionFormat::Sqlite => {
                     paths.extend(conversations::list(root, &mut files));
@@ -2303,6 +2305,7 @@ const SESSION_FOLDERS_MAX: u8 = 4;
 
 fn collect_jsonl_paths(
     dir: &Path,
+    target: CollectTarget<'_>,
     depth: u8,
     out: &mut Vec<PathBuf>,
     coverage: &mut HistoryCoverage,
@@ -2318,7 +2321,7 @@ fn collect_jsonl_paths(
     paths.sort();
     for path in paths {
         let name = path.file_name().and_then(|n| n.to_str()).unwrap_or("");
-        let compressed = [".zst", ".gz"]
+        let plain_name = [".zst", ".gz"]
             .iter()
             .find_map(|ext| name.strip_suffix(ext))
             .filter(|plain| plain.ends_with(".jsonl"));
@@ -2327,14 +2330,20 @@ fn collect_jsonl_paths(
                 coverage.add(Outcome::Excluded);
             }
         } else if path.is_dir() {
-            collect_jsonl_paths(&path, depth + 1, out, coverage);
+            collect_jsonl_paths(&path, target, depth + 1, out, coverage);
         } else if name.ends_with(".jsonl") {
             out.push(path);
-        } else if let Some(plain) = compressed
+        } else if let Some(plain) = plain_name
             // Both exist for a moment while an agent compresses a session.
             && !path.with_file_name(plain).exists()
         {
-            coverage.add(Outcome::Unsupported);
+            if matches!(target, CollectTarget::Builtin(Agent::Codex))
+                && compressed::plain_name(name).is_some()
+            {
+                out.push(path);
+            } else {
+                coverage.add(Outcome::Unsupported);
+            }
         }
     }
 }
@@ -2346,7 +2355,7 @@ fn collect_session_records(
     depth: u8,
 ) -> Result<(), String> {
     let mut paths = Vec::new();
-    collect_jsonl_paths(dir, depth, &mut paths, &mut out.coverage);
+    collect_jsonl_paths(dir, ctx.target, depth, &mut paths, &mut out.coverage);
     if paths.is_empty() {
         return Ok(());
     }
@@ -2486,12 +2495,13 @@ impl SessionFile {
 }
 
 fn read_next_line(
-    reader: &mut std::io::BufReader<fs::File>,
+    reader: &mut impl std::io::BufRead,
     line_buf: &mut Vec<u8>,
 ) -> Result<bool, String> {
     loop {
         line_buf.clear();
-        let n = std::io::BufRead::read_until(reader, b'\n', line_buf)
+        let n = reader
+            .read_until(b'\n', line_buf)
             .map_err(|_| "could not read a session record")?;
         if n == 0 {
             return Ok(false);
@@ -2611,8 +2621,15 @@ fn process_jsonl_file(
     let Ok(meta) = fs::metadata(path) else {
         return Ok(Outcome::Failed);
     };
-    let first_location = coverage::first_location(agent, path);
-    if !meta.is_file() || first_location.as_ref().is_some_and(|first| first.exists()) {
+    // Compressing a session doesn't make it another one.
+    let plain = compressed::plain_path(path);
+    let session_path = plain.as_deref().unwrap_or(path);
+    let first_location = coverage::first_location(agent, session_path);
+    if !meta.is_file()
+        || first_location
+            .as_deref()
+            .is_some_and(compressed::session_exists)
+    {
         return Ok(Outcome::Excluded);
     }
     let (start_ns, end_ns) = (*window.start(), *window.end());
@@ -2629,7 +2646,7 @@ fn process_jsonl_file(
     let path_key = path_key(path);
     let path_text = first_location
         .as_deref()
-        .unwrap_or(path)
+        .unwrap_or(session_path)
         .display()
         .to_string();
     // Compute the file fingerprint before reading so any append during the
@@ -2644,7 +2661,7 @@ fn process_jsonl_file(
         }
         return Ok(Outcome::AlreadyImported);
     }
-    let Ok(file) = fs::File::open(path) else {
+    let Ok(file) = compressed::open(path) else {
         return Ok(Outcome::Failed);
     };
     let mut reader = std::io::BufReader::with_capacity(64 * 1024, file);
@@ -2652,12 +2669,12 @@ fn process_jsonl_file(
         .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
         .map(|d| d.as_nanos() as u64)
         .unwrap_or(0);
-    let fallback_session = path
+    let fallback_session = session_path
         .file_stem()
         .and_then(|s| s.to_str())
         .unwrap_or("session")
         .to_owned();
-    let lineage = attribution::Lineage::of(agent, root, path);
+    let lineage = attribution::Lineage::of(agent, root, session_path);
     let mut file_is_subagent = lineage.is_subagent;
     let mut parent_session_id = lineage.parent.clone();
     let mut forked_from: Option<String> = None;
@@ -2685,7 +2702,14 @@ fn process_jsonl_file(
     let use_fast = agent != Agent::Codex;
     let parse_args = ctx.collect_spans && !ctx.strip_args;
 
-    while read_next_line(&mut reader, line_buf)? {
+    loop {
+        match read_next_line(&mut reader, line_buf) {
+            Ok(true) => {}
+            Ok(false) => break,
+            // Nothing is sent yet, so a damaged file only loses itself.
+            Err(_) if plain.is_some() => return Ok(Outcome::Failed),
+            Err(err) => return Err(err),
+        }
         if use_fast {
             let Ok(rec) = serde_json::from_slice::<fast_jsonl::FastLine<'_>>(line_buf) else {
                 lines_not_read += 1;

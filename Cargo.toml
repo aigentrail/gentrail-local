@@ -67,6 +67,7 @@ rusqlite = { version = "0.44", features = [
   "blob",
 ] }
 rustix = { version = "1", features = ["process"] }
+ruzstd = { version = "0.9", default-features = false, features = ["std"] }
 semver = "1"
 serde = { version = "1", features = ["derive"] }
 serde_json = { version = "1", features = ["arbitrary_precision", "raw_value"] }
@@ -118,6 +119,7 @@ tempfile.workspace = true
 flate2.workspace = true
 hegeltest.workspace = true
 insta.workspace = true
+ruzstd.workspace = true
 prost.workspace = true
 rusqlite.workspace = true
 tar.workspace = true
