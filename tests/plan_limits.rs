@@ -718,7 +718,13 @@ mod claude {
             json!({"statusLine":{"type":"command","command":earlier}}),
         ] {
             write_settings(home.path(), &before.to_string());
-            fs::copy(support::gentrail_bin(), &binary).unwrap();
+            // Another process makes the copy. If this one did, a fork in another
+            // test could hold it open, and Linux doesn't run such a file.
+            let copy = Command::new("cp")
+                .arg(support::gentrail_bin())
+                .arg(&binary)
+                .status();
+            assert!(copy.unwrap().success());
             let mut install = isolated(binary.to_str().unwrap(), home.path());
             install.args(INSTALL);
             assert!(run(install, b"").status.success());
