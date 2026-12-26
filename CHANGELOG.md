@@ -62,6 +62,14 @@ and this project adheres to
 - Rules of a workspace that only record a call no longer block it. The hook took
   the server's record-only answer for an unknown one. The call now runs through
   the same checks as an allowed call, and the report still names the rule.
+- Workspace rules now see a dangerous command in the part that shortening
+  removes: after the first 400 characters, in a long quoted text or in a
+  heredoc. The hook reads the whole command on your machine and adds only the
+  name of the operation, such as `rm -rf` or `DROP TABLE`, to the request for a
+  decision. It adds no path, table name or other text. A cut command now ends
+  with `…`, so that half of a `DELETE` with a condition no longer looks like one
+  without. A long text that only mentions such a command, such as a commit
+  message, is now judged like a short one. Imported history doesn't change.
 - Antigravity tool calls no longer count twice in the project totals.
   Antigravity records a call when the model proposes it and again when it runs,
   and only the totals of each agent counted it once. The share of failed calls

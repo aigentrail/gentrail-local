@@ -481,6 +481,12 @@ rules that need approval. A matching cached block still applies offline. An
 unresolved approval stops that call. Run `gentrail setup` again with the same
 scope, mode and `--import no` to refresh policies without importing history.
 
+A remote check sends a shortened and masked command. If that hides a dangerous
+operation, such as `rm -rf`, `git push --force` or `DROP TABLE` for a database
+client, the hook adds the name of the operation at the end, without paths or
+table names. A long command is therefore judged like a short one. That includes
+text that only mentions such a command, for example in a commit message.
+
 A rule that only records lets the call run. Gentrail keeps the record. An answer
 that this version doesn't know blocks the call.
 

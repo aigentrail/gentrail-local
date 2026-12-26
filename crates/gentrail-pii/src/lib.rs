@@ -1,5 +1,6 @@
 //! Bounded local detection and typed-placeholder redaction for PII and secrets.
 
+mod decision;
 mod detect;
 mod iban_validator_gen;
 mod normalize;
@@ -13,6 +14,6 @@ pub use detect::{
     has_combined_signal, match_reader, match_text, merge_findings, redact, redact_findings,
 };
 pub use sanitize::{
-    CODEX_ARG_KEYS, cached_regex, sanitize_arg_string, sanitize_tool_args,
+    CODEX_ARG_KEYS, cached_regex, sanitize_arg_string, sanitize_decision_args, sanitize_tool_args,
     sanitize_tool_args_from_reader,
 };

@@ -3023,6 +3023,62 @@ fn a_call_allowed_without_its_later_step_is_reported_as_unchecked() {
     }
 }
 
+#[cfg(unix)]
+#[test]
+fn a_decision_names_a_dangerous_command_that_shortening_hides() {
+    use gentrail_local::{hook::run_for_agent, scope::Mode};
+    let server = MockServer::start("synthetic-hidden", "allow");
+    let tmp = tempfile::tempdir().unwrap();
+    connect(&server, tmp.path(), Agent::Omp, "synthetic-hidden");
+    let long = "echo step; ".repeat(40);
+    let args = json!({
+        "command": format!("{long}rm -rf customer-files"),
+        "sql": format!("SELECT '{long}'; DELETE FROM customers WHERE id = 1"),
+        "query": format!("{} DELETE FROM customers;", "SELECT 1; ".repeat(40)),
+        "path": format!("{long}rm -rf customer-files"),
+    });
+    for stage in ["PreToolUse", "PostToolUse"] {
+        let event = json!({"hook_event_name":stage,"session_id":"s","tool_name":"bash",
+            "tool_use_id":"id","tool_input":args,"tool_response":{"success":true}})
+        .to_string();
+        let _ = run_for_agent(
+            &Scope::User,
+            Some(tmp.path()),
+            Mode::Enforce,
+            Some(Agent::Omp),
+            &mut event.as_bytes(),
+        );
+    }
+    let decisions = server.decisions.lock().unwrap().clone();
+    let sent = &decisions[0]["tool_args"];
+    let command = sent["command"].as_str().unwrap();
+    assert!(command.ends_with(" ; rm -rf ;"), "{command}");
+    let query = sent["query"].as_str().unwrap();
+    assert!(query.ends_with(" ; DELETE FROM _ ;"), "{query}");
+    assert_eq!(
+        sent["sql"],
+        "SELECT '…'; DELETE FROM customers WHERE id = 1"
+    );
+    for text in [command, query] {
+        assert!(text.chars().count() <= 400);
+        assert!(!text.contains("customer"), "{text}");
+    }
+
+    // The import of the session's history finds the same arguments for this call,
+    // so the reported result must keep them as they always were.
+    let posts = server.take_otlp();
+    let result = posts
+        .iter()
+        .flat_map(|post| post["resourceSpans"][0]["scopeSpans"][0]["spans"].as_array())
+        .flatten()
+        .find(|span| span["name"] != "Policy check: bash" && span.to_string().contains("echo step"))
+        .unwrap();
+    let stored: Value =
+        serde_json::from_str(attribute(result, "input.value").as_str().unwrap()).unwrap();
+    assert_eq!(stored["command"], long[..400]);
+    assert_eq!(stored["path"], sent["path"]);
+}
+
 fn attribute<'a>(span: &'a Value, key: &str) -> &'a Value {
     &span["attributes"]
         .as_array()

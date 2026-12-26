@@ -976,7 +976,8 @@ impl HistoryImportReport {
 }
 
 pub(crate) use gentrail_pii::{
-    cached_regex, sanitize_arg_string, sanitize_tool_args, sanitize_tool_args_from_reader,
+    cached_regex, sanitize_arg_string, sanitize_decision_args, sanitize_tool_args,
+    sanitize_tool_args_from_reader,
 };
 
 fn parse_timestamp_ns(val: &Value, msg: Option<&Value>, fallback_ns: u64) -> u64 {
