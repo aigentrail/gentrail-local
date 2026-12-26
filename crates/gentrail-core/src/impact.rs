@@ -196,6 +196,58 @@ pub fn track_at(
     transaction.commit().map_err(|_| ERROR.into())
 }
 
+/// What the last scan of this scope saw of one suggestion. `sessions` counts the
+/// sessions with a match and is unknown when the scan did not record it.
+pub struct Observed {
+    pub start: DateTime<Utc>,
+    pub end: DateTime<Utc>,
+    pub complete: bool,
+    pub count: u64,
+    pub sessions: Option<u32>,
+}
+
+/// Also has counts below the threshold for showing a suggestion.
+pub fn observed(history: &History, scope: &Scope, id: &str) -> Result<Option<Observed>, String> {
+    let agent = id.split('-').next().unwrap_or_default();
+    Ok(snapshot(history, scope)?.map(|snapshot| {
+        let sample = snapshot.agents.get(agent);
+        Observed {
+            start: snapshot.start,
+            end: snapshot.end,
+            complete: snapshot.complete,
+            count: sample.map_or(0, |sample| sample.matches.get(id).copied().unwrap_or(0)),
+            sessions: match sample {
+                None => Some(0),
+                Some(sample) => sample
+                    .matched_sessions
+                    .as_ref()
+                    .map(|counts| counts.get(id).copied().unwrap_or(0)),
+            },
+        }
+    }))
+}
+
+/// When tracking of a suggestion first started, also after an undo.
+pub fn first_started(
+    history: &History,
+    scope: &Scope,
+    id: &str,
+) -> Result<Option<DateTime<Utc>>, String> {
+    if !table_exists(history, "recommendation_impact")? {
+        return Ok(None);
+    }
+    let row: Option<(i64, u32)> = history
+        .connection
+        .query_row(
+            "SELECT seconds,nanos FROM recommendation_impact WHERE scope=? AND id=?",
+            params![scope_key(scope), id],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        )
+        .optional()
+        .map_err(|_| ERROR)?;
+    Ok(row.and_then(|(seconds, nanos)| DateTime::from_timestamp(seconds, nanos)))
+}
+
 pub fn applied(history: &History, scope: &Scope) -> Result<BTreeSet<String>, String> {
     Ok(tracking(history, scope)?.into_keys().collect())
 }

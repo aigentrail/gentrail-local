@@ -1,6 +1,7 @@
 //! Reviewers may propose replacement text. Only Gentrail selects targets and applies approved changes.
 use super::*;
 use gentrail_core::artifact::{self, Preview};
+use gentrail_core::workspace_suggestions::Event as Decision;
 use gentrail_guard::hooks::{self, Activation};
 use gentrail_guard::test_rule::{ExactTest, Policy, Stage, Tool, Trigger};
 use serde_json::{Value, json};
@@ -469,6 +470,9 @@ pub(super) struct Session {
     indices: Vec<usize>,
     results: Vec<ResultKind>,
     preview: Option<Preview>,
+    /// Set for a suggestion from the workspace: what the workspace will see.
+    /// No other rule is offered with it, because Undo would not remove it.
+    note: Option<String>,
     show_markers: bool,
     diff: Pager,
     chat: Pager,
@@ -484,7 +488,7 @@ impl Session {
         analysis: &Analysis,
         configuration: &Configuration,
     ) -> Self {
-        let mut session = Self::prepare(indices, Turn::Ready, analysis, configuration);
+        let mut session = Self::prepare(indices, Turn::Ready, None, analysis, configuration);
         session.reviewer = Some(handoff.agent());
         if session.preview.is_none() {
             return session;
@@ -512,7 +516,45 @@ impl Session {
         analysis: &Analysis,
         configuration: &Configuration,
     ) -> Self {
-        Self::prepare(indices, Turn::Local(operation), analysis, configuration)
+        Self::prepare(
+            indices,
+            Turn::Local(operation),
+            None,
+            analysis,
+            configuration,
+        )
+    }
+
+    /// Reviews the only suggestion of `analysis`, which the workspace sent.
+    pub(super) fn shared(
+        operation: Operation,
+        note: String,
+        analysis: &Analysis,
+        configuration: &Configuration,
+    ) -> Self {
+        Self::prepare(
+            vec![0],
+            Turn::Local(operation),
+            Some(note),
+            analysis,
+            configuration,
+        )
+    }
+
+    /// What to tell the workspace about a finished review, and what to show.
+    pub(super) fn shared_result(&self, undo: bool) -> (Option<Decision>, Option<String>) {
+        match self.results.first() {
+            Some(ResultKind::Applied) => (Some(Decision::Approved), None),
+            Some(ResultKind::Failed(error)) => (
+                (!undo).then_some(Decision::WriteFailed),
+                Some(error.clone()),
+            ),
+            Some(ResultKind::Unavailable(reason)) => (
+                (!undo).then_some(Decision::CheckFailed),
+                Some(reason.clone()),
+            ),
+            _ => (None, None),
+        }
     }
 
     fn rule_chat(&mut self, handoff: &fix::Handoff) {
@@ -547,6 +589,7 @@ impl Session {
     fn prepare(
         indices: Vec<usize>,
         turn: Turn,
+        note: Option<String>,
         analysis: &Analysis,
         configuration: &Configuration,
     ) -> Self {
@@ -569,6 +612,7 @@ impl Session {
             indices,
             results: Vec::new(),
             preview: None,
+            note,
             show_markers: false,
             diff: Pager::default(),
             chat: Pager::default(),
@@ -1050,7 +1094,9 @@ User: {message}"#
                 Ok(p) if p.installed => "Already present".to_owned(),
                 Ok(p) if analysis.actionable(item) => {
                     self.preview = Some(p);
-                    self.start_guardrail(item, &configuration.home);
+                    if self.note.is_none() {
+                        self.start_guardrail(item, &configuration.home);
+                    }
                     return;
                 }
                 Ok(_) => "No longer open".into(),
@@ -1631,7 +1677,7 @@ fn agent_replies_cannot_approve_or_redirect_a_change(tc: hegel::TestCase) {
     let mut session = if tc.draw(gs::booleans()) {
         Session::direct(vec![0], Operation::Recommended, &analysis, &configuration)
     } else {
-        Session::prepare(vec![0], Turn::Ready, &analysis, &configuration)
+        Session::prepare(vec![0], Turn::Ready, None, &analysis, &configuration)
     };
     assert!(session.can_message() && session.conversation.is_none());
     let target = session.preview.as_ref().unwrap().target.clone();

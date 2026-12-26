@@ -504,8 +504,11 @@ fn unchanged_retries_follow_the_shared_rule() {
         let mut records = Vec::new();
         for (index, call) in case["calls"].as_array().unwrap().iter().enumerate() {
             if let Some(text) = call["request"].as_str() {
-                records.push(json!({"type":"message","timestamp":"2026-01-10T00:00:01Z",
-                    "message":{"role":"user","content":[{"type":"text","text":text}]}}).to_string());
+                records.push(
+                    json!({"type":"message","timestamp":"2026-01-10T00:00:01Z",
+                    "message":{"role":"user","content":[{"type":"text","text":text}]}})
+                    .to_string(),
+                );
                 continue;
             }
             let outcome = call["outcome"].as_str().unwrap();
@@ -520,7 +523,11 @@ fn unchanged_retries_follow_the_shared_rule() {
         }
         // A suggestion needs two sessions, so the same calls run twice.
         for session in 0..2 {
-            fs::write(root.join(format!("session-{session}.jsonl")), records.join("\n")).unwrap();
+            fs::write(
+                root.join(format!("session-{session}.jsonl")),
+                records.join("\n"),
+            )
+            .unwrap();
         }
         let end = "2026-02-01T00:00:00Z".parse().unwrap();
         let found = analysis::scan(home.path(), end, &Scope::User)

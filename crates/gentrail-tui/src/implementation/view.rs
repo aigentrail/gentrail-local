@@ -225,6 +225,9 @@ impl Session {
             info.push_str(&format!(" · Target {} of {destinations}", next - start + 1));
         }
         let mut lines = vec![Line::styled(info, bold)];
+        if let Some(note) = &self.note {
+            lines.push(Line::styled(note.clone(), muted));
+        }
         if undo {
             lines.push(Line::raw(if item.skill().is_some() {
                 "This will remove the installed skill and stop tracking it."
