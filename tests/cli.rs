@@ -56,6 +56,10 @@ fn scan_matches_go_fixture_and_never_exposes_transcript_data()
     assert_eq!(agents["claude"]["files"], 1);
     let mut parts = Vec::new();
     for agent in ["claude", "codex", "pi", "omp", "agy"] {
+        let approvals = actual[agent]
+            .as_object_mut()
+            .and_then(|agent| agent.remove("tool_approvals"));
+        assert_eq!(approvals, Some(Value::Null));
         for name in [
             "risky_action_categories",
             "risky_action_tools",
@@ -177,6 +181,74 @@ fn scans(home: &std::path::Path) -> Result<Vec<Value>, Box<dyn std::error::Error
             Ok(serde_json::from_slice(&output)?)
         })
         .collect()
+}
+
+#[test]
+fn scan_json_shows_who_denied_tool_approvals() -> Result<(), Box<dyn std::error::Error>> {
+    use serde_json::json;
+    let home = TempDir::new()?;
+    let session = home.path().join(".omp/agent/sessions/shop/session.jsonl");
+    fs::create_dir_all(session.parent().ok_or("no parent")?)?;
+    let custom = |at: &str, kind: Value, data: Value| {
+        let record = json!({"type":"custom","customType":kind,"id":"synthetic",
+            "timestamp":at,"data":data});
+        format!("{record}\n")
+    };
+    let day = "2026-01-10T10:00:00Z";
+    let resolved = |at: &str, tool: &str, approved: bool, reason: Option<&str>| {
+        let mut data = json!({"toolCallId":"synthetic","toolName":tool,"approved":approved,
+            "by":"local","resolvedAt":at});
+        if let Some(reason) = reason {
+            data["reason"] = json!(reason);
+        }
+        custom(at, json!("tool_approval_resolved"), data)
+    };
+    let headless = Some("no interactive UI available");
+    let mut lines = String::new();
+    for _ in 0..3 {
+        // Only the end of a request counts.
+        lines += &custom(
+            day,
+            json!("tool_approval_requested"),
+            json!({"toolCallId":"synthetic","toolName":"bash","approvalMode":"write"}),
+        );
+        lines += &resolved(day, "bash", false, headless);
+    }
+    // Before the report window.
+    lines += &resolved("2025-12-20T10:00:00Z", "bash", false, headless);
+    fs::write(&session, &lines)?;
+    let first = json!({"requests":3,"denied":3,"denied_by":{"no_interactive_ui":3},
+        "denied_tools":{"shell":3}});
+    for report in scans(home.path())? {
+        assert_eq!(report["omp"]["tool_approvals"], first);
+    }
+
+    // The next scan reads only the new part of the file.
+    lines += &resolved(day, "eval", false, headless);
+    lines += &resolved(day, "write", false, Some("denied by user"));
+    lines += &resolved(day, "bash", false, Some("denied by extension"));
+    lines += &resolved(day, "bash", false, Some("PRIVATE_REASON"));
+    lines += &resolved(day, "bash", true, None);
+    // An extension can write any other custom record.
+    lines += &custom(day, json!({"PRIVATE_KIND":1}), json!("PRIVATE_DATA"));
+    lines += &custom(
+        day,
+        json!("tool_approval_resolved"),
+        json!(["PRIVATE_DATA"]),
+    );
+    fs::write(&session, &lines)?;
+    let second = json!({"requests":8,"denied":7,
+        "denied_by":{"no_interactive_ui":4,"user":1,"extension":1,"unknown":1},
+        "denied_tools":{"shell":5,"file_write":1,"unknown":1}});
+    for report in scans(home.path())? {
+        assert_eq!(report["omp"]["tool_approvals"], second);
+        // No record doesn't mean that nothing was denied.
+        assert_eq!(report["pi"].get("tool_approvals"), Some(&Value::Null));
+        assert_eq!(report["omp"]["tool_calls"], 0);
+        assert_eq!(report["coverage"]["invalid_records"], 0);
+        assert!(!report.to_string().contains("PRIVATE"));
+    }
+    Ok(())
 }
 
 #[test]
