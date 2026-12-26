@@ -7,7 +7,7 @@ pub use gentrail_core::{
 };
 pub use gentrail_guard::{
     activity, backup, connect, doctor, feedback, fix, guard, hook, hooks, legacy, mcp, protection,
-    replay, session_guard, test_rule, update,
+    replay, session_guard, status_line, test_rule, update,
 };
 pub use gentrail_pii as pii;
 pub use gentrail_saas::{credstore, saas};

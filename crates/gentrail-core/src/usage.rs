@@ -305,11 +305,16 @@ impl ProjectMetrics {
     }
 
     /// Null when no plan limit was recorded. That doesn't mean that there is none.
-    fn plan_limits_json(&self) -> Value {
-        if self.plan_limits.is_empty() {
+    fn plan_limits_json(&self, claude: Option<&PlanLimit>) -> Value {
+        if self.plan_limits.is_empty() && claude.is_none() {
             return Value::Null;
         }
-        let limits = self.plan_limits.values().map(|limit| {
+        let codex = self
+            .plan_limits
+            .values()
+            .map(|limit| (Source::Codex, limit));
+        let claude = claude.map(|limit| (Source::Claude, limit));
+        let limits = codex.chain(claude).map(|(source, limit)| {
             let windows = limit.windows.iter().map(|window| {
                 json!({
                     "window_minutes": window.window_minutes,
@@ -318,7 +323,7 @@ impl ProjectMetrics {
                 })
             });
             json!({
-                "agent": Source::Codex.identity().0,
+                "agent": source.identity().0,
                 "plan": limit.plan,
                 "limit": limit.limit,
                 "recorded_at": limit.recorded_at,
@@ -582,7 +587,9 @@ impl Report {
         json["supporting_requests"] = metrics.supporting_json();
         json["failed_model_calls"] = metrics.failed_calls_json();
         json["tool_output_sizes"] = metrics.output_sizes_json();
-        json["plan_limits"] = metrics.plan_limits_json();
+        let claude = self.by_agent.get(&Source::Claude);
+        json["plan_limits"] =
+            metrics.plan_limits_json(claude.and_then(|detail| detail.plan_limit.as_ref()));
         json
     }
 

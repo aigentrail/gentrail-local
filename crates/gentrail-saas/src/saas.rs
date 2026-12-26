@@ -12,6 +12,7 @@ pub mod live;
 pub mod live_usage;
 mod multi;
 mod otlp_proto;
+pub mod plan_limits;
 mod progress;
 mod receipts;
 mod upload;
@@ -199,6 +200,15 @@ impl Connection {
         format!("{base}/api/v1/policy-bundle")
     }
 
+    fn plan_limits_url(&self) -> String {
+        let base = self
+            .endpoint
+            .strip_suffix("/api/v1/decide")
+            .unwrap_or(&self.endpoint)
+            .trim_end_matches('/');
+        format!("{base}/api/v1/plan-limits")
+    }
+
     pub fn trace_url(&self) -> String {
         if let Some(ingest) = &self.ingest_endpoint {
             return ingest.clone();
@@ -263,6 +273,7 @@ impl Connection {
         let payload = serde_json::to_vec_pretty(&to_write)
             .map_err(|e| format!("serialize connection: {e}"))?;
         write_private_file(&path, &payload)?;
+        plan_limits::forget(home, agent);
         Ok(path)
     }
 
@@ -317,6 +328,7 @@ impl Connection {
     pub fn remove(home: &Path, agent: Agent) -> Result<bool, String> {
         let account = format!("{}:{}", hex_id(&home.to_string_lossy(), 8), agent.name());
         crate::credstore::delete(&account);
+        plan_limits::forget(home, agent);
         clear_policy(home, agent)?;
         let path = connections_dir(home).join(format!("{}.json", agent.name()));
         if !path.exists() {
@@ -1765,6 +1777,12 @@ fn import_target_in_scope(
         .filter(|_| !options.dry_run)
         .map(ProjectNames::as_str);
     report.elapsed_ms = started.elapsed().as_millis() as u64;
+    if !options.dry_run
+        && matches!(target, CollectTarget::Builtin(Agent::Codex))
+        && let Some(conn) = &conn
+    {
+        plan_limits::after_import(home, conn, scope, cutoff.unwrap_or(UNIX_EPOCH));
+    }
     Ok(report)
 }
 

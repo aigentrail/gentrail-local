@@ -740,8 +740,26 @@ fn pi_mode(
 }
 
 pub(super) fn quote(path: &Path) -> Result<String, String> {
-    let path = path.to_str().ok_or("hook path must be UTF-8")?;
-    Ok(format!("'{}'", path.replace('\'', "'\\''")))
+    Ok(quote_text(path.to_str().ok_or("hook path must be UTF-8")?))
+}
+
+pub(crate) fn quote_text(text: &str) -> String {
+    format!("'{}'", text.replace('\'', "'\\''"))
+}
+
+/// The text that `quote_text` put at the start of `command`, and the rest.
+pub(crate) fn unquote(command: &str) -> Option<(String, &str)> {
+    let mut rest = command.strip_prefix('\'')?;
+    let mut text = String::new();
+    loop {
+        let (plain, after) = rest.split_once('\'')?;
+        text.push_str(plain);
+        let Some(escaped) = after.strip_prefix("\\''") else {
+            return Some((text, after));
+        };
+        text.push('\'');
+        rest = escaped;
+    }
 }
 
 /// The interpreter an agent hands a hook command string to. Every agent uses
@@ -819,19 +837,8 @@ impl Shell {
     ) -> Option<(PathBuf, &'a str)> {
         let (path, after) = match self {
             Self::Posix => {
-                let mut rest = command.strip_prefix("exec '")?;
-                let mut path = String::new();
-                loop {
-                    let index = rest.find('\'')?;
-                    path.push_str(&rest[..index]);
-                    rest = &rest[index + 1..];
-                    if let Some(escaped) = rest.strip_prefix("\\''") {
-                        path.push('\'');
-                        rest = escaped;
-                    } else {
-                        break (PathBuf::from(path), rest);
-                    }
-                }
+                let (path, rest) = unquote(command.strip_prefix("exec ")?)?;
+                (PathBuf::from(path), rest)
             }
             Self::Cmd => {
                 let (quoted, rest) = command.strip_prefix('"')?.split_once('"')?;

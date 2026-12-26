@@ -1,0 +1,1039 @@
+//! Plan limits of Codex and Claude Code: what a scan shows, what is sent and
+//! when, and the Claude Code status line that Gentrail can run.
+#![cfg(unix)]
+#![allow(clippy::unwrap_used)]
+mod support;
+
+use gentrail_local::{
+    fix::Agent,
+    saas::{Connection, WhenUnreachable},
+};
+use serde_json::{Value, json};
+use std::{
+    fs,
+    io::{BufRead, BufReader, Read, Write},
+    net::TcpListener,
+    path::{Path, PathBuf},
+    process::{Command, Output, Stdio},
+    sync::{Arc, Mutex},
+    thread,
+    time::{Duration, Instant},
+};
+
+const KEY: &str = "synthetic-key";
+/// Longer than any step of a test, and than a machine under load needs.
+const SOON: Duration = Duration::from_secs(20);
+
+/// What the server does with a plan limits report.
+#[derive(Clone, Copy)]
+enum Reply {
+    Status(u16),
+    Hang,
+}
+
+struct Server {
+    url: String,
+    reports: Arc<Mutex<Vec<String>>>,
+    reply: Arc<Mutex<Reply>>,
+}
+
+impl Server {
+    fn start(reply: Reply) -> Self {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let url = format!("http://{}", listener.local_addr().unwrap());
+        let reports = Arc::new(Mutex::new(Vec::new()));
+        let reply = Arc::new(Mutex::new(reply));
+        let shared = (reports.clone(), reply.clone());
+        thread::spawn(move || {
+            for stream in listener.incoming().flatten() {
+                let (reports, reply) = shared.clone();
+                thread::spawn(move || answer(stream, &reports, &reply));
+            }
+        });
+        Self {
+            url,
+            reports,
+            reply,
+        }
+    }
+
+    fn reports(&self) -> Vec<Value> {
+        let reports = self.reports.lock().unwrap();
+        reports
+            .iter()
+            .map(|body| serde_json::from_str(body).unwrap())
+            .collect()
+    }
+
+    fn wait_for(&self, count: usize) -> Vec<Value> {
+        wait_until(|| self.reports().len() >= count);
+        self.reports()
+    }
+
+    fn connect(&self, home: &Path, agent: Agent) {
+        connect(&self.url, home, agent);
+    }
+}
+
+/// Saving happens in this process, so its own environment has to keep the key out
+/// of the real keychain of the person who runs the tests.
+fn connect(url: &str, home: &Path, agent: Agent) {
+    assert_eq!(
+        std::env::var("GENTRAIL_CREDSTORE").as_deref(),
+        Ok("file"),
+        "run these tests with GENTRAIL_CREDSTORE=file"
+    );
+    Connection::new(agent, url, KEY, None, WhenUnreachable::Allow)
+        .unwrap()
+        .save(home)
+        .unwrap();
+}
+
+fn answer(stream: std::net::TcpStream, reports: &Mutex<Vec<String>>, reply: &Mutex<Reply>) {
+    let mut reader = BufReader::new(stream);
+    let (mut head, mut length) = (String::new(), 0);
+    loop {
+        let mut line = String::new();
+        if reader.read_line(&mut line).unwrap_or(0) == 0 || line == "\r\n" {
+            break;
+        }
+        head.push_str(&line.to_ascii_lowercase());
+        if let Some(value) = line.to_ascii_lowercase().strip_prefix("content-length:") {
+            length = value.trim().parse().unwrap();
+        }
+    }
+    let mut body = vec![0; length];
+    reader.read_exact(&mut body).unwrap();
+    let mut status = 404;
+    let mut answer = "{}";
+    if head.starts_with("post /api/v1/plan-limits ") {
+        assert!(head.contains(&format!("authorization: bearer {KEY}\r\n")));
+        assert!(head.contains("content-type: application/json\r\n"));
+        reports
+            .lock()
+            .unwrap()
+            .push(String::from_utf8(body).unwrap());
+        let reply = *reply.lock().unwrap();
+        match reply {
+            Reply::Status(code) => status = code,
+            Reply::Hang => thread::sleep(Duration::from_secs(60)),
+        }
+    } else if head.starts_with("post /api/v1/decide ") {
+        status = 200;
+        answer = r#"{"decision":"ALLOW"}"#;
+    } else if head.starts_with("post /v1/traces ") {
+        status = 200;
+    }
+    let mut stream = reader.into_inner();
+    let length = if status == 204 { 0 } else { answer.len() };
+    let _ = write!(
+        stream,
+        "HTTP/1.1 {status} Synthetic\r\nContent-Length: {length}\r\nConnection: close\r\n\r\n{}",
+        &answer[..length]
+    );
+}
+
+fn wait_until(mut done: impl FnMut() -> bool) {
+    let deadline = Instant::now() + SOON;
+    while !done() {
+        assert!(Instant::now() < deadline, "nothing happened in time");
+        thread::sleep(Duration::from_millis(10));
+    }
+}
+
+/// Settings are never written through a linked folder, such as `/var` on macOS.
+fn new_home() -> tempfile::TempDir {
+    tempfile::tempdir_in(std::env::temp_dir().canonicalize().unwrap()).unwrap()
+}
+
+fn isolated(program: &str, home: &Path) -> Command {
+    let mut command = Command::new(program);
+    command
+        .env_clear()
+        .current_dir(home)
+        .env("HOME", home)
+        .env("TMPDIR", std::env::temp_dir())
+        .env("PATH", std::env::var_os("PATH").unwrap_or_default())
+        .env("GENTRAIL_CREDSTORE", "file");
+    command
+}
+
+fn run(mut command: Command, input: &[u8]) -> Output {
+    let mut child = command
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    // A command may end without reading.
+    let _ = child.stdin.take().unwrap().write_all(input);
+    child.wait_with_output().unwrap()
+}
+
+fn gentrail(home: &Path, arguments: &[&str]) -> Output {
+    let mut command = isolated(support::gentrail_bin(), home);
+    command.args(arguments);
+    run(command, b"")
+}
+
+/// The output of a command that has to succeed.
+fn text(home: &Path, arguments: &[&str]) -> String {
+    let output = gentrail(home, arguments);
+    let error = String::from_utf8(output.stderr).unwrap();
+    assert!(output.status.success(), "{arguments:?}: {error}");
+    String::from_utf8(output.stdout).unwrap()
+}
+
+fn state_path(home: &Path, agent: &str) -> PathBuf {
+    home.join(format!(".gentrail/plan-limits/{agent}.json"))
+}
+
+fn state(home: &Path, agent: &str) -> Value {
+    fs::read(state_path(home, agent))
+        .ok()
+        .and_then(|bytes| serde_json::from_slice(&bytes).ok())
+        .unwrap_or_default()
+}
+
+/// As if the last report was long ago.
+fn a_minute_passes(home: &Path, agent: &str) {
+    let mut state = state(home, agent);
+    state["tried_at"] = json!(state["tried_at"].as_u64().unwrap() - 60);
+    fs::write(state_path(home, agent), state.to_string()).unwrap();
+}
+
+/// Waits for what the separate process writes down after an answer of 204.
+fn wait_until_noted(home: &Path, agent: &str) {
+    wait_until(|| state(home, agent)["sent_at"].is_string());
+}
+
+mod codex {
+    use super::*;
+
+    fn seconds(time: &str) -> i64 {
+        time.parse::<chrono::DateTime<chrono::Utc>>()
+            .unwrap()
+            .timestamp()
+    }
+
+    fn header(cwd: &Path) -> Value {
+        json!({"timestamp":"2026-12-26T03:00:00Z","type":"session_meta",
+            "payload":{"id":"synthetic-session","cwd":cwd}})
+    }
+
+    fn count(time: &str, limit: &str, used: Value) -> Value {
+        json!({"timestamp":time,"type":"event_msg","payload":{"type":"token_count","info":{
+            "last_token_usage":{"input_tokens":50,"output_tokens":8},
+            "total_token_usage":{"input_tokens":50,"output_tokens":8,"total_tokens":58}},
+            "rate_limits":{"limit_id":limit,"plan_type":"pro",
+                "primary":{"used_percent":used,"window_minutes":300,
+                    "resets_at":seconds("2026-12-26T06:10:00Z")},
+                "secondary":{"used_percent":12.0,"window_minutes":10_080,
+                    "resets_at":seconds("2026-12-30T00:00:00Z")},
+                "credits":{"has_credits":true,"balance":"synthetic-balance"}}}})
+    }
+
+    fn append(home: &Path, name: &str, records: &[Value]) -> PathBuf {
+        let path = home.join(format!(".codex/sessions/2026/12/26/{name}.jsonl"));
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        let mut file = fs::OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(&path)
+            .unwrap();
+        for record in records {
+            writeln!(file, "{record}").unwrap();
+        }
+        path
+    }
+
+    fn session(home: &Path, used: Value) -> PathBuf {
+        let records = [
+            header(home),
+            count("2026-12-26T04:00:00.250Z", "codex", used),
+        ];
+        append(home, "rollout-synthetic", &records)
+    }
+
+    /// Runs the command as the installed connected hook does.
+    fn hook(home: &Path, event: &str, transcript: &Path) -> Output {
+        let mut command = isolated(support::gentrail_bin(), home);
+        command.args(["hook", "--agent", "codex", "--scope", "user"]);
+        command.args(["--mode", "enforce", "--home"]).arg(home);
+        let input = json!({"hook_event_name":event,"session_id":"synthetic-session",
+            "tool_use_id":"synthetic-call","tool_name":"shell","tool_input":{"command":"true"},
+            "tool_response":"done","transcript_path":transcript});
+        run(command, input.to_string().as_bytes())
+    }
+
+    fn quiet(output: &Output) {
+        let shown =
+            String::from_utf8_lossy(&[&output.stdout[..], &output.stderr].concat()).into_owned();
+        assert_eq!((output.status.code(), shown), (Some(0), String::new()));
+    }
+
+    fn contract(used: Value) -> Value {
+        json!({"agent":"codex","limits":[{"limit":"codex","plan":"pro",
+            "recorded_at":"2026-12-26T04:00:00Z","windows":[
+                {"window_minutes":300,"used_percent":used,"resets_at":"2026-12-26T06:10:00Z"},
+                {"window_minutes":10_080,"used_percent":12,"resets_at":"2026-12-30T00:00:00Z"}]}]})
+    }
+
+    #[test]
+    fn a_hook_reports_changed_limits_at_most_once_a_minute() {
+        let server = Server::start(Reply::Status(204));
+        let home = new_home();
+        server.connect(home.path(), Agent::Codex);
+        let path = session(home.path(), json!(42.5));
+        quiet(&hook(home.path(), "PreToolUse", &path));
+        assert_eq!(server.wait_for(1), [contract(json!(42.5))]);
+        wait_until_noted(home.path(), "codex");
+
+        // A change within the minute waits, and so does everything unchanged.
+        let repeated = count("2026-12-26T04:05:00Z", "codex", json!(42.5));
+        append(home.path(), "rollout-synthetic", &[repeated]);
+        a_minute_passes(home.path(), "codex");
+        quiet(&hook(home.path(), "PostToolUse", &path));
+        let changed = count("2026-12-26T04:00:00Z", "codex", json!(43));
+        let path = append(
+            home.path(),
+            "rollout-changed",
+            &[header(home.path()), changed],
+        );
+        let last = state(home.path(), "codex")["tried_at"].as_u64().unwrap();
+        let mut recent = state(home.path(), "codex");
+        recent["tried_at"] = json!(last + 60);
+        fs::write(state_path(home.path(), "codex"), recent.to_string()).unwrap();
+        quiet(&hook(home.path(), "PostToolUse", &path));
+        assert_eq!(server.reports().len(), 1);
+        a_minute_passes(home.path(), "codex");
+        quiet(&hook(home.path(), "PostToolUse", &path));
+        assert_eq!(server.wait_for(2)[1], contract(json!(43)));
+
+        // Another account has none of this yet.
+        server.connect(home.path(), Agent::Codex);
+        quiet(&hook(home.path(), "PreToolUse", &path));
+        assert_eq!(server.wait_for(3)[2], contract(json!(43)));
+    }
+
+    #[test]
+    fn a_hook_reads_only_session_files_of_codex() {
+        let server = Server::start(Reply::Status(204));
+        let home = new_home();
+        server.connect(home.path(), Agent::Codex);
+        let session = session(home.path(), json!(42.5));
+        let outside = home.path().join("elsewhere.jsonl");
+        fs::copy(&session, &outside).unwrap();
+        let link = session.with_file_name("rollout-link.jsonl");
+        std::os::unix::fs::symlink(&outside, &link).unwrap();
+        for path in [&outside, &link, &home.path().join("missing.jsonl")] {
+            quiet(&hook(home.path(), "PreToolUse", path));
+        }
+        assert_eq!(state(home.path(), "codex")["tried_at"], Value::Null);
+        assert!(server.reports().is_empty());
+    }
+
+    #[test]
+    fn a_server_that_does_not_help_is_neither_heard_nor_waited_for() {
+        let server = Server::start(Reply::Hang);
+        let home = new_home();
+        server.connect(home.path(), Agent::Codex);
+        let path = session(home.path(), json!(42.5));
+        for (index, reply) in [
+            Reply::Hang,
+            Reply::Status(404),
+            Reply::Status(401),
+            Reply::Status(400),
+            Reply::Status(500),
+            Reply::Status(200),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            *server.reply.lock().unwrap() = reply;
+            if index > 0 {
+                a_minute_passes(home.path(), "codex");
+            }
+            // This waits until nobody holds the output of the hook any more.
+            let started = Instant::now();
+            quiet(&hook(home.path(), "PreToolUse", &path));
+            assert!(started.elapsed() < Duration::from_secs(4));
+            // Every answer but 204 means that it was not sent.
+            server.wait_for(index + 1);
+        }
+        assert_eq!(state(home.path(), "codex")["sent"], json!([]));
+
+        // The server can't tell whose key it is. Only a command says so.
+        let status = || text(home.path(), &["plan-limits", "status"]);
+        assert!(status().contains("Codex: connected, nothing sent yet"));
+        *server.reply.lock().unwrap() = Reply::Status(403);
+        a_minute_passes(home.path(), "codex");
+        quiet(&hook(home.path(), "PreToolUse", &path));
+        wait_until(|| state(home.path(), "codex")["no_owner"] == true);
+        assert!(status().contains("gentrail saas login --agent codex"));
+        *server.reply.lock().unwrap() = Reply::Status(204);
+        a_minute_passes(home.path(), "codex");
+        quiet(&hook(home.path(), "PreToolUse", &path));
+        wait_until_noted(home.path(), "codex");
+        assert!(status().contains("Codex: last sent"));
+
+        // Nobody listens at all.
+        let closed = TcpListener::bind("127.0.0.1:0").unwrap();
+        let url = format!("http://{}", closed.local_addr().unwrap());
+        drop(closed);
+        connect(&url, home.path(), Agent::Codex);
+        quiet(&hook(home.path(), "PostToolUse", &path));
+        assert!(state(home.path(), "codex")["tried_at"].is_u64());
+    }
+
+    #[test]
+    fn nothing_is_sent_without_a_connected_hook_or_when_turned_off() {
+        let server = Server::start(Reply::Status(204));
+        let home = new_home();
+        let path = session(home.path(), json!(42.5));
+        quiet(&hook(home.path(), "PreToolUse", &path));
+        assert!(!home.path().join(".gentrail/plan-limits").exists());
+
+        server.connect(home.path(), Agent::Codex);
+        let off = text(home.path(), &["plan-limits", "off"]);
+        assert!(off.starts_with("Plan limits are not sent."), "{off}");
+        quiet(&hook(home.path(), "PreToolUse", &path));
+        text(
+            home.path(),
+            &["history-import", "--agent", "codex", "--all"],
+        );
+        assert!(!state_path(home.path(), "codex").exists());
+        assert!(server.reports().is_empty());
+
+        let on = text(home.path(), &["plan-limits", "on"]);
+        assert!(on.contains("Codex: connected, nothing sent yet"), "{on}");
+        assert!(on.contains("Claude Code: not connected"), "{on}");
+        quiet(&hook(home.path(), "PreToolUse", &path));
+        server.wait_for(1);
+        wait_until_noted(home.path(), "codex");
+        let status = text(home.path(), &["plan-limits", "status"]);
+        assert!(status.contains("Codex: last sent 20"), "{status}");
+    }
+
+    #[test]
+    fn a_limit_that_the_server_would_refuse_is_left_out() {
+        let server = Server::start(Reply::Status(204));
+        let home = new_home();
+        server.connect(home.path(), Agent::Codex);
+        let time = "2026-12-26T04:00:00Z";
+        let change = |limit: &str, key: &str, value: Value| {
+            let mut record = count(time, limit, json!(1));
+            record["payload"]["rate_limits"]["primary"][key] = value;
+            record
+        };
+        let ahead: chrono::DateTime<chrono::Utc> = std::time::SystemTime::now().into();
+        let mut future = count(time, "future", json!(1));
+        let ahead = ahead + chrono::Duration::minutes(6);
+        future["timestamp"] = json!(ahead.to_rfc3339());
+        for key in ["primary", "secondary"] {
+            future["payload"]["rate_limits"][key]["resets_at"] = json!(ahead.timestamp() + 60);
+        }
+        let refused = [
+            change("no-length", "window_minutes", json!(0)),
+            change("long", "window_minutes", json!(u64::MAX)),
+            change("far", "resets_at", json!(1_000_000_000_000_i64)),
+            future,
+        ];
+        let path = append(
+            home.path(),
+            "rollout-refused",
+            &[&[header(home.path())], &refused[..]].concat(),
+        );
+        quiet(&hook(home.path(), "PreToolUse", &path));
+        assert_eq!(state(home.path(), "codex")["tried_at"], Value::Null);
+        // The others still get through.
+        session(home.path(), json!(42.5));
+        text(
+            home.path(),
+            &["history-import", "--agent", "codex", "--all"],
+        );
+        assert_eq!(server.reports(), [contract(json!(42.5))]);
+    }
+
+    #[test]
+    fn an_import_reports_the_newest_limits_in_its_scope() {
+        let server = Server::start(Reply::Status(204));
+        let home = new_home();
+        server.connect(home.path(), Agent::Codex);
+        let project = home.path().join("project");
+        fs::create_dir(&project).unwrap();
+        let record = |time, limit, used| count(time, limit, json!(used));
+        append(
+            home.path(),
+            "rollout-1",
+            &[
+                header(&project),
+                record("2026-12-26T01:00:00Z", "codex_other", 0.55),
+                record("2026-12-26T02:00:00Z", "codex", 30.0),
+            ],
+        );
+        session(home.path(), json!(42.5));
+        let import = |scope: &str, extra: &[&str]| {
+            let mut command = isolated(support::gentrail_bin(), home.path());
+            command.current_dir(&project);
+            command.args(["history-import", "--agent", "codex", "--all", "--scope"]);
+            command.arg(scope).args(extra);
+            let output = run(command, b"");
+            assert!(output.status.success());
+            assert!(!String::from_utf8_lossy(&output.stdout).contains("limit"));
+        };
+        import("user", &["--dry-run"]);
+        assert!(server.reports().is_empty());
+        import("user", &[]);
+        // An import waits for its own report. This one doesn't wait a minute.
+        let reports = server.reports();
+        assert_eq!(reports.len(), 1);
+        assert_eq!(reports[0]["limits"][0], contract(json!(42.5))["limits"][0]);
+        let other = &reports[0]["limits"][1];
+        assert_eq!(other["limit"], "codex_other");
+        assert_eq!(other["windows"][0]["used_percent"], json!(0.55));
+        assert_eq!(reports[0]["limits"].as_array().unwrap().len(), 2);
+        import("dir", &[]);
+        let scoped = &server.reports()[1]["limits"];
+        let used = |index: usize| scoped[index]["windows"][0]["used_percent"].clone();
+        assert_eq!((used(0), used(1)), (json!(30), json!(0.55)));
+        for report in &server.reports() {
+            let report = report.to_string();
+            assert!(!report.contains("balance") && !report.contains("synthetic"));
+        }
+        // An older server doesn't change the result.
+        *server.reply.lock().unwrap() = Reply::Status(404);
+        import("user", &[]);
+        assert_eq!(server.reports().len(), 3);
+    }
+}
+
+mod claude {
+    use super::*;
+
+    fn status(session: &str, five: Value, week: Value) -> Value {
+        json!({"session_id":session,"model":{"display_name":"Synthetic"},"rate_limits":{
+            "five_hour":{"used_percentage":five,"resets_at":1_900_000_000},
+            "seven_day":{"used_percentage":week,"resets_at":1_900_500_000},
+            "spend_limit":{"used_percentage":62.8,"used_usd":314.12,"limit_usd":500}}})
+    }
+
+    fn settings_path(home: &Path) -> PathBuf {
+        home.join(".claude/settings.json")
+    }
+
+    fn write_settings(home: &Path, text: &str) {
+        fs::create_dir_all(home.join(".claude")).unwrap();
+        fs::write(settings_path(home), text).unwrap();
+    }
+
+    fn settings(home: &Path) -> Value {
+        serde_json::from_slice(&fs::read(settings_path(home)).unwrap()).unwrap()
+    }
+
+    /// Runs the status line in the settings as Claude Code does.
+    fn show(home: &Path, input: &[u8]) -> Output {
+        let command = settings(home)["statusLine"]["command"].clone();
+        let mut shell = isolated("/bin/sh", home);
+        shell.arg("-c").arg(command.as_str().unwrap());
+        run(shell, input)
+    }
+
+    fn refused(home: &Path, arguments: &[&str]) -> String {
+        let output = gentrail(home, arguments);
+        assert_eq!(output.status.code(), Some(2), "{arguments:?}");
+        assert!(output.stdout.is_empty());
+        String::from_utf8(output.stderr).unwrap()
+    }
+
+    /// The copies of settings from before an install.
+    fn kept(home: &Path) -> Vec<PathBuf> {
+        let entries = fs::read_dir(home.join(".gentrail/status-line")).unwrap();
+        entries.map(|entry| entry.unwrap().path()).collect()
+    }
+
+    const INSTALL: [&str; 2] = ["status-line", "install"];
+    const REMOVE: [&str; 2] = ["status-line", "remove"];
+
+    #[test]
+    fn without_an_earlier_command_one_short_line_is_shown() {
+        let home = new_home();
+        let installed = text(home.path(), &INSTALL);
+        assert!(installed.contains("Nothing is sent"), "{installed}");
+        for (input, expected) in [
+            (
+                status("a", json!(42.9), json!(12)).to_string(),
+                "5h 42% · week 12%\n",
+            ),
+            (
+                json!({"rate_limits":{"seven_day":{"used_percentage":100}}}).to_string(),
+                "week 100%\n",
+            ),
+            (json!({"session_id":"b"}).to_string(), "\n"),
+            ("not JSON".to_owned(), "\n"),
+            (String::new(), "\n"),
+        ] {
+            let output = show(home.path(), input.as_bytes());
+            assert!(output.status.success() && output.stderr.is_empty());
+            assert_eq!(String::from_utf8(output.stdout).unwrap(), expected);
+        }
+        text(home.path(), &REMOVE);
+        assert!(!settings_path(home.path()).exists());
+    }
+
+    #[test]
+    fn an_earlier_command_runs_as_if_gentrail_was_not_there() {
+        let home = new_home();
+        // Its own quotes, a comment at the end, raw bytes and an exit code.
+        let earlier =
+            r#"cat > "in put"; printf 'it'"'"'s \377 %s' "$PWD"; echo no >&2; exit 3 # end"#;
+        let before = json!({"statusLine":{"type":"command","command":earlier}});
+        write_settings(home.path(), &before.to_string());
+        let mut input = status("a", json!(42.5), json!(12)).to_string().into_bytes();
+        // More than a pipe holds, and not even text.
+        input.extend(vec![0xff; 300_000]);
+        let plain = show(home.path(), &input);
+        assert_eq!(plain.status.code(), Some(3));
+        assert!(plain.stdout.contains(&0xff));
+        assert_eq!(fs::read(home.path().join("in put")).unwrap(), input);
+        fs::remove_file(home.path().join("in put")).unwrap();
+
+        text(home.path(), &INSTALL);
+        for damaged in [false, true] {
+            if damaged {
+                // Not even a broken state of ours gets in the way.
+                let folder = home.path().join(".gentrail/plan-limits");
+                let _ = fs::remove_dir_all(&folder);
+                fs::write(folder, "not a folder").unwrap();
+            }
+            let wrapped = show(home.path(), &input);
+            assert_eq!(wrapped.status.code(), Some(3));
+            assert_eq!(wrapped.stdout, plain.stdout);
+            assert_eq!(wrapped.stderr, plain.stderr);
+            assert_eq!(fs::read(home.path().join("in put")).unwrap(), input);
+        }
+    }
+
+    #[test]
+    fn a_command_that_hangs_can_be_stopped_as_before() {
+        let server = Server::start(Reply::Hang);
+        let home = new_home();
+        server.connect(home.path(), Agent::Claude);
+        let earlier = "echo $$ > pid.tmp; mv pid.tmp pid; exec sleep 30";
+        let before = json!({"statusLine":{"type":"command","command":earlier}});
+        write_settings(home.path(), &before.to_string());
+        text(home.path(), &INSTALL);
+        let command = settings(home.path())["statusLine"]["command"].clone();
+        let mut child = isolated("/bin/sh", home.path())
+            .arg("-c")
+            .arg(command.as_str().unwrap())
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .spawn()
+            .unwrap();
+        let input = status("a", json!(42.5), json!(12)).to_string();
+        child
+            .stdin
+            .take()
+            .unwrap()
+            .write_all(input.as_bytes())
+            .unwrap();
+        wait_until(|| home.path().join("pid").exists());
+        // It has the process that Claude Code started, so nothing is left over.
+        let pid = fs::read_to_string(home.path().join("pid")).unwrap();
+        assert_eq!(pid.trim(), child.id().to_string());
+        child.kill().unwrap();
+        let started = Instant::now();
+        let mut shown = Vec::new();
+        child
+            .stdout
+            .take()
+            .unwrap()
+            .read_to_end(&mut shown)
+            .unwrap();
+        child.wait().unwrap();
+        assert!(shown.is_empty() && started.elapsed() < Duration::from_secs(4));
+        // Stopping it doesn't stop the report.
+        assert_eq!(server.wait_for(1)[0]["agent"], "claude");
+    }
+
+    #[test]
+    fn the_earlier_command_still_runs_without_gentrail() {
+        let home = new_home();
+        let binary = home.path().join("it's here/gentrail");
+        fs::create_dir(binary.parent().unwrap()).unwrap();
+        fs::copy(support::gentrail_bin(), &binary).unwrap();
+        let earlier = "cat; exit 4 # end";
+        for before in [
+            json!({}),
+            json!({"statusLine":{"type":"command","command":earlier}}),
+        ] {
+            write_settings(home.path(), &before.to_string());
+            fs::copy(support::gentrail_bin(), &binary).unwrap();
+            let mut install = isolated(binary.to_str().unwrap(), home.path());
+            install.args(INSTALL);
+            assert!(run(install, b"").status.success());
+            fs::remove_file(&binary).unwrap();
+            let output = show(home.path(), b"synthetic");
+            assert!(output.stderr.is_empty());
+            if before == json!({}) {
+                assert!(output.stdout.is_empty());
+            } else {
+                assert_eq!(output.stdout, b"synthetic");
+                assert_eq!(output.status.code(), Some(4));
+            }
+            text(home.path(), &REMOVE);
+            assert_eq!(settings(home.path()), before);
+        }
+    }
+
+    #[test]
+    fn a_connected_status_line_reports_changes_once_a_minute() {
+        let server = Server::start(Reply::Status(204));
+        let home = new_home();
+        server.connect(home.path(), Agent::Claude);
+        let installed = text(home.path(), &INSTALL);
+        assert!(
+            installed.contains("gentrail plan-limits off"),
+            "{installed}"
+        );
+        let show = |session: &str, five: Value| {
+            let input = status(session, five, json!(12.0)).to_string();
+            let output = show(home.path(), input.as_bytes());
+            assert!(output.status.success() && output.stderr.is_empty());
+        };
+        show("a", json!(42.5));
+        let mut report = server.wait_for(1).remove(0);
+        let recorded = report["limits"][0]["recorded_at"].take();
+        let recorded: chrono::DateTime<chrono::Utc> = recorded.as_str().unwrap().parse().unwrap();
+        let age = chrono::DateTime::<chrono::Utc>::from(std::time::SystemTime::now()) - recorded;
+        assert!((0..60).contains(&age.num_seconds()));
+        assert_eq!(
+            report,
+            json!({"agent":"claude","limits":[{"limit":null,"plan":null,"recorded_at":null,
+                "windows":[
+                    {"window_minutes":300,"used_percent":42.5,"resets_at":"2030-03-17T17:46:40Z"},
+                    {"window_minutes":10_080,"used_percent":12,
+                        "resets_at":"2030-03-23T12:40:00Z"}]}]})
+        );
+        wait_until_noted(home.path(), "claude");
+        show("a", json!(43));
+        a_minute_passes(home.path(), "claude");
+        show("b", json!(42.5));
+        a_minute_passes(home.path(), "claude");
+        assert_eq!(server.reports().len(), 1);
+        show("a", json!(44));
+        let reports = server.wait_for(2);
+        assert_eq!(reports[1]["limits"][0]["windows"][0]["used_percent"], 44);
+    }
+
+    #[test]
+    fn a_slow_or_refusing_server_does_not_hold_up_the_status_line() {
+        let home = new_home();
+        let server = Server::start(Reply::Hang);
+        server.connect(home.path(), Agent::Claude);
+        text(home.path(), &INSTALL);
+        for (index, reply) in [Reply::Hang, Reply::Status(404), Reply::Status(403)]
+            .into_iter()
+            .enumerate()
+        {
+            *server.reply.lock().unwrap() = reply;
+            if index > 0 {
+                a_minute_passes(home.path(), "claude");
+            }
+            let input = status("a", json!(index), json!(12)).to_string();
+            let started = Instant::now();
+            let output = show(home.path(), input.as_bytes());
+            assert!(started.elapsed() < Duration::from_secs(4));
+            assert_eq!(
+                String::from_utf8(output.stdout).unwrap(),
+                format!("5h {index}% · week 12%\n")
+            );
+            assert!(output.stderr.is_empty());
+            server.wait_for(index + 1);
+        }
+        assert_eq!(state(home.path(), "claude")["sent"], json!([]));
+        wait_until(|| state(home.path(), "claude")["no_owner"] == true);
+        let status = text(home.path(), &["status-line", "status"]);
+        assert!(
+            status.contains("gentrail saas login --agent claude"),
+            "{status}"
+        );
+        // A new sign-in starts again.
+        server.connect(home.path(), Agent::Claude);
+        let status = text(home.path(), &["plan-limits", "status"]);
+        assert!(
+            status.contains("Claude Code: connected, nothing sent yet"),
+            "{status}"
+        );
+    }
+
+    #[test]
+    fn installing_and_removing_puts_the_exact_settings_back() {
+        for before in [
+            "{\n  \"z\": 1,\n  \"statusLine\": {\"command\": \"echo \\u00e9\", \"type\": \"command\", \"padding\": 2},\n  \"a\": [1.50]\n}",
+            "{\"model\":\"synthetic\"}",
+            "{}\n",
+        ] {
+            let home = new_home();
+            write_settings(home.path(), before);
+            let line = settings(home.path()).get("statusLine").cloned();
+            // A preview shows both values and writes nothing at all.
+            let preview = text(home.path(), &["status-line", "install", "--dry-run"]);
+            assert!(preview.contains("Nothing was changed"), "{preview}");
+            assert!(preview.contains("status-line run"), "{preview}");
+            assert_eq!(
+                fs::read_to_string(settings_path(home.path())).unwrap(),
+                before
+            );
+            assert!(!home.path().join(".gentrail").exists());
+            assert_eq!(
+                fs::read_dir(home.path().join(".claude")).unwrap().count(),
+                1
+            );
+
+            text(home.path(), &INSTALL);
+            // Settings can hold secrets, so only this person can read the copy.
+            for copy in kept(home.path()) {
+                use std::os::unix::fs::PermissionsExt;
+                assert_eq!(copy.metadata().unwrap().permissions().mode() & 0o777, 0o600);
+                assert_eq!(fs::read_to_string(copy).unwrap(), before);
+            }
+            assert_eq!(kept(home.path()).len(), 1);
+            let installed = settings(home.path());
+            // Again, or as an update, it never wraps itself.
+            text(home.path(), &INSTALL);
+            assert_eq!(settings(home.path()), installed);
+            assert_eq!(
+                installed["statusLine"]["padding"],
+                line.as_ref()
+                    .map_or(Value::Null, |line| line["padding"].clone())
+            );
+            let status = text(home.path(), &["status-line", "status"]);
+            assert!(status.contains("is installed in"), "{status}");
+            assert_eq!(status.contains("still runs"), line.is_some());
+            let preview = text(home.path(), &["status-line", "remove", "--dry-run"]);
+            assert!(preview.contains("Nothing was changed"), "{preview}");
+            assert_eq!(settings(home.path()), installed);
+
+            text(home.path(), &REMOVE);
+            assert_eq!(
+                fs::read_to_string(settings_path(home.path())).unwrap(),
+                before
+            );
+            assert_eq!(kept(home.path()).len(), 0);
+            let again = text(home.path(), &REMOVE);
+            assert!(again.contains("is not installed"), "{again}");
+            assert_eq!(
+                fs::read_to_string(settings_path(home.path())).unwrap(),
+                before
+            );
+        }
+    }
+
+    #[test]
+    fn changes_of_the_person_in_between_are_kept() {
+        let earlier = json!({"type":"command","command":"echo mine","padding":2});
+        let install = || {
+            let home = new_home();
+            write_settings(home.path(), &json!({"statusLine":earlier}).to_string());
+            text(home.path(), &INSTALL);
+            home
+        };
+        let edit = |home: &Path, change: &dyn Fn(&mut Value)| {
+            let mut value = settings(home);
+            change(&mut value);
+            write_settings(home, &value.to_string());
+        };
+
+        // Other settings, and other fields of the status line.
+        let home = install();
+        edit(home.path(), &|value| {
+            value["model"] = json!("synthetic");
+            value["statusLine"]["padding"] = json!(0);
+        });
+        text(home.path(), &REMOVE);
+        assert_eq!(
+            settings(home.path()),
+            json!({"model":"synthetic","statusLine":{"type":"command","command":"echo mine","padding":0}})
+        );
+
+        // Another command, no status line, and one that isn't a command.
+        for changed in [
+            Some(json!({"type":"command","command":"echo new"})),
+            None,
+            Some(json!({"type":"synthetic"})),
+        ] {
+            let home = install();
+            edit(home.path(), &|value| match &changed {
+                Some(line) => value["statusLine"] = line.clone(),
+                None => drop(value.as_object_mut().unwrap().remove("statusLine")),
+            });
+            let bytes = fs::read(settings_path(home.path())).unwrap();
+            let removed = text(home.path(), &REMOVE);
+            assert!(removed.contains("is not installed"), "{removed}");
+            assert_eq!(removed.contains("was not changed"), changed.is_some());
+            assert_eq!(fs::read(settings_path(home.path())).unwrap(), bytes);
+        }
+
+        // An edit of our own command is theirs to sort out.
+        let home = install();
+        edit(home.path(), &|value| {
+            let command = value["statusLine"]["command"].as_str().unwrap();
+            value["statusLine"]["command"] = json!(format!("date; {command}"));
+        });
+        let bytes = fs::read(settings_path(home.path())).unwrap();
+        for arguments in [INSTALL, REMOVE] {
+            assert!(refused(home.path(), &arguments).contains("was edited"));
+        }
+        let status = text(home.path(), &["status-line", "status"]);
+        assert!(status.contains("edited by hand"), "{status}");
+        assert_eq!(fs::read(settings_path(home.path())).unwrap(), bytes);
+    }
+
+    #[test]
+    fn settings_that_cannot_be_kept_are_refused() {
+        let long = json!({"statusLine":{"type":"command","command":"x".repeat(9000)}}).to_string();
+        for (before, reason) in [
+            ("{\"statusLine\":", "invalid agent settings JSON"),
+            ("[]", "invalid agent settings JSON"),
+            ("{\"disableAllHooks\":true}", "disableAllHooks"),
+            ("{\"statusLine\":{\"type\":\"synthetic\"}}", "not a command"),
+            ("{\"statusLine\":\"echo\"}", "not a command"),
+            (&long, "too long"),
+        ] {
+            let home = new_home();
+            write_settings(home.path(), before);
+            for arguments in [&["status-line", "install", "--dry-run"][..], &INSTALL] {
+                let error = refused(home.path(), arguments);
+                assert!(error.contains(reason), "{error}");
+            }
+            assert_eq!(
+                fs::read_to_string(settings_path(home.path())).unwrap(),
+                before
+            );
+            assert!(!home.path().join(".gentrail").exists());
+        }
+        let home = new_home();
+        for arguments in [
+            &["status-line"][..],
+            &["status-line", "enable"],
+            &["status-line", "status", "--dry-run"],
+            &["plan-limits", "maybe"],
+            &["plan-limits", "on", "--agent", "codex"],
+        ] {
+            refused(home.path(), arguments);
+        }
+    }
+
+    #[test]
+    fn a_project_status_line_does_not_hide_another_one() {
+        let home = new_home();
+        let project = home.path().join("project");
+        fs::create_dir_all(project.join(".claude")).unwrap();
+        let line = json!({"statusLine":{"type":"command","command":"echo mine"}}).to_string();
+        let install = || {
+            let mut command = isolated(support::gentrail_bin(), home.path());
+            command.current_dir(&project).args(INSTALL);
+            command.args(["--scope", "dir"]);
+            run(command, b"")
+        };
+        for path in [
+            settings_path(home.path()),
+            project.join(".claude/settings.json"),
+        ] {
+            fs::create_dir_all(path.parent().unwrap()).unwrap();
+            fs::write(&path, &line).unwrap();
+            let output = install();
+            assert_eq!(output.status.code(), Some(2));
+            assert!(String::from_utf8_lossy(&output.stderr).contains("would hide"));
+            fs::remove_file(path).unwrap();
+        }
+        assert!(install().status.success());
+        let local = fs::read_to_string(project.join(".claude/settings.local.json")).unwrap();
+        assert!(local.contains("gentrail-status-line-v1"));
+        assert!(!settings_path(home.path()).exists());
+    }
+
+    #[test]
+    fn the_folder_that_claude_code_uses_is_changed() {
+        let home = new_home();
+        let custom = home.path().join("custom");
+        fs::create_dir(&custom).unwrap();
+        for arguments in [INSTALL, REMOVE] {
+            let mut command = isolated(support::gentrail_bin(), home.path());
+            command.env("CLAUDE_CONFIG_DIR", &custom).args(arguments);
+            assert!(run(command, b"").status.success());
+            assert_eq!(custom.join("settings.json").exists(), arguments == INSTALL);
+            assert!(!settings_path(home.path()).exists());
+        }
+    }
+
+    #[test]
+    fn nothing_else_installs_the_status_line() {
+        let server = Server::start(Reply::Status(204));
+        let home = new_home();
+        server.connect(home.path(), Agent::Claude);
+        write_settings(home.path(), "{}");
+        text(home.path(), &["hooks", "install", "--agent", "claude"]);
+        assert_eq!(settings(home.path()).get("statusLine"), None);
+        assert!(settings(home.path()).get("hooks").is_some());
+        // Both are in one file, and each leaves the other alone.
+        text(home.path(), &INSTALL);
+        text(home.path(), &["hooks", "remove", "--agent", "claude"]);
+        assert!(settings(home.path()).get("statusLine").is_some());
+        text(home.path(), &REMOVE);
+        assert_eq!(settings(home.path()), json!({}));
+    }
+
+    #[test]
+    fn a_scan_shows_the_limits_of_both_agents() {
+        let home = new_home();
+        text(home.path(), &INSTALL);
+        let scan = |extra: &[&str]| -> Value {
+            let arguments = [&["scan", "--json"], extra].concat();
+            serde_json::from_str(&text(home.path(), &arguments)).unwrap()
+        };
+        assert_eq!(scan(&[])["usage"]["plan_limits"], Value::Null);
+        show(
+            home.path(),
+            status("a", json!(42.5), json!(12)).to_string().as_bytes(),
+        );
+        let now: chrono::DateTime<chrono::Utc> = std::time::SystemTime::now().into();
+        let time = (now - chrono::Duration::hours(1)).to_rfc3339();
+        let record = json!({"timestamp":time,"type":"event_msg","payload":{"type":"token_count",
+            "info":null,"rate_limits":{"limit_id":"codex","plan_type":"pro",
+                "primary":{"used_percent":7,"window_minutes":300,
+                    "resets_at":now.timestamp() + 60}}}});
+        let path = home.path().join(".codex/sessions/2026/12/26/rollout.jsonl");
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        let prompt = json!({"timestamp":time,"type":"event_msg","payload":{"type":"user_message"}});
+        fs::write(path, format!("{prompt}\n{record}\n")).unwrap();
+        // Also right after the status line got them.
+        let limits = scan(&[])["usage"]["plan_limits"].take();
+        assert_eq!(limits.as_array().unwrap().len(), 2, "{limits}");
+        assert_eq!(
+            (&limits[0]["agent"], &limits[0]["plan"]),
+            (&json!("codex"), &json!("pro"))
+        );
+        let mut claude = limits[1].clone();
+        assert!(claude["recorded_at"].take().is_string());
+        assert_eq!(
+            claude,
+            json!({"agent":"claude","plan":null,"limit":null,"recorded_at":null,"windows":[
+                {"window_minutes":300,"used_percent":42.5,"resets_at":"2030-03-17T17:46:40Z"},
+                {"window_minutes":10_080,"used_percent":12.0,
+                    "resets_at":"2030-03-23T12:40:00Z"}]})
+        );
+        assert_eq!(scan(&["--recommendations"])["usage"]["plan_limits"], limits);
+        assert_eq!(
+            scan(&["--agent", "claude"])["usage"]["plan_limits"][0],
+            limits[1]
+        );
+        let codex = scan(&["--agent", "codex"])["usage"]["plan_limits"].take();
+        assert_eq!(codex.as_array().unwrap().len(), 1);
+        // An earlier window ends before the limits were recorded.
+        let earlier = scan(&["--as-of", "2026-01-31T00:00:00Z"]);
+        assert_eq!(earlier["usage"]["plan_limits"], Value::Null);
+    }
+}

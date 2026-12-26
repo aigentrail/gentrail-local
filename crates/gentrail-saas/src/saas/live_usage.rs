@@ -222,24 +222,32 @@ fn poll<T>(deadline: Instant, mut attempt: impl FnMut() -> Option<T>) -> Option<
 
 /// The session root and file as an import names them. An import skips files in
 /// other places, so nothing is reported for those either.
-fn as_listed(home: &Path, agent: Agent, file: &Path) -> Option<(PathBuf, PathBuf)> {
+pub(super) fn as_listed(home: &Path, agent: Agent, file: &Path) -> Option<(PathBuf, PathBuf)> {
     if !file.to_str()?.ends_with(".jsonl") {
         return None;
     }
-    let registry = HarnessRegistry::load(home).ok()?;
-    let canonical_home = home.canonicalize().ok()?;
-    registry
-        .all()
-        .filter(|spec| spec.id == agent.name() && spec.sessions.format == SessionFormat::Jsonl)
-        .flat_map(|spec| &spec.sessions.roots)
-        .find_map(|rel| {
-            let root = home.join(rel);
-            let resolved = root.canonicalize().ok()?;
-            if !resolved.starts_with(&canonical_home) || resolved == canonical_home {
-                return None;
-            }
+    session_roots(home, agent)?
+        .into_iter()
+        .find_map(|(root, resolved)| {
             let inside = file.strip_prefix(resolved).ok()?;
             let folders = inside.components().count().checked_sub(1)?;
             (folders <= usize::from(SESSION_FOLDERS_MAX)).then(|| (root.clone(), root.join(inside)))
         })
+}
+
+/// The session folders that an import reads, each with where it really is.
+pub(super) fn session_roots(home: &Path, agent: Agent) -> Option<Vec<(PathBuf, PathBuf)>> {
+    let registry = HarnessRegistry::load(home).ok()?;
+    let canonical_home = home.canonicalize().ok()?;
+    let roots = registry
+        .all()
+        .filter(|spec| spec.id == agent.name() && spec.sessions.format == SessionFormat::Jsonl)
+        .flat_map(|spec| &spec.sessions.roots)
+        .filter_map(|rel| {
+            let root = home.join(rel);
+            let resolved = root.canonicalize().ok()?;
+            let inside = resolved.starts_with(&canonical_home) && resolved != canonical_home;
+            inside.then_some((root, resolved))
+        });
+    Some(roots.collect())
 }

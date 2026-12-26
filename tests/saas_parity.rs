@@ -2090,7 +2090,9 @@ fn hosted_hooks_respect_custom_agent_directories_unless_home_is_explicit() {
             );
             String::from_utf8(output.stdout).unwrap()
         };
-        run(
+        // The status line is only mentioned, because it is for the person to change.
+        let hint = "gentrail status-line install";
+        let connected = run(
             &[
                 "saas",
                 "connect",
@@ -2101,12 +2103,15 @@ fn hosted_hooks_respect_custom_agent_directories_unless_home_is_explicit() {
             ],
             false,
         );
+        assert_eq!(connected.contains(hint), agent == Agent::Claude);
         assert!(!custom.exists());
-        run(&["setup", "--mode", "observe", "--import", "no"], false);
+        let set_up = run(&["setup", "--mode", "observe", "--import", "no"], false);
+        assert_eq!(set_up.contains(hint), agent == Agent::Claude);
         assert!(!home.join(default).exists());
         let custom_config = fs::read_to_string(custom.join(file)).unwrap();
         assert!(custom_config.contains("--agent"));
         assert!(!custom_config.contains("synthetic-config"));
+        assert!(!custom_config.contains("statusLine"));
         assert!(run(&["saas", "status"], false).contains("configured (observe)"));
         assert!(run(&["saas", "status"], true).contains("not installed"));
         run(&["setup", "--mode", "enforce", "--import", "no"], true);

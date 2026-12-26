@@ -9,7 +9,7 @@ use gentrail_local::{
     saas::ImportAgent,
     scan,
     scope::{Mode, Scope},
-    session_guard, tui, update,
+    session_guard, status_line, tui, update,
 };
 use serde::Serialize;
 use serde_json::Value;
@@ -55,6 +55,8 @@ Usage:
   gentrail verify --repair --agent claude|codex|pi|omp|agy [--home DIRECTORY]
   gentrail hooks install|remove|uninstall|status --protection --agent claude|claude-code|codex|pi|omp|agy [--home DIRECTORY]
   gentrail hooks install|remove|uninstall|status [--agent claude|claude-code|codex|pi|omp|agy|all] [--scope repo|dir|user] [--mode observe|enforce] [--home DIRECTORY]
+  gentrail status-line install|remove|uninstall|status [--scope repo|dir|user] [--dry-run] [--home DIRECTORY]
+  gentrail plan-limits on|off|status [--home DIRECTORY]
   gentrail rules install-pack|remove-pack [--pack trust|verification|thrash] [--action block|warn] [--scope repo|dir|user] [--json] [--home DIRECTORY]
   gentrail rules list [--scope repo|dir|user] [--json] [--home DIRECTORY]
   gentrail harnesses list [--json] [--home DIRECTORY]
@@ -93,6 +95,8 @@ doctor --online also asks the server to accept the saved credentials. Run it aft
 eval binds a JSON event object to e. Evaluation errors are non-matches.
 Explicit eval --mode enforce exits 1 for a match, 0 for a non-match.
 hook reads one tool event from stdin. Errors fail open.
+status-line install lets Gentrail keep the plan limits that Claude Code gives its status line. Your own status line command keeps running.
+plan-limits off stops sending plan limits of connected agents to your own Gentrail Home. scan still shows them.
 Observe hooks never enforce rules. Enforce: BLOCK exits 2, WARN adds agent context with exit 0.
 status reports invocation settings and capabilities without reading transcripts. Use doctor for hooks and the account.
 With no arguments, interactive stdin/stdout launch the TUI. Otherwise help is printed.
@@ -262,6 +266,20 @@ enum Command {
     Saas(SaasAction),
     Rules(RulesAction),
     Harnesses(HarnessesAction),
+    StatusLine {
+        action: hooks::Action,
+        scope: Scope,
+        home: Option<PathBuf>,
+        preview: bool,
+    },
+    RunStatusLine {
+        home: PathBuf,
+        earlier: Option<String>,
+    },
+    PlanLimits {
+        action: PlanLimitsAction,
+        home: Option<PathBuf>,
+    },
     Setup {
         agent: ImportAgent,
         mode: Option<Mode>,
@@ -303,6 +321,13 @@ enum SaasAction {
         agent: fix::Agent,
         home: Option<PathBuf>,
     },
+}
+
+enum PlanLimitsAction {
+    Switch(bool),
+    Status,
+    /// Started by a hook or a status line, with the limits on stdin.
+    Send(fix::Agent),
 }
 
 enum PiiAction {
@@ -799,6 +824,7 @@ fn run(arguments: impl Iterator<Item = OsString>) -> Result<ExitCode, String> {
                 )?;
                 gentrail_local::saas::refresh_policy(&home, target_agent, &conn);
                 any_configured = true;
+                write_output(status_line_hint(target_agent, hook_home).as_bytes())?;
                 if !multi {
                     write_output(check_step(&scope, hook_home).as_bytes())?;
                 }
@@ -1031,6 +1057,7 @@ fn run(arguments: impl Iterator<Item = OsString>) -> Result<ExitCode, String> {
                     path.display(),
                     check_step(&Scope::User, explicit_home.as_deref())
                 )?;
+                write_output(status_line_hint(agent, explicit_home.as_deref()).as_bytes())?;
             }
             SaasAction::Sync {
                 agent,
@@ -1290,6 +1317,19 @@ fn run(arguments: impl Iterator<Item = OsString>) -> Result<ExitCode, String> {
             agent,
         } => {
             let home = home.or_else(hooks::user_home);
+            // Only this agent's session file has plan limits.
+            if let (Some(fix::Agent::Codex), Some(home), false) = (agent, &home, agy) {
+                let mut event = Vec::new();
+                std::io::stdin()
+                    .take(INPUT_BYTES_MAX + 1)
+                    .read_to_end(&mut event)
+                    .map_err(|_| "cannot read hook input")?;
+                let outcome =
+                    hook::run_for_agent(&scope, Some(home), mode, agent, &mut event.as_slice());
+                let answered = answer_hook(outcome);
+                gentrail_local::saas::plan_limits::after_hook(home, event);
+                return answered;
+            }
             if agy {
                 if agent.is_some_and(|a| a != fix::Agent::Agy) {
                     return Err("--agy requires --agent agy".into());
@@ -1303,26 +1343,41 @@ fn run(arguments: impl Iterator<Item = OsString>) -> Result<ExitCode, String> {
                 ))?;
                 return Ok(ExitCode::SUCCESS);
             }
-            match hook::run_for_agent(
+            return answer_hook(hook::run_for_agent(
                 &scope,
                 home.as_deref(),
                 mode,
                 agent,
                 &mut std::io::stdin().lock(),
-            ) {
-                hook::Outcome::Allow => {}
-                hook::Outcome::Block(reason) => {
-                    writeln!(std::io::stderr().lock(), "gentrail: blocked: {reason}")
-                        .map_err(|_| "cannot write hook reason")?;
-                    return Ok(ExitCode::from(2));
+            ));
+        }
+        Command::StatusLine {
+            action,
+            scope,
+            home,
+            preview,
+        } => {
+            let report = status_line::change(action, &scope, home.as_deref(), preview)?;
+            let (home, _) = scan_inputs(home, None)?;
+            write_output(status_line_text(action, preview, &report, &home).as_bytes())?;
+        }
+        Command::RunStatusLine { home, earlier } => {
+            let mut input = Vec::new();
+            // Whatever was read still goes to the person's own command.
+            let _ = std::io::stdin().lock().read_to_end(&mut input);
+            return status_line::run(&home, earlier.as_deref(), &input);
+        }
+        Command::PlanLimits { action, home } => {
+            let (home, _) = scan_inputs(home, None)?;
+            match action {
+                PlanLimitsAction::Send(agent) => {
+                    gentrail_local::saas::plan_limits::send(&home, agent, std::io::stdin().lock());
                 }
-                hook::Outcome::Warn(reason) => {
-                    write_json(&serde_json::json!({"hookSpecificOutput":{
-                        "hookEventName":"PreToolUse",
-                        "additionalContext":format!("Gentrail warning: {reason} Review the proposed tool call before proceeding.")
-                    }}))?;
-                    let _ = writeln!(std::io::stderr().lock(), "gentrail: warning: {reason}");
+                PlanLimitsAction::Switch(enabled) => {
+                    gentrail_local::saas::plan_limits::set_enabled(&home, enabled)?;
+                    write_output(plan_limits_text(&home).as_bytes())?;
                 }
+                PlanLimitsAction::Status => write_output(plan_limits_text(&home).as_bytes())?,
             }
         }
         Command::Evaluate { rule, event, mode } => {
@@ -1537,6 +1592,8 @@ fn parse(arguments: impl Iterator<Item = OsString>) -> Result<Command, String> {
         "rules" => Some(parse_rules),
         "harnesses" => Some(parse_harnesses),
         "setup" => Some(parse_setup),
+        "status-line" => Some(parse_status_line),
+        "plan-limits" => Some(parse_plan_limits),
         _ => None,
     };
     if let Some(parse_options) = parse_options {
@@ -2384,6 +2441,141 @@ fn parse_feedback(raw_args: &[OsString]) -> Result<Command, String> {
 }
 
 /// The last step of every connection flow, so that nobody has to guess.
+fn answer_hook(outcome: hook::Outcome) -> Result<ExitCode, String> {
+    match outcome {
+        hook::Outcome::Allow => {}
+        hook::Outcome::Block(reason) => {
+            writeln!(std::io::stderr().lock(), "gentrail: blocked: {reason}")
+                .map_err(|_| "cannot write hook reason")?;
+            return Ok(ExitCode::from(2));
+        }
+        hook::Outcome::Warn(reason) => {
+            write_json(&serde_json::json!({"hookSpecificOutput":{
+                "hookEventName":"PreToolUse",
+                "additionalContext":format!("Gentrail warning: {reason} Review the proposed tool call before proceeding.")
+            }}))?;
+            let _ = writeln!(std::io::stderr().lock(), "gentrail: warning: {reason}");
+        }
+    }
+    Ok(ExitCode::SUCCESS)
+}
+
+/// Only a person can decide to change their status line, so this only says that
+/// it is possible.
+fn status_line_hint(agent: fix::Agent, home: Option<&Path>) -> &'static str {
+    let missing = agent == fix::Agent::Claude
+        && status_line::change(hooks::Action::Status, &Scope::User, home, true)
+            .is_ok_and(|report| report.state == hooks::State::Absent);
+    if missing {
+        "Optional: `gentrail status-line install` also shows how much of your Claude Code plan is used, here and on your Gentrail Home.\n"
+    } else {
+        ""
+    }
+}
+
+fn status_line_text(
+    action: hooks::Action,
+    preview: bool,
+    report: &status_line::Report,
+    home: &Path,
+) -> String {
+    let file = format!("{} ({} scope)", report.path.display(), report.scope);
+    let value = |line: &Option<Value>| match line {
+        Some(line) => serde_json::to_string_pretty(line).unwrap_or_default(),
+        None => "none".to_owned(),
+    };
+    if preview && action != hooks::Action::Status {
+        return format!(
+            "Preview of statusLine in {file}. Nothing was changed.\n\nNow: {}\n\nAfter: {}\n",
+            value(&report.before),
+            value(&report.after)
+        );
+    }
+    use gentrail_local::saas::plan_limits::{self, Delivery};
+    let sending = match plan_limits::delivery(home, fix::Agent::Claude) {
+        _ if !plan_limits::LIVE => {
+            "Nothing is sent, because Gentrail can't do that on Windows yet."
+        }
+        Delivery::NotConnected => {
+            "Nothing is sent, because Claude Code is not connected to Gentrail."
+        }
+        _ if !plan_limits::enabled(home) => {
+            "Nothing is sent, because `gentrail plan-limits off` was used."
+        }
+        Delivery::NeedsSignIn => {
+            "Your Gentrail Home can't show them, because your API key doesn't belong to a person. Connect with `gentrail saas login --agent claude`."
+        }
+        Delivery::NothingYet => {
+            "They are also sent to your own Gentrail Home if you connected with `gentrail saas login`. To stop that, run `gentrail plan-limits off`."
+        }
+        Delivery::Sent(_) => {
+            "They are also sent to your own Gentrail Home. To stop that, run `gentrail plan-limits off`."
+        }
+    };
+    let installed = |state: &str| {
+        let earlier = match &report.earlier {
+            Some(_) => "Your own status line command still runs, and its output is unchanged.",
+            None => {
+                "It shows a line such as `5h 42% · week 12%` after the first answer of a session."
+            }
+        };
+        format!(
+            "Gentrail's Claude Code status line is {state} in {file}.\n{earlier}\nIt keeps your plan limits for `gentrail scan`. {sending}\n"
+        )
+    };
+    match (action, report.state) {
+        (hooks::Action::Install, _) => format!(
+            "{}Undo with `gentrail status-line remove`.\n",
+            installed("installed")
+        ),
+        (hooks::Action::Status, hooks::State::Configured) => installed("installed"),
+        (hooks::Action::Status, hooks::State::Modified) => {
+            format!("Gentrail's Claude Code status line in {file} was edited by hand.\n")
+        }
+        (hooks::Action::Remove, hooks::State::Configured) => {
+            let now = match &report.earlier {
+                Some(_) => "Your earlier status line is back.",
+                None => "There was no status line before, so there is none now.",
+            };
+            format!("Removed Gentrail's Claude Code status line from {file}. {now}\n")
+        }
+        (hooks::Action::Status | hooks::Action::Remove, _) => {
+            let other = if report.other {
+                " The status line there is not from Gentrail and was not changed."
+            } else {
+                ""
+            };
+            format!("Gentrail's Claude Code status line is not installed in {file}.{other}\n")
+        }
+    }
+}
+
+fn plan_limits_text(home: &Path) -> String {
+    use gentrail_local::saas::plan_limits::{self, Delivery};
+    let mut text = if plan_limits::enabled(home) {
+        "Plan limits of connected agents are sent to your own Gentrail Home. To stop that, run `gentrail plan-limits off`.\n"
+    } else {
+        "Plan limits are not sent. To send them again, run `gentrail plan-limits on`.\n"
+    }
+    .to_owned();
+    for agent in plan_limits::AGENTS {
+        let state = match plan_limits::delivery(home, agent) {
+            Delivery::NotConnected => "not connected".to_owned(),
+            Delivery::NothingYet => "connected, nothing sent yet".to_owned(),
+            Delivery::Sent(at) => format!(
+                "last sent {}",
+                at.to_rfc3339_opts(chrono::SecondsFormat::Secs, true)
+            ),
+            Delivery::NeedsSignIn => format!(
+                "refused, because the API key doesn't belong to a person. Connect with `gentrail saas login --agent {}`",
+                agent.name()
+            ),
+        };
+        text.push_str(&format!("  {}: {state}\n", agent.label()));
+    }
+    text
+}
+
 fn check_step(scope: &Scope, home: Option<&Path>) -> String {
     format!(
         "Check live reporting and enforcement with: {}\n",
@@ -2665,6 +2857,67 @@ fn parse_saas(raw_args: &[OsString]) -> Result<Command, String> {
         })),
         _ => Err("saas requires login, connect, sync, status, or disconnect".into()),
     }
+}
+
+fn parse_status_line(raw_args: &[OsString]) -> Result<Command, String> {
+    const ACTIONS: &str = "status-line requires install, remove, uninstall, or status";
+    let mut args = ArgCursor::new(raw_args);
+    let action = args.flag(NON_UTF8)?.ok_or(ACTIONS)?;
+    let (mut scope, mut home, mut preview, mut earlier) = (Scope::User, None, false, None);
+    while let Some(flag) = args.flag(NON_UTF8)? {
+        match (action, flag) {
+            (_, "--home") => home = Some(args.path(HOME_MISSING)?),
+            ("run", "--earlier") => {
+                earlier = Some(args.value("--earlier requires a command")?.to_owned());
+            }
+            ("install" | "remove" | "uninstall" | "status", "--scope") => {
+                scope = Scope::resolve(args.value("--scope must be repo, dir, or user")?)?;
+            }
+            ("install" | "remove" | "uninstall", "--dry-run") => preview = true,
+            _ => return Err(format!("unknown status-line option: {flag}")),
+        }
+    }
+    let action = match action {
+        // What the installed command calls.
+        "run" => {
+            let home = home.or_else(hooks::user_home).ok_or(HOME_MISSING)?;
+            return Ok(Command::RunStatusLine { home, earlier });
+        }
+        "install" => hooks::Action::Install,
+        "remove" | "uninstall" => hooks::Action::Remove,
+        "status" => hooks::Action::Status,
+        _ => return Err(ACTIONS.into()),
+    };
+    Ok(Command::StatusLine {
+        action,
+        scope,
+        home,
+        preview,
+    })
+}
+
+fn parse_plan_limits(raw_args: &[OsString]) -> Result<Command, String> {
+    const ACTIONS: &str = "plan-limits requires on, off, or status";
+    let mut args = ArgCursor::new(raw_args);
+    let action = args.flag(NON_UTF8)?.ok_or(ACTIONS)?;
+    let (mut home, mut agent) = (None, None);
+    while let Some(flag) = args.flag(NON_UTF8)? {
+        match (action, flag) {
+            (_, "--home") => home = Some(args.path(HOME_MISSING)?),
+            ("send", "--agent") => {
+                agent = Some(fix::Agent::parse(args.value("--agent requires a value")?)?);
+            }
+            _ => return Err(format!("unknown plan-limits option: {flag}")),
+        }
+    }
+    let action = match action {
+        "on" => PlanLimitsAction::Switch(true),
+        "off" => PlanLimitsAction::Switch(false),
+        "status" => PlanLimitsAction::Status,
+        "send" => PlanLimitsAction::Send(agent.ok_or("--agent requires a value")?),
+        _ => return Err(ACTIONS.into()),
+    };
+    Ok(Command::PlanLimits { action, home })
 }
 
 enum RulesAction {

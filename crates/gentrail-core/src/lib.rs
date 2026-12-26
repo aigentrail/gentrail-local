@@ -29,6 +29,8 @@ pub mod impact;
 pub mod llm_scan;
 pub mod model_prices;
 #[doc(hidden)]
+pub mod plan_limits;
+#[doc(hidden)]
 pub mod preferences;
 pub mod presidio;
 #[doc(hidden)]
