@@ -4,6 +4,9 @@
 use gentrail_core::shell::{
     Token, Unwrapped, basename, segment_is_verify, shell_tokens, unwrap_wrappers,
 };
+use gentrail_core::test_output::{
+    Runner, lines, runner, shows_failure, shows_pass, without_colors,
+};
 use serde_json::Value;
 
 const UNWRAP_DEPTH_MAX: u8 = 4;
@@ -102,8 +105,9 @@ pub(crate) fn outcome(command: &str, finished: &Finished) -> Outcome {
     if exit_zero && checks.iter().all(|check| check.own_status) {
         return Outcome::Passed;
     }
-    let lines = || text.split(['\n', '\r']).map(str::trim_end);
-    if lines().any(|line| exit_code(line).is_some_and(|code| code != 0) || failure_line(line)) {
+    if lines(&text).any(|line| exit_code(line).is_some_and(|code| code != 0))
+        || shows_failure(&text)
+    {
         return Outcome::Failed;
     }
     // Codex answers so while the command goes on.
@@ -116,26 +120,14 @@ pub(crate) fn outcome(command: &str, finished: &Finished) -> Outcome {
     }
     // A check that nothing hides passed unless we can read that it failed, also
     // when the agent gives no exit status. So running it alone always counts.
-    let passed = checks.iter().any(|check| {
-        check.own_status || (!check.cut && lines().any(|line| pass_line(check.runner, line)))
-    });
+    let passed = checks
+        .iter()
+        .any(|check| check.own_status || (!check.cut && shows_pass(check.runner, &text)));
     if passed {
         Outcome::Passed
     } else {
         Outcome::Unknown
     }
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum Runner {
-    Cargo,
-    Go,
-    Pytest,
-    Js,
-    /// A script such as `make test`, which can start any of them.
-    Script,
-    /// A build, a lint or a runner whose output isn't read.
-    Other,
 }
 
 struct Check {
@@ -266,38 +258,6 @@ fn is_package_build(words: &[String]) -> bool {
         if matches!(basename(program), "npm" | "pnpm") && build == "build")
 }
 
-fn runner(words: &[String]) -> Runner {
-    let word = |at: usize| words.get(at).map(String::as_str);
-    match words.first().map_or("", |first| basename(first)) {
-        "cargo" if matches!(word(1), Some("test" | "nextest")) => Runner::Cargo,
-        "go" if word(1) == Some("test") => Runner::Go,
-        "pytest" => Runner::Pytest,
-        "python" | "python3" if word(2) == Some("pytest") => Runner::Pytest,
-        "jest" | "vitest" => Runner::Js,
-        "npm" | "pnpm" | "yarn" | "bun" if word(1) == Some("test") || word(2) == Some("test") => {
-            Runner::Script
-        }
-        "make" | "just" if matches!(word(1), Some("test" | "check" | "ci" | "verify")) => {
-            Runner::Script
-        }
-        _ => Runner::Other,
-    }
-}
-
-fn without_colors(text: &str) -> String {
-    let mut out = String::with_capacity(text.len());
-    let mut chars = text.chars();
-    while let Some(c) = chars.next() {
-        if c != '\u{1b}' {
-            out.push(c);
-        } else if chars.next() == Some('[') {
-            // A control sequence ends with a letter or a symbol from `@` to `~`.
-            chars.find(|c| matches!(c, '@'..='~'));
-        }
-    }
-    out
-}
-
 /// `Exit code: N`, or the line that Codex writes for a command.
 fn exit_code(line: &str) -> Option<i64> {
     line.strip_prefix("Exit code: ")
@@ -315,131 +275,6 @@ fn header_code(text: &str) -> Option<i64> {
 fn header(text: &str) -> &str {
     text.split_once("\nOutput:")
         .map_or_else(|| text.lines().next().unwrap_or_default(), |(head, _)| head)
-}
-
-/// Whether `line` counts more than zero of `what`, as in `1 failed`.
-fn counts(line: &str, what: &str) -> bool {
-    let mut number = 0_u64;
-    line.split(|c: char| !c.is_ascii_alphanumeric())
-        .filter(|word| !word.is_empty())
-        .any(|word| {
-            let found = number > 0 && word == what;
-            number = word.parse().unwrap_or(0);
-            found
-        })
-}
-
-/// A tsc error, such as `a.ts(1,2): error TS2322: ...`.
-fn tsc_error(line: &str) -> bool {
-    line.split_once("error TS").is_some_and(|(before, after)| {
-        (before.is_empty() || before.ends_with("): ") || before.ends_with(" - "))
-            && after
-                .split_once(':')
-                .is_some_and(|(code, _)| code.parse::<u32>().is_ok())
-    })
-}
-
-/// The eslint total with errors, such as `3 problems (2 errors, 1 warning)`.
-fn eslint_errors(line: &str) -> bool {
-    line.trim_start_matches(['\u{2716}', ' '])
-        .split_once(" (")
-        .is_some_and(|(total, by_kind)| {
-            (counts(total, "problems") || counts(total, "problem"))
-                && (counts(by_kind, "errors") || counts(by_kind, "error"))
-        })
-}
-
-/// The last line of a pytest run, such as `== 1 failed, 2 passed in 0.1s ==`.
-fn pytest_summary(line: &str) -> Option<&str> {
-    let line = line.trim_matches(['=', ' ']);
-    let (counted, time) = line.rsplit_once(" in ")?;
-    let seconds = time.split_whitespace().next()?.strip_suffix('s')?;
-    (counted.starts_with(|c: char| c.is_ascii_digit()) && seconds.parse::<f64>().is_ok())
-        .then_some(counted)
-}
-
-/// The counts of jest (`Tests: 1 failed, 2 total`) and vitest
-/// (`Tests  2 passed (2)`).
-fn js_summary(line: &str) -> Option<&str> {
-    let line = line.trim_start();
-    let counted = ["Tests:", "Tests ", "Test Suites:", "Test Files "]
-        .iter()
-        .find_map(|label| line.strip_prefix(label))?
-        .trim_start();
-    (counted.starts_with(|c: char| c.is_ascii_digit())
-        && (counted.ends_with(" total") || counted.ends_with(')')))
-    .then_some(counted)
-}
-
-/// The summary of nextest, such as `Summary [ 1.0s] 2 tests run: 2 passed`.
-fn nextest_summary(line: &str) -> Option<(&str, &str)> {
-    let (_, rest) = line
-        .trim_start()
-        .strip_prefix("Summary [")?
-        .split_once(']')?;
-    let (run, counted) = rest.split_once(" run: ")?;
-    Some((run.split_whitespace().next()?, counted))
-}
-
-fn failure_line(line: &str) -> bool {
-    let go = line.starts_with("--- FAIL")
-        || line == "FAIL"
-        || line.starts_with("FAIL\t")
-        || line.starts_with("FAIL ")
-        || line.starts_with("panic: ");
-    let cargo = line.starts_with("test result: FAILED")
-        || line.starts_with("error[E")
-        || (line.starts_with("error: ")
-            && [
-                "test failed",
-                "test run failed",
-                "could not compile",
-                "failed:",
-            ]
-            .iter()
-            .any(|end| line.contains(end)))
-        || nextest_summary(line).is_some_and(|(_, c)| counts(c, "failed") || counts(c, "timed"));
-    let pytest = (line.starts_with("FAILED ") || line.starts_with("ERROR "))
-        && (line.contains("::") || line.contains(".py"))
-        || pytest_summary(line)
-            .is_some_and(|c| counts(c, "failed") || counts(c, "error") || counts(c, "errors"));
-    let trimmed = line.trim_start();
-    let js = trimmed.starts_with("FAIL  ")
-        || js_summary(line).is_some_and(|c| counts(c, "failed"))
-        || trimmed.starts_with("Errors ") && counts(trimmed, "error");
-    go || cargo || pytest || js || tsc_error(line) || eslint_errors(line)
-}
-
-fn pass_line(runner: Runner, line: &str) -> bool {
-    let cargo = || {
-        line.starts_with("test result: ok.")
-            // `1/3 tests run` is a run that stopped early.
-            || nextest_summary(line)
-                .is_some_and(|(run, c)| !run.contains('/') && counts(c, "passed"))
-    };
-    let go = || {
-        let mut words = line.split_whitespace();
-        (line.starts_with("ok ") || line.starts_with("ok\t"))
-            && words.nth(2).is_some_and(|time| {
-                time == "(cached)"
-                    || time
-                        .strip_suffix('s')
-                        .is_some_and(|s| s.parse::<f64>().is_ok())
-            })
-    };
-    let pytest = || pytest_summary(line).is_some_and(|c| counts(c, "passed"));
-    let js = || {
-        js_summary(line).is_some_and(|c| counts(c, "passed"))
-            && line.trim_start().starts_with("Tests")
-    };
-    match runner {
-        Runner::Cargo => cargo(),
-        Runner::Go => go(),
-        Runner::Pytest => pytest(),
-        Runner::Js => js(),
-        Runner::Script => cargo() || go() || pytest() || js(),
-        Runner::Other => false,
-    }
 }
 
 #[cfg(test)]
@@ -503,5 +338,18 @@ mod tests {
         let text = Value::String(lines.join("\n"));
         let finished = Finished::hook(false, true, &json!({}), &text);
         assert_eq!(outcome("make test | tail", &finished), Outcome::Failed);
+    }
+
+    #[test]
+    fn a_hidden_bun_test_is_read_from_its_summary() {
+        let judge = |output: &str| {
+            let response = json!({"stdout": output});
+            let finished = Finished::hook(false, false, &json!({}), &response);
+            outcome("bun test | tail -5", &finished)
+        };
+        let ran = "Ran 2 tests across 1 file. [5.00ms]";
+        assert_eq!(judge(&format!(" 2 pass\n 0 fail\n{ran}")), Outcome::Passed);
+        assert_eq!(judge(&format!(" 1 pass\n 1 fail\n{ran}")), Outcome::Failed);
+        assert_eq!(judge(" 1 fail"), Outcome::Unknown);
     }
 }

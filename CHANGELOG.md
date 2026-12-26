@@ -10,6 +10,10 @@ and this project adheres to
 
 ### Fixed
 
+- "Tested after the last edit" now reads the output of a test when another
+  command sets the exit status, such as `cargo test | tail`, instead of saying
+  "result hidden". It and the hooks now also read the summary of `bun test`. The
+  next scan reads your sessions again.
 - "Tested after the last edit" reads omp sessions better: it finds the files
   inside an edit, so edits of documents count as such, and applied `ast_edit`
   changes count. For all agents, a command that still runs in the background,

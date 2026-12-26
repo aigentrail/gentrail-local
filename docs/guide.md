@@ -387,7 +387,7 @@ on the **See** page of the terminal UI, such as
 | Reason               | In the JSON          | Meaning                                                                                   |
 | -------------------- | -------------------- | ----------------------------------------------------------------------------------------- |
 | no check seen        | `no_check_seen`      | No check ran after the last edit of code, or a commit came before the test.               |
-| result hidden        | `result_hidden`      | The command hides the exit status of the check, such as `cargo test \| tail`.             |
+| result hidden        | `result_hidden`      | The command hides the exit status of the check, and the output shows no clear result.     |
 | only a build or lint | `weaker_check_only`  | A build, lint or type check passed, but no test ran.                                      |
 | no result recorded   | `no_result_recorded` | The call has no result, such as one that was stopped or left running in the background.   |
 | only docs edited     | `only_docs_edited`   | Only documents such as Markdown files were edited.                                        |
@@ -395,6 +395,14 @@ on the **See** page of the terminal UI, such as
 
 A percentage is shown only when unknown is at most half. It is the share of
 verified among verified and not verified.
+
+Another command can set the exit status, as in `cargo test | tail -5`,
+`cargo test; echo done` or `cargo test || true`. For a test, Gentrail then reads
+the output. A failure line means that the test failed, also beside pass lines.
+Otherwise the pass line of the runner means that it passed, unless `head` or the
+agent cut off the end of the output, or the call itself failed. It reads the
+summaries of `cargo test`, `go test`, pytest, Jest, Vitest and `bun test`. The
+result of a build, lint or type check stays hidden.
 
 An edit of documents after a passing test changes nothing. Neither does an edit
 of a file under `/tmp`, `/private/tmp` or `/var/folders`, or at omp's `local://`
@@ -409,11 +417,10 @@ is applied, not when it is proposed.
 Limits: Gentrail knows a list of test, build and lint commands, also when
 `uv run`, `npx` or a similar command starts them, and scripts of the project
 whose name says that they test, such as `scripts/test.sh`. Another command
-counts as no check. It doesn't look at output to find a result that the command
-hides. It finds the edits of a subagent for Claude Code, Codex and omp, and
-counts them for the session that started it. For the others a subagent call
-after the last test gives unknown. It reads Codex commands from shell calls, not
-from scripts of its `exec` tool.
+counts as no check. It finds the edits of a subagent for Claude Code, Codex and
+omp, and counts them for the session that started it. For the others a subagent
+call after the last test gives unknown. It reads Codex commands from shell
+calls, not from scripts of its `exec` tool.
 
 `gentrail scan --json` has the counts under `verification`:
 `sessions_with_edits`, `verified`, `not_verified`, `unknown`, `unknown_reasons`
