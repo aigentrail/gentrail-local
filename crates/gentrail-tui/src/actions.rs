@@ -2102,77 +2102,75 @@ impl Screen {
             }
         }
         let details = match self.page {
-            Page::Activity
-                if matches!(
-                    self.confirmation,
-                    Some(Confirmation::Repair(_) | Confirmation::ChooseRepairAgent)
-                ) =>
-            {
-                vec![
-                    Line::raw("Point protection at this Gentrail executable for all projects."),
-                    Line::raw("Keep the current mode. Restart the agent and review hook trust."),
-                ]
+            Page::Activity | Page::Hooks if self.confirmation.is_some() => {
+                match (self.page, self.confirmation.as_ref()) {
+                    (
+                        Page::Activity,
+                        Some(Confirmation::Repair(_) | Confirmation::ChooseRepairAgent),
+                    ) => vec![
+                        Line::raw("Point protection at this Gentrail executable for all projects."),
+                        Line::raw(
+                            "Keep the current mode. Restart the agent and review hook trust.",
+                        ),
+                    ],
+                    (_, Some(Confirmation::Modes(_))) => vec![Line::raw(
+                        "Review and save one agent at a time. Changes apply across projects.",
+                    )],
+                    (_, Some(&Confirmation::ChangeMode(agent, mode))) => {
+                        let mut details = Vec::new();
+                        if let Ok((_, path)) =
+                            gentrail_guard::guard::paths(agent, configuration.hook_home())
+                        {
+                            details.push(Line::raw(format!(
+                                "Configuration: {}",
+                                printable(&path.to_string_lossy())
+                            )));
+                        }
+                        details.push(Line::raw(match mode {
+                            ProtectionMode::Off => {
+                                "Remove sensitive data protection. Rule hooks stay unchanged."
+                            }
+                            ProtectionMode::Ask
+                                if matches!(agent, hooks::Agent::Pi | hooks::Agent::Omp) =>
+                            {
+                                "Ask about prompts, tool calls and results. Approved text can stay in history. Without an interactive UI, matches are withheld."
+                            }
+                            ProtectionMode::Ask => {
+                                "Ask about tool calls only. Approved text can stay in history. Matching prompts and supported results stay blocked."
+                            }
+                            ProtectionMode::Tokenize => {
+                                "Mask prompt and result text, not tool arguments. No Presidio. The token map disappears at session end."
+                            }
+                            ProtectionMode::Warn => {
+                                "Warn about matches but send the original text unchanged."
+                            }
+                            ProtectionMode::Redact => {
+                                "Replace matches in prompts and results. Original text cannot be restored."
+                            }
+                            ProtectionMode::Block => {
+                                "Withhold sensitive prompts and supported tool inputs and results."
+                            }
+                        }));
+                        if !matches!(mode, ProtectionMode::Off | ProtectionMode::Tokenize) {
+                            details.push(Line::raw(
+                                "If enabled for hooks, Presidio receives text for checking.",
+                            ));
+                        }
+                        if agent == hooks::Agent::Claude && mode != ProtectionMode::Off {
+                            details.push(Line::raw(
+                                "Only Bash and Read results are covered. Tool inputs may already be in model history.",
+                            ));
+                        }
+                        if matches!(agent, hooks::Agent::Pi | hooks::Agent::Omp) {
+                            details.push(Line::raw(
+                                "If pi and omp share a profile, this affects both.",
+                            ));
+                        }
+                        details
+                    }
+                    _ => Vec::new(),
+                }
             }
-            Page::Activity | Page::Hooks
-                if matches!(self.confirmation, Some(Confirmation::Modes(_))) =>
-            {
-                vec![Line::raw(
-                    "Review and save one agent at a time. Changes apply across projects.",
-                )]
-            }
-            Page::Activity | Page::Hooks
-                if let Some(Confirmation::ChangeMode(agent, mode)) = self.confirmation =>
-            {
-                let mut details = Vec::new();
-                if let Ok((_, path)) =
-                    gentrail_guard::guard::paths(agent, configuration.hook_home())
-                {
-                    details.push(Line::raw(format!(
-                        "Configuration: {}",
-                        printable(&path.to_string_lossy())
-                    )));
-                }
-                details.push(Line::raw(match mode {
-                    ProtectionMode::Off => {
-                        "Remove sensitive data protection. Rule hooks stay unchanged."
-                    }
-                    ProtectionMode::Ask if matches!(agent, hooks::Agent::Pi | hooks::Agent::Omp) => {
-                        "Ask about prompts, tool calls and results. Approved text can stay in history. Without an interactive UI, matches are withheld."
-                    }
-                    ProtectionMode::Ask => {
-                        "Ask about tool calls only. Approved text can stay in history. Matching prompts and supported results stay blocked."
-                    }
-                    ProtectionMode::Tokenize => {
-                        "Mask prompt and result text, not tool arguments. No Presidio. The token map disappears at session end."
-                    }
-                    ProtectionMode::Warn => {
-                        "Warn about matches but send the original text unchanged."
-                    }
-                    ProtectionMode::Redact => {
-                        "Replace matches in prompts and results. Original text cannot be restored."
-                    }
-                    ProtectionMode::Block => {
-                        "Withhold sensitive prompts and supported tool inputs and results."
-                    }
-                }));
-                if !matches!(mode, ProtectionMode::Off | ProtectionMode::Tokenize) {
-                    details.push(Line::raw(
-                        "If enabled for hooks, Presidio receives text for checking.",
-                    ));
-                }
-                if agent == hooks::Agent::Claude && mode != ProtectionMode::Off {
-                    details.push(Line::raw(
-                        "Only Bash and Read results are covered. Tool inputs may already be in model history.",
-                    ));
-                }
-                if matches!(agent, hooks::Agent::Pi | hooks::Agent::Omp) {
-                    details.push(Line::raw(
-                        "If pi and omp share a profile, this affects both.",
-                    ));
-                }
-                details
-            }
-            Page::Activity | Page::Hooks if self.confirmation.is_some() => Vec::new(),
             Page::Activity => Vec::new(),
             Page::Hooks if split => vec![
                 Line::raw(""),
