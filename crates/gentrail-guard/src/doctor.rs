@@ -146,6 +146,121 @@ fn live_reporting(home: &Path, scope: &Scope, explicit_home: bool) -> Vec<Doctor
     checks
 }
 
+/// The controls of each connected workspace, from the settings its hook saved.
+/// Only an online check asks the server.
+fn guard_controls(
+    home: &Path,
+    scope: &Scope,
+    explicit_home: bool,
+    online: bool,
+) -> Vec<DoctorCheck> {
+    let mut checks = Vec::new();
+    for agent in hooks::Agent::ALL {
+        let Ok(connected) = Agent::parse(agent.name()) else {
+            continue;
+        };
+        if !Connection::saved(home, agent.name()) {
+            continue;
+        }
+        let Ok(Some(conn)) = Connection::load(home, connected) else {
+            continue;
+        };
+        let Some(controls) = saas::guard_controls::summary(home, &conn, online) else {
+            continue;
+        };
+        let hook_home = explicit_home.then_some(home);
+        let mut rows: Vec<_> = hooks::status(agent, scope, hook_home).into_iter().collect();
+        if *scope != Scope::User {
+            rows.extend(hooks::status(agent, &Scope::User, hook_home));
+        }
+        let live: Vec<_> = rows
+            .iter()
+            .filter(|row| row.saas && row.state == hooks::State::Configured)
+            .collect();
+        let enforcing = live.iter().any(|row| row.mode == Some(Mode::Enforce));
+        let current = live.iter().any(|row| !row.outdated);
+        checks.push(describe_controls(
+            agent,
+            &controls,
+            !live.is_empty(),
+            enforcing,
+            current,
+        ));
+    }
+    checks
+}
+
+/// What the workspace has on, and for each whether this machine applies it.
+fn describe_controls(
+    agent: hooks::Agent,
+    controls: &saas::guard_controls::Summary,
+    connected: bool,
+    enforcing: bool,
+    current: bool,
+) -> DoctorCheck {
+    let mode = |enforce: bool| if enforce { "enforce" } else { "watch" };
+    let mut applied = true;
+    let mut apply = |reason: Option<&str>| match reason {
+        None => "applied here".to_owned(),
+        Some(reason) => {
+            applied = false;
+            format!("not applied here: {reason}")
+        }
+    };
+    let hook = if !connected {
+        Some("no connected hook")
+    } else if !enforcing {
+        Some("the hook is in observe mode")
+    } else {
+        None
+    };
+    let mut parts = Vec::new();
+    if let Some((enforce, max)) = controls.repeat {
+        parts.push(format!(
+            "stop after {max} identical calls ({}, {})",
+            mode(enforce),
+            apply(hook)
+        ));
+    }
+    if let Some(enforce) = controls.failing {
+        let reason = if saas::guard_controls::reports_failures(agent.name()) {
+            hook
+        } else {
+            Some("this agent doesn't say when a call failed")
+        };
+        parts.push(format!(
+            "pause a failing tool ({}, {})",
+            mode(enforce),
+            apply(reason)
+        ));
+    }
+    if let Some((enforce, usd)) = controls.task_alert {
+        let reason = match agent {
+            hooks::Agent::Claude | hooks::Agent::Codex if !connected => Some("no connected hook"),
+            hooks::Agent::Claude | hooks::Agent::Codex if !current => {
+                Some("the hook is from an earlier version")
+            }
+            hooks::Agent::Claude | hooks::Agent::Codex => None,
+            _ => Some("this agent's hook doesn't say when a task ends"),
+        };
+        parts.push(format!(
+            "alert when a task costs over ${usd} ({}, {})",
+            mode(enforce),
+            apply(reason)
+        ));
+    }
+    DoctorCheck {
+        id: "guard_controls",
+        status: if applied {
+            CheckStatus::Ok
+        } else {
+            CheckStatus::Info
+        },
+        summary: format!("{}: {}.", agent.label(), parts.join("; ")),
+        fix_command: None,
+    }
+}
+
 /// The mode of each rule hook that has no account to report to. Connected
 /// agents have it in their `live_reporting` line.
 fn hook_modes(home: &Path, scope: &Scope, explicit_home: bool) -> Vec<DoctorCheck> {
@@ -470,6 +585,7 @@ pub fn run(home: &Path, scope: &Scope, online: bool) -> DoctorReport {
 
     // 5. SaaS connection check (offline by default).
     checks.push(saas_check(home, online));
+    checks.extend(guard_controls(home, scope, !native, online));
 
     let status = if checks.iter().any(|c| c.status == CheckStatus::Error) {
         CheckStatus::Error
