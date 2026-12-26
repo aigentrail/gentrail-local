@@ -11,7 +11,7 @@ use gentrail_local::{
 use serde_json::{Value, json};
 use std::{
     fs,
-    io::{BufRead, BufReader, Read, Write},
+    io::{BufRead, BufReader, Read, Seek, Write},
     net::TcpListener,
     path::{Path, PathBuf},
     process::{Command, Output, Stdio},
@@ -35,6 +35,8 @@ struct Server {
     url: String,
     reports: Arc<Mutex<Vec<String>>>,
     reply: Arc<Mutex<Reply>>,
+    /// The home that is connected to it.
+    home: Arc<Mutex<PathBuf>>,
 }
 
 impl Server {
@@ -43,17 +45,19 @@ impl Server {
         let url = format!("http://{}", listener.local_addr().unwrap());
         let reports = Arc::new(Mutex::new(Vec::new()));
         let reply = Arc::new(Mutex::new(reply));
-        let shared = (reports.clone(), reply.clone());
+        let home = Arc::new(Mutex::new(PathBuf::new()));
+        let shared = (reports.clone(), reply.clone(), home.clone());
         thread::spawn(move || {
             for stream in listener.incoming().flatten() {
-                let (reports, reply) = shared.clone();
-                thread::spawn(move || answer(stream, &reports, &reply));
+                let (reports, reply, home) = shared.clone();
+                thread::spawn(move || answer(stream, &reports, &reply, &home));
             }
         });
         Self {
             url,
             reports,
             reply,
+            home,
         }
     }
 
@@ -71,6 +75,7 @@ impl Server {
     }
 
     fn connect(&self, home: &Path, agent: Agent) {
+        *self.home.lock().unwrap() = home.to_owned();
         connect(&self.url, home, agent);
     }
 }
@@ -89,7 +94,12 @@ fn connect(url: &str, home: &Path, agent: Agent) {
         .unwrap();
 }
 
-fn answer(stream: std::net::TcpStream, reports: &Mutex<Vec<String>>, reply: &Mutex<Reply>) {
+fn answer(
+    stream: std::net::TcpStream,
+    reports: &Mutex<Vec<String>>,
+    reply: &Mutex<Reply>,
+    home: &Mutex<PathBuf>,
+) {
     let mut reader = BufReader::new(stream);
     let (mut head, mut length) = (String::new(), 0);
     loop {
@@ -109,10 +119,14 @@ fn answer(stream: std::net::TcpStream, reports: &Mutex<Vec<String>>, reply: &Mut
     if head.starts_with("post /api/v1/plan-limits ") {
         assert!(head.contains(&format!("authorization: bearer {KEY}\r\n")));
         assert!(head.contains("content-type: application/json\r\n"));
-        reports
-            .lock()
-            .unwrap()
-            .push(String::from_utf8(body).unwrap());
+        let body = String::from_utf8(body).unwrap();
+        let report: Value = serde_json::from_str(&body).unwrap();
+        // For `wait_until_answered`. The sender writes the time of the answer.
+        let home = home.lock().unwrap().clone();
+        change_state(&home, report["agent"].as_str().unwrap(), |state| {
+            state["tried_at"] = json!(0);
+        });
+        reports.lock().unwrap().push(body);
         let reply = *reply.lock().unwrap();
         match reply {
             Reply::Status(code) => status = code,
@@ -188,6 +202,8 @@ fn state_path(home: &Path, agent: &str) -> PathBuf {
     home.join(format!(".gentrail/plan-limits/{agent}.json"))
 }
 
+/// What is kept about the reports, or null. The separate process can be writing
+/// it, and then it is null too.
 fn state(home: &Path, agent: &str) -> Value {
     fs::read(state_path(home, agent))
         .ok()
@@ -195,11 +211,41 @@ fn state(home: &Path, agent: &str) -> Value {
         .unwrap_or_default()
 }
 
+/// Locks the state, because the separate process can write to it at any time. Does
+/// nothing if there is no state yet.
+fn change_state(home: &Path, agent: &str, change: impl FnOnce(&mut Value)) {
+    let mut options = fs::OpenOptions::new();
+    let Ok(mut file) = options.read(true).write(true).open(state_path(home, agent)) else {
+        return;
+    };
+    file.lock().unwrap();
+    let mut text = String::new();
+    file.read_to_string(&mut text).unwrap();
+    // Another process has created it and not written yet.
+    let Ok(before) = serde_json::from_str::<Value>(&text) else {
+        return;
+    };
+    let mut state = before.clone();
+    change(&mut state);
+    if state != before {
+        file.set_len(0).unwrap();
+        file.rewind().unwrap();
+        file.write_all(state.to_string().as_bytes()).unwrap();
+    }
+}
+
 /// As if the last report was long ago.
 fn a_minute_passes(home: &Path, agent: &str) {
-    let mut state = state(home, agent);
-    state["tried_at"] = json!(state["tried_at"].as_u64().unwrap() - 60);
-    fs::write(state_path(home, agent), state.to_string()).unwrap();
+    change_state(home, agent, |state| {
+        let tried_at = state["tried_at"].as_u64().unwrap();
+        state["tried_at"] = json!(tried_at.saturating_sub(60));
+    });
+}
+
+/// Waits for what the separate process writes down after any answer. Until then
+/// it could still undo a change of the test.
+fn wait_until_answered(home: &Path, agent: &str) {
+    wait_until(|| state(home, agent)["tried_at"].as_u64() > Some(0));
 }
 
 /// Waits for what the separate process writes down after an answer of 204.
@@ -301,14 +347,15 @@ mod codex {
             &[header(home.path()), changed],
         );
         let last = state(home.path(), "codex")["tried_at"].as_u64().unwrap();
-        let mut recent = state(home.path(), "codex");
-        recent["tried_at"] = json!(last + 60);
-        fs::write(state_path(home.path(), "codex"), recent.to_string()).unwrap();
+        change_state(home.path(), "codex", |state| {
+            state["tried_at"] = json!(last + 60);
+        });
         quiet(&hook(home.path(), "PostToolUse", &path));
         assert_eq!(server.reports().len(), 1);
         a_minute_passes(home.path(), "codex");
         quiet(&hook(home.path(), "PostToolUse", &path));
         assert_eq!(server.wait_for(2)[1], contract(json!(43)));
+        wait_until_answered(home.path(), "codex");
 
         // Another account has none of this yet.
         server.connect(home.path(), Agent::Codex);
@@ -360,6 +407,9 @@ mod codex {
             assert!(started.elapsed() < Duration::from_secs(4));
             // Every answer but 204 means that it was not sent.
             server.wait_for(index + 1);
+            if index > 0 {
+                wait_until_answered(home.path(), "codex");
+            }
         }
         assert_eq!(state(home.path(), "codex")["sent"], json!([]));
 
@@ -750,6 +800,9 @@ mod claude {
             );
             assert!(output.stderr.is_empty());
             server.wait_for(index + 1);
+            if index > 0 {
+                wait_until_answered(home.path(), "claude");
+            }
         }
         assert_eq!(state(home.path(), "claude")["sent"], json!([]));
         wait_until(|| state(home.path(), "claude")["no_owner"] == true);

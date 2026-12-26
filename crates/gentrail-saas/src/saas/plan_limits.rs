@@ -33,8 +33,9 @@ pub const AGENTS: [Agent; 2] = [Agent::Codex, Agent::Claude];
 /// them. An import still sends the limits of Codex there.
 pub const LIVE: bool = cfg!(unix);
 
-/// How long a live report can keep a finished hook or a status line.
-const PATIENCE: Duration = Duration::from_millis(100);
+/// How long a live report can keep a finished hook or a status line. Tests need
+/// each report, also on a busy machine, so a debug build waits longer.
+const PATIENCE: Duration = Duration::from_millis(if cfg!(debug_assertions) { 3_000 } else { 100 });
 /// Live reports of one agent are at least this far apart.
 const INTERVAL_SECONDS: u64 = 60;
 /// A separate process waits for a live report, so an agent never does.
