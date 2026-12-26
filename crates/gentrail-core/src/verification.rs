@@ -11,7 +11,9 @@ use crate::shell::{
     CheckKind, Unwrapped, basename, check_kind, is_edit_tool, segment_is_shipping, shell_command,
     shell_tokens, unwrap_wrappers,
 };
-use crate::test_output::{Runner, runner, shows_failure, shows_pass, without_colors};
+use crate::test_output::{
+    Runner, runner, shows_failure, shows_failure_of, shows_pass, without_colors,
+};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
@@ -33,6 +35,9 @@ pub(crate) struct Check {
     runner: Runner,
     /// `head` drops the end of the output, where a later failure shows.
     cut: bool,
+    /// Set when no test was read, but the text names runners: their bits in
+    /// `NAMED`. Such a call counts only if their output says how it ended.
+    named: u16,
 }
 
 /// What one tool call does that matters here.
@@ -73,6 +78,20 @@ impl Act {
         };
         if is_edit_tool(name, input) {
             return edit_of(edited_files(input));
+        }
+        // A cell of omp's `eval` can start a test from Python or JavaScript.
+        if source == Some(Source::Omp) && name == "eval" {
+            let code = input["code"].as_str().unwrap_or_default();
+            return match named_test(code) {
+                Some(test) => Self::Shell {
+                    test: Some(test),
+                    weaker: None,
+                    ships: false,
+                    rewrites: false,
+                    background: false,
+                },
+                None => Self::Nothing,
+            };
         }
         // Claude Code and Codex keep a file for each subagent, so its edits are read.
         if matches!(
@@ -340,6 +359,63 @@ fn rewrites(words: &[String]) -> bool {
     })
 }
 
+const NAMED: [(&str, Runner); 9] = [
+    ("pytest", Runner::Pytest),
+    ("unittest", Runner::Unittest),
+    ("vitest", Runner::Js),
+    ("jest", Runner::Js),
+    ("cargo test", Runner::Cargo),
+    ("cargo nextest", Runner::Cargo),
+    ("go test", Runner::Go),
+    ("bun test", Runner::Bun),
+    ("node --test", Runner::Node),
+];
+
+/// Whether `text` has `word`, not as a part of a longer name.
+fn has_word(text: &str, word: &str) -> bool {
+    let edge = |c: char| c.is_whitespace() || "\"'`()[]{};|&".contains(c);
+    text.match_indices(word).any(|(at, _)| {
+        // `!pytest` of a cell and `.venv/bin/pytest` start a word too.
+        text[..at]
+            .chars()
+            .next_back()
+            .is_none_or(|c| edge(c) || "!/".contains(c))
+            && text[at + word.len()..].chars().next().is_none_or(edge)
+    })
+}
+
+/// The test that a text may run, such as a shell function, `ssh` or a cell.
+fn named_test(text: &str) -> Option<Check> {
+    let named = NAMED
+        .iter()
+        .enumerate()
+        .filter(|(_, (word, _))| has_word(text, word))
+        .fold(0, |bits, (at, _)| bits | 1 << at);
+    (named != 0).then(|| Check {
+        hidden: true,
+        cut: has_word(text, "head"),
+        named,
+        ..Check::default()
+    })
+}
+
+/// A command that only shows text, which can hold the summary of an old run.
+fn only_reads(words: &[String]) -> bool {
+    let word = |at: usize| words.get(at).map_or("", String::as_str);
+    match basename(word(0)) {
+        "cat" | "less" | "more" | "head" | "tail" | "grep" | "rg" | "awk" | "ls" | "wc" | "cd"
+        | "pwd" | "sleep" => true,
+        // `echo "$(pytest)"` runs the test.
+        "echo" | "printf" => !words.iter().any(|word| word.contains("$(")),
+        "sed" => word(1) == "-n",
+        "git" => matches!(word(1), "log" | "show" | "diff" | "grep"),
+        // It shows the logs of CI and runs nothing here.
+        "gh" => true,
+        "docker" | "kubectl" => word(1) == "logs",
+        _ => false,
+    }
+}
+
 fn shell_act(command: &str) -> Act {
     let mut all = Vec::new();
     segments(command, 0, &mut all);
@@ -384,11 +460,15 @@ fn shell_act(command: &str) -> Act {
             cut: all[index + 1..]
                 .iter()
                 .any(|other| basename(&other.words[0]) == "head"),
+            named: 0,
         };
         *(match kind {
             CheckKind::Test => &mut test,
             CheckKind::Weaker => &mut weaker,
         }) = Some(check);
+    }
+    if test.is_none() && !all.iter().all(|segment| only_reads(&segment.words)) {
+        test = named_test(command);
     }
     if test.is_none() && weaker.is_none() && !shipped && !rewritten {
         return Act::Nothing;
@@ -423,9 +503,23 @@ fn read_test(check: Check, call_failed: bool, output: &str) -> usize {
     // Claude Code keeps only the start of a long output, as `head` does.
     let cut =
         check.cut || text.contains("<persisted-output>") || text.contains(" lines truncated] ...");
-    if shows_failure(&text) {
+    let named = || {
+        let bits = check.named;
+        let all = NAMED.iter().enumerate();
+        all.filter(move |(at, _)| bits & (1 << at) != 0)
+            .map(|(_, (_, runner))| *runner)
+    };
+    let (failure, pass) = if check.named == 0 {
+        (shows_failure(&text), shows_pass(check.runner, &text))
+    } else {
+        (
+            named().any(|runner| shows_failure_of(runner, &text)),
+            named().any(|runner| shows_pass(runner, &text)),
+        )
+    };
+    if failure {
         FAILED
-    } else if !call_failed && !cut && shows_pass(check.runner, &text) {
+    } else if !call_failed && !cut && pass {
         PASSED
     } else {
         HIDDEN
@@ -562,8 +656,11 @@ impl Timeline {
                     if found == HIDDEN {
                         found = read_test(check, failed == Some(true), output);
                     }
-                    let slot = &mut self.test[found];
-                    *slot = (*slot).max(Some(at));
+                    // A runner that is only named counts with a clear result.
+                    if check.named == 0 || matches!(found, PASSED | FAILED) {
+                        let slot = &mut self.test[found];
+                        *slot = (*slot).max(Some(at));
+                    }
                 }
                 if let Some(check) = weaker {
                     let slot = &mut self.weaker[outcome(check)];

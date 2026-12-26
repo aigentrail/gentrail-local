@@ -10,6 +10,12 @@ and this project adheres to
 
 ### Fixed
 
+- "Tested after the last edit" finds more test runs. It and the hooks now know
+  `node --test`, `tsx --test`, `python3.12` and the like, and flags of Python
+  before `-m`, and they read the summaries of unittest and `node --test`. When
+  the scan can't follow how a test was started, as with `ssh` or a shell
+  function, a clear summary of the runner that the command names now counts. The
+  next scan reads your sessions again.
 - "Tested after the last edit" now reads the output of a test when another
   command sets the exit status, such as `cargo test | tail`, instead of saying
   "result hidden". It and the hooks now also read the summary of `bun test`. The

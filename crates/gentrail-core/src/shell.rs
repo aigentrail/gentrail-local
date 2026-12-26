@@ -350,13 +350,22 @@ pub fn check_kind(words: &[String]) -> Option<CheckKind> {
         "pytest" | "jest" | "vitest" | "mocha" | "rspec" | "phpunit" | "bats" | "ctest" | "tox"
         | "nox" => Some(Test),
         "mypy" | "pyright" | "tsc" | "eslint" | "oxlint" | "check-policy" => Some(Weaker),
-        "python" | "python3" => match rest {
+        name if is_python(name) => match python_args(rest) {
             [flag, module, ..] if flag == "-m" => {
                 one_of(module, &["pytest", "unittest"], &["mypy"])
             }
-            _ if sub1.ends_with("manage.py") => one_of(sub2, &["test"], &[]),
-            _ => is_test_script(sub1).then_some(Test),
+            [flag, ..] if flag == "-c" => None,
+            [script, after @ ..] if script.ends_with("manage.py") => one_of(
+                skip_flags(after).first().map_or("", String::as_str),
+                &["test"],
+                &[],
+            ),
+            args => args
+                .first()
+                .is_some_and(|script| is_test_script(script))
+                .then_some(Test),
         },
+        "node" | "tsx" => runs_node_tests(rest).then_some(Test),
         "ruff" | "biome" => one_of(sub1, &[], &["check", "lint"]),
         "nix" if sub1 == "flake" => one_of(sub2, &[], &["check"]),
         "nix" => one_of(sub1, &[], &["build"]),
@@ -394,6 +403,50 @@ pub fn check_kind(words: &[String]) -> Option<CheckKind> {
         "bash" | "sh" | "zsh" => is_test_script(sub1).then_some(Test),
         _ => (first.contains('/') && is_test_script(first)).then_some(Test),
     }
+}
+
+/// `python`, `python3` or a version such as `python3.12`.
+pub(crate) fn is_python(name: &str) -> bool {
+    matches!(name, "python" | "python3")
+        || name
+            .strip_prefix("python3.")
+            .is_some_and(|minor| !minor.is_empty() && minor.bytes().all(|b| b.is_ascii_digit()))
+}
+
+/// The arguments of python after the flags of the interpreter, from `-m`, `-c`
+/// or the script on.
+pub(crate) fn python_args(mut words: &[String]) -> &[String] {
+    while let [flag, rest @ ..] = words
+        && flag.starts_with('-')
+        && !matches!(flag.as_str(), "-m" | "-c")
+    {
+        let has_value = matches!(flag.as_str(), "-W" | "-X");
+        words = rest.get(usize::from(has_value)..).unwrap_or_default();
+    }
+    words
+}
+
+/// Whether `node` or `tsx` gets `--test` before the name of a script.
+fn runs_node_tests(mut words: &[String]) -> bool {
+    while let [flag, rest @ ..] = words
+        && flag.starts_with('-')
+    {
+        if flag == "--test" {
+            return true;
+        }
+        let has_value = matches!(
+            flag.as_str(),
+            "-r" | "--require"
+                | "--import"
+                | "--loader"
+                | "--experimental-loader"
+                | "--conditions"
+                | "--env-file"
+                | "--tsconfig"
+        );
+        words = rest.get(usize::from(has_value)..).unwrap_or_default();
+    }
+    false
 }
 
 /// A script of the project such as `scripts/test.sh` or `run_tests`.
