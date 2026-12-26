@@ -35,10 +35,7 @@ cargo_build_script(
 
 rust_library(
     name = "gentrail-saas",
-    srcs = glob([
-        "src/*.rs",
-        "src/saas/*.rs",
-    ]),
+    srcs = glob(["src/**/*.rs"]),
     aliases = aliases(),
     crate_name = "gentrail_saas",
     crate_root = "src/lib.rs",

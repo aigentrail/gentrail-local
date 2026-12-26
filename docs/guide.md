@@ -317,6 +317,43 @@ doesn't have, still switches off all local rules for that call.
 Patterns in rules use a subset of the syntax of Go's `regexp`. The only flag is
 `(?i)` at the start of a pattern, which ignores upper and lower case.
 
+## Workspace controls
+
+In the web app, an administrator can turn on three controls. They save time and
+money. They are not a security boundary: if Gentrail can't read the settings or
+its own notes, or the server doesn't answer, the call goes on to the normal
+check.
+
+Each control is off, on watch or enforced. On watch, it never stops a call. It
+only tells Gentrail what it would have stopped.
+
+- **Repeated calls.** Stops the 4th identical call in a row in one session. The
+  number comes from the server.
+- **Failing tools.** When most of the last calls of a tool failed, pauses that
+  tool for 30 minutes. An administrator can resume it sooner.
+- **Expensive task.** When a task ends, sends the model names and token counts
+  of that task. Gentrail prices them and shows an alert if the cost is over the
+  limit, $25 if none is set. When enforced, it also sends an email.
+
+| Agent             | Repeated calls | Failing tools | Expensive task |
+| ----------------- | -------------- | ------------- | -------------- |
+| Claude Code       | yes            | yes           | yes            |
+| Codex             | yes            | no            | yes            |
+| pi, omp           | yes            | yes           | no             |
+| Antigravity (agy) | yes            | no            | no             |
+
+Codex and Antigravity don't say whether a call failed. The hooks of pi, omp and
+Antigravity don't say when a task ends. Calls are counted and stopped only by a
+connected hook in enforce mode. The controls need Gentrail Cloud or a server on
+this computer.
+
+The hook reads the settings at most once a minute. If the server doesn't answer,
+it uses the last ones for up to a day. Its notes are in
+`~/.gentrail/guard-controls`, apart for each server and key. They have hashes of
+arguments, never the arguments. `gentrail doctor` says which controls are on and
+whether this computer applies them. It shows the settings that a hook last read;
+`--online` asks the server if they are old.
+
 ## Workspace sync
 
 You can save credentials, import past activity and install a live hook
@@ -484,9 +521,11 @@ work only on your machine, even with saved credentials. `gentrail doctor`,
 `gentrail hooks status` and `gentrail saas status` name each connected agent
 with such a hook and print the command that updates it in its current mode. They
 do the same for connected `omp` and `pi` hooks from v0.8.12 and earlier, which
-work but don't report token usage, and for hooks from an earlier nightly build
-that can miss the last response of a one-shot run. Restart the agent afterwards.
-An omp or pi session that is already open keeps the old extension.
+work but don't report token usage, for connected Claude Code and Codex hooks
+that can't alert on an [expensive task](#workspace-controls), and for hooks from
+an earlier nightly build that can miss the last response of a one-shot run.
+Restart the agent afterwards. An omp or pi session that is already open keeps
+the old extension.
 
 In enforce mode, the hook uses current rules for the selected agent and
 workspace. Empty, expired or unreadable rules trigger a remote check, as do
@@ -639,6 +678,9 @@ Gentrail runs offline by default. These actions have separate opt-in boundaries:
   locally. Upload requires an explicit HTTPS endpoint and confirmation, or
   `--yes`. `gentrail connect --dry-run --output summary.json` writes a preview
   without sending it. There is no default receiver or background sync.
+- **Expensive task alert:** If your workspace has this
+  [control](#workspace-controls) on, a connected Claude Code or Codex hook sends
+  the model names and token counts of each task when the task ends.
 - **Updates:** `gentrail update --check` contacts GitHub without installing.
   `gentrail update` downloads and verifies a release before replacing the
   executable. The TUI’s confirmed update check does not install anything.

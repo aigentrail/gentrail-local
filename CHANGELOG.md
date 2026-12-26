@@ -10,6 +10,13 @@ and this project adheres to
 
 ### Fixed
 
+- Connected hooks now apply the three controls that you turn on in the web app:
+  stop the 4th identical call in a row, pause a tool that keeps failing, and
+  alert when a task costs more than the limit. Before, `gentrail` ignored them.
+  A control in watch mode never stops a call. For the alert, Claude Code and
+  Codex need a new hook: run `gentrail setup` again, as `gentrail doctor` says.
+  See [Workspace controls](docs/guide.md#workspace-controls) for what works with
+  which agent.
 - Scans, `history-import` and `saas sync` now read the sessions that Codex has
   compressed. Codex turns a session into a `.jsonl.zst` file a week after its
   last change. Scans left these out without saying so, and imports listed them

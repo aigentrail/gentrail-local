@@ -8,6 +8,7 @@ use super::{
 use gentrail_core::result_size::result_characters;
 use serde::Deserialize;
 use serde_json::{Value, json, value::RawValue};
+use std::path::Path;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 /// A slow collector must not erase a decision by exhausting the host timeout.
@@ -54,7 +55,7 @@ fn native_id(id: Option<&str>) -> Option<&str> {
     id.filter(|s| !s.trim().is_empty() && s.len() <= 256 && !s.chars().any(char::is_control))
 }
 
-fn fresh_id() -> Option<String> {
+pub(super) fn fresh_id() -> Option<String> {
     let mut bytes = [0u8; 16];
     getrandom::fill(&mut bytes).ok()?;
     Some(bytes.iter().map(|b| format!("{b:02x}")).collect())
@@ -77,6 +78,28 @@ pub struct Check<'a> {
 impl Event<'_> {
     fn args(&self) -> Option<Value> {
         serde_json::from_str(self.tool_input?.get()).ok()
+    }
+
+    /// The workspace's controls on this call. Returns what to tell the agent if
+    /// one of them stops it.
+    pub fn check_controls(&self, home: &Path, conn: &Connection) -> Option<String> {
+        super::guard_controls::before_call(
+            home,
+            conn,
+            native_id(self.session_id.as_deref()),
+            &self.tool_name,
+            self.tool_input.map_or("", RawValue::get).as_bytes(),
+        )
+    }
+
+    /// Feeds the control that pauses a failing tool.
+    pub fn count_result(&self, home: &Path, conn: &Connection) {
+        let failed = match self.hook_event_name.as_str() {
+            "PostToolUse" => false,
+            "PostToolUseFailure" => true,
+            _ => return,
+        };
+        super::guard_controls::after_call(home, conn, &self.tool_name, failed);
     }
 
     pub fn check(&self, conn: &Connection) -> Option<Check<'_>> {
