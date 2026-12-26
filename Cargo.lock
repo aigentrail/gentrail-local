@@ -546,7 +546,7 @@ dependencies = [
 
 [[package]]
 name = "gentrail-cel"
-version = "0.8.13"
+version = "0.8.14"
 dependencies = [
  "cel",
  "regex",
@@ -557,7 +557,7 @@ dependencies = [
 
 [[package]]
 name = "gentrail-core"
-version = "0.8.13"
+version = "0.8.14"
 dependencies = [
  "cap-fs-ext",
  "cap-std",
@@ -581,7 +581,7 @@ dependencies = [
 
 [[package]]
 name = "gentrail-guard"
-version = "0.8.13"
+version = "0.8.14"
 dependencies = [
  "cap-fs-ext",
  "cap-std",
@@ -608,7 +608,7 @@ dependencies = [
 
 [[package]]
 name = "gentrail-local"
-version = "0.8.13"
+version = "0.8.14"
 dependencies = [
  "cap-fs-ext",
  "cap-std",
@@ -640,7 +640,7 @@ dependencies = [
 
 [[package]]
 name = "gentrail-pii"
-version = "0.8.13"
+version = "0.8.14"
 dependencies = [
  "aho-corasick",
  "hegeltest",
@@ -653,7 +653,7 @@ dependencies = [
 
 [[package]]
 name = "gentrail-saas"
-version = "0.8.13"
+version = "0.8.14"
 dependencies = [
  "aws-lc-rs",
  "chrono",
@@ -676,7 +676,7 @@ dependencies = [
 
 [[package]]
 name = "gentrail-tui"
-version = "0.8.13"
+version = "0.8.14"
 dependencies = [
  "chrono",
  "crossterm",
