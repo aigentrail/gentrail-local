@@ -40,6 +40,8 @@ All new sessions are synthetic, with deliberately private canary text. No real
 session, conversation, credential, auth or settings file was opened for format
 research or fixture creation.
 
+- `codex.jsonl.zst` is `codex.jsonl` after `zstd -3 --no-check`, the format that
+  Codex uses for older sessions.
 - `pi.jsonl` follows the installed pi 1.9.0 session-manager/type definitions:
   outer `message` entries with ISO timestamps, role-based messages, `toolCall`
   blocks and `toolResult` correlation. Both allowed pi root layouts are tested.

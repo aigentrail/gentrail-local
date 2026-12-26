@@ -158,6 +158,68 @@ private-canary invalid
     Ok(())
 }
 
+// Integration: Codex compresses a session in place a week after its last change.
+#[test]
+fn compressed_codex_sessions_count_like_the_original() -> Result<(), Box<dyn std::error::Error>> {
+    let plain = include_bytes!("../../../tests/fixtures/codex.jsonl");
+    let compressed = include_bytes!("../../../tests/fixtures/codex.jsonl.zst");
+    let original = TempDir::new()?;
+    transcript(original.path(), ".codex/sessions/2026/a.jsonl", plain)?;
+    let expected = scan(original.path(), end())?;
+    assert!(expected.codex.tool_calls > 0);
+
+    let home = TempDir::new()?;
+    let cached = || scan_cached(home.path(), end(), &Scope::User);
+    transcript(home.path(), ".codex/sessions/2026/a.jsonl", plain)?;
+    assert_eq!(cached()?, expected);
+    // Both files exist until Codex removes the original.
+    transcript(home.path(), ".codex/sessions/2026/a.jsonl.zst", compressed)?;
+    assert_eq!(cached()?, expected);
+    assert_eq!(scan(home.path(), end())?, expected);
+    fs::remove_file(home.path().join(".codex/sessions/2026/a.jsonl"))?;
+    assert_eq!(cached()?, expected);
+    assert_eq!(cached()?, expected);
+    assert_eq!(scan(home.path(), end())?, expected);
+    // Continuing the session restores the original.
+    fs::remove_file(home.path().join(".codex/sessions/2026/a.jsonl.zst"))?;
+    transcript(home.path(), ".codex/sessions/2026/a.jsonl", plain)?;
+    assert_eq!(cached()?, expected);
+    // No other agent writes this format.
+    transcript(home.path(), ".claude/projects/a.jsonl.zst", compressed)?;
+    assert_eq!(cached()?.coverage.files, 1);
+    Ok(())
+}
+
+#[test]
+fn a_damaged_compressed_session_only_loses_itself() -> Result<(), Box<dyn std::error::Error>> {
+    let header = r#"{"timestamp":"2026-01-03T00:00:00Z","type":"session_meta","payload":{"cwd":"/selected"}}"#;
+    let task = r#"{"timestamp":"2026-01-03T00:00:01Z","type":"event_msg","payload":{"type":"user_message","message":"task"}}"#;
+    // Enough blocks to read some records before the end is missing.
+    let session = format!("{header}\n{}", format!("{task}\n").repeat(4000));
+    let mut cut = ruzstd::encoding::compress_to_vec(
+        session.as_bytes(),
+        ruzstd::encoding::CompressionLevel::Fastest,
+    );
+    cut.truncate(cut.len() - 10);
+    let home = TempDir::new()?;
+    transcript(home.path(), ".codex/archived_sessions/cut.jsonl.zst", &cut)?;
+    let good = format!("{header}\n{task}\n");
+    transcript(home.path(), ".codex/sessions/good.jsonl", good.as_bytes())?;
+    for scope in [Scope::User, Scope::Dir("/selected".into())] {
+        for report in [
+            scan_scoped(home.path(), end(), &scope)?,
+            scan_cached(home.path(), end(), &scope)?,
+            scan_cached(home.path(), end(), &scope)?,
+        ] {
+            assert_eq!(report.codex.tasks, 1);
+            assert_eq!(report.coverage.files, 2);
+            let skipped = report.coverage.bounded.map(|bounds| bounds.skipped_files);
+            assert_eq!(skipped, Some(1));
+        }
+    }
+    Ok(())
+}
+
 // Exhaustive: Cover every line ending and both sides of the record limit.
 #[test]
 fn line_framing_and_record_budget() -> Result<(), Box<dyn std::error::Error>> {

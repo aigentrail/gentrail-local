@@ -520,11 +520,11 @@ impl SessionFile<'_> {
         }
         let mut selected = empty_file_report(report, false);
         match self.format {
-            TranscriptFormat::JsonLines => {
+            TranscriptFormat::JsonLines | TranscriptFormat::Compressed => {
                 self.transcript
                     .seek(SeekFrom::Start(0))
-                    .map_err(|_| "local scan transcript read failed")?;
-                let mut reader = self.transcript.take(self.len);
+                    .map_err(|_| READ_FAILED)?;
+                let mut reader = self.format.reader(self.transcript, self.len);
                 scan_file(&mut reader, source, &mut selected, &mut 0, scope, None)?;
             }
             TranscriptFormat::Sqlite => {
@@ -546,6 +546,24 @@ struct ScannedPayload {
     base_history_len: usize,
     modified_history_indices: Vec<usize>,
     next_cursor: Option<crate::history::TailCursor>,
+}
+
+impl ScannedPayload {
+    /// One damaged file must not stop the scan or add part of a session.
+    fn damaged(item: PendingTranscript, template: &Report, cached: bool, bytes: u64) -> Self {
+        let mut file_report = empty_file_report(template, cached);
+        file_report.coverage.bound().skipped_files = 1;
+        Self {
+            item,
+            file_report,
+            events: cached.then(Vec::new),
+            bytes,
+            resumed: false,
+            base_history_len: 0,
+            modified_history_indices: Vec::new(),
+            next_cursor: None,
+        }
+    }
 }
 
 fn empty_file_report(template: &Report, cached: bool) -> Report {
@@ -610,7 +628,7 @@ fn process_pending_transcript(
     let mut modified_history_indices = Vec::new();
     let mut next_cursor = None;
     match item.format {
-        TranscriptFormat::JsonLines => {
+        TranscriptFormat::JsonLines | TranscriptFormat::Compressed => {
             if cached {
                 let (read_len, jsonl_resume) = match item.resume.take() {
                     Some(PendingResume::JsonLines {
@@ -630,8 +648,8 @@ fn process_pending_transcript(
                 };
                 resumed = jsonl_resume.is_some();
                 base_history_len = jsonl_resume.as_ref().map_or(0, |r| r.prior_events.len());
-                let outcome = scan_file_records_impl(
-                    &mut (&mut item.transcript).take(read_len),
+                let scanned = scan_file_records_impl(
+                    &mut item.format.reader(&mut item.transcript, read_len),
                     source,
                     &mut file_report,
                     &mut bytes,
@@ -639,9 +657,16 @@ fn process_pending_transcript(
                     &mut events,
                     None,
                     jsonl_resume,
-                )?;
+                );
+                let outcome = match scanned {
+                    Err(error) if item.format.is_damaged(&error) => {
+                        return Ok(ScannedPayload::damaged(item, template, cached, bytes));
+                    }
+                    outcome => outcome?,
+                };
                 modified_history_indices = outcome.modified_history_indices;
-                if outcome.ended_with_newline
+                if matches!(item.format, TranscriptFormat::JsonLines)
+                    && outcome.ended_with_newline
                     && outcome.attribution_selected
                     && item.opened_len > 0
                     && file_report.coverage.bounded.is_none()
@@ -671,14 +696,20 @@ fn process_pending_transcript(
                     });
                 }
             } else {
-                scan_file(
-                    &mut item.transcript,
+                let scanned = scan_file(
+                    &mut item.format.reader(&mut item.transcript, u64::MAX),
                     source,
                     &mut file_report,
                     &mut bytes,
                     scope,
                     None,
-                )?;
+                );
+                match scanned {
+                    Err(error) if item.format.is_damaged(&error) => {
+                        return Ok(ScannedPayload::damaged(item, template, cached, bytes));
+                    }
+                    scanned => scanned?,
+                }
             }
         }
         TranscriptFormat::Sqlite => {
@@ -818,6 +849,11 @@ fn scan_directory(
                 report.coverage.unreadable_entries += 1;
                 continue;
             }
+            let plain = name.to_str().and_then(crate::compressed::plain_name);
+            // Both exist for a moment while Codex compresses a session.
+            if plain.is_some_and(|plain| directory.symlink_metadata(plain).is_ok()) {
+                continue;
+            }
             let mut transcript = match open_transcript(directory, &name) {
                 Ok(file) => file,
                 Err(_) => {
@@ -837,7 +873,10 @@ fn scan_directory(
                 report.coverage.unsupported_files += 1;
                 continue;
             }
-            let key = crate::history::History::session_key(&cache.relative.join(&name), scope);
+            let session = cache
+                .relative
+                .join(plain.map_or(name.as_os_str(), |plain| plain.as_ref()));
+            let key = crate::history::History::session_key(&session, scope);
             let fingerprint = fingerprint(
                 directory,
                 &name,
@@ -980,26 +1019,33 @@ fn scan_directory(
                 });
             let target = &mut file_report;
             match format {
-                TranscriptFormat::JsonLines => {
-                    if cache.history.is_some() {
+                TranscriptFormat::JsonLines | TranscriptFormat::Compressed => {
+                    let scanned = if cache.history.is_some() {
                         scan_file_records(
-                            &mut (&mut transcript).take(opened.len()),
+                            &mut format.reader(&mut transcript, opened.len()),
                             source,
                             target,
                             &mut budget.bytes,
                             scope,
                             &mut events,
                             detector,
-                        )?;
+                        )
                     } else {
                         scan_file(
-                            &mut transcript,
+                            &mut format.reader(&mut transcript, u64::MAX),
                             source,
                             target,
                             &mut budget.bytes,
                             scope,
                             detector,
-                        )?;
+                        )
+                    };
+                    match scanned {
+                        Err(error) if format.is_damaged(&error) => {
+                            report.coverage.bound().skipped_files += 1;
+                            continue;
+                        }
+                        scanned => scanned?,
                     }
                 }
                 TranscriptFormat::Sqlite => {
@@ -1091,7 +1137,7 @@ fn scan_directory(
                     let mut events = events.unwrap_or_default();
                     if !matches!(scope, Scope::User) {
                         events.clear();
-                        file_report.coverage.bound().skipped_files += 1;
+                        file_report.coverage.bound().skipped_files = 1;
                     }
                     cache.apply(report, source, &key, &file_report.coverage, &events);
                     if matches!(scope, Scope::User) {
@@ -1263,7 +1309,7 @@ fn scan_directory(
                     let mut events = events.unwrap_or_default();
                     if !matches!(scope, Scope::User) {
                         events.clear();
-                        file_report.coverage.bound().skipped_files += 1;
+                        file_report.coverage.bound().skipped_files = 1;
                     }
                     cache.apply(report, source, &item.key, &file_report.coverage, &events);
                     if matches!(scope, Scope::User) {
@@ -1368,10 +1414,32 @@ fn fingerprint(
 #[derive(Clone, Copy)]
 enum TranscriptFormat {
     JsonLines,
+    Compressed,
     Sqlite,
 }
 
+const READ_FAILED: &str = "local scan transcript read failed";
+
+impl TranscriptFormat {
+    /// The first `len` bytes of the file, as the agent wrote them.
+    fn reader<'a>(self, file: &'a mut cap_std::fs::File, len: u64) -> Box<dyn Read + 'a> {
+        let file = file.take(len);
+        match self {
+            Self::Compressed => Box::new(crate::compressed::Decoder::new(BufReader::new(file))),
+            Self::JsonLines | Self::Sqlite => Box::new(file),
+        }
+    }
+
+    fn is_damaged(self, error: &str) -> bool {
+        matches!(self, Self::Compressed) && error == READ_FAILED
+    }
+}
+
 fn transcript_format(name: &OsString, source: Source) -> Option<TranscriptFormat> {
+    let compressed = name.to_str().and_then(crate::compressed::plain_name);
+    if source == Source::Codex && compressed.is_some() {
+        return Some(TranscriptFormat::Compressed);
+    }
     match Path::new(name).extension()?.to_str()? {
         "jsonl" => Some(TranscriptFormat::JsonLines),
         "db" | "sqlite" | "sqlite3" if source == Source::Agy => Some(TranscriptFormat::Sqlite),
@@ -1642,7 +1710,7 @@ fn scan_file_records_impl(
         let available = match buf_reader.fill_buf() {
             Ok(buf) => buf,
             Err(error) if error.kind() == io::ErrorKind::Interrupted => continue,
-            Err(_) => return Err("local scan transcript read failed".into()),
+            Err(_) => return Err(READ_FAILED.into()),
         };
         if available.is_empty() {
             if !record.is_empty() {

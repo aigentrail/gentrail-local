@@ -12,6 +12,8 @@ pub mod analysis;
 pub mod artifact;
 #[doc(hidden)]
 pub mod codex_rollout;
+#[doc(hidden)]
+pub mod compressed;
 pub mod diagnostics;
 pub mod dst;
 pub mod error_classifier;

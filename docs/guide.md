@@ -315,7 +315,8 @@ History files (codex): 6 found, 2 imported, 3 already imported, 1 unsupported (c
 
 Every file counts once. Excluded files have no model usage or tool calls in the
 selected window and scope, or duplicate another file. Failed files could not be
-opened or parsed. Compressed Codex sessions are found but can’t be read yet. Run
+opened or parsed. Codex compresses older sessions to `.jsonl.zst`. Scans and
+imports read them, and count each session once. Run
 `gentrail history-import --agent all --all --dry-run` to compare all agents
 without uploading. On upload, the span line shows how many records were new and
 how many the server already had. A model usage record is one span, and a tool
