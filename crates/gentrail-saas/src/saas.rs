@@ -518,7 +518,8 @@ pub enum Decision {
 impl Decision {
     pub fn parse(raw: &str) -> Self {
         match raw.trim().to_ascii_uppercase().as_str() {
-            "ALLOW" => Self::Allow,
+            // The server has recorded the call and lets it run.
+            "ALLOW" | "LOG" => Self::Allow,
             "BLOCK" | "DENY" | "GATE" => Self::Block,
             "WARN" => Self::Warn,
             "ASK" | "APPROVAL" => Self::Ask,

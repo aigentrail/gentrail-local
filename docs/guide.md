@@ -481,6 +481,9 @@ rules that need approval. A matching cached block still applies offline. An
 unresolved approval stops that call. Run `gentrail setup` again with the same
 scope, mode and `--import no` to refresh policies without importing history.
 
+A rule that only records lets the call run. Gentrail keeps the record. An answer
+that this version doesn't know blocks the call.
+
 If Gentrail gives no answer to a remote check, the call runs. You see one
 warning per session, and the call is reported as unchecked. To block such calls
 instead, connect with an API key and

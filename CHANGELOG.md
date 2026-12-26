@@ -59,6 +59,9 @@ and this project adheres to
   every model. Turns without a model to compare with are left out, and a note
   says so. Sessions already scanned are scanned again.
 - Amounts of exactly half a cent now always round up.
+- Rules of a workspace that only record a call no longer block it. The hook took
+  the server's record-only answer for an unknown one. The call now runs through
+  the same checks as an allowed call, and the report still names the rule.
 - Antigravity tool calls no longer count twice in the project totals.
   Antigravity records a call when the model proposes it and again when it runs,
   and only the totals of each agent counted it once. The share of failed calls

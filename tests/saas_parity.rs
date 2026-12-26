@@ -2896,6 +2896,10 @@ fn a_later_step_without_an_answer_follows_the_unreachable_setting() {
         assert_eq!(blocked.parsed_decision(), Decision::Block, "{mode}");
         assert_eq!(blocked.rule, "admission-unconfirmed", "{mode}");
     }
+    // A rule that only records follows the same steps as one that allows.
+    let recorded = check("log consume 503", WhenUnreachable::Allow);
+    assert_eq!(recorded.parsed_decision(), Decision::Allow);
+    assert_eq!(recorded.rule, "unreachable-allow");
     // The rule had already answered, so its warning is kept.
     let warned = check("warn consume 503", WhenUnreachable::Allow);
     assert_eq!(warned.parsed_decision(), Decision::Warn);
@@ -2914,6 +2918,7 @@ fn a_later_step_without_an_answer_follows_the_unreachable_setting() {
         "allow consume quota_exhausted",
         "allow consume reservation_expired",
         "allow consume admission_conflict",
+        "log reserve quota_exhausted",
         "ask reserve 503",
     ] {
         for policy in [WhenUnreachable::Allow, WhenUnreachable::Block] {
@@ -2921,6 +2926,52 @@ fn a_later_step_without_an_answer_follows_the_unreachable_setting() {
             assert_eq!(response.parsed_decision(), Decision::Block, "{mode}");
             assert_eq!(response.rule, "admission-unconfirmed", "{mode}");
         }
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn a_rule_that_only_records_lets_the_call_run() {
+    use gentrail_local::{
+        hook::{Outcome, run_for_agent},
+        scope::Mode,
+    };
+    // No later step fails here. An answer that this version doesn't know blocks.
+    for (mode, decision, steps) in [
+        ("log no failure", "ALLOW", 2),
+        ("allow no failure", "ALLOW", 2),
+        ("logged no failure", "BLOCK", 0),
+        ("quarantine no failure", "BLOCK", 0),
+    ] {
+        let server = MockServer::start("synthetic-log", mode);
+        let tmp = tempfile::tempdir().unwrap();
+        connect(&server, tmp.path(), Agent::Omp, "synthetic-log");
+        let event = json!({"session_id":"log","call_id":"one","hook_event_name":"PreToolUse",
+            "tool_name":"payments","tool_input":{"amount":50}})
+        .to_string();
+        let outcome = run_for_agent(
+            &Scope::User,
+            Some(tmp.path()),
+            Mode::Enforce,
+            Some(Agent::Omp),
+            &mut event.as_bytes(),
+        );
+        if decision == "ALLOW" {
+            assert!(matches!(outcome, Outcome::Allow), "{mode}");
+        } else {
+            assert!(matches!(outcome, Outcome::Block(_)), "{mode}");
+        }
+        assert_eq!(server.admissions.load(Ordering::Acquire), steps, "{mode}");
+        // The report names the rule that recorded the call.
+        let posts = server.take_otlp();
+        let [post] = posts.as_slice() else {
+            panic!("{mode}: one report expected");
+        };
+        let report = check_input(post);
+        assert_eq!(report["decision"], decision, "{mode}");
+        assert_eq!(report["outcome"], "verified", "{mode}");
+        let root = &post["resourceSpans"][0]["scopeSpans"][0]["spans"][0];
+        assert_eq!(attribute(root, "gentrail.rule"), "check-env", "{mode}");
     }
 }
 
