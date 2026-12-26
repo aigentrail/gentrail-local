@@ -20,6 +20,15 @@ and this project adheres to
   now read Codex history. They found no Codex calls before, so every rule showed
   0 matches there. Calls have the names and inputs that Codex gives its hooks,
   such as `Bash` for shell commands. Compressed sessions are read too.
+- Local rules that read `e.tool_input` now work in a hook. They showed matches
+  in a preview but never matched a live call, because hooks only had the input
+  as `e.tool_args`. This includes the generated rules for destructive commands
+  and for tests outside `nix develop`. Both names now work everywhere. **If you
+  wrote such a rule with the action `BLOCK`, it starts to block calls.** Check
+  your `rules.json` before you update.
+- The generated rule for tests that Codex runs outside `nix develop` now
+  matches. It had the tool name from the Codex history, not the one that Codex
+  gives its hooks. A rule that is already installed works without a change.
 - `history-import` and `saas sync` no longer fail when there is nothing to send
   and Gentrail can't say whether your organization allows folder names. If there
   is something to send, they still stop before uploading anything.
