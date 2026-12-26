@@ -59,6 +59,10 @@ and this project adheres to
 - `scan --json` now has `usage.tool_output_sizes`, the number of tool outputs
   with a known size, their characters and how many had more than 20,000
   characters, in total and by the kind of tool. The other totals are unchanged.
+- `scan --json` now has `tool_approvals` for each agent: how many tool calls of
+  omp waited for approval, how many were denied, by whom and for which kind of
+  tool. It shows runs without an interactive UI, where nobody could approve. It
+  is `null` for agents that don't record approvals.
 - `scan --json` now has `usage.plan_limits`, the plan and the limits that Codex
   last recorded in its session files, with the part used and the time of the
   reset. It is `null` if Codex recorded none. Gentrail does not upload it.

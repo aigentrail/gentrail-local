@@ -210,12 +210,21 @@ In the JSON report, `coverage.by_agent` splits the coverage gaps by agent. Each
 agent also has:
 
 - `risky_action_categories`: what the matched text does, such as `file_removal`.
+
 - `risky_action_tools`: the tool whose input had the match. A match under
   `file_write` or `search` is text that the agent wrote or looked for, not a
   command it ran. A match under `shell` was sent to a shell, but it can still be
   quoted inside the command, and the call may have been denied.
+
 - `pii_output_categories`: the kind of personal data. `mixed` is an output with
   more than one kind. `placeholder` is a value that was already masked.
+
+- `tool_approvals`: how many tool calls had to wait for approval, how many were
+  denied, who denied them (`denied_by`) and which kinds of tools they were
+  (`denied_tools`). `no_interactive_ui` means that nobody could answer, for
+  example in `omp -p`. Those calls never run, so allow the tools that an
+  unattended run needs beforehand. Only omp records this. It is `null` if there
+  is no such record.
 
 Only parts with a match are listed. They add up to the total, and `unknown` is
 the part that the history doesn't explain.

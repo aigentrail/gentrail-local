@@ -226,6 +226,63 @@ impl RiskPattern {
     }
 }
 
+/// Who turned down a tool call that needed approval.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Denial {
+    /// Nobody could answer, because the agent ran without an interactive UI.
+    NoInteractiveUi,
+    User,
+    Extension,
+}
+
+impl Denial {
+    pub const ALL: [Self; 3] = [Self::NoInteractiveUi, Self::User, Self::Extension];
+
+    /// Reads the reason that omp records. Other reasons are free text, such as
+    /// the error of a call that stopped before an answer.
+    fn from_reason(reason: &str) -> Option<Self> {
+        match reason {
+            "no interactive UI available" => Some(Self::NoInteractiveUi),
+            "denied by user" => Some(Self::User),
+            "denied by extension" => Some(Self::Extension),
+            _ => None,
+        }
+    }
+
+    /// The key in JSON output.
+    pub fn id(self) -> &'static str {
+        match self {
+            Self::NoInteractiveUi => "no_interactive_ui",
+            Self::User => "user",
+            Self::Extension => "extension",
+        }
+    }
+}
+
+/// How the approval requests of an agent ended.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct Approvals {
+    pub requests: u64,
+    pub denied: u64,
+    /// The denied ones by `Denial`. The rest have another reason.
+    pub denials: [u64; 3],
+    /// The denied ones by the tool that asked.
+    pub denied_tools: [u64; 6],
+}
+
+impl Approvals {
+    fn merge(&mut self, other: Self) {
+        self.requests += other.requests;
+        self.denied += other.denied;
+        for (target, value) in self.denials.iter_mut().zip(other.denials) {
+            *target += value;
+        }
+        for (target, value) in self.denied_tools.iter_mut().zip(other.denied_tools) {
+            *target += value;
+        }
+    }
+}
+
 /// Fixed category counters. Stored locally, never included in the wire report.
 #[derive(Clone, Debug, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct Diagnostics {
@@ -238,6 +295,9 @@ pub struct Diagnostics {
     /// Outputs with a personal data match of a known kind.
     #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
     pub pii: std::collections::BTreeMap<crate::pii::Kind, u64>,
+    /// `None` when no approval request was recorded.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub approvals: Option<Approvals>,
     #[serde(default)]
     pub missing_commands: u64,
     #[serde(default)]
@@ -273,11 +333,25 @@ impl Diagnostics {
             self.missing_commands += 1;
         }
     }
+    pub fn approval(&mut self, tool: ToolClass, approved: bool, reason: &str) {
+        let approvals = self.approvals.get_or_insert_default();
+        approvals.requests += 1;
+        if !approved {
+            approvals.denied += 1;
+            approvals.denied_tools[tool as usize] += 1;
+            if let Some(denial) = Denial::from_reason(reason) {
+                approvals.denials[denial as usize] += 1;
+            }
+        }
+    }
     pub fn retry_loop(&mut self, tool: ToolClass) {
         self.loops[tool as usize] += 1;
     }
     pub fn merge(&mut self, other: Self) {
         self.missing_commands += other.missing_commands;
+        if let Some(approvals) = other.approvals {
+            self.approvals.get_or_insert_default().merge(approvals);
+        }
         for (total, sample) in self.replay.iter_mut().zip(other.replay) {
             total.merge(sample);
         }

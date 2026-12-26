@@ -362,6 +362,11 @@ struct Entry<'a> {
     purpose: Option<&'a RawValue>,
     #[serde(rename = "stopReason", borrow)]
     stop_reason: Option<&'a RawValue>,
+    // Only on records that an extension or omp itself adds to a session.
+    #[serde(rename = "customType", borrow)]
+    custom_type: Option<&'a RawValue>,
+    #[serde(borrow)]
+    data: Option<&'a RawValue>,
 }
 
 /// Leaves room for a model name with every route prefix. A name cut before its end
@@ -494,7 +499,10 @@ impl RecordState {
             event.diagnostics = std::mem::take(&mut self.diagnostics);
             event.patterns = std::mem::take(&mut self.sequence.matches);
             self.history_risk_adjustment = 0;
-            if event.counts != Counts::default() || !event.patterns.is_empty() {
+            if event.counts != Counts::default()
+                || !event.patterns.is_empty()
+                || event.diagnostics.approvals.is_some()
+            {
                 self.active = true;
                 if events.len() == crate::history::EVENTS_MAX {
                     return Err("local history event limit exceeded".into());
@@ -634,6 +642,8 @@ impl RecordState {
                 && let Some(message) = entry.message
             {
                 self.pi_message(message, content.as_ref(), counts, &mut report.coverage)?;
+            } else if source == Source::Omp && entry.kind.as_deref() == Some("custom") {
+                self.observe_approval(&entry);
             }
             return Ok(());
         }
@@ -862,6 +872,25 @@ impl RecordState {
                 tokens,
                 ..Response::default()
             });
+        }
+    }
+
+    /// Counts an approval request once omp recorded how it ended.
+    fn observe_approval(&mut self, entry: &Entry) {
+        if raw_value(entry.custom_type)
+            .as_ref()
+            .and_then(Value::as_str)
+            != Some("tool_approval_resolved")
+        {
+            return;
+        }
+        let Some(data) = raw_value(entry.data) else {
+            return;
+        };
+        if let Some(approved) = data["approved"].as_bool() {
+            let tool = ToolClass::from_name(data["toolName"].as_str().unwrap_or_default());
+            let reason = data["reason"].as_str().unwrap_or_default();
+            self.diagnostics.approval(tool, approved, reason);
         }
     }
 

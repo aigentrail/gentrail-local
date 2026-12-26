@@ -47,6 +47,7 @@ fn dry_run_and_decline_keep_exact_redacted_summary_local() -> Result<(), Box<dyn
             "risky_action_categories",
             "risky_action_tools",
             "pii_output_categories",
+            "tool_approvals",
         ] {
             let local = counts[agent]
                 .as_object_mut()

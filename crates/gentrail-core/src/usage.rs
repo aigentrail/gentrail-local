@@ -1,6 +1,6 @@
 //! Token and spend totals. Every page and the JSON output read them here. A total
 //! that the logs don't support is `None` with a reason, never zero.
-use crate::agent::{Diagnostics, RiskPattern, ToolClass};
+use crate::agent::{Approvals, Denial, Diagnostics, RiskPattern, ToolClass};
 use crate::model_prices::{self, ModelPrice};
 use crate::report::{
     CallOutcomes, CostSavingsSummary, Counts, Coverage, LARGE_OUTPUT_CHARACTERS, OutputSizes,
@@ -477,6 +477,22 @@ fn match_parts(counts: &Counts, diagnostics: &Diagnostics) -> [Value; 3] {
     ]
 }
 
+fn approvals_json(approvals: &Approvals) -> Value {
+    let denied = approvals.denied;
+    json!({
+        "requests": approvals.requests,
+        "denied": denied,
+        "denied_by": parts(
+            denied,
+            Denial::ALL.map(|by| (Some(by.id()), approvals.denials[by as usize])),
+        ),
+        "denied_tools": parts(
+            denied,
+            ToolClass::ALL.map(|tool| (tool.id(), approvals.denied_tools[tool as usize])),
+        ),
+    })
+}
+
 /// `Coverage` leaves the agents out of its own serialized form for the same reason.
 #[derive(Serialize)]
 struct LocalCoverage<'a> {
@@ -489,8 +505,8 @@ impl Report {
     fn local_counts(&self, source: Source, counts: &Counts) -> Map<String, Value> {
         let none = Diagnostics::default();
         let detail = self.by_agent.get(&source);
-        let [categories, tools, pii] =
-            match_parts(counts, detail.map_or(&none, |detail| &detail.diagnostics));
+        let diagnostics = detail.map_or(&none, |detail| &detail.diagnostics);
+        let [categories, tools, pii] = match_parts(counts, diagnostics);
         let mut local = Map::new();
         local.insert(
             "repeated_tool_approaches".to_owned(),
@@ -499,6 +515,9 @@ impl Report {
         local.insert("risky_action_categories".to_owned(), categories);
         local.insert("risky_action_tools".to_owned(), tools);
         local.insert("pii_output_categories".to_owned(), pii);
+        // Null when none was recorded, because zero would claim that none was denied.
+        let approvals = diagnostics.approvals.as_ref().map(approvals_json);
+        local.insert("tool_approvals".to_owned(), approvals.into());
         local
     }
 
