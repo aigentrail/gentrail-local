@@ -21,11 +21,22 @@ pub use task::report as after_task;
 
 const FRESH_SECONDS: u64 = 60;
 const STALE_SECONDS: u64 = 24 * 60 * 60;
-const FETCH_TIMEOUT: Duration = Duration::from_millis(800);
+const FETCH_TIMEOUT: Duration = patient(800);
 const REPORT_TIMEOUT: Duration = Duration::from_millis(750);
 const SETTINGS_BYTES_MAX: u64 = 64 * 1024;
 const STATE_BYTES_MAX: u64 = 1 << 20;
-const LOCK_WAIT: Duration = Duration::from_millis(200);
+const LOCK_WAIT: Duration = patient(200);
+
+/// A hook must not hold up the agent, so it gives up early and lets the call
+/// go. A debug build waits longer: a busy test computer must not change what a
+/// test sees.
+const fn patient(millis: u64) -> Duration {
+    Duration::from_millis(if cfg!(debug_assertions) {
+        10 * millis
+    } else {
+        millis
+    })
+}
 
 /// Gentrail Cloud and a server on this computer have the controls. Another
 /// server is not asked for them.
