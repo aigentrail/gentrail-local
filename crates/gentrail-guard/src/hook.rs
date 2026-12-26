@@ -8,7 +8,10 @@ use std::path::Path;
 
 const INPUT_MAX: u64 = 1 << 20;
 const RULES_MAX: usize = 64;
-const AUDIT_MAX: u64 = 8 << 20;
+pub(crate) const AUDIT_MAX: u64 = 8 << 20;
+pub(crate) const AUDIT: &str = "hook-events.jsonl";
+/// The full audit file before the current one.
+pub(crate) const AUDIT_OLD: &str = "hook-events.old.jsonl";
 /// How many rules a notice names.
 const NAMED_MAX: usize = 3;
 
@@ -833,29 +836,60 @@ fn open_file(
     Ok(file)
 }
 
-fn record(directory: &cap_std::fs::Dir, record: &Record) -> Result<(), String> {
+/// Opens the audit file and locks it. Agents run hooks at the same time, so
+/// this waits a moment for the others.
+fn lock_audit(directory: &cap_std::fs::Dir) -> Result<(std::fs::File, u64), String> {
     use cap_fs_ext::MetadataExt;
+    for attempt in 0..=25 {
+        if attempt > 0 {
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        let file = match open_file(directory, AUDIT, true) {
+            Ok(file) => file.into_std(),
+            // macOS says so while another hook moves the full file away.
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => continue,
+            Err(_) => return Err("cannot open hook audit".into()),
+        };
+        if file.try_lock().is_err() {
+            continue;
+        }
+        // Metadata from the capability handle carries the link count on Windows too.
+        let file = cap_std::fs::File::from_std(file);
+        let metadata = file.metadata().map_err(|_| "cannot inspect hook audit")?;
+        // Another hook can have moved the full file away before this one locked it.
+        let current = open_file(directory, AUDIT, true)
+            .and_then(|now| now.metadata())
+            .is_ok_and(|now| (now.dev(), now.ino()) == (metadata.dev(), metadata.ino()));
+        if !current {
+            continue;
+        }
+        #[cfg(unix)]
+        let private = cap_std::fs::PermissionsExt::mode(&metadata.permissions()) & 0o077 == 0;
+        // Windows files inherit the profile's owner-only ACL rather than mode bits.
+        #[cfg(not(unix))]
+        let private = true;
+        if metadata.nlink() != 1 || !private {
+            return Err("hook audit unavailable".into());
+        }
+        return Ok((file.into_std(), metadata.len()));
+    }
+    Err("hook audit is busy".into())
+}
+
+fn record(directory: &cap_std::fs::Dir, record: &Record) -> Result<(), String> {
     use std::io::Write;
-    let file = open_file(directory, "hook-events.jsonl", true)
-        .map_err(|_| "cannot open hook audit")?
-        .into_std();
-    file.try_lock().map_err(|_| "hook audit is busy")?;
-    // Metadata from the capability handle carries the link count on Windows too.
-    let file = cap_std::fs::File::from_std(file);
-    let metadata = file.metadata().map_err(|_| "cannot inspect hook audit")?;
-    let mut file = file.into_std();
     let mut line = serde_json::to_vec(record).map_err(|_| "cannot encode hook audit")?;
     line.push(b'\n');
-    #[cfg(unix)]
-    let private = cap_std::fs::PermissionsExt::mode(&metadata.permissions()) & 0o077 == 0;
-    // Windows files inherit the profile's owner-only ACL rather than mode bits.
-    #[cfg(not(unix))]
-    let private = true;
-    if metadata.nlink() != 1
-        || !private
-        || metadata.len().saturating_add(line.len() as u64) > AUDIT_MAX
-    {
-        return Err("hook audit unavailable".into());
+    let (mut file, length) = lock_audit(directory)?;
+    if length.saturating_add(line.len() as u64) > AUDIT_MAX {
+        // Start a new file and keep this one until the next is full. `file`
+        // holds the lock until the new one is open.
+        if directory.rename(AUDIT, directory, AUDIT_OLD).is_err() {
+            // The rules matter more than one more line.
+            return Ok(());
+        }
+        let (new, _) = lock_audit(directory)?;
+        file = new;
     }
     file.write_all(&line)
         .map_err(|_| "cannot record hook audit".into())

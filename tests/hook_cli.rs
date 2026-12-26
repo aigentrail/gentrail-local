@@ -594,11 +594,66 @@ fn audit_records_are_private_json_summaries_and_bounded() -> TestResult {
             assert_eq!(record["action"], "BLOCK");
             assert_eq!(record["pii_detected"], true);
         }
+        // A full file moves aside, once and again, and the rule still works.
+        let old = audit.with_file_name("hook-events.old.jsonl");
+        for size in [8 * 1024 * 1024, 8 * 1024 * 1024 - 1] {
+            let file = fs::OpenOptions::new().write(true).open(&audit)?;
+            file.set_len(size)?;
+            blocked(&fixture.run(&["--scope", scope, "--mode", "enforce"], &event())?);
+            assert_eq!(fs::metadata(&old)?.len(), size);
+            assert_eq!(fs::read_to_string(&audit)?.lines().count(), 1);
+        }
+        assert_eq!(
+            fs::read_dir(audit.parent().ok_or("no folder")?)?
+                .filter_map(Result::ok)
+                .filter(|entry| entry
+                    .file_name()
+                    .to_string_lossy()
+                    .starts_with("hook-events"))
+                .count(),
+            2
+        );
+        // A full file that can't move aside costs its line, not the rule.
+        fs::remove_file(&old)?;
+        fs::create_dir(&old)?;
         let file = fs::OpenOptions::new().write(true).open(&audit)?;
         file.set_len(8 * 1024 * 1024)?;
-        silent(&fixture.run(&["--scope", scope, "--mode", "enforce"], &event())?);
-        assert!(fs::metadata(audit)?.len() <= 8 * 1024 * 1024);
+        blocked(&fixture.run(&["--scope", scope, "--mode", "enforce"], &event())?);
+        assert_eq!(fs::metadata(&audit)?.len(), 8 * 1024 * 1024);
     }
+    Ok(())
+}
+
+#[test]
+fn hooks_at_the_same_time_all_apply_the_rules() -> TestResult {
+    let fixture = Fixture::new()?;
+    fixture.write_policy("user", &json!({"rules": [rule("BLOCK")]}))?;
+    let audit = fixture.policy("user").with_file_name("hook-events.jsonl");
+    blocked(&fixture.run(&["--mode", "enforce"], &event())?);
+    let old = audit.with_file_name("hook-events.old.jsonl");
+    let line = fs::metadata(&audit)?.len();
+    // Three more lines fit, so the file moves aside while others wait for it.
+    fs::OpenOptions::new()
+        .write(true)
+        .open(&audit)?
+        .set_len(8 * 1024 * 1024 - 3 * line)?;
+    std::thread::scope(|scope| {
+        let hooks: Vec<_> = (0..12)
+            .map(|_| {
+                scope.spawn(|| {
+                    fixture
+                        .run(&["--mode", "enforce"], &event())
+                        .map_err(|error| error.to_string())
+                })
+            })
+            .collect();
+        for hook in hooks {
+            blocked(&hook.join().map_err(|_| "a hook panicked")??);
+        }
+        Ok::<_, Box<dyn std::error::Error>>(())
+    })?;
+    assert_eq!(fs::metadata(&old)?.len(), 8 * 1024 * 1024);
+    assert_eq!(fs::read_to_string(&audit)?.lines().count(), 9);
     Ok(())
 }
 

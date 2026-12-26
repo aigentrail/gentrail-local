@@ -10,6 +10,10 @@ and this project adheres to
 
 ### Fixed
 
+- Rules in the hooks no longer stop working when the local record of hook events
+  (`hook-events.jsonl`) reaches 8 MB. The full file becomes
+  `hook-events.old.jsonl` and a new one starts. A rule also no longer misses a
+  call when many hooks run at the same moment.
 - "Tested after the last edit" finds more test runs. It and the hooks now know
   `node --test`, `tsx --test`, `node node_modules/vitest/vitest.mjs`,
   `python3.12` and the like, and flags of Python before `-m`, and they read the
