@@ -170,39 +170,22 @@ pub enum RiskPattern {
     Permissions,
     DiskWrite,
     RemoteShell,
+    DestructiveSql,
+    GitPush,
+    CloudChange,
 }
 
 impl RiskPattern {
-    pub const ALL: [Self; 5] = [
+    pub const ALL: [Self; 8] = [
         Self::FileRemoval,
         Self::GitHistory,
         Self::Permissions,
         Self::DiskWrite,
         Self::RemoteShell,
+        Self::DestructiveSql,
+        Self::GitPush,
+        Self::CloudChange,
     ];
-
-    pub fn detect(command: &str) -> Option<Self> {
-        // One capture per category. Never tokenize the matched text a second time:
-        // regex whitespace and ASCII word boundaries differ from split_whitespace.
-        #[expect(clippy::expect_used, reason = "static regex")]
-        static PATTERN: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| {
-            regex::Regex::new(concat!(
-                r"(?i-u)\b(?:",
-                r"(rm\s+-[a-z]*[rf])|",
-                r"(git\s+(?:reset\s+--hard|clean\s+-[a-z]*f))|",
-                r"(chmod\s+(?:-R\s+)?777)|",
-                r"(mkfs\b|dd\s+if=)|",
-                r"(curl\b(?u:[^\n]*)\|\s*(?:sh|bash)))",
-            ))
-            .expect("static risky command pattern")
-        });
-        let captures = PATTERN.captures(command)?;
-        debug_assert_eq!(captures.len(), Self::ALL.len() + 1);
-        Self::ALL
-            .into_iter()
-            .zip(captures.iter().skip(1))
-            .find_map(|(category, matched)| matched.map(|_| category))
-    }
 
     /// The key in JSON output.
     pub fn id(self) -> &'static str {
@@ -212,16 +195,22 @@ impl RiskPattern {
             Self::Permissions => "permissions",
             Self::DiskWrite => "disk_write",
             Self::RemoteShell => "remote_shell",
+            Self::DestructiveSql => "destructive_sql",
+            Self::GitPush => "git_push",
+            Self::CloudChange => "cloud_change",
         }
     }
 
     pub fn name(self) -> &'static str {
         match self {
             Self::FileRemoval => "Recursive or forced file removal",
-            Self::GitHistory => "Destructive Git reset or clean",
+            Self::GitHistory => "Git history changes or cleanup",
             Self::Permissions => "World-writable permissions",
             Self::DiskWrite => "Disk formatting or raw writes",
             Self::RemoteShell => "Downloaded script piped to a shell",
+            Self::DestructiveSql => "SQL deletes, drops or truncation",
+            Self::GitPush => "Git pushes",
+            Self::CloudChange => "Cloud changes",
         }
     }
 }
@@ -318,8 +307,10 @@ impl Approvals {
 pub struct Diagnostics {
     pub failed: [u64; 6],
     pub loops: [u64; 6],
-    pub risks: [u64; 5],
-    /// The same risks by the tool whose input had the match.
+    /// Risky commands by `RiskPattern`. A call can be in more than one.
+    #[serde(deserialize_with = "stored_risks")]
+    pub risks: [u64; 8],
+    /// Calls with a risky command, by tool.
     #[serde(default)]
     pub risk_tools: [u64; 6],
     /// Outputs with a personal data match of a known kind.
@@ -337,20 +328,30 @@ pub struct Diagnostics {
     pub replay_days: std::collections::BTreeMap<chrono::NaiveDate, [crate::test_signal::Replay; 4]>,
 }
 
-impl Diagnostics {
-    pub fn risk_add(&mut self, risk: Option<RiskPattern>, tool: ToolClass) {
-        if let Some(risk) = risk {
-            self.risks[risk as usize] += 1;
-            self.risk_tools[tool as usize] += 1;
-        }
+/// Reports that an earlier version saved have fewer categories.
+fn stored_risks<'de, D: serde::Deserializer<'de>>(deserializer: D) -> Result<[u64; 8], D::Error> {
+    let stored = <Vec<u64> as serde::Deserialize>::deserialize(deserializer)?;
+    let mut risks = [0; 8];
+    for (count, value) in risks.iter_mut().zip(stored) {
+        *count = value;
     }
-    pub fn risk_remove(&mut self, risk: Option<RiskPattern>, tool: ToolClass) {
-        if let Some(risk) = risk {
-            debug_assert!(self.risks[risk as usize] > 0);
-            debug_assert!(self.risk_tools[tool as usize] > 0);
-            self.risks[risk as usize] -= 1;
-            self.risk_tools[tool as usize] -= 1;
+    Ok(risks)
+}
+
+impl Diagnostics {
+    pub fn risk_add(&mut self, risks: &[RiskPattern], tool: ToolClass) {
+        for risk in risks {
+            self.risks[*risk as usize] += 1;
         }
+        self.risk_tools[tool as usize] += u64::from(!risks.is_empty());
+    }
+    pub fn risk_remove(&mut self, risks: &[RiskPattern], tool: ToolClass) {
+        for risk in risks {
+            debug_assert!(self.risks[*risk as usize] > 0);
+            self.risks[*risk as usize] -= 1;
+        }
+        debug_assert!(risks.is_empty() || self.risk_tools[tool as usize] > 0);
+        self.risk_tools[tool as usize] -= u64::from(!risks.is_empty());
     }
     pub fn failure(&mut self, tool: ToolClass, output: &str) {
         self.failed[tool as usize] += 1;

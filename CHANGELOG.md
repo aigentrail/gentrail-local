@@ -51,6 +51,15 @@ and this project adheres to
 - "Correction turns" is now called "Messages after a failed call", which is what
   it counts. The six suggestions that came from it are off until the count is
   right. Saved decisions about them stay.
+- Scans and the web app now count the same risky commands. New in scans are
+  `git push`, `git branch -D`, `find … -delete`, SQL such as `DROP TABLE`, and
+  `kubectl` and `terraform` changes. A call counts once in the total and once in
+  each category, so `risky_action_categories` in `scan --json` can add up to
+  more than the total. The next scan reads your sessions again, so the counts
+  can change. This is only a count. No rule blocks more or less. See
+  [Risky actions](docs/guide.md#risky-actions).
+- The guide explains
+  [why local and web numbers differ](docs/guide.md#why-local-and-web-numbers-differ).
 - The scorer summary, the AI reviewer packet and the fix prompt give that count
   as "your messages after a failed call", and no text calls those messages
   corrections.
@@ -62,6 +71,9 @@ and this project adheres to
   so its edits showed as unknown even when the main session tested them. The
   next scan reads your sessions again.
 - The percentages of named problems are rounded. 69.95% was shown as 69%.
+- Only commands count as risky actions. The text of a file, a search or a commit
+  message that mentions `rm -rf` no longer counts, and neither does
+  `curl … | shasum`.
 - A suggestion that you undo and apply again gets a new start date. It kept the
   first one, so sessions without the change counted as sessions after it, and
   the workspace could only show "applied again".
