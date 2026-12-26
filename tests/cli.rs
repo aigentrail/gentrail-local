@@ -90,6 +90,7 @@ fn scan_matches_go_fixture_and_never_exposes_transcript_data()
         go_reference[agent]["repeated_tool_approaches"] = serde_json::json!(0);
     }
     go_reference["usage"] = Value::Null;
+    go_reference["findings"] = serde_json::json!([]);
     go_reference["coverage"]["by_agent"] = Value::Null;
     assert_eq!(actual, go_reference);
     let json = succeeded(

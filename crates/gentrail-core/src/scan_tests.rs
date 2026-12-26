@@ -23,6 +23,8 @@ fn empty_report() -> Report {
         diagnostics: crate::agent::Diagnostics::default(),
         projects: Default::default(),
         by_agent: Default::default(),
+        facts: Default::default(),
+        problems: Vec::new(),
     }
 }
 

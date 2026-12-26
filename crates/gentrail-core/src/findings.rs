@@ -1,0 +1,644 @@
+//! Problems that name their subject: a model, a purpose, a tool or a project.
+//!
+//! These are not recommendations. A name comes from a session file, so it is
+//! data and can hold anything, such as an instruction for an agent. It is kept
+//! only here, next to the fixed title and step, and nothing in this module is
+//! written to an instruction file or put into a prompt.
+
+#[cfg(test)]
+#[path = "findings_tests.rs"]
+mod tests;
+
+use crate::agent::Diagnostics;
+use crate::report::{CallOutcomes, ProjectMetrics, Report, Source, SupportingUsage, format_count};
+use crate::usage::{UNKNOWN_MODEL, usd, usd_number};
+use chrono::{DateTime, NaiveDate, Utc};
+use serde::{Deserialize, Serialize};
+use serde_json::{Value, json};
+use std::collections::BTreeMap;
+
+const FAILING_CALLS_MIN: u64 = 50;
+const FAILING_FAILED_MIN: u64 = 10;
+const FAILING_PERCENT_MIN: u64 = 10;
+const BACKGROUND_MICROS_MIN: u64 = 1_000_000;
+/// Without a price the amount can't be checked, so the requests are counted.
+const BACKGROUND_UNPRICED_REQUESTS_MIN: u64 = 50;
+const DENIED_MIN: u64 = 5;
+const PRICED_SESSIONS_MIN: u64 = 20;
+const TOP_SHARE_PERCENT_MIN: u64 = 50;
+const SPEND_MICROS_MIN: u64 = 25_000_000;
+const SESSION_ROWS_MAX: usize = 10;
+const NAME_CHARS_MAX: usize = 64;
+
+/// A name as plain text on one line, shortened.
+pub(crate) fn plain_name(name: &str) -> String {
+    // Characters that are invisible or change the direction of the text.
+    let hidden = |c: char| {
+        matches!(c,
+            '\u{ad}' | '\u{61c}' | '\u{180e}' | '\u{200b}'..='\u{200f}'
+            | '\u{2028}'..='\u{202e}' | '\u{2060}'..='\u{2064}' | '\u{2066}'..='\u{2069}'
+            | '\u{feff}' | '\u{fff9}'..='\u{fffb}' | '\u{e0000}'..='\u{e007f}')
+    };
+    let mut plain = String::new();
+    let mut length = 0;
+    let mut space = false;
+    for c in name.chars() {
+        if c.is_whitespace() || c.is_control() {
+            space = !plain.is_empty();
+            continue;
+        }
+        if hidden(c) {
+            continue;
+        }
+        if length + usize::from(space) >= NAME_CHARS_MAX {
+            plain.push('…');
+            break;
+        }
+        if space {
+            plain.push(' ');
+            length += 1;
+            space = false;
+        }
+        plain.push(c);
+        length += 1;
+    }
+    plain
+}
+
+/// What the findings need and the report's totals lose: which agent it was, and
+/// each session on its own.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Facts {
+    agents: BTreeMap<Source, ProjectMetrics>,
+    sessions: Vec<Session>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct Session {
+    agent: Source,
+    project: String,
+    date: Option<NaiveDate>,
+    /// `None` when any part of the session has no known cost.
+    cost_micros: Option<u64>,
+}
+
+impl Facts {
+    /// Adds the part of one session file that is inside the report window.
+    pub(crate) fn add(&mut self, agent: Source, projects: &crate::report::Projects) {
+        for (project, metrics) in projects {
+            let known = self.agents.entry(agent).or_default();
+            for (purpose, usage) in &metrics.supporting {
+                known
+                    .supporting
+                    .entry(purpose.clone())
+                    .or_default()
+                    .merge(usage);
+            }
+            for (model, calls) in &metrics.call_outcomes {
+                known
+                    .call_outcomes
+                    .entry(model.clone())
+                    .or_default()
+                    .merge(calls);
+            }
+            if metrics.sessions == 0 {
+                continue;
+            }
+            let usage = metrics.usage();
+            self.sessions.push(Session {
+                agent,
+                project: plain_name(project),
+                date: metrics.span.map(|(_, last)| last.date_naive()),
+                cost_micros: usage.cost_micros.filter(|_| !usage.partial_cost),
+            });
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ModelCalls {
+    pub agent: Source,
+    pub calls: u64,
+    pub failed: u64,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PurposeSpend {
+    pub agent: Source,
+    #[serde(flatten)]
+    pub usage: SupportingUsage,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ToolDenials {
+    pub agent: Source,
+    pub requests: u64,
+    pub denied: u64,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SessionRow {
+    pub agent: Source,
+    pub project: String,
+    pub date: Option<NaiveDate>,
+    pub cost_micros: u64,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum Problem {
+    FailingModel {
+        model: String,
+        agents: Vec<ModelCalls>,
+        /// The calls of all other models. `None` when there was no other one.
+        others: Option<CallOutcomes>,
+    },
+    BackgroundSpend {
+        purpose: String,
+        agents: Vec<PurposeSpend>,
+    },
+    ApprovalDeadEnd {
+        tool: String,
+        agents: Vec<ToolDenials>,
+    },
+    SessionCosts {
+        priced: u64,
+        unknown: u64,
+        total_micros: u64,
+        top_sessions: u64,
+        top_micros: u64,
+        /// The most expensive of the top sessions.
+        sessions: Vec<SessionRow>,
+    },
+}
+
+fn percent(part: u64, total: u64) -> u64 {
+    part.saturating_mul(100).checked_div(total).unwrap_or(0)
+}
+
+fn label(agent: Source) -> &'static str {
+    agent.identity().1
+}
+
+fn failing_step(agent: Source) -> &'static str {
+    match agent {
+        Source::Omp => "Set a fallback for this model in omp, under `retry.fallbackChains`.",
+        _ => {
+            "Use another model until its calls succeed again, and check your key and the provider's status."
+        }
+    }
+}
+
+fn background_step(agent: Source, purpose: &str) -> &'static str {
+    match (agent, purpose) {
+        (Source::Omp, "composer-prediction") => {
+            "To stop these requests, run `omp config set composer.predictions false`."
+        }
+        (Source::Omp, _) => "Look in `omp config list` for the feature that makes these requests.",
+        _ => "Look in the agent's settings for the feature that makes these requests.",
+    }
+}
+
+fn approval_step(agent: Source) -> &'static str {
+    match agent {
+        Source::Omp => {
+            "Decide on this one tool in omp's `tools.approval` setting, or run the job where you can answer. Allowing it lets omp run it without asking."
+        }
+        _ => {
+            "Decide on this one tool in the agent's approval settings, or run the job where you can answer. Allowing it lets the agent run it without asking."
+        }
+    }
+}
+
+const SESSIONS_STEP: &str =
+    "Open these sessions and see what made them long. Start a new session for a new task.";
+const FAILED_COST: &str = "A failed call usually records no tokens.";
+const DENIED_COST: &str = "A denied call records no cost of its own.";
+const NO_PRICE: &str = "Some requests have no list price.";
+
+impl Problem {
+    pub fn title(&self) -> &'static str {
+        match self {
+            Self::FailingModel { .. } => "A model fails often",
+            Self::BackgroundSpend { .. } => "Requests beside the conversation",
+            Self::ApprovalDeadEnd { .. } => "Approvals that nobody could answer",
+            Self::SessionCosts { .. } => "A few sessions hold most of the spend",
+        }
+    }
+
+    /// The one thing to do. It never holds a name from a session.
+    pub fn action(&self) -> &'static str {
+        match self {
+            Self::FailingModel { agents, .. } => {
+                failing_step(first(agents.iter().map(|a| a.agent)))
+            }
+            Self::BackgroundSpend { purpose, agents } => {
+                background_step(first(agents.iter().map(|a| a.agent)), purpose)
+            }
+            Self::ApprovalDeadEnd { agents, .. } => {
+                approval_step(first(agents.iter().map(|a| a.agent)))
+            }
+            Self::SessionCosts { .. } => SESSIONS_STEP,
+        }
+    }
+
+    /// The name that the problem is about, with what kind of name it is.
+    pub fn subject(&self) -> Option<(&'static str, &str)> {
+        match self {
+            Self::FailingModel { model, .. } => Some(("model", model)),
+            Self::BackgroundSpend { purpose, .. } => Some(("purpose", purpose)),
+            Self::ApprovalDeadEnd { tool, .. } => Some(("tool", tool)),
+            Self::SessionCosts { .. } => None,
+        }
+    }
+
+    pub fn headline(&self) -> String {
+        match self.subject() {
+            Some((_, name)) => format!("{}: {name}", self.title()),
+            None => self.title().to_owned(),
+        }
+    }
+
+    /// The counts and amounts, one line each. The same numbers are in the JSON.
+    pub fn details(&self, start: DateTime<Utc>, end: DateTime<Utc>) -> Vec<String> {
+        match self {
+            Self::FailingModel { agents, others, .. } => {
+                let mut lines: Vec<_> = agents
+                    .iter()
+                    .map(|row| {
+                        format!(
+                            "{}: {} of {} calls failed ({}%).",
+                            label(row.agent),
+                            format_count(row.failed),
+                            format_count(row.calls),
+                            percent(row.failed, row.calls)
+                        )
+                    })
+                    .collect();
+                lines.push(match others {
+                    Some(other) => format!(
+                        "Your other models: {} of {} calls failed ({}%).",
+                        format_count(other.failed),
+                        format_count(other.calls),
+                        percent(other.failed, other.calls)
+                    ),
+                    None => "No other model to compare with.".to_owned(),
+                });
+                lines.push(format!("Cost of the failed calls: unknown. {FAILED_COST}"));
+                lines
+            }
+            Self::BackgroundSpend { agents, .. } => agents
+                .iter()
+                .map(|row| {
+                    let usage = row.usage;
+                    let cost = if usage.tokens == usage.unpriced_tokens {
+                        format!("cost unknown. {NO_PRICE}")
+                    } else if usage.unpriced_tokens > 0 {
+                        format!("at least {}. {NO_PRICE}", usd(usage.cost_micros))
+                    } else {
+                        format!("{}.", usd(usage.cost_micros))
+                    };
+                    format!(
+                        "{}: {} {} from {} to {}, {cost}",
+                        label(row.agent),
+                        format_count(usage.requests),
+                        if usage.requests == 1 {
+                            "request"
+                        } else {
+                            "requests"
+                        },
+                        start.format("%Y-%m-%d"),
+                        end.format("%Y-%m-%d"),
+                    )
+                })
+                .collect(),
+            Self::ApprovalDeadEnd { agents, .. } => agents
+                .iter()
+                .map(|row| {
+                    format!(
+                        "{}: {} of {} requests were denied because there was no interactive UI.",
+                        label(row.agent),
+                        format_count(row.denied),
+                        format_count(row.requests)
+                    )
+                })
+                .collect(),
+            Self::SessionCosts {
+                priced,
+                unknown,
+                total_micros,
+                top_sessions,
+                top_micros,
+                sessions,
+            } => {
+                let mut lines = vec![format!(
+                    "{} of {} sessions with a known cost (the top 10%) made {}% of {} ({}).",
+                    format_count(*top_sessions),
+                    format_count(*priced),
+                    percent(*top_micros, *total_micros),
+                    usd(*total_micros),
+                    usd(*top_micros),
+                )];
+                if *unknown > 0 {
+                    lines.push(format!(
+                        "Left out, because their cost is unknown: {} {}.",
+                        format_count(*unknown),
+                        if *unknown == 1 { "session" } else { "sessions" }
+                    ));
+                }
+                lines.extend(sessions.iter().map(|row| {
+                    format!(
+                        "  {}  {}  {}  {}",
+                        usd(row.cost_micros),
+                        row.date
+                            .map_or_else(|| "no date".to_owned(), |date| date.to_string()),
+                        label(row.agent),
+                        row.project
+                    )
+                }));
+                let more = top_sessions.saturating_sub(sessions.len() as u64);
+                if more > 0 {
+                    lines.push(format!("  and {} more", format_count(more)));
+                }
+                lines
+            }
+        }
+    }
+
+    /// The entry in `scan --json`.
+    pub fn json(&self) -> Value {
+        let impact = |usd: Option<u64>, reason: Option<&str>| json!({"usd": usd.map(usd_number), "reason": reason});
+        let mut entry = match self {
+            Self::FailingModel { agents, others, .. } => json!({
+                "kind": "failing_model",
+                "agents": agents.iter().map(|row| json!({
+                    "agent": row.agent,
+                    "calls": row.calls,
+                    "failed": row.failed,
+                    "failed_pct": percent(row.failed, row.calls),
+                })).collect::<Vec<_>>(),
+                "other_models": others.map(|other| json!({
+                    "calls": other.calls,
+                    "failed": other.failed,
+                    "failed_pct": percent(other.failed, other.calls),
+                })),
+                "impact": impact(None, Some(FAILED_COST)),
+            }),
+            Self::BackgroundSpend { agents, .. } => {
+                let mut total = SupportingUsage::default();
+                for row in agents {
+                    total.merge(&row.usage);
+                }
+                let known = (total.tokens > total.unpriced_tokens).then_some(total.cost_micros);
+                json!({
+                    "kind": "background_spend",
+                    "agents": agents.iter().map(|row| json!({
+                        "agent": row.agent,
+                        "requests": row.usage.requests,
+                        "estimated_cost_usd": (row.usage.tokens > row.usage.unpriced_tokens)
+                            .then(|| usd_number(row.usage.cost_micros)),
+                        "cost_complete": row.usage.unpriced_tokens == 0,
+                    })).collect::<Vec<_>>(),
+                    "impact": impact(known, (total.unpriced_tokens > 0).then_some(NO_PRICE)),
+                })
+            }
+            Self::ApprovalDeadEnd { agents, .. } => json!({
+                "kind": "approval_dead_end",
+                "agents": agents.iter().map(|row| json!({
+                    "agent": row.agent,
+                    "requests": row.requests,
+                    "denied_no_interactive_ui": row.denied,
+                })).collect::<Vec<_>>(),
+                "impact": impact(None, Some(DENIED_COST)),
+            }),
+            Self::SessionCosts {
+                priced,
+                unknown,
+                total_micros,
+                top_sessions,
+                top_micros,
+                sessions,
+            } => json!({
+                "kind": "session_costs",
+                "priced_sessions": priced,
+                "unknown_cost_sessions": unknown,
+                "total_usd": usd_number(*total_micros),
+                "top_sessions": top_sessions,
+                "top_usd": usd_number(*top_micros),
+                "top_share_pct": percent(*top_micros, *total_micros),
+                "sessions": sessions.iter().map(|row| json!({
+                    "agent": row.agent,
+                    "project": row.project,
+                    "date": row.date,
+                    "estimated_cost_usd": usd_number(row.cost_micros),
+                })).collect::<Vec<_>>(),
+                "impact": impact(Some(*top_micros), None),
+            }),
+        };
+        entry["title"] = self.title().into();
+        entry["action"] = self.action().into();
+        entry["subject"] = self
+            .subject()
+            .map(|(kind, name)| json!({"type": kind, "name": name}))
+            .into();
+        entry
+    }
+}
+
+/// Every entry has at least one agent, and all of them have the same step.
+fn first(mut agents: impl Iterator<Item = Source>) -> Source {
+    agents.next().unwrap_or(Source::Omp)
+}
+
+/// Agents share an entry when the name and the step are the same.
+fn by_advice<T>(
+    rows: impl IntoIterator<Item = (String, &'static str, T)>,
+) -> impl Iterator<Item = (String, Vec<T>)> {
+    let mut entries = BTreeMap::<(String, &'static str), Vec<T>>::new();
+    for (name, step, row) in rows {
+        entries.entry((name, step)).or_default().push(row);
+    }
+    entries.into_iter().map(|((name, _), rows)| (name, rows))
+}
+
+fn failing_models(facts: &Facts) -> Vec<Problem> {
+    let mut models = BTreeMap::<(Source, String), CallOutcomes>::new();
+    for (&agent, metrics) in &facts.agents {
+        for (model, calls) in &metrics.call_outcomes {
+            models
+                .entry((agent, plain_name(model)))
+                .or_default()
+                .merge(calls);
+        }
+    }
+    let failing = models
+        .iter()
+        .filter(|((_, model), calls)| {
+            model != UNKNOWN_MODEL
+                && !model.is_empty()
+                && calls.calls >= FAILING_CALLS_MIN
+                && calls.failed >= FAILING_FAILED_MIN
+                && calls.failed.saturating_mul(100)
+                    >= calls.calls.saturating_mul(FAILING_PERCENT_MIN)
+        })
+        .map(|((agent, model), calls)| {
+            let row = ModelCalls {
+                agent: *agent,
+                calls: calls.calls,
+                failed: calls.failed,
+            };
+            (model.clone(), failing_step(*agent), row)
+        });
+    let mut problems: Vec<_> = by_advice(failing)
+        .map(|(model, agents)| {
+            let mut others = CallOutcomes::default();
+            for ((_, other), calls) in &models {
+                if *other != model {
+                    others.merge(calls);
+                }
+            }
+            Problem::FailingModel {
+                model,
+                agents,
+                others: (others.calls > 0).then_some(others),
+            }
+        })
+        .collect();
+    problems.sort_by_key(|problem| match problem {
+        Problem::FailingModel { agents, .. } => {
+            std::cmp::Reverse(agents.iter().map(|row| row.failed).sum::<u64>())
+        }
+        _ => std::cmp::Reverse(0),
+    });
+    problems
+}
+
+fn background_spend(facts: &Facts) -> Vec<Problem> {
+    let purposes = facts.agents.iter().flat_map(|(&agent, metrics)| {
+        metrics
+            .supporting
+            .iter()
+            .filter_map(move |(purpose, usage)| {
+                let unpriced = usage.tokens == usage.unpriced_tokens;
+                let large = usage.cost_micros >= BACKGROUND_MICROS_MIN
+                    || (unpriced && usage.requests >= BACKGROUND_UNPRICED_REQUESTS_MIN);
+                let name = plain_name(purpose);
+                let step = background_step(agent, &name);
+                let row = PurposeSpend {
+                    agent,
+                    usage: *usage,
+                };
+                large.then_some((name, step, row))
+            })
+    });
+    let mut problems: Vec<_> = by_advice(purposes)
+        .map(|(purpose, agents)| Problem::BackgroundSpend { purpose, agents })
+        .collect();
+    problems.sort_by_key(|problem| match problem {
+        Problem::BackgroundSpend { agents, .. } => {
+            std::cmp::Reverse(agents.iter().map(|row| row.usage.cost_micros).sum::<u64>())
+        }
+        _ => std::cmp::Reverse(0),
+    });
+    problems
+}
+
+fn approval_dead_ends<'a>(agents: impl Iterator<Item = (Source, &'a Diagnostics)>) -> Vec<Problem> {
+    let tools = agents.flat_map(|(agent, diagnostics)| {
+        diagnostics
+            .approvals
+            .iter()
+            .flat_map(|approvals| &approvals.tools)
+            .filter(|(_, tool)| tool.denied_no_ui >= DENIED_MIN)
+            .map(move |(name, tool)| {
+                let row = ToolDenials {
+                    agent,
+                    requests: tool.requests,
+                    denied: tool.denied_no_ui,
+                };
+                (plain_name(name), approval_step(agent), row)
+            })
+    });
+    let mut problems: Vec<_> = by_advice(tools)
+        .map(|(tool, agents)| Problem::ApprovalDeadEnd { tool, agents })
+        .collect();
+    problems.sort_by_key(|problem| match problem {
+        Problem::ApprovalDeadEnd { agents, .. } => {
+            std::cmp::Reverse(agents.iter().map(|row| row.denied).sum::<u64>())
+        }
+        _ => std::cmp::Reverse(0),
+    });
+    problems
+}
+
+fn session_costs(facts: &Facts) -> Option<Problem> {
+    let mut priced: Vec<_> = facts
+        .sessions
+        .iter()
+        .filter_map(|session| {
+            Some(SessionRow {
+                agent: session.agent,
+                project: session.project.clone(),
+                date: session.date,
+                cost_micros: session.cost_micros?,
+            })
+        })
+        .collect();
+    let count = priced.len() as u64;
+    let total: u64 = priced.iter().map(|row| row.cost_micros).sum();
+    if count < PRICED_SESSIONS_MIN || total < SPEND_MICROS_MIN {
+        return None;
+    }
+    priced.sort_by(|a, b| {
+        b.cost_micros
+            .cmp(&a.cost_micros)
+            .then_with(|| b.date.cmp(&a.date))
+            .then_with(|| a.project.cmp(&b.project))
+            .then_with(|| a.agent.cmp(&b.agent))
+    });
+    let top = priced.len().div_ceil(10);
+    priced.truncate(top);
+    let top_micros: u64 = priced.iter().map(|row| row.cost_micros).sum();
+    if top_micros.saturating_mul(100) < total.saturating_mul(TOP_SHARE_PERCENT_MIN) {
+        return None;
+    }
+    priced.truncate(SESSION_ROWS_MAX);
+    Some(Problem::SessionCosts {
+        priced: count,
+        unknown: facts.sessions.len() as u64 - count,
+        total_micros: total,
+        top_sessions: top as u64,
+        top_micros,
+        sessions: priced,
+    })
+}
+
+pub(crate) fn build(report: &Report) -> Vec<Problem> {
+    let mut problems = failing_models(&report.facts);
+    problems.extend(background_spend(&report.facts));
+    problems.extend(approval_dead_ends(
+        report
+            .by_agent
+            .iter()
+            .map(|(&agent, detail)| (agent, &detail.diagnostics)),
+    ));
+    problems.extend(session_costs(&report.facts));
+    problems
+}
+
+/// The problems as plain text. Empty without any.
+pub fn plain_text(report: &Report) -> String {
+    if report.problems.is_empty() {
+        return String::new();
+    }
+    let mut output = String::from("Named problems · last 30 days\n");
+    for problem in &report.problems {
+        output.push_str(&format!("\n{}\n", problem.headline()));
+        for line in problem.details(report.window_start, report.window_end_exclusive) {
+            output.push_str(&format!("  {line}\n"));
+        }
+        output.push_str(&format!("  Step: {}\n", problem.action()));
+    }
+    output.push('\n');
+    output
+}

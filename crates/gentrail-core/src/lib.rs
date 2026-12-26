@@ -18,6 +18,7 @@ pub mod diagnostics;
 pub mod dst;
 pub mod error_classifier;
 pub mod factory;
+pub mod findings;
 pub mod frustration;
 pub mod harness;
 pub mod history;

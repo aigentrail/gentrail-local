@@ -326,11 +326,12 @@ fn tool_latest_findings(home: &Path, scope: &Scope) -> Result<Value, String> {
     if has_tables != 3 {
         return Ok(unavailable);
     }
-    let Some(analysis) = gentrail_core::recommendation_state::saved_report(&tx, scope, None)
+    let Some(mut analysis) = gentrail_core::recommendation_state::saved_report(&tx, scope, None)
         .map_err(|_| "cannot read saved findings")?
     else {
         return Ok(unavailable);
     };
+    gentrail_core::analysis::withhold(&mut analysis);
     let recommendations=analysis.recommendations.iter().map(|item| json!({"id":item.id,"title":item.title,"count":item.count,"state":item.state,"action":item.action,"agent":item.agent})).collect::<Vec<_>>();
     Ok(
         json!({"available":true,"scope":scope.name(),"report":analysis.report,"recommendations":recommendations}),

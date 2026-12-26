@@ -8,6 +8,14 @@ and this project adheres to
 
 ## [Unreleased]
 
+### Changed
+
+- `gentrail scan --text` shows one entry when two agents get the same advice,
+  with the counts of each.
+- "Correction turns" is now called "Messages after a failed call", which is what
+  it counts. The six suggestions that came from it are off until the count is
+  right. Saved decisions about them stay.
+
 ### Fixed
 
 - The rule that stops a commit or push after unchecked edits no longer takes a
@@ -107,6 +115,12 @@ and this project adheres to
 
 ### Added
 
+- A scan now names what to look at: a model whose calls often fail, what omp
+  spends on requests beside the conversation, a tool whose approvals nobody
+  could answer, and the sessions that hold most of the spend. Each has its
+  counts and one step. See them in `gentrail scan --text`, on the **Problems**
+  page of the terminal UI, and under `findings` in `gentrail scan --json`. They
+  stay on your computer. See [Named problems](docs/guide.md#named-problems).
 - A suggestion that you send from your workspace's web app now shows in the
   terminal UI under **Suggestions**, key `w`. You approve it on your computer,
   with the same ID on both sides, and the web app sees that it is applied,

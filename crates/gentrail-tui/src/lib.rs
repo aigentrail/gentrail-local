@@ -5,6 +5,7 @@ mod markdown;
 mod navigation;
 mod onboarding;
 mod priorities;
+mod problems;
 mod progress;
 mod recommendations;
 mod review;
@@ -296,9 +297,10 @@ fn restore_terminal() {
     let _ = crossterm::terminal::disable_raw_mode();
 }
 
-const SCAN_TABS: [(View, &str); 3] = [
+const SCAN_TABS: [(View, &str); 4] = [
     (View::Recommendations, "Suggestions"),
     (View::ScanDetails, "Scan details"),
+    (View::Problems, "Problems"),
     (View::Progress, "Tracked changes"),
 ];
 const HOME_CONTROLS: [(Control, char); 5] = [
@@ -342,7 +344,7 @@ fn next_focus(index: usize, count: usize, key: KeyCode) -> usize {
 #[derive(Default)]
 struct HitTargets {
     rail: Rect,
-    nav_pages: [Rect; 4],
+    nav_pages: [Rect; 5],
     rescan: Rect,
     highlights: Vec<(Rect, usize)>,
     home: Rect,
@@ -359,16 +361,8 @@ enum View {
     Home,
     Recommendations,
     ScanDetails,
+    Problems,
     Progress,
-}
-impl View {
-    fn tab_index(self) -> usize {
-        match self {
-            Self::Home | Self::Recommendations => 0,
-            Self::ScanDetails => 1,
-            Self::Progress => 2,
-        }
-    }
 }
 
 struct ScanProgress {
@@ -446,6 +440,7 @@ struct App {
     palette: Palette,
     view: View,
     details: Pager,
+    problems: Pager,
     recommendations: recommendations::Panel,
     workspace: workspace::Panel,
     progress: progress::Panel,
@@ -487,6 +482,7 @@ impl App {
             palette,
             view: View::Home,
             details: Pager::default(),
+            problems: Pager::default(),
             recommendations: recommendations::Panel::default(),
             workspace: workspace::Panel::default(),
             progress: progress::Panel::default(),
@@ -722,6 +718,7 @@ impl App {
             Err(_) => ScanState::Failed("cannot start local scan worker".into()),
         };
         self.details = Pager::default();
+        self.problems = Pager::default();
         self.recommendations = recommendations::Panel::default();
         self.progress = progress::Panel::default();
     }
@@ -778,6 +775,9 @@ impl App {
                         );
                         self.scored_findings =
                             gentrail_core::factory::score_analysis(&fresh, &config);
+                        if self.view == View::Problems && fresh.report.problems.is_empty() {
+                            self.view = View::ScanDetails;
+                        }
                         self.scan = ScanState::Ready(Box::new(fresh));
                     }
                     self.background_refresh = None;
@@ -813,6 +813,8 @@ impl App {
             Ok(report) => {
                 self.notice = None;
                 if report.open_suggestions() == 0 && self.view == View::Recommendations {
+                    self.view = Self::without_suggestions(&report);
+                } else if self.view == View::Problems && report.report.problems.is_empty() {
                     self.view = View::ScanDetails;
                 }
                 let mut action = Action::Continue;
@@ -1338,10 +1340,11 @@ impl App {
                 Action::Continue
             }
             Control::OpenScan => {
-                self.view = if matches!(&self.scan,ScanState::Ready(a) if a.open_suggestions()==0) {
-                    View::ScanDetails
-                } else {
-                    View::Recommendations
+                self.view = match &self.scan {
+                    ScanState::Ready(report) if report.open_suggestions() == 0 => {
+                        Self::without_suggestions(report)
+                    }
+                    _ => View::Recommendations,
                 };
                 Action::Continue
             }
@@ -1443,11 +1446,35 @@ impl App {
         matches!(&self.scan,ScanState::Ready(report) if !report.ranking.applied.is_empty())
     }
 
-    fn scan_tabs(&self) -> &'static [(View, &'static str)] {
-        if self.has_tracked_changes() {
-            &SCAN_TABS
+    fn has_problems(&self) -> bool {
+        matches!(&self.scan,ScanState::Ready(report) if !report.report.problems.is_empty())
+    }
+
+    fn scan_tabs(&self) -> Vec<(View, &'static str)> {
+        let (problems, tracked) = (self.has_problems(), self.has_tracked_changes());
+        SCAN_TABS
+            .into_iter()
+            .filter(|&(view, _)| match view {
+                View::Problems => problems,
+                View::Progress => tracked,
+                _ => true,
+            })
+            .collect()
+    }
+
+    fn tab_index(&self) -> usize {
+        self.scan_tabs()
+            .iter()
+            .position(|&(view, _)| view == self.view)
+            .unwrap_or(0)
+    }
+
+    /// Where to go when a scan has no open suggestion.
+    fn without_suggestions(report: &Analysis) -> View {
+        if report.report.problems.is_empty() {
+            View::ScanDetails
         } else {
-            &SCAN_TABS[..2]
+            View::Problems
         }
     }
 
@@ -1524,7 +1551,7 @@ impl App {
                 } else {
                     1
                 };
-                self.view = tabs[(self.view.tab_index() + step) % count].0;
+                self.view = tabs[(self.tab_index() + step) % count].0;
             }
             KeyCode::Enter
                 if self.view == View::Recommendations && matches!(self.scan, ScanState::Idle) =>
@@ -1533,7 +1560,7 @@ impl App {
             }
             KeyCode::Esc if self.view == View::Home => return Action::Quit,
             KeyCode::Esc => self.view = View::Home,
-            KeyCode::Char(number @ '1'..='3') if self.scan_tabs_visible() => {
+            KeyCode::Char(number @ '1'..='4') if self.scan_tabs_visible() => {
                 if let Some(&(view, _)) = self.scan_tabs().get(number as usize - '1' as usize) {
                     self.view = view;
                 }
@@ -1630,6 +1657,7 @@ impl App {
                 }
             }
             code if self.view == View::ScanDetails => self.details.key(code),
+            code if self.view == View::Problems => self.problems.key(code),
             _ => {}
         }
         Action::Continue
@@ -1917,7 +1945,7 @@ impl App {
         if self.screen.is_none() && show_inner_tabs {
             frame.render_widget(
                 Tabs::new(self.scan_tabs().iter().map(|&(_, label)| label))
-                    .select(self.view.tab_index())
+                    .select(self.tab_index())
                     .padding("", "")
                     .divider("   ")
                     .style(
@@ -1989,7 +2017,7 @@ impl App {
             self.targets.focus.push((Focus::Home, self.targets.home));
             self.targets
                 .focus
-                .push((Focus::Tabs, self.targets.tabs[self.view.tab_index()]));
+                .push((Focus::Tabs, self.targets.tabs[self.tab_index()]));
         }
         let preview_evidence = self.screen.is_none()
             && self.view == View::Recommendations
@@ -2154,6 +2182,12 @@ impl App {
                         self.details
                             .draw_hint(frame, actions, palette, &mut self.targets.focus);
                     }
+                }
+                View::Problems => {
+                    let lines = problems::lines(palette, report);
+                    self.problems.draw(frame, body, lines);
+                    self.problems
+                        .draw_hint(frame, actions, palette, &mut self.targets.focus);
                 }
                 View::Home => unreachable!("launcher drawn above"),
             },
@@ -2987,7 +3021,7 @@ fn draw_overview_dashboard(
             format_count(total.frustration.correction_turns),
             count_style(total.frustration.correction_turns, warning),
         ),
-        Span::styled(" corrections", muted),
+        Span::styled(" messages after a failed call", muted),
     ];
     let mut stats_lines = if single_stats_row {
         let mut combined = core_spans;
@@ -3533,7 +3567,7 @@ fn scan_details(
             lines.extend(detail_table(
                 palette,
                 width,
-                ["Corrections", "Repeats", "Aborts", "Fail streaks"],
+                ["After failures", "Repeats", "Aborts", "Fail streaks"],
                 [
                     palette.warning,
                     palette.warning,

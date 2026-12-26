@@ -260,7 +260,7 @@ impl Denial {
 }
 
 /// How the approval requests of an agent ended.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[derive(Clone, Debug, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct Approvals {
     pub requests: u64,
     pub denied: u64,
@@ -268,6 +268,30 @@ pub struct Approvals {
     pub denials: [u64; 3],
     /// The denied ones by the tool that asked.
     pub denied_tools: [u64; 6],
+    /// The requests by the name of the tool, which comes from the session file.
+    #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
+    pub tools: std::collections::BTreeMap<String, ToolApprovals>,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct ToolApprovals {
+    pub requests: u64,
+    /// The requests that were denied because nobody could answer.
+    pub denied_no_ui: u64,
+}
+
+/// A tool name beyond this many is only in the totals.
+const APPROVAL_TOOLS_MAX: usize = 64;
+
+impl Approvals {
+    fn tool(&mut self, name: &str) -> Option<&mut ToolApprovals> {
+        if name.is_empty()
+            || (self.tools.len() >= APPROVAL_TOOLS_MAX && !self.tools.contains_key(name))
+        {
+            return None;
+        }
+        Some(self.tools.entry(name.to_owned()).or_default())
+    }
 }
 
 impl Approvals {
@@ -279,6 +303,12 @@ impl Approvals {
         }
         for (target, value) in self.denied_tools.iter_mut().zip(other.denied_tools) {
             *target += value;
+        }
+        for (name, other) in other.tools {
+            if let Some(tool) = self.tool(&name) {
+                tool.requests += other.requests;
+                tool.denied_no_ui += other.denied_no_ui;
+            }
         }
     }
 }
@@ -333,13 +363,18 @@ impl Diagnostics {
             self.missing_commands += 1;
         }
     }
-    pub fn approval(&mut self, tool: ToolClass, approved: bool, reason: &str) {
+    pub fn approval(&mut self, tool: ToolClass, name: &str, approved: bool, reason: &str) {
         let approvals = self.approvals.get_or_insert_default();
         approvals.requests += 1;
+        let denial = Denial::from_reason(reason);
+        if let Some(by_name) = approvals.tool(&crate::findings::plain_name(name)) {
+            by_name.requests += 1;
+            by_name.denied_no_ui += u64::from(!approved && denial == Some(Denial::NoInteractiveUi));
+        }
         if !approved {
             approvals.denied += 1;
             approvals.denied_tools[tool as usize] += 1;
-            if let Some(denial) = Denial::from_reason(reason) {
+            if let Some(denial) = denial {
                 approvals.denials[denial as usize] += 1;
             }
         }

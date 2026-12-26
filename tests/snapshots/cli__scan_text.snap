@@ -23,13 +23,13 @@ Tokens & spend: unknown
   These logs have no token counts that Gentrail can read.
 
 Session friction
-Agent        Correction turns  Repeated prompts  Rapid aborts  Tool failure streaks
-Claude Code                 0                 0             0                     1
-Codex                       0                 0             0                     0
-pi                          0                 0             0                     0
-omp                         0                 0             0                     0
-Antigravity                 0                 0             0                     0
-Total                       0                 0             0                     1
+Agent        Messages after a failed call  Repeated prompts  Rapid aborts  Tool failure streaks
+Claude Code                             0                 0             0                     1
+Codex                                   0                 0             0                     0
+pi                                      0                 0             0                     0
+omp                                     0                 0             0                     0
+Antigravity                             0                 0             0                     0
+Total                                   0                 0             0                     1
 
 Coverage: 2 files · 12 missing roots · 0 unreadable · 0 unsupported files
 Records: 1 invalid · 0 unsupported · 1 undated

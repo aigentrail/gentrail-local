@@ -193,23 +193,50 @@ impl Analysis {
     }
 
     pub fn plain_text(&self, scope: &Scope) -> String {
-        let mut output = String::from("Recommendations · last 30 days\n");
-        let mut open = self
-            .recommendations
-            .iter()
-            .filter(|r| self.actionable(r))
-            .peekable();
-        if open.peek().is_none() {
+        let mut output = crate::findings::plain_text(&self.report);
+        output.push_str("Recommendations · last 30 days\n");
+        let open: Vec<_> = (0..self.recommendations.len())
+            .filter(|&i| self.actionable(&self.recommendations[i]))
+            .collect();
+        if open.is_empty() {
             output.push_str("No open recommendations.\n");
         }
-        for item in open {
+        let mut listed = std::collections::BTreeSet::<usize>::new();
+        for index in open {
+            if listed.contains(&index) {
+                continue;
+            }
+            // One entry for the agents that get the same advice.
+            let item = &self.recommendations[index];
+            let members: Vec<_> = self
+                .same_suggestion(index)
+                .into_iter()
+                .filter(|&i| self.recommendations[i].action == item.action)
+                .collect();
+            listed.extend(&members);
+            let members: Vec<_> = members.iter().map(|&i| &self.recommendations[i]).collect();
+            let each = |count: fn(&Recommendation) -> u64| {
+                let total = format_count(members.iter().map(|&item| count(item)).sum());
+                if members.len() == 1 {
+                    return total;
+                }
+                let parts: Vec<_> = members
+                    .iter()
+                    .map(|&item| format!("{} {}", item.agent, format_count(count(item))))
+                    .collect();
+                format!("{total} ({})", parts.join(", "))
+            };
+            let join = |text: fn(&Recommendation) -> &str| {
+                let parts: Vec<_> = members.iter().map(|&item| text(item)).collect();
+                parts.join(", ")
+            };
             output.push_str(&format!(
                 "\n{} · {}  [{}]\n  Matches: {} · Sessions: {}\n  {}\n",
-                item.agent,
+                join(|item| &item.agent),
                 item.title,
-                item.id,
-                format_count(item.count),
-                item.sessions,
+                join(|item| &item.id),
+                each(|item| item.count),
+                each(|item| item.sessions.into()),
                 item.action
             ));
         }
@@ -341,6 +368,22 @@ impl Recommendation {
         }
     }
 
+    /// The "corrections" suggestions come from any message after a failed call,
+    /// so a thank-you counts too. They wait until that count is right.
+    fn withheld(&self) -> bool {
+        matches!(
+            self.pattern(),
+            Some(
+                Pattern::Tests
+                    | Pattern::Formatting
+                    | Pattern::Scope
+                    | Pattern::Context
+                    | Pattern::Safety
+                    | Pattern::Team
+            )
+        )
+    }
+
     fn pattern(&self) -> Option<Pattern> {
         Pattern::ALL.into_iter().find(|pattern| {
             self.id
@@ -348,6 +391,16 @@ impl Recommendation {
                 .is_some_and(|prefix| prefix.ends_with('-'))
         })
     }
+}
+
+/// Removes the suggestions that Gentrail doesn't make for now. A saved decision
+/// about one stays in the local store. One that the person already applied stays,
+/// so that it can still be tracked and rolled back.
+pub fn withhold(analysis: &mut Analysis) {
+    let applied = &analysis.ranking.applied;
+    analysis
+        .recommendations
+        .retain(|item| !item.withheld() || applied.contains(&item.id));
 }
 
 /// The suggestions that a workspace can ask this computer to review. A workspace

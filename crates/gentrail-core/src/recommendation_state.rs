@@ -69,6 +69,8 @@ struct ReportEnrichments {
     agy: CountEnrichments,
     #[serde(default)]
     projects: BTreeMap<String, crate::report::ProjectMetrics>,
+    #[serde(default)]
+    problems: Vec<crate::findings::Problem>,
 }
 
 impl ReportEnrichments {
@@ -80,6 +82,7 @@ impl ReportEnrichments {
             omp: CountEnrichments::from_counts(&report.omp),
             agy: CountEnrichments::from_counts(&report.agy),
             projects: report.projects.clone(),
+            problems: report.problems.clone(),
         }
     }
 
@@ -90,6 +93,7 @@ impl ReportEnrichments {
         self.omp.apply_to(&mut report.omp);
         self.agy.apply_to(&mut report.agy);
         report.projects = self.projects;
+        report.problems = self.problems;
     }
 }
 
@@ -247,6 +251,7 @@ pub fn previous_scan(
     analysis.ranking.work = crate::preferences::load_work(history)?;
     analysis.ranking.applied = crate::impact::applied(history, scope)?;
     analysis.ranking.learn(&analysis.recommendations);
+    crate::analysis::withhold(&mut analysis);
     Ok(Some(analysis))
 }
 
@@ -511,7 +516,7 @@ mod properties {
             let end = if step & 8 == 0 { index as i64 + 1 } else { 0 };
             let historical = end < latest[slot];
             let mut items = if observed {
-                vec![item("pi-corrections-tests")]
+                vec![item("pi-recovery-tests")]
             } else {
                 Vec::new()
             };

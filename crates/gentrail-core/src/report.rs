@@ -366,6 +366,13 @@ pub struct Report {
     /// that the scan left out has no entry. Only local scan output shows it.
     #[serde(skip)]
     pub by_agent: std::collections::BTreeMap<Source, AgentDetail>,
+    /// What `problems` is built from. Only a scan with local history fills it.
+    #[serde(skip)]
+    pub facts: crate::findings::Facts,
+    /// Problems that name a model, a purpose, a tool or a project. Only local
+    /// output shows them.
+    #[serde(skip)]
+    pub problems: Vec<crate::findings::Problem>,
 }
 
 #[derive(Clone, Default, Debug, PartialEq, Eq)]
@@ -611,7 +618,7 @@ impl Report {
         output.push_str("\nSession friction\n");
         let headers = [
             "Agent",
-            "Correction turns",
+            "Messages after a failed call",
             "Repeated prompts",
             "Rapid aborts",
             "Tool failure streaks",
