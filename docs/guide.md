@@ -276,10 +276,10 @@ Names come from your session files, so Gentrail treats them as text only. It
 shows them shortened and on one line, never writes them into an instruction file
 or a prompt for an agent, and doesn't upload these entries.
 
-Six suggestions that came from "corrections" are off for now. That count is of
-the messages that you sent after a failed call, so a thank-you counted too. The
-reports now call it by that name. Decisions that you saved about these
-suggestions stay, and a change that you applied from one stays tracked.
+Six suggestions are off for now. They came from the messages that you sent after
+a failed call, so a thank-you counted too. The reports call that count by this
+name and don't call those messages corrections. Decisions that you saved about
+these suggestions stay, and a change that you applied from one stays tracked.
 
 ## Tested after the last edit
 

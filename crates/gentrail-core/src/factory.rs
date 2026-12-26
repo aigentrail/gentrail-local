@@ -242,7 +242,7 @@ pub fn score_analysis(analysis: &Analysis, config: &FactoryConfig) -> Vec<Scored
             ScorerMetric::CorrectionTurns => (
                 total.frustration.correction_turns,
                 format!(
-                    "{} messages",
+                    "your messages after a failed call: {}",
                     format_count(total.frustration.correction_turns)
                 ),
             ),

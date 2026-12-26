@@ -23,6 +23,9 @@ and this project adheres to
 - "Correction turns" is now called "Messages after a failed call", which is what
   it counts. The six suggestions that came from it are off until the count is
   right. Saved decisions about them stay.
+- The scorer summary, the AI reviewer packet and the fix prompt give that count
+  as "your messages after a failed call", and no text calls those messages
+  corrections.
 
 ### Fixed
 

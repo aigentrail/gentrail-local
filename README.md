@@ -62,8 +62,8 @@ curl -fsSL https://raw.githubusercontent.com/aigentrail/gentrail-local/main/inst
 
 - **[See](docs/guide.md#scan-and-review):** Scans local transcripts in parallel
   across Claude Code, Codex, pi, omp, and Antigravity for tool failure rates,
-  failure streaks, rapid aborts, corrections, per-project token/cost/duration
-  breakdowns, and PII exposure.
+  failure streaks, rapid aborts, messages after a failed call, per-project
+  token/cost/duration breakdowns, and PII exposure.
 - **[Optimize](docs/guide.md#approve-changes-individually):** Turns recurring
   patterns into reviewed edits to `AGENTS.md`, `CLAUDE.md`, skills, and rules.
   Preview every diff before applying it.

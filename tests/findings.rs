@@ -1,6 +1,7 @@
 #![allow(clippy::unwrap_used)]
 mod support;
 
+use gentrail_core::factory::{FactoryConfig, score_analysis};
 use gentrail_core::{llm_scan, recommendation_state};
 use gentrail_local::{
     analysis::{self, Analysis, Recommendation, State},
@@ -318,4 +319,48 @@ fn a_report_saved_by_an_older_version_still_opens() {
         .unwrap()
         .unwrap();
     assert!(saved.problems.is_empty());
+}
+
+// Regression: a thank-you after a failed call was shown as a correction.
+#[test]
+fn a_thank_you_after_a_failed_call_is_not_called_a_correction() {
+    let home = tempfile::tempdir().unwrap();
+    for session in ["one", "two"] {
+        write(
+            home.path(),
+            "omp",
+            session,
+            "/work/made-up-shop",
+            &[
+                json!({"type":"message","message":{"role":"user",
+                    "content":[{"type":"text","text":"start"}]}}),
+                json!({"type":"message","message":{"role":"assistant","model":"made-up-small",
+                    "content":[{"type":"toolCall","id":"a","name":"bash",
+                        "arguments":{"command":"ls"}}]}}),
+                json!({"type":"message","message":{"role":"toolResult","toolCallId":"a",
+                    "toolName":"bash","isError":true,"content":[]}}),
+                json!({"type":"message","message":{"role":"user",
+                    "content":[{"type":"text","text":"Perfect, thank you. The tests look great"}]}}),
+            ],
+        );
+    }
+    let analysis = scan(home.path());
+    let scored = score_analysis(&analysis, &FactoryConfig::default());
+    let shown = scored
+        .iter()
+        .find(|finding| finding.scorer_id == "user-corrections")
+        .unwrap();
+    assert_eq!(shown.rule_name, "Messages after a failed call");
+    assert_eq!(shown.signal_summary, "your messages after a failed call: 2");
+    let packet = llm_scan::build_evidence_packet(&analysis, home.path());
+    assert!(
+        packet.contains("your messages after a failed call: 2"),
+        "{packet}"
+    );
+    assert!(
+        analysis
+            .recommendations
+            .iter()
+            .all(|item| !item.id.contains("corrections"))
+    );
 }
