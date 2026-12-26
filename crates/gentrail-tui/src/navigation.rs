@@ -52,17 +52,20 @@ fn draw_logo_bar(frame: &mut Frame, palette: &Palette, area: Rect) -> (Rect, Rec
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum NavPage {
+    Problems,
     See,
     Optimize,
     Control,
     Settings,
 }
 
-const NAV_PAGES: [(NavPage, char, &str); 4] = [
+/// The last one shows only when the scan has a named problem.
+const NAV_PAGES: [(NavPage, char, &str); 5] = [
     (NavPage::See, '1', "See"),
     (NavPage::Optimize, '2', "Optimize"),
     (NavPage::Control, '3', "Control"),
     (NavPage::Settings, '4', "Settings"),
+    (NavPage::Problems, '5', "Problems"),
 ];
 
 impl App {
@@ -93,6 +96,8 @@ impl App {
                 Some(Control::Activity) => NavPage::See,
                 _ => NavPage::Optimize,
             }
+        } else if self.view == View::Problems {
+            NavPage::Problems
         } else if matches!(self.view, View::Home | View::ScanDetails) {
             NavPage::See
         } else {
@@ -103,6 +108,10 @@ impl App {
     fn open_nav_page(&mut self, page: NavPage) -> Action {
         self.leave_page();
         match page {
+            NavPage::Problems => {
+                self.view = View::Problems;
+                Action::Continue
+            }
             NavPage::See => {
                 self.view = View::ScanDetails;
                 Action::Continue
@@ -123,6 +132,14 @@ impl App {
         self.settings = None;
         self.screen = None;
         self.notice = None;
+    }
+
+    fn nav_pages(&self) -> &'static [(NavPage, char, &'static str)] {
+        if self.has_problems() {
+            &NAV_PAGES
+        } else {
+            &NAV_PAGES[..NAV_PAGES.len() - 1]
+        }
     }
 
     pub(super) fn home_label(&self, control: Control) -> String {
@@ -170,12 +187,12 @@ impl App {
                     .targets
                     .nav_pages
                     .iter()
-                    .take(NAV_PAGES.len())
+                    .take(self.nav_pages().len())
                     .position(|rect| rect.contains(point))
                 else {
                     return Some(Action::Continue);
                 };
-                Some(self.open_nav_page(NAV_PAGES[index].0))
+                Some(self.open_nav_page(self.nav_pages()[index].0))
             }
             Event::Key(key)
                 if key.kind == KeyEventKind::Press
@@ -185,7 +202,8 @@ impl App {
             {
                 let active = self.active_nav_page();
                 match key.code {
-                    KeyCode::Char(ch @ '1'..='4') => NAV_PAGES
+                    KeyCode::Char(ch @ '1'..='5') => self
+                        .nav_pages()
                         .iter()
                         .find(|&&(_, key_ch, _)| key_ch == ch)
                         .map(|&(page, _, _)| self.open_nav_page(page)),
@@ -194,7 +212,8 @@ impl App {
                         Some(self.control(Control::Rescan))
                     }
                     KeyCode::Left | KeyCode::Char('h') | KeyCode::Right | KeyCode::Char('l') => {
-                        let current = NAV_PAGES
+                        let pages = self.nav_pages();
+                        let current = pages
                             .iter()
                             .position(|&(page, _, _)| page == active)
                             .unwrap_or(0);
@@ -203,11 +222,7 @@ impl App {
                         } else {
                             1
                         };
-                        Some(
-                            self.open_nav_page(
-                                NAV_PAGES[wrap_step(current, NAV_PAGES.len(), delta)].0,
-                            ),
-                        )
+                        Some(self.open_nav_page(pages[wrap_step(current, pages.len(), delta)].0))
                     }
                     _ => None,
                 }
@@ -291,7 +306,12 @@ impl App {
             _ => 0,
         };
 
-        for (i, (nav_page, key, label)) in NAV_PAGES.into_iter().enumerate() {
+        let problem_count = match &self.scan {
+            ScanState::Ready(analysis) => analysis.report.problems.len(),
+            _ => 0,
+        };
+
+        for (i, &(nav_page, key, label)) in self.nav_pages().iter().enumerate() {
             let current = active == nav_page;
             let style = if current {
                 palette.bold().add_modifier(Modifier::UNDERLINED)
@@ -299,10 +319,10 @@ impl App {
                 palette.muted()
             };
             let key_prefix = format!("{key} ");
-            let badge = if nav_page == NavPage::Optimize && open_count > 0 {
-                format!(" ({open_count})")
-            } else {
-                String::new()
+            let badge = match nav_page {
+                NavPage::Optimize if open_count > 0 => format!(" ({open_count})"),
+                NavPage::Problems => format!(" ({problem_count})"),
+                _ => String::new(),
             };
             let width =
                 (key_prefix.chars().count() + label.chars().count() + badge.chars().count()) as u16;

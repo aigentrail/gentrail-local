@@ -14,7 +14,7 @@ use std::path::Path;
 use std::time::SystemTime;
 
 pub(crate) const RECORD_BYTES_MAX: usize = crate::pii::RECORD_BYTES_MAX;
-const ANALYSIS_VERSION: &str = "analysis-v27";
+const ANALYSIS_VERSION: &str = "analysis-v28";
 const PREFIX_HASH_WINDOW: usize = 4096;
 const LINE_READER_CAPACITY: usize = 64 * 1024;
 const DEPTH_MAX: u32 = 32;
@@ -206,6 +206,8 @@ fn scan_impl(
         diagnostics: crate::agent::Diagnostics::default(),
         projects: Default::default(),
         by_agent: Default::default(),
+        facts: Default::default(),
+        problems: Vec::new(),
     };
     // The explicitly selected home is the authority root, as with Go OpenRoot.
     // Resolve user-selected home aliases once, then deny symlinks while opening
@@ -360,6 +362,7 @@ fn scan_impl(
     report.diagnostics = diagnostics;
     if let Some(history) = &cache.history {
         history.commit_scan()?;
+        report.problems = crate::findings::build(&report);
     }
     let mut analysis = Analysis::from(report);
     if let (Some(mut history), Some(observations)) = (cache.history, cache.observations) {
@@ -388,6 +391,7 @@ fn scan_impl(
             &analysis.report,
             complete,
         )?;
+        crate::analysis::withhold(&mut analysis);
     }
     if let Ok(registry) = crate::harness::HarnessRegistry::load(&canonical_home) {
         for spec in registry.custom() {
@@ -518,6 +522,7 @@ impl SessionFile<'_> {
         if spans().all(|(first, last)| window.contains(&first) && window.contains(&last)) {
             source_counts_mut(report, source).merge_enrichments(counts);
             report.merge_projects(projects);
+            report.facts.add(source, projects);
             return Ok(());
         }
         if spans().all(|(first, last)| last < window.start || first >= window.end) {
@@ -538,6 +543,7 @@ impl SessionFile<'_> {
         }
         source_counts_mut(report, source).merge_enrichments(source_counts(&selected, source));
         report.merge_projects(&selected.projects);
+        report.facts.add(source, &selected.projects);
         Ok(())
     }
 }
@@ -593,6 +599,8 @@ fn empty_file_report(template: &Report, cached: bool) -> Report {
         diagnostics: crate::agent::Diagnostics::default(),
         projects: Default::default(),
         by_agent: Default::default(),
+        facts: Default::default(),
+        problems: Vec::new(),
     }
 }
 

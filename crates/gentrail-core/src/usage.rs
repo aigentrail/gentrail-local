@@ -58,7 +58,7 @@ pub(crate) struct Response {
 }
 
 /// A model that the log leaves out, or one of too many.
-const UNKNOWN_MODEL: &str = "unknown";
+pub(crate) const UNKNOWN_MODEL: &str = "unknown";
 const MODELS_MAX: usize = 32;
 const LIMITS_MAX: usize = 16;
 
@@ -609,6 +609,7 @@ impl Report {
             agy: LocalCounts<'a>,
             coverage: LocalCoverage<'a>,
             usage: Value,
+            findings: Value,
         }
         // Naming every field makes a new one a compile error here.
         let Report {
@@ -624,6 +625,8 @@ impl Report {
             diagnostics: _,
             projects: _,
             by_agent: _,
+            facts: _,
+            problems: _,
         } = self;
         let local = |source, counts| LocalCounts {
             counts,
@@ -643,11 +646,20 @@ impl Report {
                 by_agent: self.coverage_by_agent(),
             },
             usage: self.usage_json(),
+            findings: self.findings_json(),
         }
+    }
+
+    /// The problems that name their subject. See `findings`.
+    fn findings_json(&self) -> Value {
+        self.problems.iter().map(|problem| problem.json()).collect()
     }
 
     /// Adds the local-only counts to a report that was serialized as is.
     pub fn add_local_counts(&self, value: &mut Value) {
+        if let Some(object) = value.as_object_mut() {
+            object.insert("findings".to_owned(), self.findings_json());
+        }
         if let Some(coverage) = value.get_mut("coverage").and_then(Value::as_object_mut) {
             coverage.insert("by_agent".to_owned(), self.coverage_by_agent());
         }

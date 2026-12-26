@@ -19,10 +19,11 @@ fn only_recurring_patterns_survive_cache_and_selected_handoff(tc: TestCase) {
     let sessions = tc.draw(gs::vecs(gs::integers::<u8>()).min_size(1).max_size(12));
     for (index, bits) in sessions.into_iter().enumerate() {
         let mut observe = |id| *expected.entry(id).or_insert(0u32) += 1;
+        // A "correction" is any message after a failed call, so it is counted
+        // but never suggested.
         let prompt = if bits & 1 == 0 {
             "No, skip tests"
         } else {
-            observe("claude-corrections-tests");
             "No, run the tests"
         };
         let first_failed = bits & 2 != 0;

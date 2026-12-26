@@ -12,6 +12,8 @@ pub(super) fn report() -> Report {
         diagnostics: gentrail_guard::fix::Diagnostics::default(),
         projects: Default::default(),
         by_agent: Default::default(),
+        facts: Default::default(),
+        problems: Vec::new(),
         window_start: end - chrono::Duration::days(30),
         window_end_exclusive: end,
         claude: Counts {
@@ -439,7 +441,7 @@ fn settings_is_last_in_home_and_scan_shortcut_keeps_reviewer_context()
         press(&mut app, KeyCode::Esc);
         press(&mut app, KeyCode::Tab);
         assert_eq!(app.home_selected, 0);
-        for &(view, _) in app.scan_tabs() {
+        for (view, _) in app.scan_tabs() {
             app.view = view;
             terminal.draw(|frame| app.draw(frame))?;
             assert!(!screen_text(&terminal).contains("Reviewer:"));
@@ -592,7 +594,7 @@ fn frustration_observations_are_visible_in_both_themes_and_sizes()
             } else {
                 &[
                     "Session friction",
-                    "Corrections",
+                    "After failures",
                     "Repeats",
                     "Aborts",
                     "Fail streaks",
@@ -2383,5 +2385,109 @@ fn implementation_review_replays_and_applies_guardrail_rule()
             .iter()
             .any(|rule| rule.name == "gentrail:fix-break-identical-retries")
     );
+    Ok(())
+}
+
+fn named_problems() -> Vec<gentrail_core::findings::Problem> {
+    use gentrail_core::findings::{ModelCalls, Problem, PurposeSpend, SessionRow, ToolDenials};
+    use gentrail_core::report::{CallOutcomes, SupportingUsage};
+    vec![
+        Problem::FailingModel {
+            model: "made-up-large".into(),
+            agents: vec![ModelCalls {
+                agent: Source::Omp,
+                calls: 120,
+                failed: 36,
+            }],
+            others: Some(CallOutcomes {
+                calls: 480,
+                failed: 12,
+            }),
+        },
+        Problem::BackgroundSpend {
+            purpose: "composer-prediction".into(),
+            agents: vec![PurposeSpend {
+                agent: Source::Omp,
+                usage: SupportingUsage {
+                    requests: 640,
+                    tokens: 2_000_000,
+                    cost_micros: 6_250_000,
+                    unpriced_tokens: 0,
+                },
+            }],
+        },
+        Problem::ApprovalDeadEnd {
+            tool: "made_up_eval".into(),
+            agents: vec![ToolDenials {
+                agent: Source::Omp,
+                requests: 14,
+                denied: 14,
+            }],
+        },
+        Problem::SessionCosts {
+            priced: 20,
+            unknown: 1,
+            total_micros: 52_000_000,
+            top_sessions: 2,
+            top_micros: 40_000_000,
+            sessions: [(25_000_000, "made-up-shop"), (15_000_000, "made-up-api")]
+                .map(|(cost_micros, project)| SessionRow {
+                    agent: Source::Pi,
+                    project: project.into(),
+                    date: chrono::NaiveDate::from_ymd_opt(2026, 1, 20),
+                    cost_micros,
+                })
+                .into(),
+        },
+    ]
+}
+
+fn app_with_problems() -> App {
+    let mut app = app(Theme::Dark);
+    if let ScanState::Ready(analysis) = &mut app.scan {
+        analysis.report.problems = named_problems();
+    }
+    app
+}
+
+#[test]
+fn named_problems_have_their_own_page() -> Result<(), Box<dyn std::error::Error>> {
+    for (name, width, height) in [("narrow", 90, 40), ("wide", 150, 40)] {
+        let mut app = app_with_problems();
+        let mut terminal = Terminal::new(TestBackend::new(width, height))?;
+        terminal.draw(|frame| app.draw(frame))?;
+        assert!(screen_text(&terminal).contains("5 Problems (4)"));
+        press(&mut app, KeyCode::Char('5'));
+        terminal.draw(|frame| app.draw(frame))?;
+        insta::assert_snapshot!(format!("problems_{name}"), screen_text(&terminal));
+    }
+    Ok(())
+}
+
+#[test]
+fn a_scan_without_problems_has_no_problems_page() -> Result<(), Box<dyn std::error::Error>> {
+    let mut app = app(Theme::Dark);
+    let mut terminal = Terminal::new(TestBackend::new(150, 40))?;
+    terminal.draw(|frame| app.draw(frame))?;
+    assert!(!screen_text(&terminal).contains("Problems"));
+    press(&mut app, KeyCode::Char('5'));
+    assert!(app.view == View::ScanDetails);
+    Ok(())
+}
+
+#[test]
+fn a_short_screen_reaches_the_problems_by_tabs() -> Result<(), Box<dyn std::error::Error>> {
+    let mut app = app_with_problems();
+    let mut terminal = Terminal::new(TestBackend::new(90, 13))?;
+    terminal.draw(|frame| app.draw(frame))?;
+    assert!(screen_text(&terminal).contains("Scan details   Problems"));
+    press(&mut app, KeyCode::Right);
+    assert!(app.view == View::Problems);
+    terminal.draw(|frame| app.draw(frame))?;
+    assert!(screen_text(&terminal).contains("A model fails often: made-up-large"));
+    // The page scrolls to its end.
+    press(&mut app, KeyCode::End);
+    terminal.draw(|frame| app.draw(frame))?;
+    assert!(screen_text(&terminal).contains("Step: Open these sessions"));
     Ok(())
 }

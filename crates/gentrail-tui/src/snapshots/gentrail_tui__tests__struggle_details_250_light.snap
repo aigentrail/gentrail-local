@@ -1,5 +1,5 @@
 ---
-source: src/tui_tests.rs
+source: crates/gentrail-tui/src/tests.rs
 expression: terminal.backend().buffer()
 ---
 Buffer {
@@ -15,7 +15,7 @@ Buffer {
         "  1 See   2 Optimize   3 Control   4 Settings                                                                                                                                                                                        ✓ 8 logs · 0 sources ",
         "──────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────",
         "                                                                                                                                                                                                                                                          ",
-        " 29 calls  ·  8 sessions  ·  5 failures  ·  17.24% failure rate  ·  30 days  ·  9 failure streaks  ·  3 retry loops  ·  7 rapid aborts  ·  5 repeated prompts  ·  3 corrections                                                                           ",
+        " 29 calls  ·  8 sessions  ·  5 failures  ·  17.24% failure rate  ·  30 days  ·  9 failure streaks  ·  3 retry loops  ·  7 rapid aborts  ·  5 repeated prompts  ·  3 messages after a failed call                                                          ",
         " 0 projects  ·  tokens unknown  ·  est. spend unknown  ·  savings unknown                                                                                                                                                                                 ",
         "                                                                                                                                                                                                                                                          ",
         "  SEE ─────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────── ",
@@ -106,7 +106,7 @@ Buffer {
         x: 140, y: 10, fg: Rgb(104, 107, 118), bg: Reset, modifier: NONE,
         x: 162, y: 10, fg: Rgb(143, 98, 0), bg: Reset, modifier: BOLD,
         x: 163, y: 10, fg: Rgb(104, 107, 118), bg: Reset, modifier: NONE,
-        x: 175, y: 10, fg: Rgb(25, 26, 32), bg: Reset, modifier: NONE,
+        x: 192, y: 10, fg: Rgb(25, 26, 32), bg: Reset, modifier: NONE,
         x: 1, y: 11, fg: Rgb(25, 26, 32), bg: Reset, modifier: BOLD,
         x: 2, y: 11, fg: Rgb(104, 107, 118), bg: Reset, modifier: NONE,
         x: 23, y: 11, fg: Rgb(28, 42, 252), bg: Reset, modifier: BOLD,

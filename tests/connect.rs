@@ -35,6 +35,11 @@ fn dry_run_and_decline_keep_exact_redacted_summary_local() -> Result<(), Box<dyn
     let mut counts: serde_json::Value = serde_json::from_slice(&scan.stdout)?;
     let usage = counts.as_object_mut().and_then(|scan| scan.remove("usage"));
     assert!(usage.is_some());
+    // Nor the problems, which have names.
+    let findings = counts
+        .as_object_mut()
+        .and_then(|scan| scan.remove("findings"));
+    assert_eq!(findings, Some(serde_json::json!([])));
     // Nor the coverage of each agent.
     let agents = counts["coverage"]
         .as_object_mut()

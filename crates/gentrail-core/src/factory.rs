@@ -144,7 +144,7 @@ pub fn default_scorers() -> Vec<ScorerRule> {
         },
         ScorerRule {
             id: "user-corrections".into(),
-            name: "User corrections & rework".into(),
+            name: "Messages after a failed call".into(),
             metric: ScorerMetric::CorrectionTurns,
             threshold: 1,
             gate: GateAction::AskFirst,
@@ -242,7 +242,7 @@ pub fn score_analysis(analysis: &Analysis, config: &FactoryConfig) -> Vec<Scored
             ScorerMetric::CorrectionTurns => (
                 total.frustration.correction_turns,
                 format!(
-                    "{} corrections",
+                    "{} messages",
                     format_count(total.frustration.correction_turns)
                 ),
             ),
@@ -370,6 +370,8 @@ mod tests {
                 diagnostics: Default::default(),
                 projects: Default::default(),
                 by_agent: Default::default(),
+                facts: Default::default(),
+                problems: Vec::new(),
             })
         };
 
@@ -474,6 +476,8 @@ mod tests {
             diagnostics: Default::default(),
             projects: Default::default(),
             by_agent: Default::default(),
+            facts: Default::default(),
+            problems: Vec::new(),
         });
         let findings = score_analysis(&analysis, &config);
         let expected = (failures * 100 / calls) >= u64::from(min_rate_pct) && failures >= threshold;

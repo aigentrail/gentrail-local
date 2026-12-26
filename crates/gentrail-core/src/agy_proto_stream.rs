@@ -1342,6 +1342,8 @@ mod tests {
             diagnostics: Default::default(),
             projects: Default::default(),
             by_agent: Default::default(),
+            facts: Default::default(),
+            problems: Vec::new(),
         };
 
         let mut prost_report = base_report();

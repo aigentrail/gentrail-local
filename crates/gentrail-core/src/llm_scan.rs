@@ -51,7 +51,7 @@ pub fn build_evidence_packet(analysis: &Analysis, home: &Path) -> String {
         }
     ));
     out.push_str(&format!(
-        "- Friction: {} correction turns, {} repeated prompts, {} rapid aborts, {} failure streaks\n",
+        "- Friction: {} messages after a failed call, {} repeated prompts, {} rapid aborts, {} failure streaks\n",
         total.frustration.correction_turns,
         total.frustration.repeated_prompts,
         total.frustration.rapid_aborts,
@@ -139,7 +139,7 @@ pub fn build_evidence_packet(analysis: &Analysis, home: &Path) -> String {
     out.push_str(
         "\n## Task\n\
         Use the pre-scan index above as a head start AND inspect the actual session logs, \
-        tool errors, user correction turns, AGENTS.md, skills, and hook configs freely — do not \
+        tool errors, user messages after failures, AGENTS.md, skills, and hook configs freely — do not \
         rely only on the summary counts above. Find the highest-leverage improvements to the user's \
         harness, tools, AGENTS.md, skills, or hooks.\n\
         IMPORTANT: Compare recurring failures against the existing instruction files listed above. \

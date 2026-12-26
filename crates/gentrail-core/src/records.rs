@@ -896,9 +896,10 @@ impl RecordState {
             return;
         };
         if let Some(approved) = data["approved"].as_bool() {
-            let tool = ToolClass::from_name(data["toolName"].as_str().unwrap_or_default());
+            let name = data["toolName"].as_str().unwrap_or_default();
             let reason = data["reason"].as_str().unwrap_or_default();
-            self.diagnostics.approval(tool, approved, reason);
+            self.diagnostics
+                .approval(ToolClass::from_name(name), name, approved, reason);
         }
     }
 
@@ -1645,6 +1646,8 @@ mod tests {
             diagnostics: crate::agent::Diagnostics::default(),
             projects: Default::default(),
             by_agent: Default::default(),
+            facts: Default::default(),
+            problems: Vec::new(),
         }
     }
 

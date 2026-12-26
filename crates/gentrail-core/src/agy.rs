@@ -1150,6 +1150,8 @@ mod tests {
             diagnostics: crate::agent::Diagnostics::default(),
             projects: Default::default(),
             by_agent: Default::default(),
+            facts: Default::default(),
+            problems: Vec::new(),
         }
     }
 
