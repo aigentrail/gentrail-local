@@ -14,7 +14,7 @@ use std::path::Path;
 use std::time::SystemTime;
 
 pub(crate) const RECORD_BYTES_MAX: usize = crate::pii::RECORD_BYTES_MAX;
-const ANALYSIS_VERSION: &str = "analysis-v31";
+const ANALYSIS_VERSION: &str = "analysis-v32";
 const PREFIX_HASH_WINDOW: usize = 4096;
 const LINE_READER_CAPACITY: usize = 64 * 1024;
 const DEPTH_MAX: u32 = 32;
@@ -646,6 +646,16 @@ fn source_counts_mut(report: &mut Report, source: Source) -> &mut Counts {
     }
 }
 
+/// Ties the files of omp subagents to their session.
+fn place_sessions(report: &mut Report, source: Source, path: &Path) {
+    if source == Source::Omp {
+        let projects = report.projects.values_mut();
+        for checks in projects.flat_map(|project| &mut project.checks) {
+            checks.place(path);
+        }
+    }
+}
+
 fn process_pending_transcript(
     mut item: PendingTranscript,
     template: &Report,
@@ -795,6 +805,7 @@ fn process_pending_transcript(
             }
         }
     }
+    place_sessions(&mut file_report, source, &item.disk_path);
     Ok(ScannedPayload {
         item,
         file_report,
@@ -1121,6 +1132,7 @@ fn scan_directory(
                     }
                 }
             }
+            place_sessions(&mut file_report, source, &dir_path.join(&name));
             if let Some(history) = cache.history.as_mut() {
                 let after = transcript
                     .metadata()

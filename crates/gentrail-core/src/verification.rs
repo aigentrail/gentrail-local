@@ -14,6 +14,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use std::collections::BTreeMap;
+use std::path::Path;
 
 const DEPTH_MAX: u8 = 4;
 const SEGMENTS_MAX: usize = 64;
@@ -337,6 +338,18 @@ pub struct Timeline {
     unchecked_ship: Option<At>,
     /// Something that can change files and that we can't read.
     unseen: Option<At>,
+    /// Latest call of a subagent. Its edits are unseen without its file.
+    delegated: Option<At>,
+}
+
+/// omp calls a session file `<time>_<id>.jsonl`. The files of its subagents are
+/// in the folder beside it, `<time>_<id>/<name>.jsonl`.
+fn is_omp_session(name: &str) -> bool {
+    let bytes = name.as_bytes();
+    bytes.first().is_some_and(u8::is_ascii_digit)
+        && bytes.get(4) == Some(&b'-')
+        && bytes.get(10) == Some(&b'T')
+        && name.contains('_')
 }
 
 fn id_key(id: &str) -> [u8; 16] {
@@ -363,6 +376,29 @@ impl Timeline {
         self.parent = Some(id_key(parent));
     }
 
+    /// Finds the session of an omp file by its place, since omp doesn't name it in
+    /// the file. A file that is already known keeps its session.
+    pub(crate) fn place(&mut self, path: &Path) {
+        if self.id.is_some() || self.parent.is_some_and(|parent| parent != id_key("")) {
+            return;
+        }
+        // A subagent can have subagents, so the outermost folder counts.
+        let above = path
+            .ancestors()
+            .skip(1)
+            .filter_map(|folder| folder.file_name()?.to_str())
+            .filter(|name| is_omp_session(name))
+            .last();
+        if let Some(session) = above {
+            self.mark_subagent(session);
+        } else if let Some((session, _)) = path
+            .file_name()
+            .and_then(|name| name.to_str()?.split_once(".jsonl"))
+        {
+            self.id = Some(id_key(session));
+        }
+    }
+
     fn is_subagent(&self) -> bool {
         self.subagent || (self.parent.is_some() && !self.main)
     }
@@ -382,7 +418,7 @@ impl Timeline {
         let failed = failed.filter(|_| !never_ran);
         match *act {
             Act::Nothing => {}
-            Act::Subagent => self.unseen(at),
+            Act::Subagent => self.delegated = self.delegated.max(Some(at)),
             // A failed edit changed nothing.
             Act::Edit { docs: true } if failed != Some(true) => self.docs = true,
             Act::Edit { docs: false } if failed != Some(true) => {
@@ -439,6 +475,8 @@ impl Timeline {
         }
         self.unchecked_ship = self.unchecked_ship.max(other.unchecked_ship);
         self.unseen = self.unseen.max(other.unseen);
+        // The files of the subagents are here, so their edits are known.
+        self.delegated = None;
     }
 
     /// `None` for a session without an edit.
@@ -480,8 +518,9 @@ impl Timeline {
             })
         };
         let judged = last_test.max(last_weaker).unwrap_or(edit);
+        let unseen = self.unseen.max(self.delegated);
         Some(match state {
-            State::Verified | State::NotVerified if self.unseen > Some(judged) => {
+            State::Verified | State::NotVerified if unseen > Some(judged) => {
                 State::Unknown(Reason::IncompleteData)
             }
             state => state,

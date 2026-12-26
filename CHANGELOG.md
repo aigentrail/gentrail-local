@@ -57,6 +57,10 @@ and this project adheres to
 
 ### Fixed
 
+- "Tested after the last edit" counts the edits and tests of omp subagents for
+  the session that started them. Each subagent counted as a session of its own,
+  so its edits showed as unknown even when the main session tested them. The
+  next scan reads your sessions again.
 - The percentages of named problems are rounded. 69.95% was shown as 69%.
 - A suggestion that you undo and apply again gets a new start date. It kept the
   first one, so sessions without the change counted as sessions after it, and
