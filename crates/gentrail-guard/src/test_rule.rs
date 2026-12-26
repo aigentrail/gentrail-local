@@ -312,19 +312,22 @@ impl Policy {
         };
         let directory =
             gentrail_core::scan::open_home(parent).map_err(|_| "Cannot access audit directory")?;
-        let file = match directory.open_with(
-            "hook-events.jsonl",
-            gentrail_core::hook_files::private_options().read(true),
-        ) {
-            Ok(file) => file,
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
-                return Ok("No hook events recorded yet.".into());
+        let mut files = Vec::new();
+        for name in [hook::AUDIT_OLD, hook::AUDIT] {
+            let options = &mut gentrail_core::hook_files::private_options();
+            let file = match directory.open_with(name, options.read(true)) {
+                Ok(file) => file,
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => continue,
+                _ => return Err("Cannot open hook audit".into()),
+            };
+            let metadata = file.metadata().map_err(|_| "Cannot inspect audit")?;
+            if !metadata.is_file() || metadata.len() > hook::AUDIT_MAX {
+                return Err("Hook audit unavailable".into());
             }
-            _ => return Err("Cannot open hook audit".into()),
-        };
-        let metadata = file.metadata().map_err(|_| "Cannot inspect audit")?;
-        if !metadata.is_file() || metadata.len() >= 8 << 20 {
-            return Err("Hook audit full or unavailable".into());
+            files.push(BufReader::new(file.take(hook::AUDIT_MAX)));
+        }
+        if files.is_empty() {
+            return Ok("No hook events recorded yet.".into());
         }
         let mut calls = 0;
         let mut matches = 0;
@@ -336,7 +339,7 @@ impl Policy {
             python3: Option<Decision>,
             mode: String,
         }
-        for line in BufReader::new(file.take(8 << 20)).lines() {
+        for line in files.into_iter().flat_map(BufRead::lines) {
             let row: Row = serde_json::from_str(&line.map_err(|_| "Cannot read audit")?)
                 .map_err(|_| "Incomplete hook audit")?;
             if let Some(d) = (if self.tool == Tool::PiPython {
@@ -747,13 +750,17 @@ mod properties {
                     Outcome::Allow
                 ));
                 let n = u32::from(same_session && same_target);
-                assert_eq!(
-                    policy.audit().unwrap(),
-                    format!(
-                        "1 warned · {n} retried via Nix · 0 repeated · {} unclear",
-                        1 - n
-                    )
+                let expected = format!(
+                    "1 warned · {n} retried via Nix · 0 repeated · {} unclear",
+                    1 - n
                 );
+                assert_eq!(policy.audit().unwrap(), expected);
+                // The full file before the current one counts too.
+                let log = path.with_file_name(hook::AUDIT);
+                let old = path.with_file_name(hook::AUDIT_OLD);
+                fs::rename(&log, &old).unwrap();
+                assert_eq!(policy.audit().unwrap(), expected);
+                fs::rename(&old, &log).unwrap();
             }
             if stage == Stage::Observe {
                 let audit = fs::read_to_string(path.with_file_name("hook-events.jsonl")).unwrap();
