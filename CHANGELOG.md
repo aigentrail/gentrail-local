@@ -8,6 +8,19 @@ and this project adheres to
 
 ## [Unreleased]
 
+### Added
+
+- **New data is uploaded for omp.** If omp is connected to a workspace, its live
+  reports, `gentrail history-import` and `gentrail saas sync` now also send how
+  many requests omp made beside the conversation, by purpose, and what they
+  cost, and how many approvals of each tool there were and how many nobody could
+  answer. Only you can see these numbers, on your own Gentrail Home: not your
+  organization and not its admins. The purpose is a word from a fixed list, and
+  anything else is sent as `other`. Prompts, replies, commands, file names and
+  error texts are never part of it. Until now, these counts stayed on your
+  computer. See
+  [Extra requests and approvals of omp](docs/guide.md#extra-requests-and-approvals-of-omp).
+
 ## [0.8.14] - 2026-12-26
 
 ### Added

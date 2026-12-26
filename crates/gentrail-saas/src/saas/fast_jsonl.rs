@@ -78,6 +78,13 @@ pub(super) struct FastLine<'a> {
     /// Only on omp's `model_usage` records, and raw for the same reason.
     #[serde(rename = "stopReason", default, borrow)]
     pub stop_reason: Option<&'a RawValue>,
+    #[serde(default, borrow)]
+    pub purpose: Option<&'a RawValue>,
+    /// Only on omp's `custom` records, and raw for the same reason.
+    #[serde(rename = "customType", default, borrow)]
+    pub custom_type: Option<&'a RawValue>,
+    #[serde(default, borrow)]
+    pub data: Option<&'a RawValue>,
     #[serde(
         rename = "parentToolCallId",
         default,

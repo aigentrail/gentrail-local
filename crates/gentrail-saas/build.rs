@@ -31,6 +31,7 @@ const COLLECTOR_FILES: &[&str] = &[
     "src/saas/multi.rs",
     "src/saas/otlp_proto.rs",
     "src/saas/receipts.rs",
+    "src/saas/side_counts.rs",
     "src/saas/upload.rs",
 ];
 

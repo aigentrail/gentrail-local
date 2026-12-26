@@ -365,7 +365,9 @@ share an entry when the name and the step are the same, with the counts of each.
 
 Names come from your session files, so Gentrail treats them as text only. It
 shows them shortened and on one line, never writes them into an instruction file
-or a prompt for an agent, and doesn't upload these entries.
+or a prompt for an agent, and doesn't upload these entries. The counts behind
+omp's two, [extra requests and approvals](#extra-requests-and-approvals-of-omp),
+are sent with its usage records, and only you can see them, on your own Home.
 
 Six suggestions are off for now. They came from the messages that you sent after
 a failed call, so a thank-you counted too. The reports call that count by this
@@ -656,8 +658,9 @@ import. These are model calls outside the conversation, such as session titles,
 web search and compaction. A request that shares its ID and time with an
 included one counts as already counted. The rest are listed as not included.
 They are never uploaded as usage, and their recorded cost isn’t a confirmed
-extra charge. Other agents don’t record these calls. The JSON report has the
-same totals under `supporting_requests`.
+extra charge. Only their number and cost by purpose
+[are sent](#extra-requests-and-approvals-of-omp). Other agents don’t record
+these calls. The JSON report has the same totals under `supporting_requests`.
 
 Each uploaded usage record names the session's project when your organization
 allows it. The name is the last part of the working folder, such as `acme-api`.
@@ -671,7 +674,7 @@ failed calls record no tokens and have no record of their own. The supporting
 requests of omp have none either. The next usage record of the same session says
 how many of these calls there were and how many failed, by model. Calls after
 the last answer are sent once the session goes on. The error itself is never
-sent, and neither is the purpose of a supporting request.
+sent.
 
 A tool call also says how many characters of text its output had, but never the
 text. The number is left out if the history doesn't show the whole text, for
@@ -720,11 +723,12 @@ response a few seconds after it finishes. This runs in a separate process, so
 the agent doesn't wait for it. The report is the record that a history import
 would send for the same response, so a later import doesn't count it twice. It
 has the model, token counts, failed calls, time, session IDs and, if your
-organization allows it, the project folder name. It never has prompts, replies
-or paths. Counts that the agent didn't record are left out. To recognize the
-response later, Gentrail notes hashed IDs in `~/.gentrail/live-usage`. If a
-report fails, the next import sends the record. Other agents report token usage
-only through history imports.
+organization allows it, the project folder name. For omp it also has the counts
+of [extra requests and approvals](#extra-requests-and-approvals-of-omp). It
+never has prompts, replies or paths. Counts that the agent didn't record are
+left out. To recognize the response later, Gentrail notes hashed IDs in
+`~/.gentrail/live-usage`. If a report fails, the next import sends the record.
+Other agents report token usage only through history imports.
 
 User-level hook setup and status honor `CLAUDE_CONFIG_DIR`, `CODEX_HOME` and
 `PI_CODING_AGENT_DIR`. An explicit `--home` takes priority. These hook locations
@@ -782,20 +786,21 @@ as a used-up quota, blocks the call with either setting.
 A scan on this computer and the web app read the same activity in different
 ways. These differences are normal:
 
-| Number                        | This computer                                                                  | Web app                                                                                                                                                                       |
-| ----------------------------- | ------------------------------------------------------------------------------ | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| Which activity                | The session files in the folders that you scan, for the 30 days up to the scan | Only what was sent: the history that you imported and the reports of connected hooks, up to the last update of the page                                                       |
-| Sessions                      | A subagent with its own session file is a session                              | A subagent is part of the session that started it                                                                                                                             |
-| Tasks                         | Each of your prompts                                                           | Each prompt with recorded token use                                                                                                                                           |
-| Tokens                        | With the requests that omp makes beside the conversation, such as for titles   | Without them                                                                                                                                                                  |
-| Spend                         | The cost that the agent recorded, or else the list price                       | Always the list price. A model without one has no cost                                                                                                                        |
-| Cache writes in the spend     | The list price of a cache write, or the input price if there is none           | 1.25 times the input price, or the input price for OpenAI models                                                                                                              |
-| Repeated calls                | The same call fails 3 times in a row                                           | The same call 3 times in a row, also if it works. The failed ones are shown apart                                                                                             |
-| Risky actions                 | Calls with a risky command                                                     | The same, and calls with card numbers, IDs or secrets                                                                                                                         |
-| Risky commands in long text   | The whole command is checked                                                   | Only the sent part is checked: up to 400 characters, without long quoted text and heredocs. An import leaves out Codex `exec` scripts. With `--strip-args` nothing is checked |
-| Personal data                 | Tool outputs with a match, also email addresses                                | Card numbers, IDs and secrets in the calls that were sent, but no email addresses                                                                                             |
-| Failed model calls            | All that the agent recorded                                                    | Failures after the last answer of a session are missing until the session goes on                                                                                             |
-| Reasons for failed tool calls | Read from the output                                                           | Often not recorded, because the output isn't sent                                                                                                                             |
+| Number                              | This computer                                                                  | Web app                                                                                                                                                                       |
+| ----------------------------------- | ------------------------------------------------------------------------------ | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| Which activity                      | The session files in the folders that you scan, for the 30 days up to the scan | Only what was sent: the history that you imported and the reports of connected hooks, up to the last update of the page                                                       |
+| Sessions                            | A subagent with its own session file is a session                              | A subagent is part of the session that started it                                                                                                                             |
+| Tasks                               | Each of your prompts                                                           | Each prompt with recorded token use                                                                                                                                           |
+| Tokens                              | With the requests that omp makes beside the conversation, such as for titles   | Without them                                                                                                                                                                  |
+| Spend                               | The cost that the agent recorded, or else the list price                       | Always the list price. A model without one has no cost                                                                                                                        |
+| Cache writes in the spend           | The list price of a cache write, or the input price if there is none           | 1.25 times the input price, or the input price for OpenAI models                                                                                                              |
+| Repeated calls                      | The same call fails 3 times in a row                                           | The same call 3 times in a row, also if it works. The failed ones are shown apart                                                                                             |
+| Risky actions                       | Calls with a risky command                                                     | The same, and calls with card numbers, IDs or secrets                                                                                                                         |
+| Risky commands in long text         | The whole command is checked                                                   | Only the sent part is checked: up to 400 characters, without long quoted text and heredocs. An import leaves out Codex `exec` scripts. With `--strip-args` nothing is checked |
+| Personal data                       | Tool outputs with a match, also email addresses                                | Card numbers, IDs and secrets in the calls that were sent, but no email addresses                                                                                             |
+| Failed model calls                  | All that the agent recorded                                                    | Failures after the last answer of a session are missing until the session goes on                                                                                             |
+| Extra requests and approvals of omp | All in the session files, also those that a fork copied                        | Without copies in a fork, and without those after the last answer of a session until it goes on, so it says "at least"                                                        |
+| Reasons for failed tool calls       | Read from the output                                                           | Often not recorded, because the output isn't sent                                                                                                                             |
 
 ### Risky actions
 
@@ -820,6 +825,37 @@ destructive actions can stop, and the others.
 Only commands count. The text of a file, a search, a commit message or an `echo`
 that mentions `rm -rf` doesn't. Gentrail can still count a mention in another
 place, such as a Python string or a Codex `exec` script.
+
+## Extra requests and approvals of omp
+
+omp makes requests beside the conversation, such as for titles and predictions,
+and records how each approval of a tool call ended. Scans count both on your
+computer. Starting with the next release after 0.8.14, Gentrail also sends these
+counts to your workspace, so that your own Gentrail Home can name a purpose that
+costs a lot or a tool whose approvals nobody could answer. Earlier versions send
+none of this.
+
+**What is sent:**
+
+- For each purpose: how many requests, what they cost, and how many have no
+  known cost. The purpose is a word from a fixed list in Gentrail, such as
+  `title` or `composer-prediction`. Any other purpose is sent as `other`.
+- For each tool: its name, how many approvals ended, and how many were denied
+  because there was no interactive UI. The name is the one that an uploaded tool
+  call already has, on one line and shortened.
+
+The prompt, the reply and the error of such a request are never sent, and
+neither is the command, the file, the arguments or the reason of an approval.
+
+**Who can see it:** only you, on your own Home. It isn't on the Home of your
+organization, in its reports or exports, and admins don't get it.
+
+**When it is sent:** with the next usage record of the same omp session. A
+connected hook, `history-import`, `saas sync` and `gentrail setup --import yes`
+all send it. There is no separate setting. What comes after the last answer of a
+session waits until the session goes on, and the entries that a fork copied from
+its parent are left out. So Home says "at least". A server that doesn't know
+these counts ignores them.
 
 ## Plan limits
 
@@ -1010,13 +1046,16 @@ Gentrail runs offline by default. These actions have separate opt-in boundaries:
   shortened and masked arguments, policy checks, outcomes and the number of
   characters of each tool's output, but not the output. For omp and pi it also
   sends the model name, token counts and time of each response, and how many
-  model calls failed. History imports may include these for every agent. Command
-  text and paths can still contain sensitive data. Use `--strip-args` on
-  `history-import` or `saas sync` to omit arguments. Hosted setup installs
-  hooks. History upload during setup requires `--import yes`. Use `--import no`
-  to skip the history scan. Omitting the flag previews history locally. For
-  Codex and Claude Code it also sends how much of your plan limits is used,
-  which only you can see. `gentrail plan-limits off` [stops that](#plan-limits).
+  model calls failed. For omp it also sends how many
+  [extra requests and approvals](#extra-requests-and-approvals-of-omp) there
+  were and what the requests cost, which only you can see. History imports may
+  include these for every agent. Command text and paths can still contain
+  sensitive data. Use `--strip-args` on `history-import` or `saas sync` to omit
+  arguments. Hosted setup installs hooks. History upload during setup requires
+  `--import yes`. Use `--import no` to skip the history scan. Omitting the flag
+  previews history locally. For Codex and Claude Code it also sends how much of
+  your plan limits is used, which only you can see. `gentrail plan-limits off`
+  [stops that](#plan-limits).
 - **Summary upload:** `gentrail connect` saves and previews aggregate JSON
   locally. Upload requires an explicit HTTPS endpoint and confirmation, or
   `--yes`. `gentrail connect --dry-run --output summary.json` writes a preview

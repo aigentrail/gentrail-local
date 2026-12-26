@@ -32,7 +32,7 @@ const SESSION_ROWS_MAX: usize = 10;
 const NAME_CHARS_MAX: usize = 64;
 
 /// A name as plain text on one line, shortened.
-pub(crate) fn plain_name(name: &str) -> String {
+pub fn plain_name(name: &str) -> String {
     // Characters that are invisible or change the direction of the text.
     let hidden = |c: char| {
         matches!(c,

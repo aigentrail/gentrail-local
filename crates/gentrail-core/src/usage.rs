@@ -1,7 +1,7 @@
 //! Token and spend totals. Every page and the JSON output read them here. A total
 //! that the logs don't support is `None` with a reason, never zero.
 use crate::agent::{Approvals, Denial, Diagnostics, RiskPattern, ToolClass};
-use crate::model_prices;
+use crate::model_prices::{self, ModelPrice};
 use crate::report::{
     CallOutcomes, Counts, Coverage, LARGE_OUTPUT_CHARACTERS, OutputSizes, PlanLimit,
     ProjectMetrics, Report, Source, SupportingUsage, format_count,
@@ -68,7 +68,7 @@ const PURPOSES_MAX: usize = 32;
 
 /// The label of a request beside the conversation. Text from the log only passes
 /// if it can't be more than a label.
-pub(crate) fn supporting_purpose(label: Option<&str>) -> String {
+pub fn supporting_purpose(label: Option<&str>) -> String {
     label
         .filter(|label| (1..=40).contains(&label.len()))
         .filter(|label| {
@@ -78,6 +78,19 @@ pub(crate) fn supporting_purpose(label: Option<&str>) -> String {
         })
         .unwrap_or(UNKNOWN_PURPOSE)
         .to_owned()
+}
+
+/// What a request cost: what the agent recorded, or else the list price. None
+/// when nobody knows it.
+pub fn request_cost_micros(
+    recorded_micros: u64,
+    price: Option<&ModelPrice>,
+    tokens: &Tokens,
+) -> Option<u64> {
+    // Agents record zero when they don't know the price themselves.
+    Some(recorded_micros)
+        .filter(|micros| *micros > 0)
+        .or_else(|| price.map(|price| price.cost_micros(tokens)))
 }
 
 impl Response {
@@ -111,10 +124,7 @@ impl Response {
             .saturating_add(self.tokens.cache_write);
         let model = self.model.as_deref().unwrap_or_default();
         let price = model_prices::lookup(model);
-        // Agents record zero when they don't know the price themselves.
-        let cost = Some(self.recorded_micros)
-            .filter(|micros| *micros > 0)
-            .or_else(|| price.map(|price| price.cost_micros(&self.tokens)));
+        let cost = request_cost_micros(self.recorded_micros, price.as_ref(), &self.tokens);
         if let Some(purpose) = &self.purpose {
             let known = &mut session.supporting;
             let purpose = if known.len() < PURPOSES_MAX || known.contains_key(purpose) {
