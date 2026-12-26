@@ -16,6 +16,10 @@ and this project adheres to
   as unsupported, so most older Codex usage was missing. A session keeps its
   identity when it is compressed, so importing it again counts nothing twice. A
   damaged compressed file is skipped and reported.
+- `replay`, the rule preview in the terminal UI and the MCP tool `replay_rule`
+  now read Codex history. They found no Codex calls before, so every rule showed
+  0 matches there. Calls have the names and inputs that Codex gives its hooks,
+  such as `Bash` for shell commands. Compressed sessions are read too.
 - `history-import` and `saas sync` no longer fail when there is nothing to send
   and Gentrail can't say whether your organization allows folder names. If there
   is something to send, they still stop before uploading anything.
