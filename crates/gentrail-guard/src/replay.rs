@@ -502,13 +502,13 @@ mod tests {
         }
 
         // The fixture has one call. A second form of the same session adds nothing.
-        let compressed = include_bytes!(concat!(
+        let compressed = fs::read(concat!(
             env!("CARGO_MANIFEST_DIR"),
             "/../../tests/fixtures/codex.jsonl.zst"
-        ));
-        fs::write(sessions.join("rollout-a.jsonl.zst"), compressed)?;
+        ))?;
+        fs::write(sessions.join("rollout-a.jsonl.zst"), &compressed)?;
         assert_eq!(replay_cel(home, "true")?, all);
-        fs::write(sessions.join("rollout-b.jsonl.zst"), compressed)?;
+        fs::write(sessions.join("rollout-b.jsonl.zst"), &compressed)?;
         let more = replay_cel(home, "e.tool_input.command == 'echo private-canary'")?;
         assert_eq!((more.files_scanned, more.matched_calls), (2, 1));
 
