@@ -14,10 +14,6 @@ concurrency:
 permissions:
   contents: read
 
-env:
-  CARGO_BUILD_JOBS: 8
-  RUSTUP_TOOLCHAIN: 1.99.1
-
 jobs:
   gate:
     # Dispatch and pull request CI runs also reach this workflow. Only a push run
@@ -64,21 +60,43 @@ jobs:
             echo "url=${run#* }"
           } >> "$GITHUB_OUTPUT"
 
-  build-linux:
+  build:
     needs: gate
     if: needs.gate.outputs.sha != ''
     strategy:
       fail-fast: false
       matrix:
         include:
-          - arch: x86_64
+          - id: linux-x86_64
+            os: linux
             config: release-linux-x86_64
             artifact: gentrail-linux-x86_64
+            binary: gentrail
             machine: Advanced Micro Devices X86-64
-          - arch: arm64
+          - id: linux-arm64
+            os: linux
             config: release-linux-arm64
             artifact: gentrail-linux-aarch64
+            binary: gentrail
             machine: AArch64
+          - id: darwin-arm64
+            os: darwin
+            config: release-darwin-arm64
+            artifact: gentrail-darwin-arm64
+            binary: gentrail
+            machine: Mach-O 64-bit arm64 executable
+          - id: darwin-x86_64
+            os: darwin
+            config: release-darwin-x86_64
+            artifact: gentrail-darwin-x86_64
+            binary: gentrail
+            machine: Mach-O 64-bit x86_64 executable
+          - id: windows-x86_64
+            os: windows
+            config: release-windows-x86_64
+            artifact: gentrail-windows-x86_64
+            binary: gentrail.exe
+            machine: PE32+ executable
     runs-on: ubuntu-24.04
     timeout-minutes: 30
     env:
@@ -92,87 +110,63 @@ jobs:
         with:
           bazelisk-cache: true
           repository-cache: true
-          disk-cache: release-linux-${{ matrix.arch }}
+          disk-cache: release-${{ matrix.id }}
           cache-save: true
-      - name: Build and package static Linux executable
+      - name: Build and package ${{ matrix.artifact }}
         env:
+          TARGET_OS: ${{ matrix.os }}
           CONFIG: ${{ matrix.config }}
           ARTIFACT: ${{ matrix.artifact }}
+          BINARY: ${{ matrix.binary }}
           MACHINE: ${{ matrix.machine }}
         run: |
           set -euo pipefail
           mkdir -p dist
           bazel build --config=ci --config="$CONFIG" //:gentrail
           stage=$(mktemp -d)
-          install -m 755 bazel-bin/gentrail "$stage/gentrail"
-          readelf -h "$stage/gentrail" | grep -Fq "$MACHINE"
-          readelf -l "$stage/gentrail" > program-headers.txt
-          readelf -d "$stage/gentrail" > dynamic-section.txt
-          if grep -q INTERP program-headers.txt || grep -q NEEDED dynamic-section.txt; then
-            echo "Linux executable $ARTIFACT is not static" >&2
-            exit 1
-          fi
+          install -m 755 "bazel-bin/$BINARY" "$stage/$BINARY"
+          case "$TARGET_OS" in
+            linux)
+              readelf -h "$stage/$BINARY" | grep -Fq "$MACHINE"
+              readelf -l "$stage/$BINARY" > program-headers.txt
+              readelf -d "$stage/$BINARY" > dynamic-section.txt
+              if grep -q INTERP program-headers.txt || grep -q NEEDED dynamic-section.txt; then
+                echo "Linux executable $ARTIFACT is not static" >&2
+                exit 1
+              fi
+              ;;
+            darwin)
+              file "$stage/$BINARY" | grep -Fq "$MACHINE"
+              ;;
+            windows)
+              file "$stage/$BINARY" | grep -Fq "$MACHINE"
+              file "$stage/$BINARY" | grep -Fq "x86-64"
+              if objdump -p "$stage/$BINARY" | grep -qiE 'DLL Name:.*(libwinpthread|libgcc|libstdc)'; then
+                echo "Windows executable $ARTIFACT links non-OS MinGW runtime DLLs" >&2
+                exit 1
+              fi
+              ;;
+            *)
+              echo "Unknown target OS: $TARGET_OS" >&2
+              exit 1
+              ;;
+          esac
           if [[ "$ARTIFACT" == gentrail-linux-x86_64 ]]; then
-            "$stage/gentrail" --version | grep -F " ($GENTRAIL_BUILD)"
+            "$stage/$BINARY" --version | grep -F " ($GENTRAIL_BUILD)"
           else
-            grep -aqF " ($GENTRAIL_BUILD)" "$stage/gentrail"
+            grep -aqF " ($GENTRAIL_BUILD)" "$stage/$BINARY"
           fi
-          tar --format=ustar -C "$stage" -czf "dist/$ARTIFACT.tar.gz" gentrail
+          tar --format=ustar -C "$stage" -czf "dist/$ARTIFACT.tar.gz" "$BINARY"
           rm -rf "$stage"
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
-          name: nightly-linux-${{ matrix.arch }}
+          name: nightly-${{ matrix.id }}
           path: dist/${{ matrix.artifact }}.tar.gz
           if-no-files-found: error
           retention-days: 7
 
-  build-darwin:
-    needs: gate
-    if: needs.gate.outputs.sha != ''
-    runs-on: ubuntu-24.04
-    timeout-minutes: 30
-    env:
-      GENTRAIL_BUILD: ${{ needs.gate.outputs.build }}
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          ref: ${{ needs.gate.outputs.sha }}
-          persist-credentials: false
-      - uses: cachix/install-nix-action@3dc140bfc76c49fbd4dd958429132e3746bcb086 # v31
-        with:
-          github_access_token: ''
-      - uses: nix-community/cache-nix-action@7df957e333c1e5da7721f60227dbba6d06080569 # v7.0.2
-        with:
-          primary-key: candidate-zig-${{ hashFiles('flake.lock', 'flake.nix') }}
-          save: false
-      - name: Prepare Darwin toolchains
-        run: |
-          nix develop .#darwin -c rustup toolchain install 1.99.1 --profile minimal --no-self-update \
-            --target aarch64-apple-darwin,x86_64-apple-darwin
-      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
-        with:
-          cache-bin: false
-          key: candidate-darwin-${{ hashFiles('flake.lock', 'flake.nix') }}
-          workspaces: . -> target/zig-darwin
-      - name: Cross-compile Darwin nightly archives
-        run: |
-          set -euo pipefail
-          nix develop .#darwin -c cargo zigbuild --release --locked --bin gentrail \
-            --target aarch64-apple-darwin --target x86_64-apple-darwin
-          for arch in aarch64 x86_64; do
-            grep -aqF " ($GENTRAIL_BUILD)" "target/zig-darwin/$arch-apple-darwin/release/gentrail"
-            tar --format=ustar -C "target/zig-darwin/$arch-apple-darwin/release" \
-              -czf "gentrail-darwin-${arch/aarch64/arm64}.tar.gz" gentrail
-          done
-      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
-        with:
-          name: nightly-darwin
-          path: gentrail-darwin-*.tar.gz
-          if-no-files-found: error
-          retention-days: 7
-
   publish-nightly:
-    needs: [gate, build-linux, build-darwin]
+    needs: [gate, build]
     runs-on: ubuntu-24.04
     timeout-minutes: 10
     permissions:
@@ -193,7 +187,7 @@ jobs:
         run: |
           set -euo pipefail
           cd dist
-          assets=(gentrail-darwin-arm64.tar.gz gentrail-darwin-x86_64.tar.gz gentrail-linux-aarch64.tar.gz gentrail-linux-x86_64.tar.gz)
+          assets=(gentrail-darwin-arm64.tar.gz gentrail-darwin-x86_64.tar.gz gentrail-linux-aarch64.tar.gz gentrail-linux-x86_64.tar.gz gentrail-windows-x86_64.tar.gz)
           sha256sum "${assets[@]}" > SHA256SUMS
           cat > notes.md <<EOF
           Rolling nightly build from \`main\` (\`${SHA}\`).
@@ -203,6 +197,12 @@ jobs:
 
           \`\`\`sh
           curl -fsSL https://raw.githubusercontent.com/aigentrail/gentrail-local/main/install.sh | sh -s -- --nightly
+          \`\`\`
+
+          Windows (PowerShell):
+
+          \`\`\`powershell
+          & ([scriptblock]::Create((irm https://raw.githubusercontent.com/aigentrail/gentrail-local/main/install.ps1))) -Nightly
           \`\`\`
 
           ### Agent prompt

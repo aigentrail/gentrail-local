@@ -90,16 +90,19 @@ nix build .
 ```
 
 The Nix dev shell also provides Bazel 9 wired to `hermetic-llvm` and `rules_rs`
-for fast incremental `-O3` builds, Clippy checks, tests, and zero-sysroot static
-Linux musl releases:
+for fast incremental `-O3` builds, Clippy checks, tests, and zero-sysroot
+release cross-compilation across Linux, macOS, and Windows:
 
 ```sh
 nix develop . -c bazel test //...
 nix develop . -c bazel build --config=clippy //...
 nix develop . -c bazel build --config=opt //:gentrail
-nix develop . -c bazel build --config=opt-thinlto //:gentrail
+nix develop . -c bazel build --config=opt-ir-thinlto //:gentrail
 nix develop . -c bazel build --config=release-linux-x86_64 //:gentrail
 nix develop . -c bazel build --config=release-linux-arm64 //:gentrail
+nix develop . -c bazel build --config=release-darwin-arm64 //:gentrail
+nix develop . -c bazel build --config=release-darwin-x86_64 //:gentrail
+nix develop . -c bazel build --config=release-windows-x86_64 //:gentrail
 ```
 
 On x86-64 Linux with KVM, run the packaged TUI in a NixOS VM:
@@ -129,27 +132,22 @@ sources doesn’t rebuild dependencies. The package runs tests, formatting and
 Clippy before installation. Build tools may download dependencies. Use
 `--offline` only when the required dependencies are cached.
 
-## Build macOS binaries on Linux
+## Cross-compile release binaries on Linux
 
-From the repository root, use the separate Zig shell. It pins Zig and
-cargo-zigbuild through Nix. Rustup downloads the matching upstream compiler and
-target libraries. No Xcode SDK is required.
+Bazel cross-compiles all five release targets from Linux without an Xcode SDK,
+MinGW sysroot, or musl host toolchain via `hermetic-llvm` and `rules_rs`:
 
 ```sh
-nix develop .#darwin
-rustup toolchain install 1.99.1 --profile minimal --no-self-update \
-  --target aarch64-apple-darwin,x86_64-apple-darwin
-cargo zigbuild --release --locked --bin gentrail \
-  --target aarch64-apple-darwin --target x86_64-apple-darwin
-objdump --macho --private-headers \
-  target/zig-darwin/*-apple-darwin/release/gentrail
+nix develop . -c bazel build --config=release-darwin-arm64 //:gentrail
+nix develop . -c bazel build --config=release-darwin-x86_64 //:gentrail
+nix develop . -c bazel build --config=release-windows-x86_64 //:gentrail
 ```
 
-Rust may warn that it cannot find `xcrun`. Zig supplies the system library
-stubs. Check the Mach-O deployment targets against the native builds: macOS 11.0
-for Apple Silicon and 10.12 for Intel. These headers don't prove runtime
-compatibility. The candidate workflow checks both binaries on native Mac runners
-before uploading the tested archives.
+Check Mach-O deployment targets against the native release minimums (macOS 11.0
+for Apple Silicon and 10.12 for Intel) with
+`llvm-objdump --macho --private-headers bazel-bin/gentrail`. These headers don't
+prove runtime compatibility. The release workflow smoke-tests candidate binaries
+on native Linux, macOS, and Windows runners before publishing.
 
 ## Change and test expectations
 

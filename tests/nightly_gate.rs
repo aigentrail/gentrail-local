@@ -14,11 +14,22 @@ const URL: &str = "https://github.example/actions/runs/1";
 #[test]
 fn every_nightly_job_waits_for_the_gate() {
     for job in [
-        "  build-linux:\n    needs: gate\n    if: needs.gate.outputs.sha != ''\n",
-        "  build-darwin:\n    needs: gate\n    if: needs.gate.outputs.sha != ''\n",
-        "  publish-nightly:\n    needs: [gate, build-linux, build-darwin]\n",
+        "  build:\n    needs: gate\n    if: needs.gate.outputs.sha != ''\n",
+        "  publish-nightly:\n    needs: [gate, build]\n",
     ] {
         assert!(WORKFLOW.contains(job), "missing gate dependency: {job}");
+    }
+    for artifact in [
+        "gentrail-linux-x86_64",
+        "gentrail-linux-aarch64",
+        "gentrail-darwin-arm64",
+        "gentrail-darwin-x86_64",
+        "gentrail-windows-x86_64",
+    ] {
+        assert!(
+            WORKFLOW.contains(artifact),
+            "missing nightly target archive: {artifact}"
+        );
     }
 }
 
@@ -26,7 +37,7 @@ fn every_nightly_job_waits_for_the_gate() {
 #[test]
 fn every_nightly_build_names_its_commit() {
     let env = "      GENTRAIL_BUILD: ${{ needs.gate.outputs.build }}\n";
-    assert_eq!(WORKFLOW.matches(env).count(), 2, "Linux and Darwin builds");
+    assert_eq!(WORKFLOW.matches(env).count(), 1, "unified nightly matrix");
 }
 
 // Regression: CI of an older commit finished last, and its nightly replaced the

@@ -1,0 +1,37 @@
+diff --git a/toolchain/runtimes/with_cfg_runtimes_common.bzl b/toolchain/runtimes/with_cfg_runtimes_common.bzl
+--- a/toolchain/runtimes/with_cfg_runtimes_common.bzl
++++ b/toolchain/runtimes/with_cfg_runtimes_common.bzl
+@@ -5,7 +5,7 @@
+ # runtimes. The caller still decides whether to enable any of them.
+ CXX_STDLIB_INHERITED_SANITIZERS = ["asan", "msan"]
+ 
+-def configure_builder_for_runtimes(builder, runtime_stage, linkmode = "static", inherit_sanitizers = []):
++def configure_builder_for_runtimes(builder, runtime_stage, linkmode = "static", inherit_sanitizers = [], preserve_linkopt = False):
+     # The problem is that compiler-rt and start libs can only be compiled with
+     # a specific set of flags and compilation mode. It is not safe to let the user
+     # interfere with them using default command line flags.
+@@ -13,11 +13,13 @@
+     builder.set("copt", [])
+     builder.set("cxxopt", [])
+     builder.set("conlyopt", [])
+-    builder.set("linkopt", [])
++    if not preserve_linkopt:
++        builder.set("linkopt", [])
+     builder.set("host_copt", [])
+     builder.set("host_cxxopt", [])
+     builder.set("host_conlyopt", [])
+-    builder.set("host_linkopt", [])
++    if not preserve_linkopt:
++        builder.set("host_linkopt", [])
+ 
+     for option in FDO_OPTIONS:
+         builder.set(option, None)
+diff --git a/toolchain/runtimes/cc_runtime_binary.bzl b/toolchain/runtimes/cc_runtime_binary.bzl
+--- a/toolchain/runtimes/cc_runtime_binary.bzl
++++ b/toolchain/runtimes/cc_runtime_binary.bzl
+@@ -7,4 +7,4 @@
+ )
+ 
+ cc_runtime_stage0_binary, _cc_runtime_stage0_binary_internal = configure_builder_for_runtimes(_builder.clone(), "stage0").build()
+-cc_runtime_stage1_hosted_binary, _cc_runtime_stage1_hosted_binary_internal = configure_builder_for_runtimes(_builder.clone(), "stage1_hosted").build()
++cc_runtime_stage1_hosted_binary, _cc_runtime_stage1_hosted_binary_internal = configure_builder_for_runtimes(_builder.clone(), "stage1_hosted", preserve_linkopt = True).build()

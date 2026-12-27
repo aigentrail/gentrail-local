@@ -1,0 +1,61 @@
+--- a/rs/private/rust_repository_utils.bzl
++++ b/rs/private/rust_repository_utils.bzl
+@@ -129,6 +129,50 @@
+         urls = urls,
+     )
+ 
++def _maybe_patchelf_linux(rctx, tool, triple):
++    if triple.system != "linux" or tool == "rust-std":
++        return
++    interp = rctx.getenv("NIX_ELF_INTERPRETER")
++    if not interp:
++        return
++    patchelf = rctx.getenv("NIX_PATCHELF")
++    rpath = rctx.getenv("NIX_ELF_RPATH")
++    res = rctx.execute([
++        "/bin/sh",
++        "-c",
++        """set -eu
++patchelf=$1
++interp=$2
++rpath=$3
++patch_rpath() {
++    cur=$("$patchelf" --print-rpath "$1" 2>/dev/null || true)
++    case ":$cur:" in
++        *":$rpath:"*) ;;
++        *) "$patchelf" --add-rpath "$rpath" "$1" ;;
++    esac
++}
++for f in bin/* libexec/* lib/rustlib/*/bin/* lib/rustlib/*/bin/*/*; do
++    [ -f "$f" ] && [ ! -L "$f" ] || continue
++    if "$patchelf" --print-interpreter "$f" >/dev/null 2>&1; then
++        "$patchelf" --set-interpreter "$interp" "$f"
++        patch_rpath "$f"
++    fi
++done
++for f in lib/*.so* lib/rustlib/*/lib/*.so*; do
++    [ -f "$f" ] && [ ! -L "$f" ] || continue
++    if "$patchelf" --print-needed "$f" >/dev/null 2>&1; then
++        patch_rpath "$f"
++    fi
++done
++""",
++        "nix-patchelf",
++        patchelf,
++        interp,
++        rpath,
++    ])
++    if res.return_code != 0:
++        fail("patchelf failed for {}: {}".format(tool, res.stderr))
++
+ def download_and_extract(rctx, tool, dir, triple, sha256 = None):
+     archive = rust_tool_archive(rctx, tool, dir, triple, sha256 = sha256)
+     rctx.download_and_extract(
+@@ -137,6 +181,7 @@
+         auth = archive.auth,
+         strip_prefix = archive.strip_prefix,
+     )
++    _maybe_patchelf_linux(rctx, tool, triple)
+ 
+ def install_rust_preview(rctx, tool, build_file_template):
+     """Install a preview tool and the rustc libraries it links against.

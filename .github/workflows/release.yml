@@ -8,9 +8,6 @@ on:
 permissions:
   contents: read
 
-env:
-  CARGO_BUILD_JOBS: 8
-
 jobs:
   version:
     runs-on: ubuntu-24.04
@@ -26,28 +23,50 @@ jobs:
           set -euo pipefail
           version=$(sed -nE 's/^version = "([0-9]+\.[0-9]+\.[0-9]+)"$/\1/p' Cargo.toml)
           [[ $version =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]
-          # Exercise packaging changes on PRs, but never promote PR artifacts.
+          # Exercise packaging changes on dispatch, but never overwrite an already-pinned tag.
           if [[ $GITHUB_EVENT_NAME == push ]] && grep -Fq "releases/download/v$version/" install.sh; then
             echo 'Installer already pins this version. No new release candidate.'
           else
             echo "version=$version" >> "$GITHUB_OUTPUT"
           fi
 
-  linux-build:
+  build:
     needs: version
     if: needs.version.outputs.version != ''
     strategy:
       fail-fast: false
       matrix:
         include:
-          - arch: x86_64
+          - id: linux-x86_64
+            os: linux
             config: release-linux-x86_64
             artifact: gentrail-linux-x86_64
+            binary: gentrail
             machine: Advanced Micro Devices X86-64
-          - arch: arm64
+          - id: linux-arm64
+            os: linux
             config: release-linux-arm64
             artifact: gentrail-linux-aarch64
+            binary: gentrail
             machine: AArch64
+          - id: darwin-arm64
+            os: darwin
+            config: release-darwin-arm64
+            artifact: gentrail-darwin-arm64
+            binary: gentrail
+            machine: Mach-O 64-bit arm64 executable
+          - id: darwin-x86_64
+            os: darwin
+            config: release-darwin-x86_64
+            artifact: gentrail-darwin-x86_64
+            binary: gentrail
+            machine: Mach-O 64-bit x86_64 executable
+          - id: windows-x86_64
+            os: windows
+            config: release-windows-x86_64
+            artifact: gentrail-windows-x86_64
+            binary: gentrail.exe
+            machine: PE32+ executable
     runs-on: ubuntu-24.04
     timeout-minutes: 30
     steps:
@@ -58,37 +77,58 @@ jobs:
         with:
           bazelisk-cache: true
           repository-cache: true
-          disk-cache: release-linux-${{ matrix.arch }}
-          cache-save: ${{ github.event_name == 'push' }}
-      - name: Build and package static Linux executable
+          disk-cache: release-${{ matrix.id }}
+          cache-save: ${{ github.ref == 'refs/heads/main' || startsWith(github.ref, 'refs/tags/') }}
+      - name: Build and package ${{ matrix.artifact }}
         env:
+          TARGET_OS: ${{ matrix.os }}
           CONFIG: ${{ matrix.config }}
           ARTIFACT: ${{ matrix.artifact }}
+          BINARY: ${{ matrix.binary }}
           MACHINE: ${{ matrix.machine }}
         run: |
           set -euo pipefail
           mkdir -p dist
           bazel build --config=ci --config="$CONFIG" //:gentrail
           stage=$(mktemp -d)
-          install -m 755 bazel-bin/gentrail "$stage/gentrail"
-          readelf -h "$stage/gentrail" | grep -Fq "$MACHINE"
-          readelf -l "$stage/gentrail" > program-headers.txt
-          readelf -d "$stage/gentrail" > dynamic-section.txt
-          if grep -q INTERP program-headers.txt || grep -q NEEDED dynamic-section.txt; then
-            echo "Linux executable $ARTIFACT is not static" >&2
-            exit 1
-          fi
-          tar --format=ustar -C "$stage" -czf "dist/$ARTIFACT.tar.gz" gentrail
+          install -m 755 "bazel-bin/$BINARY" "$stage/$BINARY"
+          case "$TARGET_OS" in
+            linux)
+              readelf -h "$stage/$BINARY" | grep -Fq "$MACHINE"
+              readelf -l "$stage/$BINARY" > program-headers.txt
+              readelf -d "$stage/$BINARY" > dynamic-section.txt
+              if grep -q INTERP program-headers.txt || grep -q NEEDED dynamic-section.txt; then
+                echo "Linux executable $ARTIFACT is not static" >&2
+                exit 1
+              fi
+              ;;
+            darwin)
+              file "$stage/$BINARY" | grep -Fq "$MACHINE"
+              ;;
+            windows)
+              file "$stage/$BINARY" | grep -Fq "$MACHINE"
+              file "$stage/$BINARY" | grep -Fq "x86-64"
+              if objdump -p "$stage/$BINARY" | grep -qiE 'DLL Name:.*(libwinpthread|libgcc|libstdc)'; then
+                echo "Windows executable $ARTIFACT links non-OS MinGW runtime DLLs" >&2
+                exit 1
+              fi
+              ;;
+            *)
+              echo "Unknown target OS: $TARGET_OS" >&2
+              exit 1
+              ;;
+          esac
+          tar --format=ustar -C "$stage" -czf "dist/$ARTIFACT.tar.gz" "$BINARY"
           rm -rf "$stage"
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
-          name: unverified-linux-${{ matrix.arch }}
+          name: unverified-${{ matrix.id }}
           path: dist/${{ matrix.artifact }}.tar.gz
           if-no-files-found: error
           retention-days: 14
 
   linux:
-    needs: [version, linux-build]
+    needs: [version, build]
     if: needs.version.outputs.version != ''
     strategy:
       fail-fast: false
@@ -198,49 +238,9 @@ jobs:
           if-no-files-found: error
           retention-days: 14
 
-  darwin:
-    needs: version
-    if: needs.version.outputs.version != ''
-    runs-on: ubuntu-24.04
-    timeout-minutes: 30
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          persist-credentials: false
-      - uses: cachix/install-nix-action@3dc140bfc76c49fbd4dd958429132e3746bcb086 # v31
-        with:
-          github_access_token: ''
-      - uses: nix-community/cache-nix-action@7df957e333c1e5da7721f60227dbba6d06080569 # v7.0.2
-        with:
-          primary-key: candidate-zig-${{ hashFiles('flake.lock', 'flake.nix') }}
-          save: ${{ github.event_name == 'push' }}
-      - name: Prepare Darwin toolchains
-        run: |
-          nix develop .#darwin -c rustup toolchain install 1.99.1 --profile minimal --no-self-update \
-            --target aarch64-apple-darwin,x86_64-apple-darwin
-      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
-        with:
-          cache-bin: false
-          save-if: ${{ github.ref == 'refs/heads/main' && github.event_name == 'push' }}
-          key: candidate-darwin-${{ hashFiles('flake.lock', 'flake.nix') }}
-          workspaces: . -> target/zig-darwin
-      - name: Cross-compile both architectures
-        run: |
-          nix develop .#darwin -c cargo zigbuild --release --locked --bin gentrail \
-            --target aarch64-apple-darwin --target x86_64-apple-darwin
-          for arch in aarch64 x86_64; do
-            tar --format=ustar -C "target/zig-darwin/$arch-apple-darwin/release" \
-              -czf "gentrail-darwin-${arch/aarch64/arm64}.tar.gz" gentrail
-          done
-      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
-        with:
-          name: unverified-darwin
-          path: gentrail-darwin-*.tar.gz
-          if-no-files-found: error
-          retention-days: 14
-
   macos:
-    needs: [version, darwin]
+    needs: [version, build]
+    if: needs.version.outputs.version != ''
     strategy:
       fail-fast: false
       matrix:
@@ -249,7 +249,7 @@ jobs:
             arch: x86_64
             minimum: '10.12'
     runs-on: ${{ matrix.os }}
-    timeout-minutes: 40
+    timeout-minutes: 30
     env:
       ARTIFACT: gentrail-darwin-${{ matrix.arch }}
     steps:
@@ -258,8 +258,9 @@ jobs:
           persist-credentials: false
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
-          name: unverified-darwin
-      - run: mkdir dist && mv "$ARTIFACT.tar.gz" dist/
+          name: unverified-darwin-${{ matrix.arch }}
+          pattern: ${{ env.ARTIFACT }}.tar.gz
+          path: dist
       - *unpack
       - name: Inspect native architecture, deployment target and signing
         env:
@@ -275,65 +276,58 @@ jobs:
           if [[ "$ARCH" == arm64 ]] || codesign -d ./gentrail 2>/dev/null; then
             codesign --verify --strict --verbose ./gentrail
           fi
+      - name: Restore cached tmux for onboarding test
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ${{ runner.temp }}/terminal
+          key: ${{ matrix.os }}-tmux-3.5a-libevent-2.1.12-v1
       - name: Provide a terminal for the packaged onboarding test
         run: |
           set -euo pipefail
-          # Intel Homebrew builds unrelated dependencies from source. Use the
-          # SDK's curses and build only tmux and its private libevent dependency.
-          cd "$(mktemp -d)"
-          prefix="$PWD/terminal"
-          curl -fsSL --retry 3 -o event.tar.gz https://github.com/libevent/libevent/releases/download/release-2.1.12-stable/libevent-2.1.12-stable.tar.gz
-          curl -fsSL --retry 3 -o tmux.tar.gz https://github.com/tmux/tmux/releases/download/3.5a/tmux-3.5a.tar.gz
-          shasum -a 256 -c - <<'EOF'
-          92e6de1be9ec176428fd2367677e61ceffc2ee1cb119035037a27d346b0403bb  event.tar.gz
-          16216bd0877170dfcc64157085ba9013610b12b082548c7c9542cc0103198951  tmux.tar.gz
-          EOF
-          tar -xzf event.tar.gz
-          tar -xzf tmux.tar.gz
-          jobs=$(sysctl -n hw.ncpu)
-          (
-            cd libevent-2.1.12-stable
-            ./configure --prefix="$prefix" --disable-shared --disable-openssl --disable-samples --disable-libevent-regress
-            make -j"$jobs"
-            make install
-          )
-          cd tmux-3.5a
-          PKG_CONFIG_LIBDIR="$prefix/lib/pkgconfig" CPPFLAGS="-I$prefix/include" LDFLAGS="-L$prefix/lib" \
-            ./configure --prefix="$prefix" --disable-utf8proc
-          make -j"$jobs" tmux
-          mkdir -p "$prefix/bin"
-          install -m 755 tmux "$prefix/bin/tmux"
+          prefix="$RUNNER_TEMP/terminal"
+          if [[ ! -x "$prefix/bin/tmux" ]]; then
+            # Intel Homebrew builds unrelated dependencies from source. Use the
+            # SDK's curses and build only tmux and its private libevent dependency.
+            cd "$(mktemp -d)"
+            curl -fsSL --retry 3 -o event.tar.gz https://github.com/libevent/libevent/releases/download/release-2.1.12-stable/libevent-2.1.12-stable.tar.gz
+            curl -fsSL --retry 3 -o tmux.tar.gz https://github.com/tmux/tmux/releases/download/3.5a/tmux-3.5a.tar.gz
+            printf '%s\n' \
+              '92e6de1be9ec176428fd2367677e61ceffc2ee1cb119035037a27d346b0403bb  event.tar.gz' \
+              '16216bd0877170dfcc64157085ba9013610b12b082548c7c9542cc0103198951  tmux.tar.gz' \
+              | shasum -a 256 -c -
+            tar -xzf event.tar.gz
+            tar -xzf tmux.tar.gz
+            jobs=$(sysctl -n hw.ncpu)
+            (
+              cd libevent-2.1.12-stable
+              ./configure --prefix="$prefix" --disable-shared --disable-openssl --disable-samples --disable-libevent-regress
+              make -j"$jobs"
+              make install
+            )
+            cd tmux-3.5a
+            PKG_CONFIG_LIBDIR="$prefix/lib/pkgconfig" CPPFLAGS="-I$prefix/include" LDFLAGS="-L$prefix/lib" \
+              ./configure --prefix="$prefix" --disable-utf8proc
+            make -j"$jobs" tmux
+            mkdir -p "$prefix/bin"
+            install -m 755 tmux "$prefix/bin/tmux"
+          fi
           echo "$prefix/bin" >> "$GITHUB_PATH"
       - *smoke
       - *upload
 
   windows:
-    needs: version
+    needs: [version, build]
     if: needs.version.outputs.version != ''
     runs-on: windows-latest
-    timeout-minutes: 30
+    timeout-minutes: 15
     env:
-      TARGET: x86_64-pc-windows-msvc
       ARTIFACT: gentrail-windows-x86_64
     steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
-          persist-credentials: false
-      - name: Rust toolchain
-        shell: bash
-        run: rustup toolchain install 1.99.1 --profile minimal --target "$TARGET" --no-self-update
-      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
-        with:
-          cache-bin: false
-          save-if: ${{ github.ref == 'refs/heads/main' && github.event_name == 'push' }}
-          key: candidate-x86_64-pc-windows-msvc
-      - name: Build and package Windows executable
-        shell: bash
-        run: |
-          set -euo pipefail
-          cargo +1.99.1 build --release --locked --target "$TARGET" --bin gentrail
-          mkdir -p dist
-          tar --format=ustar -C "target/$TARGET/release" -czf "dist/$ARTIFACT.tar.gz" gentrail.exe
+          name: unverified-windows-x86_64
+          pattern: gentrail-windows-x86_64.tar.gz
+          path: dist
       - name: Check, extract, and smoke-test Windows archive
         shell: pwsh
         env:
@@ -381,7 +375,8 @@ jobs:
       - *upload
 
   publish:
-    needs: [linux, darwin, macos, windows]
+    needs: [build, linux, macos, windows]
+    if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')
     runs-on: ubuntu-24.04
     timeout-minutes: 10
     permissions:
@@ -397,7 +392,7 @@ jobs:
           merge-multiple: true
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
-          name: unverified-darwin
+          name: unverified-darwin-arm64
           pattern: gentrail-darwin-arm64.tar.gz
           path: dist
       - uses: sigstore/cosign-installer@881c63bd87e38389154debd8331404ce7ca8a3ab # v4.1.4

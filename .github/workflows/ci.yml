@@ -37,6 +37,8 @@ jobs:
           disk-cache: ci-linux-x86_64
           cache-save: ${{ github.event_name != 'pull_request' && github.ref == 'refs/heads/main' }}
       - name: Clippy and test
+        env:
+          SHELL: /bin/bash
         run: bazel test --config=ci --config=clippy //...
       - name: Onboarding & CLI smoke check
         shell: bash

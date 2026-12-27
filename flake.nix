@@ -33,33 +33,65 @@
             inherit pkgs;
             craneLib = inputs.crane.mkLib pkgs;
           };
-          bazelFhs = pkgs.lib.optionalAttrs pkgs.stdenv.hostPlatform.isLinux (
-            pkgs.buildFHSEnv {
-              name = "bazel";
-              targetPkgs = p: [
-                p.bazel_9
-                p.bash
-                p.cacert
-                p.cmake
-                p.coreutils
-                p.diffutils
-                p.findutils
-                p.git
-                p.glibc
-                p.gnugrep
-                p.gnumake
-                p.gnused
-                p.mold
-                p.nodejs
-                p.openssl
-                p.perl
-                p.python3
-                p.stdenv.cc.cc.lib
-                p.which
-                p.zlib
+          # Run Bazel directly without buildFHSEnv/bwrap so it works on NixOS
+          # hosts that restrict user namespaces (e.g. systemd runners). Host
+          # exec tools and test binaries use Nix's dynamic linker while release
+          # cross-builds stay zero-sysroot (static musl, Mach-O, LLVM-MinGW UCRT).
+          bazelWrapped = pkgs.lib.optionalAttrs pkgs.stdenv.hostPlatform.isLinux (
+            let
+              bazelActionPath = pkgs.lib.makeBinPath (
+                with pkgs;
+                [
+                  bash
+                  coreutils
+                  diffutils
+                  findutils
+                  gawk
+                  git
+                  gnugrep
+                  gnumake
+                  gnused
+                  gnutar
+                  gzip
+                  jq
+                  perl
+                  sqlite
+                  tmux
+                  which
+                ]
+              );
+              nixElfInterpreter =
+                if pkgs.stdenv.hostPlatform.isAarch64 then
+                  "${pkgs.glibc}/lib/ld-linux-aarch64.so.1"
+                else
+                  "${pkgs.glibc}/lib/ld-linux-x86-64.so.2";
+              nixElfRpath = pkgs.lib.makeLibraryPath [
+                pkgs.glibc
+                pkgs.stdenv.cc.cc.lib
+                pkgs.zlib
               ];
-              runScript = "bazel";
-            }
+              nixBazelrc = pkgs.writeText "nix-bazelrc" ''
+                common --repo_env=NIX_ELF_INTERPRETER=${nixElfInterpreter}
+                common --repo_env=NIX_ELF_RPATH=${nixElfRpath}
+                common --repo_env=NIX_PATCHELF=${pkgs.patchelf}/bin/patchelf
+                build --disk_cache=~/.cache/bazel-disk
+                build --experimental_disk_cache_gc_max_size=16G
+                build --spawn_strategy=processwrapper-sandbox,local
+                build --action_env=PATH=${bazelActionPath}
+                build --host_action_env=PATH=${bazelActionPath}
+                build --host_linkopt=-Wl,--dynamic-linker=${nixElfInterpreter}
+                build --host_linkopt=-Wl,-rpath,${nixElfRpath}
+                test --test_env=PATH=${bazelActionPath}
+                test --linkopt=-Wl,--dynamic-linker=${nixElfInterpreter}
+                test --linkopt=-Wl,-rpath,${nixElfRpath}
+                run --linkopt=-Wl,--dynamic-linker=${nixElfInterpreter}
+                run --linkopt=-Wl,-rpath,${nixElfRpath}
+              '';
+            in
+            pkgs.writeShellScriptBin "bazel" ''
+              export SHELL=${pkgs.bash}/bin/bash
+              exec ${pkgs.bazel_9}/bin/bazel --bazelrc=${nixBazelrc} "$@"
+            ''
           );
         in
         {
@@ -137,28 +169,6 @@
               '';
             };
           };
-          devShells = pkgs.lib.optionalAttrs pkgs.stdenv.hostPlatform.isLinux {
-            darwin = pkgs.mkShell {
-              packages = with pkgs; [
-                rustup
-                cargo-zigbuild
-                llvmPackages.bintools
-                cmake
-                perl
-              ];
-              RUSTUP_TOOLCHAIN = "1.99.1";
-              CARGO_TARGET_DIR = "target/zig-darwin";
-              shellHook = ''
-                export CARGO_ZIGBUILD_CACHE_DIR="$PWD/$CARGO_TARGET_DIR/cache"
-              '';
-              # Zig defaults to macOS 15. cargo-zigbuild drops extra -target arguments,
-              # so set the native release minimums on its C and linker invocations.
-              CARGO_ZIGBUILD_ZIG_COMMAND = pkgs.writeShellScript "zig-darwin" ''
-                args=("''${@/#aarch64-macos-none/aarch64-macos.11.0-none}")
-                exec ${pkgs.zig}/bin/zig "''${args[@]/#x86_64-macos-none/x86_64-macos.10.12-none}"
-              '';
-            };
-          };
           devshells.default = {
             packages =
               with pkgs;
@@ -177,7 +187,7 @@
                 tmux
               ]
               ++ pkgs.lib.optionals pkgs.stdenv.hostPlatform.isLinux [
-                bazelFhs
+                bazelWrapped
                 pkgs.mold
               ]
               ++ pkgs.lib.optionals pkgs.stdenv.hostPlatform.isDarwin [
