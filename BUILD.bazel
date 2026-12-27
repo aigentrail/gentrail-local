@@ -24,10 +24,10 @@ rust_library(
 
 rust_binary(
     name = "gentrail",
-    srcs = [
-        "src/main.rs",
-        "src/tokenize.rs",
-    ],
+    srcs = glob(
+        ["src/**/*.rs"],
+        exclude = ["src/lib.rs"],
+    ),
     aliases = aliases(),
     crate_root = "src/main.rs",
     edition = "2024",
