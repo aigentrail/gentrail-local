@@ -300,7 +300,7 @@ fn local_rescan_keeps_saved_services_and_existing_hooks_untouched()
     let (x, y) = text_position(&terminal, "Scan locally");
     app.event(Event::Resize(70, 10));
     mouse(&mut app, MouseEventKind::Down(MouseButton::Left), x, y);
-    assert!(app.setup.is_some() && matches!(app.scan, ScanState::Idle));
+    assert!(app.overlay.is_setup() && matches!(app.scan, ScanState::Idle));
     terminal.draw(|frame| app.draw(frame))?;
     mouse(&mut app, MouseEventKind::Down(MouseButton::Left), x, y);
     let ScanState::Loading(receiver, _, progress) = &app.scan else {
@@ -339,11 +339,11 @@ fn launcher_stays_idle_until_an_explicit_scan() -> Result<(), Box<dyn std::error
     onboarding::Profile::default().save(home.path())?;
     let mut app = App::new(app.configuration);
     app.onboarding();
-    assert!(app.setup.is_some() && matches!(app.scan, ScanState::Idle));
+    assert!(app.overlay.is_setup() && matches!(app.scan, ScanState::Idle));
     press(&mut app, KeyCode::Esc);
-    assert!(app.setup.is_none() && matches!(app.scan, ScanState::Idle));
+    assert!(!app.overlay.is_setup() && matches!(app.scan, ScanState::Idle));
     assert_eq!(press(&mut app, KeyCode::Char('s')), Action::Continue);
-    assert!(app.settings.is_some());
+    assert!(app.overlay.is_settings());
     assert_eq!(press(&mut app, KeyCode::Esc), Action::Continue);
     for key in [KeyCode::Char('m'), KeyCode::Char('d'), KeyCode::Char('u')] {
         assert_eq!(press(&mut app, key), Action::Continue);
@@ -358,7 +358,7 @@ fn launcher_stays_idle_until_an_explicit_scan() -> Result<(), Box<dyn std::error
     assert!(app.targets.tabs.iter().all(|area| area.is_empty()));
     assert_eq!(press(&mut app, KeyCode::BackTab), Action::Continue);
     press(&mut app, KeyCode::Enter);
-    assert!(app.settings.is_some());
+    assert!(app.overlay.is_settings());
     press(&mut app, KeyCode::Esc);
     press(&mut app, KeyCode::Tab);
     assert_eq!(app.home_selected, 0);
@@ -374,7 +374,7 @@ fn launcher_stays_idle_until_an_explicit_scan() -> Result<(), Box<dyn std::error
     insta::assert_debug_snapshot!("home_commands", terminal.backend().buffer());
     text_position(&terminal, "Check / redact PII");
     press(&mut app, KeyCode::Esc);
-    assert!(app.modal.is_none());
+    assert!(app.overlay.is_none());
     assert!(!text.contains("Scope:"));
     assert!(!text.contains("Mode:"));
     // Settings follows the other launcher actions.
@@ -383,7 +383,7 @@ fn launcher_stays_idle_until_an_explicit_scan() -> Result<(), Box<dyn std::error
     }
     assert_eq!(app.home_selected, HOME_CONTROLS.len() - 1);
     assert_eq!(press(&mut app, KeyCode::Enter), Action::Continue);
-    assert!(app.settings.is_some());
+    assert!(app.overlay.is_settings());
     press(&mut app, KeyCode::Esc);
     for _ in 0..20 {
         press(&mut app, KeyCode::Up);
@@ -392,7 +392,7 @@ fn launcher_stays_idle_until_an_explicit_scan() -> Result<(), Box<dyn std::error
     assert_eq!(press(&mut app, KeyCode::Enter), Action::Continue);
     assert!(matches!(app.scan, ScanState::Idle));
     assert_eq!(press(&mut app, KeyCode::Enter), Action::Continue);
-    assert!(app.setup.is_some() && matches!(app.scan, ScanState::Idle));
+    assert!(app.overlay.is_setup() && matches!(app.scan, ScanState::Idle));
     Ok(())
 }
 
@@ -428,7 +428,7 @@ fn settings_is_last_in_home_and_scan_shortcut_keeps_reviewer_context()
             terminal.backend().buffer()
         );
         press(&mut app, KeyCode::Enter);
-        assert!(app.settings.is_some());
+        assert!(app.overlay.is_settings());
         press(&mut app, KeyCode::Esc);
         terminal.draw(|frame| app.draw(frame))?;
         let (column, row) = text_position(&terminal, "▌ Settings");
@@ -438,7 +438,7 @@ fn settings_is_last_in_home_and_scan_shortcut_keeps_reviewer_context()
             column,
             row,
         );
-        assert!(app.settings.is_some());
+        assert!(app.overlay.is_settings());
         press(&mut app, KeyCode::Esc);
         press(&mut app, KeyCode::Tab);
         assert_eq!(app.home_selected, 0);
@@ -447,7 +447,7 @@ fn settings_is_last_in_home_and_scan_shortcut_keeps_reviewer_context()
             terminal.draw(|frame| app.draw(frame))?;
             assert!(!screen_text(&terminal).contains("Reviewer:"));
             press(&mut app, KeyCode::Char('s'));
-            assert!(app.settings.is_some());
+            assert!(app.overlay.is_settings());
             press(&mut app, KeyCode::Esc);
         }
     }
@@ -471,7 +471,7 @@ fn settings_persistence_and_feedback() -> Result<(), Box<dyn std::error::Error>>
     app.view = View::Home;
     let mut terminal = Terminal::new(TestBackend::new(70, 10))?;
     press(&mut app, KeyCode::Char('5'));
-    assert!(app.setup.is_none() && app.settings.is_some());
+    assert!(app.overlay.is_settings());
     press(&mut app, KeyCode::Down);
     press(&mut app, KeyCode::Down);
     press(&mut app, KeyCode::Enter);
@@ -479,7 +479,7 @@ fn settings_persistence_and_feedback() -> Result<(), Box<dyn std::error::Error>>
     press(&mut app, KeyCode::Char(' '));
     press(&mut app, KeyCode::Enter);
     press(&mut app, KeyCode::Esc);
-    assert!(app.settings.is_none());
+    assert!(!app.overlay.is_settings());
     assert_eq!(load()?, Some(profile.clone()));
     assert_eq!(app.preferred, profile.agent);
     terminal.draw(|frame| app.draw(frame))?;
@@ -502,7 +502,7 @@ fn settings_persistence_and_feedback() -> Result<(), Box<dyn std::error::Error>>
     press(&mut app, KeyCode::Down);
     press(&mut app, KeyCode::Down);
     press(&mut app, KeyCode::Enter);
-    assert!(app.settings.is_none());
+    assert!(!app.overlay.is_settings());
     let saved = load()?.ok_or("settings not saved")?;
     assert!(
         saved
@@ -522,7 +522,7 @@ fn settings_persistence_and_feedback() -> Result<(), Box<dyn std::error::Error>>
     press(&mut app, KeyCode::Down);
     press(&mut app, KeyCode::Down);
     press(&mut app, KeyCode::Enter);
-    assert!(app.settings.is_some());
+    assert!(app.overlay.is_settings());
     assert_eq!(load()?, Some(saved));
     terminal.draw(|frame| app.draw(frame))?;
     insta::assert_debug_snapshot!("settings_save_failed", terminal.backend().buffer());
@@ -963,9 +963,9 @@ fn home_actions_confirm_mutations_and_keep_previews_local() -> Result<(), Box<dy
     terminal.draw(|frame| app.draw(frame))?;
     insta::assert_debug_snapshot!("update_confirmation", terminal.backend().buffer());
     press(&mut app, KeyCode::Esc);
-    assert!(app.screen.is_some());
+    assert!(app.overlay.is_screen());
     press(&mut app, KeyCode::Esc);
-    assert!(app.screen.is_none());
+    assert!(!app.overlay.is_screen());
     Ok(())
 }
 
@@ -1023,7 +1023,7 @@ fn action_screens_keep_mouse_keyboard_and_compact_scroll_in_agreement()
                 let (x, y) = text_position(&terminal, "Back to Home");
                 assert_eq!((x, y), back);
                 mouse(&mut app, MouseEventKind::Down(MouseButton::Left), x, y);
-                assert!(app.screen.is_none());
+                assert!(!app.overlay.is_screen());
                 assert!(matches!(app.scan, ScanState::Idle));
             }
         }
@@ -1143,12 +1143,12 @@ fn details_paging_covers_the_report_without_moving_tabs(tc: hegel::TestCase) {
     };
     let shared = footer(&terminal);
     press(&mut app, KeyCode::Enter);
-    assert!(app.screen.is_none());
+    assert!(!app.overlay.is_screen());
     press(&mut app, KeyCode::Char('g'));
-    assert!(app.screen.is_some());
+    assert!(app.overlay.is_screen());
     press(&mut app, KeyCode::Esc);
     assert_eq!(app.view, View::ScanDetails);
-    assert!(app.screen.is_none());
+    assert!(!app.overlay.is_screen());
     terminal.draw(|frame| app.draw(frame)).unwrap();
     assert_eq!(footer(&terminal), shared);
     let last = app.details.max_offset;
@@ -1690,41 +1690,58 @@ fn dst_tui_frontier_explorer_and_frame_invariants() -> Result<(), Box<dyn std::e
 
     let tui_features = |app: &App, width: u16| -> BitSet64 {
         let mut bits = BitSet64::EMPTY;
-        if app.settings.is_some() {
-            bits.set(3); // Settings
-        } else if let Some(screen) = &app.screen {
-            match screen.page() {
-                actions::Page::Hooks => bits.set(2),
-                actions::Page::Activity => bits.set(0),
-                actions::Page::Connect => bits.set(12),
-                actions::Page::Pii => bits.set(13),
-                actions::Page::Agent => bits.set(1),
+        match &app.overlay {
+            Overlay::Settings(_) => {
+                bits.set(3); // Settings
+                bits.set(8);
             }
-            if screen.is_editing() {
-                bits.set(14);
-                if screen.page() == actions::Page::Hooks {
-                    bits.set(15);
+            Overlay::Screen(screen) => {
+                match screen.page() {
+                    actions::Page::Hooks => bits.set(2),
+                    actions::Page::Activity => bits.set(0),
+                    actions::Page::Connect => bits.set(12),
+                    actions::Page::Pii => bits.set(13),
+                    actions::Page::Agent => bits.set(1),
+                }
+                if screen.is_editing() {
+                    bits.set(14);
+                    if screen.page() == actions::Page::Hooks {
+                        bits.set(15);
+                    }
+                }
+                bits.set(7);
+            }
+            Overlay::Commands(_) => {
+                bits.set(4);
+                if matches!(app.view, View::Home | View::ScanDetails) {
+                    bits.set(0);
+                } else {
+                    bits.set(1);
                 }
             }
-        } else if matches!(app.view, View::Home | View::ScanDetails) {
-            bits.set(0); // See
-        } else {
-            bits.set(1); // Optimize
-        }
-        if app.modal.is_commands() {
-            bits.set(4);
-        }
-        if matches!(app.modal, Modal::ScopePicker(_)) {
-            bits.set(5);
-        }
-        if app.setup.is_some() {
-            bits.set(6);
-        }
-        if app.screen.is_some() {
-            bits.set(7);
-        }
-        if app.settings.is_some() {
-            bits.set(8);
+            Overlay::ScopePicker(_) => {
+                bits.set(5);
+                if matches!(app.view, View::Home | View::ScanDetails) {
+                    bits.set(0);
+                } else {
+                    bits.set(1);
+                }
+            }
+            Overlay::Setup(_) => {
+                bits.set(6);
+                if matches!(app.view, View::Home | View::ScanDetails) {
+                    bits.set(0);
+                } else {
+                    bits.set(1);
+                }
+            }
+            Overlay::None | Overlay::Guardrails(_) => {
+                if matches!(app.view, View::Home | View::ScanDetails) {
+                    bits.set(0); // See
+                } else {
+                    bits.set(1); // Optimize
+                }
+            }
         }
         if app.recommendations.in_detail() {
             bits.set(9);
@@ -1818,8 +1835,8 @@ fn dst_tui_frontier_explorer_and_frame_invariants() -> Result<(), Box<dyn std::e
             let mut did_mouse_click = false;
             let mut did_paste = false;
             let block_network_confirm = app
-                .screen
-                .as_ref()
+                .overlay
+                .screen()
                 .is_some_and(actions::Screen::would_hit_network_on_confirm);
             match action {
                 TuiAction::Resize(w, h) => {
@@ -1828,28 +1845,16 @@ fn dst_tui_frontier_explorer_and_frame_invariants() -> Result<(), Box<dyn std::e
                     terminal = Terminal::new(TestBackend::new(width, height))?;
                 }
                 TuiAction::OpenHooks => {
-                    app.modal = Modal::None;
-                    app.settings = None;
-                    app.setup = None;
                     let _ = app.control(Control::Hooks);
                 }
                 TuiAction::OpenConnect => {
-                    app.modal = Modal::None;
-                    app.settings = None;
-                    app.setup = None;
                     let _ = app.control(Control::Connect);
                 }
                 TuiAction::OpenPii => {
-                    app.modal = Modal::None;
-                    app.settings = None;
-                    app.setup = None;
                     let _ = app.control(Control::Pii);
                 }
                 TuiAction::OpenCommandPalette => {
-                    app.screen = None;
-                    app.settings = None;
-                    app.setup = None;
-                    app.modal = Modal::None;
+                    app.overlay = Overlay::None;
                     let _ = app.event(Event::Key(KeyEvent::new(
                         KeyCode::Char('?'),
                         KeyModifiers::NONE,
@@ -1857,10 +1862,7 @@ fn dst_tui_frontier_explorer_and_frame_invariants() -> Result<(), Box<dyn std::e
                     let _ = app.poll();
                 }
                 TuiAction::OpenScopePicker => {
-                    app.screen = None;
-                    app.settings = None;
-                    app.setup = None;
-                    app.modal = Modal::None;
+                    app.overlay = Overlay::None;
                     let _ = app.event(Event::Key(KeyEvent::new(
                         KeyCode::Char('p'),
                         KeyModifiers::NONE,
@@ -1868,9 +1870,6 @@ fn dst_tui_frontier_explorer_and_frame_invariants() -> Result<(), Box<dyn std::e
                     let _ = app.poll();
                 }
                 TuiAction::OpenCustomCel => {
-                    app.modal = Modal::None;
-                    app.settings = None;
-                    app.setup = None;
                     let _ = app.control(Control::Hooks);
                     for _ in 0..6 {
                         let _ =
@@ -1883,10 +1882,7 @@ fn dst_tui_frontier_explorer_and_frame_invariants() -> Result<(), Box<dyn std::e
                     let _ = app.poll();
                 }
                 TuiAction::ReturnRoot => {
-                    app.screen = None;
-                    app.settings = None;
-                    app.setup = None;
-                    app.modal = Modal::None;
+                    app.overlay = Overlay::None;
                 }
                 TuiAction::TypeChar(ch) => {
                     let code = if block_network_confirm {
@@ -1909,8 +1905,8 @@ fn dst_tui_frontier_explorer_and_frame_invariants() -> Result<(), Box<dyn std::e
                             app.event(Event::Key(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE)));
                     } else {
                         let screen_rects: Vec<Rect> = app
-                            .screen
-                            .as_ref()
+                            .overlay
+                            .screen()
                             .map(|screen| {
                                 screen
                                     .target_rects()
@@ -2003,7 +1999,7 @@ fn dst_tui_frontier_explorer_and_frame_invariants() -> Result<(), Box<dyn std::e
                     violation = Some(format!("malformed currency on row {y}: {}", line.trim()));
                     break;
                 }
-                if !app.modal.is_commands() && y < footer_row {
+                if !app.overlay.is_commands() && y < footer_row {
                     for forbidden in FORBIDDEN_ABOVE_FOOTER {
                         if line.contains(forbidden) {
                             violation = Some(format!(
@@ -2048,7 +2044,7 @@ fn dst_tui_frontier_explorer_and_frame_invariants() -> Result<(), Box<dyn std::e
             tracker.sometimes("tui_reached_mouse_click", did_mouse_click);
             tracker.sometimes("tui_reached_paste", did_paste);
         }
-        if let Some(screen) = &mut app.screen {
+        if let Some(screen) = app.overlay.screen_mut() {
             screen.wait_idle();
         }
     }

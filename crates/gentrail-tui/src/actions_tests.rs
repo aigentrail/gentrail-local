@@ -142,24 +142,24 @@ fn review_uses_aggregates_and_only_launches_the_confirmed_prompt(tc: hegel::Test
     assert_eq!(handoff.agent(), reviewer);
     assert_eq!(handoff.prompt(), expected);
     assert_eq!(app.poll().unwrap(), Action::Continue);
-    assert!(app.screen.is_none());
+    assert!(!app.overlay.is_screen());
     // A local scan has no default. Only confirmation should bind its agent.
     app.preferred = None;
     app.recommendations.reviewer = None;
     let cancellations = tc.draw(gs::integers::<u8>().max_value(5));
     for attempt in 0..=cancellations {
         app.review(expected.clone());
-        app.screen.as_mut().unwrap().agents = installed.clone();
+        app.overlay.screen_mut().unwrap().agents = installed.clone();
         assert_eq!(press(&mut app, KeyCode::Enter), Action::Continue);
         assert_eq!(app.recommendations.reviewer, None);
         if attempt < cancellations {
             assert_eq!(press(&mut app, KeyCode::Esc), Action::Continue);
-            assert!(app.screen.is_none());
+            assert!(!app.overlay.is_screen());
             assert_eq!(app.recommendations.reviewer, None);
         }
     }
     // Changing the live prompt must not change the confirmed request.
-    app.screen.as_mut().unwrap().review = None;
+    app.overlay.screen_mut().unwrap().review = None;
     let Action::Review(handoff) = press(&mut app, KeyCode::Enter) else {
         panic!("missing confirmed handoff")
     };
@@ -194,18 +194,21 @@ fn agent_picker_requires_a_report_and_confirmation_and_freezes_the_request()
         assert_eq!(press(&mut app, KeyCode::Char('4')), Action::Continue);
         terminal.draw(|frame| app.draw(frame))?;
         assert_eq!(press(&mut app, KeyCode::Char('3')), Action::Continue);
-        app.screen.as_mut().ok_or("agent picker missing")?.agents = agents.clone();
+        app.overlay
+            .screen_mut()
+            .ok_or("agent picker missing")?
+            .agents = agents.clone();
         assert_eq!(press(&mut app, KeyCode::Char('2')), Action::Continue);
         assert!(
-            app.screen
-                .as_ref()
+            app.overlay
+                .screen()
                 .ok_or("agent picker missing")?
                 .output
                 .contains("Scan local sessions first")
         );
         assert!(
-            app.screen
-                .as_ref()
+            app.overlay
+                .screen()
                 .ok_or("agent picker missing")?
                 .confirmation
                 .is_none()
@@ -220,7 +223,7 @@ fn agent_picker_requires_a_report_and_confirmation_and_freezes_the_request()
             assert_eq!(press(&mut app, KeyCode::Down), Action::Continue);
         }
         terminal.draw(|frame| app.draw(frame))?;
-        let screen = app.screen.as_ref().ok_or("agent picker missing")?;
+        let screen = app.overlay.screen().ok_or("agent picker missing")?;
         let (area, _, _) = screen
             .targets
             .iter()
@@ -241,16 +244,16 @@ fn agent_picker_requires_a_report_and_confirmation_and_freezes_the_request()
         }
         let expected = fix::workflow_prompt(&report.clone().into(), &Scope::User);
         assert!(
-            app.screen
-                .as_ref()
+            app.overlay
+                .screen()
                 .ok_or("agent picker missing")?
                 .output
                 .is_empty()
         );
         assert_eq!(press(&mut app, KeyCode::Esc), Action::Continue);
         assert!(
-            app.screen
-                .as_ref()
+            app.overlay
+                .screen()
                 .ok_or("agent picker missing")?
                 .confirmation
                 .is_none()
@@ -266,13 +269,13 @@ fn agent_picker_requires_a_report_and_confirmation_and_freezes_the_request()
         assert_eq!(app.recommendations.reviewer, None);
 
         assert_eq!(handoff.prompt(), expected);
-        app.screen
-            .as_mut()
+        app.overlay
+            .screen_mut()
             .ok_or("agent picker missing")?
             .handoff_finished(Err("cannot start agy".into()));
         terminal.draw(|frame| app.draw(frame))?;
         assert_eq!(press(&mut app, KeyCode::Esc), Action::Continue);
-        assert!(app.screen.is_none());
+        assert!(!app.overlay.is_screen());
     }
     Ok(())
 }

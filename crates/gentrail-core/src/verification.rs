@@ -557,17 +557,105 @@ fn read_test(check: Check, call_failed: bool, output: &str) -> usize {
     }
 }
 
+/// How a session file relates to its parent session, if any.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+enum Identity {
+    #[default]
+    Unknown,
+    /// A main session file (may also contain inline Claude sidechain entries).
+    Main { id: Option<[u8; 16]> },
+    /// Sidechain entries seen before any main entry in the same file.
+    /// Promotes to `Main` if a main entry appears later in the file.
+    Sidechain {
+        id: Option<[u8; 16]>,
+        parent: Option<[u8; 16]>,
+    },
+    /// Explicitly marked as a subagent file by the agent or directory layout.
+    Subagent { parent: Option<[u8; 16]> },
+}
+
+#[derive(Serialize, Deserialize)]
+struct TimelineWire {
+    id: Option<[u8; 16]>,
+    parent: Option<[u8; 16]>,
+    main: bool,
+    subagent: bool,
+    edit: Option<At>,
+    docs: bool,
+    test: [Option<At>; 4],
+    weaker: [Option<At>; 4],
+    unchecked_ship: Option<At>,
+    unseen: Option<At>,
+    delegated: Option<At>,
+    #[serde(default, skip_serializing_if = "Log::is_empty")]
+    log: Log,
+}
+
+impl From<TimelineWire> for Timeline {
+    fn from(wire: TimelineWire) -> Self {
+        let empty = id_key("");
+        let parent = wire.parent.filter(|key| *key != empty);
+        let identity = if wire.subagent {
+            Identity::Subagent { parent }
+        } else if wire.main {
+            Identity::Main { id: wire.id }
+        } else if wire.parent.is_some() {
+            Identity::Sidechain {
+                id: wire.id,
+                parent,
+            }
+        } else if wire.id.is_some() {
+            Identity::Main { id: wire.id }
+        } else {
+            Identity::Unknown
+        };
+        Self {
+            identity,
+            edit: wire.edit,
+            docs: wire.docs,
+            test: wire.test,
+            weaker: wire.weaker,
+            unchecked_ship: wire.unchecked_ship,
+            unseen: wire.unseen,
+            delegated: wire.delegated,
+            log: wire.log,
+        }
+    }
+}
+
+impl From<Timeline> for TimelineWire {
+    fn from(timeline: Timeline) -> Self {
+        let (id, parent, main, subagent) = match timeline.identity {
+            Identity::Unknown => (None, None, false, false),
+            Identity::Main { id } => (id, None, true, false),
+            Identity::Sidechain { id, parent } => {
+                (id, Some(parent.unwrap_or_else(|| id_key(""))), false, false)
+            }
+            Identity::Subagent { parent } => (None, parent, false, true),
+        };
+        Self {
+            id,
+            parent,
+            main,
+            subagent,
+            edit: timeline.edit,
+            docs: timeline.docs,
+            test: timeline.test,
+            weaker: timeline.weaker,
+            unchecked_ship: timeline.unchecked_ship,
+            unseen: timeline.unseen,
+            delegated: timeline.delegated,
+            log: timeline.log,
+        }
+    }
+}
+
 /// What one session file recorded, as the latest time of each kind of event.
 /// The files of a session and of its subagents add up in any order.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(from = "TimelineWire", into = "TimelineWire")]
 pub struct Timeline {
-    id: Option<[u8; 16]>,
-    /// The session that started this one as a subagent.
-    parent: Option<[u8; 16]>,
-    /// The file has records of its own, not only of a subagent.
-    main: bool,
-    /// The agent marks the whole file as one of a subagent.
-    subagent: bool,
+    identity: Identity,
     /// Latest edit of code. An edit of docs can't break what a test showed.
     edit: Option<At>,
     docs: bool,
@@ -580,7 +668,6 @@ pub struct Timeline {
     /// Latest call of a subagent. Its edits are unseen without its file.
     delegated: Option<At>,
     /// What the file did again, and when it changed files.
-    #[serde(default, skip_serializing_if = "Log::is_empty")]
     pub(crate) log: Log,
 }
 
@@ -600,28 +687,70 @@ fn id_key(id: &str) -> [u8; 16] {
     key
 }
 
+fn non_empty_key(id: Option<&str>) -> Option<[u8; 16]> {
+    id.filter(|value| !value.is_empty()).map(id_key)
+}
+
 impl Timeline {
-    /// Notes a record of the session `id`. `parent` is set on a record of a
-    /// subagent, and empty when the agent doesn't name the session above it.
-    pub(crate) fn identify(&mut self, id: Option<&str>, parent: Option<&str>) {
-        if let Some(id) = id {
-            self.id = Some(id_key(id));
-        }
-        match parent {
-            Some(parent) => self.parent = Some(id_key(parent)),
-            None => self.main = true,
-        }
+    /// Notes a main-session record for `id`.
+    pub(crate) fn identify_main(&mut self, id: Option<&str>) {
+        let new_id = id.map(id_key);
+        self.identity = match self.identity {
+            Identity::Subagent { parent } => Identity::Subagent { parent },
+            Identity::Unknown => Identity::Main { id: new_id },
+            Identity::Main { id: prev } | Identity::Sidechain { id: prev, .. } => Identity::Main {
+                id: new_id.or(prev),
+            },
+        };
     }
 
-    pub(crate) fn mark_subagent(&mut self, parent: &str) {
-        self.subagent = true;
-        self.parent = Some(id_key(parent));
+    /// Notes a sidechain record for `id` with optional `parent` session id.
+    pub(crate) fn identify_sidechain(&mut self, id: Option<&str>, parent: Option<&str>) {
+        let new_id = id.map(id_key);
+        let new_parent = non_empty_key(parent);
+        self.identity = match self.identity {
+            Identity::Unknown => Identity::Sidechain {
+                id: new_id,
+                parent: new_parent,
+            },
+            Identity::Sidechain {
+                id: prev_id,
+                parent: prev_parent,
+            } => Identity::Sidechain {
+                id: new_id.or(prev_id),
+                parent: new_parent.or(prev_parent),
+            },
+            Identity::Main { id: prev_id } => Identity::Main {
+                id: new_id.or(prev_id),
+            },
+            Identity::Subagent {
+                parent: prev_parent,
+            } => Identity::Subagent {
+                parent: new_parent.or(prev_parent),
+            },
+        };
+    }
+
+    pub(crate) fn mark_subagent(&mut self, parent: Option<&str>) {
+        self.identity = Identity::Subagent {
+            parent: non_empty_key(parent),
+        };
     }
 
     /// Finds the session of an omp file by its place, since omp doesn't name it in
     /// the file. A file that is already known keeps its session.
     pub(crate) fn place(&mut self, path: &Path) {
-        if self.id.is_some() || self.parent.is_some_and(|parent| parent != id_key("")) {
+        let needs_place = matches!(
+            self.identity,
+            Identity::Unknown
+                | Identity::Main { id: None }
+                | Identity::Sidechain {
+                    id: None,
+                    parent: None,
+                }
+                | Identity::Subagent { parent: None }
+        );
+        if !needs_place {
             return;
         }
         // A subagent can have subagents, so the outermost folder counts.
@@ -632,22 +761,42 @@ impl Timeline {
             .filter(|name| is_omp_session(name))
             .last();
         if let Some(session) = above {
-            self.mark_subagent(session);
-        } else if let Some((session, _)) = path
-            .file_name()
-            .and_then(|name| name.to_str()?.split_once(".jsonl"))
+            self.mark_subagent(Some(session));
+        } else if !self.is_subagent()
+            && let Some((session, _)) = path
+                .file_name()
+                .and_then(|name| name.to_str()?.split_once(".jsonl"))
         {
-            self.id = Some(id_key(session));
+            self.identity = Identity::Main {
+                id: Some(id_key(session)),
+            };
         }
     }
 
     pub(crate) fn is_subagent(&self) -> bool {
-        self.subagent || (self.parent.is_some() && !self.main)
+        matches!(
+            self.identity,
+            Identity::Sidechain { .. } | Identity::Subagent { .. }
+        )
     }
 
     /// The file has records of its own, so a subagent in it has another context.
     pub(crate) fn has_main(&self) -> bool {
-        self.main
+        matches!(self.identity, Identity::Main { .. })
+    }
+
+    fn main_id(&self) -> Option<[u8; 16]> {
+        match self.identity {
+            Identity::Main { id } => id,
+            Identity::Unknown | Identity::Sidechain { .. } | Identity::Subagent { .. } => None,
+        }
+    }
+
+    fn parent_id(&self) -> Option<[u8; 16]> {
+        match self.identity {
+            Identity::Sidechain { parent, .. } | Identity::Subagent { parent } => parent,
+            Identity::Unknown | Identity::Main { .. } => None,
+        }
     }
 
     pub(crate) fn unseen(&mut self, at: At) {
@@ -831,16 +980,14 @@ pub struct Summary {
 /// The place of the session that each file belongs to. The files of subagents
 /// belong to the session above them. Without it, a file stands for itself.
 pub(crate) fn sessions_of(timelines: &[(Source, Timeline)]) -> Vec<usize> {
-    let mains = || {
-        let all = timelines.iter().enumerate();
-        all.filter(|(_, (_, timeline))| !timeline.is_subagent())
-    };
-    let ids: BTreeMap<_, _> = mains()
-        .filter_map(|(index, (source, timeline))| Some(((*source, timeline.id?), index)))
+    let ids: BTreeMap<_, _> = timelines
+        .iter()
+        .enumerate()
+        .filter_map(|(index, (source, timeline))| Some(((*source, timeline.main_id()?), index)))
         .collect();
     let above = |(index, (source, timeline)): (usize, &(Source, Timeline))| {
-        let parent = timeline.parent.filter(|_| timeline.is_subagent());
-        parent
+        timeline
+            .parent_id()
             .and_then(|id| ids.get(&(*source, id)).copied())
             .unwrap_or(index)
     };
@@ -857,7 +1004,7 @@ pub(crate) fn states<'a>(
     let mut ids = BTreeMap::new();
     for (index, (source, timeline)) in timelines.clone().enumerate() {
         if !timeline.is_subagent() {
-            if let Some(id) = timeline.id {
+            if let Some(id) = timeline.main_id() {
                 ids.insert((source, id), index);
             }
             sessions.insert(index, timeline.clone());
@@ -868,7 +1015,7 @@ pub(crate) fn states<'a>(
         .enumerate()
         .filter(|(_, (_, timeline))| timeline.is_subagent())
     {
-        let above = timeline.parent.and_then(|id| ids.get(&(source, id)));
+        let above = timeline.parent_id().and_then(|id| ids.get(&(source, id)));
         match above.and_then(|above| sessions.get_mut(above)) {
             Some(session) => session.merge(timeline),
             None if timeline.edit.is_some() || timeline.docs => {
@@ -954,5 +1101,53 @@ impl Summary {
             "unknown_reasons": self.unknown,
             "verified_percent": self.verified_percent(),
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[hegel::test]
+    #[allow(clippy::unwrap_used)]
+    fn timeline_wire_roundtrip_and_legacy_compat(tc: hegel::TestCase) {
+        use hegel::generators as gs;
+        let kind = tc.draw(gs::integers::<u8>().max_value(3));
+        let id = tc.draw(gs::booleans()).then(|| id_key("session-a"));
+        let parent = tc.draw(gs::booleans()).then(|| id_key("parent-b"));
+        let identity = match kind {
+            0 => Identity::Unknown,
+            1 => Identity::Main { id },
+            2 => Identity::Sidechain { id, parent },
+            _ => Identity::Subagent { parent },
+        };
+        let original = Timeline {
+            identity,
+            ..Timeline::default()
+        };
+        let encoded = serde_json::to_string(&original).unwrap();
+        let decoded: Timeline = serde_json::from_str(&encoded).unwrap();
+        assert_eq!(decoded, original);
+
+        // Legacy wire payloads with the old empty-string hash sentinel decode cleanly.
+        let legacy_sentinel = serde_json::json!({
+            "id": null,
+            "parent": id_key(""),
+            "main": false,
+            "subagent": true,
+            "edit": null,
+            "docs": false,
+            "test": [null, null, null, null],
+            "weaker": [null, null, null, null],
+            "unchecked_ship": null,
+            "unseen": null,
+            "delegated": null,
+        });
+        let mut legacy: Timeline = serde_json::from_value(legacy_sentinel).unwrap();
+        assert!(legacy.is_subagent());
+        assert_eq!(legacy.parent_id(), None);
+        legacy.place(Path::new("/tmp/2026-01-10T00-00-00_abc/child.jsonl"));
+        assert!(legacy.is_subagent());
+        assert_eq!(legacy.parent_id(), Some(id_key("2026-01-10T00-00-00_abc")));
     }
 }

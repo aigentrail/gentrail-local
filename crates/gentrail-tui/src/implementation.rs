@@ -433,13 +433,6 @@ fn candidate(analysis: &Analysis, index: usize) -> Option<Tool> {
     (analysis.actionable(item) && tool.eligible(analysis.diagnostics.replay[tool as usize]))
         .then_some(tool)
 }
-#[derive(Clone, Copy, PartialEq)]
-enum Method {
-    Automatic,
-    Guidance,
-    Rule,
-}
-
 /// A generated CEL rule for the item under review. Replay runs off the UI
 /// thread, and the rule is only written after an explicit Ctrl+L.
 enum Guardrail {
@@ -452,11 +445,21 @@ enum Guardrail {
     Failed(String),
 }
 
-pub(super) struct Session {
-    method: Option<Method>,
-    rule: Option<RuleReview>,
-    alternative_rule: Option<RuleReview>,
+struct GuidanceProposal {
+    preview: Preview,
     guardrail: Option<Guardrail>,
+    alternative_rule: Option<Box<RuleReview>>,
+}
+
+enum Proposal {
+    Done,
+    Rule(Box<RuleReview>),
+    Guidance(Box<GuidanceProposal>),
+}
+
+pub(super) struct Session {
+    allow_rules: bool,
+    proposal: Proposal,
     conversation: Option<Conversation>,
     pub(super) reviewer: Option<fix::Agent>,
     turn: Turn,
@@ -469,7 +472,6 @@ pub(super) struct Session {
     blink: Instant,
     indices: Vec<usize>,
     results: Vec<ResultKind>,
-    preview: Option<Preview>,
     /// Set for a suggestion from the workspace: what the workspace will see.
     /// No other rule is offered with it, because Undo would not remove it.
     note: Option<String>,
@@ -482,6 +484,45 @@ pub(super) struct Session {
 }
 
 impl Session {
+    fn rule(&self) -> Option<&RuleReview> {
+        match &self.proposal {
+            Proposal::Rule(rule) => Some(rule),
+            Proposal::Done | Proposal::Guidance { .. } => None,
+        }
+    }
+
+    fn rule_mut(&mut self) -> Option<&mut RuleReview> {
+        match &mut self.proposal {
+            Proposal::Rule(rule) => Some(rule),
+            Proposal::Done | Proposal::Guidance { .. } => None,
+        }
+    }
+
+    fn preview(&self) -> Option<&Preview> {
+        match &self.proposal {
+            Proposal::Guidance(guidance) => Some(&guidance.preview),
+            Proposal::Done | Proposal::Rule(_) => None,
+        }
+    }
+
+    fn alternative_rule(&self) -> Option<&RuleReview> {
+        match &self.proposal {
+            Proposal::Guidance(guidance) => guidance.alternative_rule.as_deref(),
+            Proposal::Done | Proposal::Rule(_) => None,
+        }
+    }
+
+    fn guardrail(&self) -> Option<&Guardrail> {
+        match &self.proposal {
+            Proposal::Guidance(guidance) => guidance.guardrail.as_ref(),
+            Proposal::Done | Proposal::Rule(_) => None,
+        }
+    }
+
+    fn has_proposal(&self) -> bool {
+        !matches!(self.proposal, Proposal::Done)
+    }
+
     pub(super) fn start(
         handoff: &fix::Handoff,
         indices: Vec<usize>,
@@ -490,7 +531,7 @@ impl Session {
     ) -> Self {
         let mut session = Self::prepare(indices, Turn::Ready, None, analysis, configuration);
         session.reviewer = Some(handoff.agent());
-        if session.preview.is_none() {
+        if session.preview().is_none() {
             return session;
         }
         match Conversation::start(handoff) {
@@ -558,10 +599,9 @@ impl Session {
     }
 
     fn rule_chat(&mut self, handoff: &fix::Handoff) {
-        if self.preview.is_some()
+        if self.preview().is_some()
             || self
-                .rule
-                .as_ref()
+                .rule()
                 .is_some_and(|rule| !matches!(rule.stage, Stage::Disabled | Stage::Remove))
         {
             match Conversation::start(handoff) {
@@ -594,11 +634,8 @@ impl Session {
         configuration: &Configuration,
     ) -> Self {
         let mut session = Self {
-            method: matches!(turn, Turn::Local(Operation::Recommended))
-                .then_some(Method::Automatic),
-            rule: None,
-            alternative_rule: None,
-            guardrail: None,
+            allow_rules: matches!(turn, Turn::Local(Operation::Recommended)),
+            proposal: Proposal::Done,
             conversation: None,
             reviewer: None,
             turn,
@@ -611,7 +648,6 @@ impl Session {
             blink: Instant::now(),
             indices,
             results: Vec::new(),
-            preview: None,
             note,
             show_markers: false,
             diff: Pager::default(),
@@ -665,8 +701,7 @@ impl Session {
         self.transcript_bytes += message.len();
         let number = self.next() + 1;
         let context = self
-            .rule
-            .as_ref()
+            .rule()
             .map(|rule| {
                 format!(
                     "This rule matches {}. \
@@ -679,7 +714,9 @@ impl Session {
             })
             .unwrap_or_else(|| {
                 let item = &analysis.recommendations[self.indices[self.next()]];
-                let body = self.preview.as_ref().and_then(|preview| preview.revision.as_deref())
+                let body = self
+                    .preview()
+                    .and_then(|preview| preview.revision.as_deref())
                     .unwrap_or(&item.action);
                 format!(
                     "Review this guidance for {}: {}\nEvidence: {} ({} matches across {} sessions). ",
@@ -701,7 +738,7 @@ User: {message}"#
         let Some(tool) = Tool::for_item(item) else {
             return String::new();
         };
-        if let Some(rule) = &self.rule
+        if let Some(rule) = self.rule()
             && (rule.policy.current.is_some() || matches!(rule.policy.trigger, Trigger::Exact(_)))
         {
             return format!(
@@ -724,7 +761,7 @@ User: {message}"#
             ));
             return feedback;
         }
-        if self.method.is_none() || analysis.coverage.has_read_gaps() {
+        if !self.allow_rules || analysis.coverage.has_read_gaps() {
             return feedback;
         }
         for test in ExactTest::ALL {
@@ -763,14 +800,10 @@ User: {message}"#
 
     // Template rules (Tool) have their own replay-backed review.
     fn start_guardrail(
-        &mut self,
         item: &gentrail_core::analysis::Recommendation,
         home: &std::path::Path,
-    ) {
-        let Some(rule) = fix::guardrail_candidate(item).filter(|_| Tool::for_item(item).is_none())
-        else {
-            return;
-        };
+    ) -> Option<Guardrail> {
+        let rule = fix::guardrail_candidate(item).filter(|_| Tool::for_item(item).is_none())?;
         let (sender, receiver) = mpsc::sync_channel(1);
         let expression = rule.expression.clone();
         let home = home.to_owned();
@@ -779,13 +812,15 @@ User: {message}"#
             .spawn(move || {
                 let _ = sender.send(gentrail_guard::replay::replay_cel(&home, &expression));
             });
-        if spawned.is_ok() {
-            self.guardrail = Some(Guardrail::Replaying(rule, receiver));
-        }
+        spawned.ok().map(|_| Guardrail::Replaying(rule, receiver))
     }
 
     fn poll_guardrail(&mut self) {
-        let Some(Guardrail::Replaying(_, receiver)) = &self.guardrail else {
+        let Proposal::Guidance(guidance) = &mut self.proposal else {
+            return;
+        };
+        let guardrail = &mut guidance.guardrail;
+        let Some(Guardrail::Replaying(_, receiver)) = guardrail else {
             return;
         };
         let result = match receiver.try_recv() {
@@ -793,57 +828,54 @@ User: {message}"#
             Err(TryRecvError::Empty) => return,
             Err(TryRecvError::Disconnected) => Err("replay stopped".into()),
         };
-        let Some(Guardrail::Replaying(rule, _)) = self.guardrail.take() else {
+        let Some(Guardrail::Replaying(rule, _)) = guardrail.take() else {
             return;
         };
-        match result {
-            Ok(replay) => {
-                let preview = fix::GuardrailPreview { rule, replay };
-                self.guardrail = Some(Guardrail::Ready(preview));
-            }
-            Err(error) => {
-                self.guardrail = Some(Guardrail::Failed(format!(
-                    "Guardrail replay unavailable: {error}."
-                )));
-            }
-        }
+        *guardrail = Some(match result {
+            Ok(replay) => Guardrail::Ready(fix::GuardrailPreview { rule, replay }),
+            Err(error) => Guardrail::Failed(format!("Guardrail replay unavailable: {error}.")),
+        });
     }
 
     fn apply_guardrail(&mut self, configuration: &Configuration) {
-        let Some(Guardrail::Ready(preview)) = self.guardrail.take() else {
+        let Proposal::Guidance(guidance) = &mut self.proposal else {
             return;
         };
-        match gentrail_guard::session_guard::install_rule(
-            &configuration.home,
-            &configuration.scope,
-            &preview.rule,
-        ) {
-            Ok(gentrail_guard::session_guard::RuleInstall::Installed { path, total_rules }) => {
-                self.guardrail = Some(Guardrail::Applied(format!(
-                    "Added {} to {} as a reminder. {total_rules} {} in total.",
-                    preview.rule.name,
-                    path.display(),
-                    if total_rules == 1 { "rule" } else { "rules" }
-                )));
-            }
-            Ok(gentrail_guard::session_guard::RuleInstall::Present { name, .. }) => {
-                self.guardrail = Some(Guardrail::Applied(format!(
-                    "Already covered by {name}. rules.json is unchanged."
-                )));
-            }
-            Err(error) => {
-                self.guardrail = Some(Guardrail::Failed(format!("Rule not added: {error}")));
-            }
-        }
+        let guardrail = &mut guidance.guardrail;
+        let Some(Guardrail::Ready(preview)) = guardrail.take() else {
+            return;
+        };
+        *guardrail = Some(
+            match gentrail_guard::session_guard::install_rule(
+                &configuration.home,
+                &configuration.scope,
+                &preview.rule,
+            ) {
+                Ok(gentrail_guard::session_guard::RuleInstall::Installed { path, total_rules }) => {
+                    Guardrail::Applied(format!(
+                        "Added {} to {} as a reminder. {total_rules} {} in total.",
+                        preview.rule.name,
+                        path.display(),
+                        if total_rules == 1 { "rule" } else { "rules" }
+                    ))
+                }
+                Ok(gentrail_guard::session_guard::RuleInstall::Present { name, .. }) => {
+                    Guardrail::Applied(format!(
+                        "Already covered by {name}. rules.json is unchanged."
+                    ))
+                }
+                Err(error) => Guardrail::Failed(format!("Rule not added: {error}")),
+            },
+        );
     }
 
     pub(super) fn guardrail_ready(&self) -> bool {
-        matches!(self.guardrail, Some(Guardrail::Ready(_)))
+        matches!(self.guardrail(), Some(Guardrail::Ready(_)))
     }
 
     pub(super) fn guardrail_visible(&self) -> bool {
         matches!(
-            self.guardrail,
+            self.guardrail(),
             Some(Guardrail::Ready(_) | Guardrail::Applied(_) | Guardrail::Failed(_))
         )
     }
@@ -856,8 +888,7 @@ User: {message}"#
         let count = sample.matches;
         let unknown = count.saturating_sub(sample.failed + sample.passed);
         if self
-            .rule
-            .as_ref()
+            .rule()
             .is_some_and(|rule| matches!(rule.policy.trigger, Trigger::Exact(_)))
         {
             return Some("The current rule already matches a single exact command.".into());
@@ -911,7 +942,7 @@ User: {message}"#
                     )
             })
             .is_some_and(|r| {
-                if (r.trigger.is_some() || self.rule.is_some())
+                if (r.trigger.is_some() || self.rule().is_some())
                     && (!artifact::valid_revision(&r.body)
                         || r.body.len() > 512
                         || r.body.contains('\n'))
@@ -921,46 +952,38 @@ User: {message}"#
                 if let Some(test) = r.trigger {
                     let trigger = Trigger::Exact(test);
                     let index = self.indices[next];
-                    if self.method.is_none() {
+                    if !self.allow_rules {
                         return false;
                     }
                     rejection = self.backtest_rejection(analysis, test);
                     if rejection.is_some() {
                         return false;
                     }
+                    let existing_rule = self.rule().or_else(|| self.alternative_rule());
                     let Ok(mut proposal) = RuleReview::load(
                         analysis,
                         index,
                         configuration,
-                        self.rule
-                            .as_ref()
-                            .or(self.alternative_rule.as_ref())
-                            .map_or(Stage::Warn, |rule| rule.stage),
+                        existing_rule.map_or(Stage::Warn, |rule| rule.stage),
                         Some(trigger),
                     ) else {
                         return false;
                     };
-                    proposal.save_only = self
-                        .rule
-                        .as_ref()
-                        .or(self.alternative_rule.as_ref())
-                        .is_some_and(|rule| rule.save_only);
-                    self.alternative_rule = None;
+                    proposal.save_only = existing_rule.is_some_and(|rule| rule.save_only);
                     proposal.policy.message = r.body;
-                    self.rule = Some(proposal);
-                    self.preview = None;
-                    self.method = Some(Method::Rule);
-                } else if let Some(rule) = &mut self.rule {
+                    self.proposal = Proposal::Rule(Box::new(proposal));
+                } else if let Proposal::Rule(rule) = &mut self.proposal {
                     if rule.policy.message == r.body {
                         return false;
                     }
                     wording_only = true;
                     rule.policy.message = r.body;
-                } else if let Some(preview) = &self.preview
-                    && let Ok(new) =
-                        preview.revise(&analysis.recommendations[self.indices[next]], &r.body)
+                } else if let Proposal::Guidance(guidance) = &mut self.proposal
+                    && let Ok(new) = guidance
+                        .preview
+                        .revise(&analysis.recommendations[self.indices[next]], &r.body)
                 {
-                    self.preview = Some(new);
+                    guidance.preview = new;
                 } else {
                     return false;
                 }
@@ -1045,23 +1068,82 @@ User: {message}"#
         self.controls = Controls::default();
     }
 
-    fn review_next(&mut self, analysis: &Analysis, configuration: &Configuration) {
-        if self.method != Some(Method::Guidance) {
-            self.alternative_rule = None;
+    fn load_guidance(
+        &self,
+        item: &gentrail_core::analysis::Recommendation,
+        analysis: &Analysis,
+        configuration: &Configuration,
+    ) -> Result<(Preview, Option<Guardrail>), String> {
+        match artifact::preview(&configuration.home, &configuration.scope, item) {
+            Ok(preview) if matches!(self.turn, Turn::Local(Operation::Undo)) => {
+                if preview.installed && preview.owned {
+                    Ok((preview, None))
+                } else {
+                    Err("No matching Gentrail change to undo".into())
+                }
+            }
+            Ok(preview) if preview.installed => Err("Already present".to_owned()),
+            Ok(preview) if analysis.actionable(item) => {
+                let guardrail = self
+                    .note
+                    .is_none()
+                    .then(|| Self::start_guardrail(item, &configuration.home))
+                    .flatten();
+                Ok((preview, guardrail))
+            }
+            Ok(_) => Err("No longer open".into()),
+            Err(error) => Err(error),
         }
-        self.guardrail = None;
+    }
+
+    fn skip_unavailable(&mut self, item: &gentrail_core::analysis::Recommendation, reason: String) {
+        self.append_status(format!(
+            "{}. {} · skipped: {reason}",
+            self.next() + 1,
+            item.agent
+        ));
+        self.results
+            .push(ResultKind::Unavailable(format!("{}: {reason}", item.agent)));
+    }
+
+    fn review_guidance(
+        &mut self,
+        alternative_rule: Box<RuleReview>,
+        analysis: &Analysis,
+        configuration: &Configuration,
+    ) {
+        self.proposal = Proposal::Done;
+        self.input.clear();
+        self.killed.clear();
+        self.cursor = 0;
+        self.reset_review(Focus::Approve);
+        let item = &analysis.recommendations[self.indices[self.next()]];
+        match self.load_guidance(item, analysis, configuration) {
+            Ok((preview, guardrail)) => {
+                self.proposal = Proposal::Guidance(Box::new(GuidanceProposal {
+                    preview,
+                    guardrail,
+                    alternative_rule: Some(alternative_rule),
+                }));
+            }
+            Err(reason) => {
+                self.skip_unavailable(item, reason);
+                self.review_next(analysis, configuration);
+            }
+        }
+    }
+
+    fn review_next(&mut self, analysis: &Analysis, configuration: &Configuration) {
+        self.proposal = Proposal::Done;
         self.input.clear();
         self.killed.clear();
         self.cursor = 0;
         self.reset_review(Focus::Approve);
         while let Some(&index) = self.indices.get(self.next()) {
             let item = &analysis.recommendations[index];
-            if self.method == Some(Method::Automatic) && candidate(analysis, index).is_some() {
-                self.method = Some(Method::Rule);
-            }
-            let stage = match (self.method, &self.turn) {
-                (_, Turn::Local(Operation::Rule(stage))) => Some(*stage),
-                (Some(Method::Rule), _) => Some(Stage::Warn),
+            let stage = match self.turn {
+                Turn::Local(Operation::Rule(stage)) => Some(stage),
+                _ if self.allow_rules && candidate(analysis, index).is_some() => Some(Stage::Warn),
                 _ => None,
             };
             if let Some(stage) = stage {
@@ -1070,46 +1152,29 @@ User: {message}"#
                     index,
                     configuration,
                     stage,
-                    self.method.map(|_| Trigger::Direct),
+                    self.allow_rules.then_some(Trigger::Direct),
                 ) {
                     Ok(rule) => {
-                        self.rule = Some(rule);
+                        self.proposal = Proposal::Rule(Box::new(rule));
                         return;
                     }
                     Err(error) => {
                         self.results.push(ResultKind::Failed(error));
-                        self.method = self.method.map(|_| Method::Automatic);
                         continue;
                     }
                 }
             }
-            let reason = match artifact::preview(&configuration.home, &configuration.scope, item) {
-                Ok(p) if matches!(self.turn, Turn::Local(Operation::Undo)) => {
-                    if p.installed && p.owned {
-                        self.preview = Some(p);
-                        return;
-                    }
-                    "No matching Gentrail change to undo".into()
-                }
-                Ok(p) if p.installed => "Already present".to_owned(),
-                Ok(p) if analysis.actionable(item) => {
-                    self.preview = Some(p);
-                    if self.note.is_none() {
-                        self.start_guardrail(item, &configuration.home);
-                    }
+            match self.load_guidance(item, analysis, configuration) {
+                Ok((preview, guardrail)) => {
+                    self.proposal = Proposal::Guidance(Box::new(GuidanceProposal {
+                        preview,
+                        guardrail,
+                        alternative_rule: None,
+                    }));
                     return;
                 }
-                Ok(_) => "No longer open".into(),
-                Err(error) => error,
-            };
-            self.append_status(format!(
-                "{}. {} · skipped: {reason}",
-                self.next() + 1,
-                item.agent
-            ));
-            self.method = self.method.map(|_| Method::Automatic);
-            self.results
-                .push(ResultKind::Unavailable(format!("{}: {reason}", item.agent)));
+                Err(reason) => self.skip_unavailable(item, reason),
+            }
         }
         self.conversation = None;
         self.chat.offset = u16::MAX;
@@ -1129,14 +1194,14 @@ User: {message}"#
         {
             return;
         }
-        if let Some(rule) = self.rule.take() {
-            self.decide_rule(rule, analysis, panel, configuration);
-            self.method = self.method.map(|_| Method::Automatic);
-            self.review_next(analysis, configuration);
-            return;
-        }
-        let Some(preview) = self.preview.take() else {
-            return;
+        let preview = match std::mem::replace(&mut self.proposal, Proposal::Done) {
+            Proposal::Done => return,
+            Proposal::Rule(rule) => {
+                self.decide_rule(*rule, analysis, panel, configuration);
+                self.review_next(analysis, configuration);
+                return;
+            }
+            Proposal::Guidance(guidance) => guidance.preview,
         };
         let index = self.indices[self.next()];
         let (outcome, description) = if self.focus == Focus::Skip {
@@ -1177,7 +1242,6 @@ User: {message}"#
             self.next(),
             preview.target
         ));
-        self.method = self.method.map(|_| Method::Automatic);
         self.review_next(analysis, configuration);
     }
 
@@ -1296,10 +1360,10 @@ User: {message}"#
     }
 
     fn choose_rule(&mut self, stage: Stage) {
-        if let Some(rule) = &mut self.rule
+        if !matches!(self.turn, Turn::Working(_))
+            && let Some(rule) = self.rule_mut()
             && rule.policy.current.is_none()
             && rule.stage != stage
-            && !matches!(self.turn, Turn::Working(_))
         {
             rule.stage = stage;
             rule.save_only = false;
@@ -1312,7 +1376,7 @@ User: {message}"#
         let available = self.can_message();
         match code {
             KeyCode::Left | KeyCode::Right if !chat => {
-                if let Some(rule) = &self.rule
+                if let Some(rule) = self.rule()
                     && let Some(index) = RuleReview::CHOICES
                         .iter()
                         .position(|(stage, _)| *stage == rule.stage)
@@ -1427,7 +1491,7 @@ User: {message}"#
         }
         if let Event::Paste(text) = event
             && self.can_message()
-            && (self.preview.is_some() || self.rule.is_some())
+            && self.has_proposal()
         {
             self.select(Focus::Chat);
             for c in text.chars().filter(|c| !c.is_control()) {
@@ -1469,27 +1533,26 @@ User: {message}"#
             {
                 self.edit_shortcut(code, key.modifiers)
             }
-            KeyCode::Char('g')
-                if ctrl
-                    && !matches!(self.turn, Turn::Working(_))
-                    && matches!(self.method, Some(Method::Rule | Method::Guidance)) =>
-            {
-                if let Some(rule) = self.rule.take() {
-                    self.alternative_rule = Some(rule);
-                    self.method = Some(Method::Guidance);
-                    self.review_next(analysis, configuration);
-                } else {
-                    self.rule = self.alternative_rule.take();
-                    debug_assert!(self.rule.is_some());
-                    self.method = Some(Method::Rule);
-                    self.preview = None;
-                    self.input.clear();
-                    self.cursor = 0;
-                    self.reset_review(Focus::Approve);
+            KeyCode::Char('g') if ctrl && !matches!(self.turn, Turn::Working(_)) => {
+                match std::mem::replace(&mut self.proposal, Proposal::Done) {
+                    Proposal::Rule(rule) if self.allow_rules => {
+                        self.review_guidance(rule, analysis, configuration);
+                    }
+                    Proposal::Guidance(mut guidance) => {
+                        if let Some(rule) = guidance.alternative_rule.take() {
+                            self.proposal = Proposal::Rule(rule);
+                            self.input.clear();
+                            self.cursor = 0;
+                            self.reset_review(Focus::Approve);
+                        } else {
+                            self.proposal = Proposal::Guidance(guidance);
+                        }
+                    }
+                    other => self.proposal = other,
                 }
             }
             KeyCode::Char('s') if ctrl && !matches!(self.turn, Turn::Working(_)) => {
-                if let Some(rule) = &mut self.rule
+                if let Some(rule) = self.rule_mut()
                     && rule.activation() == hooks::Activation::Install(Mode::Observe)
                 {
                     rule.save_only = !rule.save_only;
@@ -1500,7 +1563,7 @@ User: {message}"#
             KeyCode::Esc if matches!(self.turn, Turn::Local(_) | Turn::Failed) => return true,
             KeyCode::Esc if !self.can_message() => return true,
             KeyCode::Esc => self.minimized = true,
-            KeyCode::Char('d') if ctrl && (self.preview.is_some() || self.rule.is_some()) => {
+            KeyCode::Char('d') if ctrl && self.has_proposal() => {
                 self.show_markers = !self.show_markers;
                 self.diff = Pager::default();
             }
@@ -1542,7 +1605,7 @@ User: {message}"#
     }
 
     pub(super) fn completion(&self) -> Option<(Option<usize>, Option<Notice>)> {
-        if self.preview.is_some() || self.rule.is_some() {
+        if self.has_proposal() {
             return None;
         }
         debug_assert_eq!(self.results.len(), self.indices.len());
@@ -1680,7 +1743,7 @@ fn agent_replies_cannot_approve_or_redirect_a_change(tc: hegel::TestCase) {
         Session::prepare(vec![0], Turn::Ready, None, &analysis, &configuration)
     };
     assert!(session.can_message() && session.conversation.is_none());
-    let target = session.preview.as_ref().unwrap().target.clone();
+    let target = session.preview().unwrap().target.clone();
     let width = tc.draw(gs::integers::<u16>().min_value(68).max_value(82));
     let height = tc.draw(gs::integers::<u16>().min_value(10).max_value(52));
     let mut terminal = Terminal::new(TestBackend::new(width, height)).unwrap();
@@ -1791,7 +1854,7 @@ fn agent_replies_cannot_approve_or_redirect_a_change(tc: hegel::TestCase) {
     session.select(Focus::Chat);
     session.settle(&analysis, &configuration);
     let valid = number == 1 && !extra && body.starts_with("For Rust");
-    let preview = session.preview.as_ref().unwrap();
+    let preview = session.preview().unwrap();
     assert_eq!(preview.revision.as_deref(), valid.then_some(body));
     assert_eq!(preview.target, target);
     assert!(!std::path::Path::new(&target).exists());
@@ -1885,7 +1948,7 @@ fn agent_rule_refinements_require_clean_replay_and_fresh_approval(tc: hegel::Tes
     let mut analysis = Analysis::from(report);
     analysis.recommendations = recommendations;
     let mut session = Session::direct(vec![0], Operation::Recommended, &analysis, &configuration);
-    assert!(session.preview.is_some() && session.rule.is_none());
+    assert!(session.preview().is_some() && session.rule().is_none());
     let eligible = failed >= 2 && passed == 0 && unknown == 0 && recoveries > 0;
     assert_eq!(
         session
@@ -1904,8 +1967,8 @@ fn agent_rule_refinements_require_clean_replay_and_fresh_approval(tc: hegel::Tes
     ];
     session.select(Focus::Chat);
     session.settle(&analysis, &configuration);
-    assert_eq!(session.rule.is_some(), eligible && !extra);
-    if let Some(rule) = &session.rule {
+    assert_eq!(session.rule().is_some(), eligible && !extra);
+    if let Some(rule) = session.rule() {
         assert_eq!(rule.stage, Stage::Warn);
         assert!(rule.policy.trigger == Trigger::Exact(test));
         assert!(session.focus == Focus::Chat && session.diff.height == 0);
@@ -1932,7 +1995,7 @@ fn agent_rule_refinements_require_clean_replay_and_fresh_approval(tc: hegel::Tes
             (KeyCode::Right, Stage::Warn, Mode::Enforce),
         ] {
             session.navigate(key);
-            let rule = session.rule.as_ref().unwrap();
+            let rule = session.rule().unwrap();
             assert_eq!(rule.stage, stage);
             assert!(rule.activation() == hooks::Activation::Install(mode));
             terminal

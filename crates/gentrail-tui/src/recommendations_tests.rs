@@ -183,7 +183,7 @@ fn scan_to_implementation_tracks_only_newly_verified_guidance()
     let mut terminal = Terminal::new(TestBackend::new(70, 16))?;
     terminal.draw(|frame| app.draw(frame))?;
     insta::assert_debug_snapshot!("scan_highlights", terminal.backend().buffer());
-    assert!(app.screen.is_none());
+    assert!(!app.overlay.is_screen());
     app.event(Event::Key(KeyEvent::new(
         KeyCode::Char('d'),
         KeyModifiers::CONTROL,
@@ -194,7 +194,7 @@ fn scan_to_implementation_tracks_only_newly_verified_guidance()
     std::fs::create_dir_all(home.path().join(".claude"))?;
     for changed in [false, true] {
         assert_eq!(press(&mut app, KeyCode::Char('f')), Action::Continue);
-        assert!(app.screen.is_some());
+        assert!(app.overlay.is_screen());
         if changed {
             std::fs::write(&target, &item.action)?;
         }
@@ -224,7 +224,7 @@ fn batch_review_applies_only_explicitly_approved_checked_changes()
     app.configuration.home = home.path().into();
     let mut terminal = Terminal::new(TestBackend::new(70, 26))?;
     press(&mut app, KeyCode::Char('i'));
-    assert!(app.screen.is_none());
+    assert!(!app.overlay.is_screen());
     press(&mut app, KeyCode::Char('a'));
     assert_eq!(app.recommendations.checked.len(), 4);
     press(&mut app, KeyCode::Char('a'));
@@ -511,7 +511,7 @@ fn priorities_reorder_without_hiding_and_only_confirmed_changes_are_tracked(tc: 
     );
     let mut returning = App::new(app.configuration.clone());
     returning.onboarding();
-    assert!(returning.setup.is_none());
+    assert!(!returning.overlay.is_setup());
     assert_eq!(press(&mut returning, KeyCode::Char('1')), Action::Continue);
     assert_eq!(returning.view, View::ScanDetails);
     assert!(matches!(returning.scan, ScanState::Ready(_)));

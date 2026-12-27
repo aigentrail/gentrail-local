@@ -1034,17 +1034,17 @@ impl RecordState {
         match source {
             Source::Claude if matches!(kind, Some("user" | "assistant")) => {
                 let id = text(entry.session_id);
-                let parent = (entry.is_sidechain == Some(true)).then(|| id.clone());
-                self.checks.identify(
-                    id.as_deref(),
-                    parent.as_ref().map(|id| id.as_deref().unwrap_or_default()),
-                );
+                if entry.is_sidechain == Some(true) {
+                    self.checks.identify_sidechain(id.as_deref(), id.as_deref());
+                } else {
+                    self.checks.identify_main(id.as_deref());
+                }
             }
             Source::Codex if kind == Some("session_meta") => {
                 let Some(payload) = &entry.payload else {
                     return;
                 };
-                self.checks.identify(text(payload.id).as_deref(), None);
+                self.checks.identify_main(text(payload.id).as_deref());
                 let spawned = raw_value(payload.source).and_then(|source| {
                     source["subagent"]["thread_spawn"]["parent_thread_id"]
                         .as_str()
@@ -1052,7 +1052,7 @@ impl RecordState {
                 });
                 let parent = payload.parent_thread_id.as_deref();
                 if let Some(parent) = parent.or(spawned.as_deref()) {
-                    self.checks.mark_subagent(parent);
+                    self.checks.mark_subagent(Some(parent));
                 }
             }
             Source::Pi | Source::Omp
@@ -1061,7 +1061,7 @@ impl RecordState {
                         || entry.is_subagent == Some(true)
                         || entry.parent_tool_call_id.is_some()) =>
             {
-                self.checks.mark_subagent("");
+                self.checks.mark_subagent(None);
             }
             _ => {}
         }

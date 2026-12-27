@@ -71,37 +71,33 @@ const NAV_PAGES: [(NavPage, char, &str); 5] = [
 impl App {
     // Do not offer a route around confirmation, editing or scan cancellation.
     fn can_navigate(&self) -> bool {
-        self.setup.is_none()
-            && self.modal.is_none()
+        let overlay_ok = match &self.overlay {
+            Overlay::None => true,
+            Overlay::Settings(settings) => settings.can_navigate(),
+            Overlay::Screen(screen) => screen.navigation_control().is_some(),
+            Overlay::Setup(_)
+            | Overlay::Commands(_)
+            | Overlay::ScopePicker(_)
+            | Overlay::Guardrails(_) => false,
+        };
+        overlay_ok
             && self.implementation.is_none()
             && !matches!(self.scan, ScanState::Loading(..))
             && !self.recommendations.in_detail()
             && !self.recommendations.picking()
-            && self
-                .settings
-                .as_ref()
-                .is_none_or(settings::Settings::can_navigate)
-            && self
-                .screen
-                .as_ref()
-                .is_none_or(|screen| screen.navigation_control().is_some())
     }
 
     fn active_nav_page(&self) -> NavPage {
-        if self.settings.is_some() {
-            NavPage::Settings
-        } else if let Some(screen) = &self.screen {
-            match screen.navigation_control() {
+        match &self.overlay {
+            Overlay::Settings(_) => NavPage::Settings,
+            Overlay::Screen(screen) => match screen.navigation_control() {
                 Some(Control::Hooks) => NavPage::Control,
                 Some(Control::Activity) => NavPage::See,
                 _ => NavPage::Optimize,
-            }
-        } else if self.view == View::Problems {
-            NavPage::Problems
-        } else if matches!(self.view, View::Home | View::ScanDetails) {
-            NavPage::See
-        } else {
-            NavPage::Optimize
+            },
+            _ if self.view == View::Problems => NavPage::Problems,
+            _ if matches!(self.view, View::Home | View::ScanDetails) => NavPage::See,
+            _ => NavPage::Optimize,
         }
     }
 
@@ -129,8 +125,7 @@ impl App {
         self.rail_focus = None;
         self.focus = None;
         self.targets = HitTargets::default();
-        self.settings = None;
-        self.screen = None;
+        self.overlay = Overlay::None;
         self.notice = None;
     }
 
@@ -232,7 +227,7 @@ impl App {
     }
 
     pub(super) fn draw_navigation(&mut self, frame: &mut Frame, area: Rect) -> Rect {
-        if area.width < 80 || area.height < 16 || self.setup.is_some() {
+        if area.width < 80 || area.height < 16 || self.overlay.is_setup() {
             self.rail_focus = None;
             return area;
         }
@@ -247,7 +242,7 @@ impl App {
                 "Suggestions › Implement"
             } else if self.recommendations.in_detail() {
                 "Suggestions › Review"
-            } else if self.settings.is_some() {
+            } else if self.overlay.is_settings() {
                 "Settings › Edit"
             } else if matches!(self.scan, ScanState::Loading(..)) {
                 "Scanning"
@@ -263,8 +258,7 @@ impl App {
             return page;
         }
         if self.view == View::Home
-            && self.screen.is_none()
-            && self.settings.is_none()
+            && self.overlay.is_none()
             && matches!(self.scan, ScanState::Ready(_))
         {
             self.view = View::ScanDetails;

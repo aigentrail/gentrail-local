@@ -157,14 +157,14 @@ fn settings_snapshots_and_input_agreement() -> Result<(), Box<dyn std::error::Er
                 theme,
                 end: None,
             });
-            app.settings = Some(fixture());
+            app.overlay = Overlay::Settings(Box::new(fixture()));
             let mut terminal = Terminal::new(TestBackend::new(width, height))?;
             terminal.draw(|frame| app.draw(frame))?;
             insta::assert_debug_snapshot!(
                 format!("settings_{name}_{width}_{height}"),
                 terminal.backend().buffer()
             );
-            let settings = app.settings.as_mut().ok_or("missing settings")?;
+            let settings = app.overlay.settings_mut().ok_or("missing settings")?;
             key(settings, KeyCode::Down);
             key(settings, KeyCode::Down);
             key(settings, KeyCode::Enter);
@@ -173,7 +173,7 @@ fn settings_snapshots_and_input_agreement() -> Result<(), Box<dyn std::error::Er
                 format!("reviewer_{name}_{width}_{height}"),
                 terminal.backend().buffer()
             );
-            let settings = app.settings.as_mut().ok_or("missing settings")?;
+            let settings = app.overlay.settings_mut().ok_or("missing settings")?;
             key(settings, KeyCode::Home);
             key(settings, KeyCode::Down);
             key(settings, KeyCode::Char(' '));
@@ -187,7 +187,7 @@ fn settings_snapshots_and_input_agreement() -> Result<(), Box<dyn std::error::Er
                 format!("priorities_{name}_{width}_{height}"),
                 terminal.backend().buffer()
             );
-            let settings = app.settings.as_mut().ok_or("missing settings")?;
+            let settings = app.overlay.settings_mut().ok_or("missing settings")?;
             key(settings, KeyCode::Char(' '));
             key(settings, KeyCode::Esc);
             assert_eq!(settings.profile.goals, GOALS);
@@ -201,7 +201,7 @@ fn settings_snapshots_and_input_agreement() -> Result<(), Box<dyn std::error::Er
                 format!("unsaved_{name}_{width}_{height}"),
                 terminal.backend().buffer()
             );
-            let settings = app.settings.as_mut().ok_or("missing settings")?;
+            let settings = app.overlay.settings_mut().ok_or("missing settings")?;
             key(settings, KeyCode::Down);
             key(settings, KeyCode::Down);
             key(settings, KeyCode::Down);
@@ -212,7 +212,7 @@ fn settings_snapshots_and_input_agreement() -> Result<(), Box<dyn std::error::Er
             assert_eq!(profile.agent, Some(fix::Agent::Pi));
             assert!(!profile.goals.contains(&Goal::Corrections));
             terminal.draw(|frame| app.draw(frame))?;
-            let settings = app.settings.as_mut().ok_or("missing settings")?;
+            let settings = app.overlay.settings_mut().ok_or("missing settings")?;
             let area = settings
                 .targets
                 .iter()

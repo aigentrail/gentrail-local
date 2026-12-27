@@ -411,20 +411,63 @@ enum Notice {
     Info(&'static str),
 }
 
-enum Modal {
+enum Overlay {
     None,
+    Setup(Box<onboarding::Setup>),
+    Settings(Box<settings::Settings>),
+    Screen(Box<actions::Screen>),
     Commands(Commands),
-    ScopePicker(scope_picker::ScopePicker),
+    ScopePicker(Box<scope_picker::ScopePicker>),
     Guardrails(guardrails::Picker),
 }
 
-impl Modal {
+impl Overlay {
     fn is_none(&self) -> bool {
         matches!(self, Self::None)
     }
 
     fn is_commands(&self) -> bool {
         matches!(self, Self::Commands(_))
+    }
+
+    fn is_setup(&self) -> bool {
+        matches!(self, Self::Setup(_))
+    }
+
+    fn is_settings(&self) -> bool {
+        matches!(self, Self::Settings(_))
+    }
+
+    fn is_screen(&self) -> bool {
+        matches!(self, Self::Screen(_))
+    }
+
+    /// Full-page overlays that replace the underlying page rather than floating over it.
+    fn is_page(&self) -> bool {
+        matches!(self, Self::Setup(_) | Self::Settings(_) | Self::Screen(_))
+    }
+
+    #[cfg(test)]
+    fn screen(&self) -> Option<&actions::Screen> {
+        match self {
+            Self::Screen(screen) => Some(screen),
+            _ => None,
+        }
+    }
+
+    fn screen_mut(&mut self) -> Option<&mut actions::Screen> {
+        match self {
+            Self::Screen(screen) => Some(screen),
+            _ => None,
+        }
+    }
+
+    #[cfg(test)]
+    fn settings_mut(&mut self) -> Option<&mut settings::Settings> {
+        match self {
+            Self::Settings(settings) => Some(settings),
+            _ => None,
+        }
     }
 }
 
@@ -444,7 +487,7 @@ struct App {
     recommendations: recommendations::Panel,
     workspace: workspace::Panel,
     progress: progress::Panel,
-    modal: Modal,
+    overlay: Overlay,
     scored_findings: Vec<gentrail_core::factory::ScoredFinding>,
     home_selected: usize,
     see_focus: SeeFocus,
@@ -455,10 +498,7 @@ struct App {
     scan: ScanState,
     targets: HitTargets,
     focus: Option<Focus>,
-    screen: Option<actions::Screen>,
     implementation: Option<implementation::Session>,
-    setup: Option<onboarding::Setup>,
-    settings: Option<settings::Settings>,
     preferred: Option<fix::Agent>,
     notice: Option<Notice>,
     guardrails: guardrails::Status,
@@ -486,7 +526,7 @@ impl App {
             recommendations: recommendations::Panel::default(),
             workspace: workspace::Panel::default(),
             progress: progress::Panel::default(),
-            modal: Modal::None,
+            overlay: Overlay::None,
             scored_findings: Vec::new(),
             home_selected: 0,
             see_focus: SeeFocus::TopFindings,
@@ -497,10 +537,7 @@ impl App {
             scan: ScanState::Idle,
             targets: HitTargets::default(),
             focus: None,
-            screen: None,
             implementation: None,
-            setup: None,
-            settings: None,
             preferred: None,
             notice: None,
             guardrails,
@@ -578,7 +615,7 @@ impl App {
         };
         match onboarding::Setup::new(&self.configuration, profile, previous) {
             Ok(setup) => {
-                self.setup = Some(setup);
+                self.overlay = Overlay::Setup(Box::new(setup));
                 self.notice = None;
                 self.focus = None;
             }
@@ -604,30 +641,30 @@ impl App {
         }) {
             Ok(profile) => {
                 self.notice = None;
-                self.settings = Some(settings::Settings::new(profile));
+                self.overlay = Overlay::Settings(Box::new(settings::Settings::new(profile)));
             }
             Err(error) => self.notice = Some(Notice::Error(error)),
         }
     }
 
     fn review(&mut self, prompt: String) {
-        self.screen = Some(actions::Screen::for_review(
+        self.overlay = Overlay::Screen(Box::new(actions::Screen::for_review(
             prompt,
             &self.configuration,
             self.recommendations.reviewer,
             None,
-        ));
+        )));
     }
 
     fn handoff_finished(&mut self, result: Result<(), String>) {
         if result.is_ok()
             && let ScanState::Ready(analysis) = &mut self.scan
             && let Some(task) = self
-                .screen
-                .as_mut()
+                .overlay
+                .screen_mut()
                 .and_then(|screen| screen.implementation.take())
         {
-            self.screen = None;
+            self.overlay = Overlay::None;
             match task {
                 actions::Implementation::Single(_) => {
                     self.recommendations.verify(analysis, &self.configuration)
@@ -637,7 +674,7 @@ impl App {
                     .verify_batch(missing, analysis, &self.configuration),
             }
             self.progress.invalidate_status();
-        } else if let Some(screen) = &mut self.screen {
+        } else if let Some(screen) = self.overlay.screen_mut() {
             screen.handoff_finished(result);
         } else if let Err(error) = result {
             self.notice = Some(Notice::Error(error));
@@ -645,8 +682,8 @@ impl App {
     }
 
     fn start_review(&mut self, handoff: &fix::Handoff) {
-        let in_place = self.screen.is_some();
-        self.screen = None;
+        let in_place = self.overlay.is_screen();
+        self.overlay = Overlay::None;
         self.view = View::Recommendations;
         self.focus = None;
         self.recommendations.agent_review = Some(review::Review::start(handoff, in_place));
@@ -727,11 +764,11 @@ impl App {
         self.workspace.poll(&self.configuration);
         if let ScanState::Ready(analysis) = &self.scan {
             if let Some(indices) = self
-                .screen
-                .as_mut()
+                .overlay
+                .screen_mut()
                 .and_then(actions::Screen::take_local_implementation)
             {
-                self.screen = None;
+                self.overlay = Overlay::None;
                 self.implementation = Some(implementation::Session::direct(
                     indices,
                     implementation::Operation::Apply,
@@ -760,7 +797,7 @@ impl App {
             }
             self.recommendations.poll_review(analysis);
         }
-        if let Some(screen) = &mut self.screen {
+        if let Some(screen) = self.overlay.screen_mut() {
             screen.poll();
         }
         if let Some((rx, scope)) = &self.background_refresh {
@@ -818,11 +855,7 @@ impl App {
                     self.view = View::ScanDetails;
                 }
                 let mut action = Action::Continue;
-                if self.view == View::Recommendations
-                    && self.screen.is_none()
-                    && self.settings.is_none()
-                    && self.modal.is_none()
-                {
+                if self.view == View::Recommendations && self.overlay.is_none() {
                     match progress.reviewer.take() {
                         Some(Ok(installed))
                             if Some(installed.agent) == self.preferred
@@ -867,12 +900,7 @@ impl App {
         {
             self.notice = None;
         }
-        if self.workspace.open
-            && self.modal.is_none()
-            && self.setup.is_none()
-            && self.screen.is_none()
-            && self.settings.is_none()
-        {
+        if self.workspace.open && self.overlay.is_none() {
             let analysis = match &self.scan {
                 ScanState::Ready(analysis) => Some(analysis.as_ref()),
                 _ => None,
@@ -936,7 +964,7 @@ impl App {
         if let Some(action) = self.navigation_event(&event) {
             return action;
         }
-        if let Some(settings) = &mut self.settings {
+        if let Overlay::Settings(settings) = &mut self.overlay {
             if !settings.editing_endpoint()
                 && matches!(&event, Event::Key(key) if key.kind == KeyEventKind::Press && key.code == KeyCode::Char('q'))
             {
@@ -945,7 +973,7 @@ impl App {
             match settings.event(&event) {
                 settings::Outcome::Stay => {}
                 settings::Outcome::Cancel => {
-                    self.settings = None;
+                    self.overlay = Overlay::None;
                     self.notice = Some(Notice::Info("Settings unchanged. Changes cancelled."));
                 }
                 settings::Outcome::Save(profile, write_protection) => {
@@ -962,7 +990,7 @@ impl App {
                         self.recommendations = recommendations::Panel::default();
                     }
                     self.apply_profile(profile);
-                    self.settings = None;
+                    self.overlay = Overlay::None;
                     self.notice = Some(Notice::Info(if refresh {
                         "PII detection changed. Press r to rescan."
                     } else {
@@ -972,15 +1000,15 @@ impl App {
             }
             return Action::Continue;
         }
-        if let Some(setup) = &mut self.setup {
+        if let Overlay::Setup(setup) = &mut self.overlay {
             self.notice = None;
             match setup.event(&event, &self.configuration.home) {
                 Err(e) => self.notice = Some(Notice::Error(e)),
                 Ok(onboarding::Outcome::Stay) => {}
-                Ok(onboarding::Outcome::Back) => self.setup = None,
+                Ok(onboarding::Outcome::Back) => self.overlay = Overlay::None,
                 Ok(onboarding::Outcome::Exit) => return Action::Quit,
                 Ok(onboarding::Outcome::Scan(selection, reviewer)) => {
-                    self.setup = None;
+                    self.overlay = Overlay::None;
                     self.home_selected = 0;
                     self.view = View::Home;
                     self.start_scan(selection, reviewer);
@@ -989,8 +1017,7 @@ impl App {
             return Action::Continue;
         }
         if let ScanState::Loading(_, _, progress) = &self.scan
-            && self.screen.is_none()
-            && self.modal.is_none()
+            && self.overlay.is_none()
             && matches!(&event,Event::Key(k) if k.kind==KeyEventKind::Press && k.code==KeyCode::Esc)
         {
             progress
@@ -1001,7 +1028,7 @@ impl App {
             ));
             return Action::Continue;
         }
-        if let Some(screen) = &mut self.screen {
+        if let Overlay::Screen(screen) = &mut self.overlay {
             if matches!(event, Event::Resize(..)) {
                 screen.invalidate();
             }
@@ -1014,15 +1041,15 @@ impl App {
                     {
                         self.review_scan();
                     } else {
-                        self.screen = Some(actions::Screen::new(
+                        self.overlay = Overlay::Screen(Box::new(actions::Screen::new(
                             actions::Page::Agent,
                             &self.configuration,
-                        ));
+                        )));
                     }
                     Action::Continue
                 }
                 actions::ScreenAction::Back => {
-                    self.screen = None;
+                    self.overlay = Overlay::None;
                     self.guardrails = guardrails::Status::load(&self.configuration);
                     Action::Continue
                 }
@@ -1035,7 +1062,7 @@ impl App {
                         && let Some(indices) = screen.take_indices()
                     {
                         self.recommendations.reviewer = Some(handoff.agent());
-                        self.screen = None;
+                        self.overlay = Overlay::None;
                         self.focus = None;
                         self.implementation = Some(implementation::Session::start(
                             &handoff,
@@ -1051,7 +1078,7 @@ impl App {
             };
         }
         // Pack rows own the digit keys, so this runs before the Home shortcut remap.
-        if let Modal::Guardrails(picker) = &mut self.modal {
+        if let Overlay::Guardrails(picker) = &mut self.overlay {
             let action = match event {
                 Event::Key(key) if key.kind == KeyEventKind::Press => {
                     if key.code == KeyCode::Char('q') {
@@ -1066,11 +1093,11 @@ impl App {
             };
             match action {
                 guardrails::PickerAction::Continue => {}
-                guardrails::PickerAction::Close => self.modal = Modal::None,
+                guardrails::PickerAction::Close => self.overlay = Overlay::None,
                 guardrails::PickerAction::Toggle(pack) => {
                     let result = guardrails::toggle(&self.configuration, &self.guardrails, pack);
                     self.guardrails = guardrails::Status::load(&self.configuration);
-                    if let Modal::Guardrails(picker) = &mut self.modal {
+                    if let Overlay::Guardrails(picker) = &mut self.overlay {
                         picker.message = Some(result);
                     }
                 }
@@ -1101,10 +1128,10 @@ impl App {
             _ => false,
         };
         if toggle && !self.recommendations.picking() {
-            self.modal = if self.modal.is_commands() {
-                Modal::None
+            self.overlay = if self.overlay.is_commands() {
+                Overlay::None
             } else {
-                Modal::Commands(Commands {
+                Overlay::Commands(Commands {
                     choices: self.command_rows(),
                     ..Commands::default()
                 })
@@ -1115,16 +1142,16 @@ impl App {
             self.progress.invalidate();
             return Action::Continue;
         }
-        if let Modal::ScopePicker(picker) = &mut self.modal {
+        if let Overlay::ScopePicker(picker) = &mut self.overlay {
             match event {
                 Event::Key(key) if key.kind != KeyEventKind::Release => {
                     match picker.key(&self.configuration.home, key.code, key.modifiers) {
                         scope_picker::ScopeAction::Continue => {}
                         scope_picker::ScopeAction::Cancel => {
-                            self.modal = Modal::None;
+                            self.overlay = Overlay::None;
                         }
                         scope_picker::ScopeAction::Select(scope) => {
-                            self.modal = Modal::None;
+                            self.overlay = Overlay::None;
                             self.configuration.scope = scope;
                             self.guardrails = guardrails::Status::load(&self.configuration);
                             return self.control(Control::Rescan);
@@ -1136,12 +1163,12 @@ impl App {
             }
             return Action::Continue;
         }
-        if let Modal::Commands(menu) = &mut self.modal {
+        if let Overlay::Commands(menu) = &mut self.overlay {
             let choices = &menu.choices;
             let choice = match event {
                 Event::Key(key) if key.kind != KeyEventKind::Release => match key.code {
                     KeyCode::Esc => {
-                        self.modal = Modal::None;
+                        self.overlay = Overlay::None;
                         return Action::Continue;
                     }
                     KeyCode::Up | KeyCode::BackTab | KeyCode::Char('k') => {
@@ -1174,7 +1201,7 @@ impl App {
             let Some(code) = choice else {
                 return Action::Continue;
             };
-            self.modal = Modal::None;
+            self.overlay = Overlay::None;
             event = Event::Key(KeyEvent::new(code, KeyModifiers::NONE));
         }
         match event {
@@ -1313,7 +1340,7 @@ impl App {
                     self.recommendations.reviewer,
                     Some(task),
                 );
-                self.screen = Some(screen);
+                self.overlay = Overlay::Screen(Box::new(screen));
             }
             recommendations::Outcome::View(view) => {
                 self.view = view;
@@ -1336,7 +1363,8 @@ impl App {
                     Control::Connect => actions::Page::Connect,
                     _ => unreachable!("action page"),
                 };
-                self.screen = Some(actions::Screen::new(page, &self.configuration));
+                self.overlay =
+                    Overlay::Screen(Box::new(actions::Screen::new(page, &self.configuration)));
                 Action::Continue
             }
             Control::OpenScan => {
@@ -1482,7 +1510,7 @@ impl App {
         self.view != View::Home
             && matches!(self.scan, ScanState::Ready(_))
             && !self.recommendations.in_detail()
-            && self.screen.is_none()
+            && !self.overlay.is_screen()
     }
 
     fn key(&mut self, key: KeyEvent) -> Action {
@@ -1529,10 +1557,10 @@ impl App {
             }
             KeyCode::Char('s') if !self.recommendations.in_detail() => self.open_settings(),
             KeyCode::Char('p') if !self.recommendations.in_detail() => {
-                self.modal = Modal::ScopePicker(scope_picker::ScopePicker::open(
+                self.overlay = Overlay::ScopePicker(Box::new(scope_picker::ScopePicker::open(
                     &self.configuration.home,
                     &self.configuration.scope,
-                ));
+                )));
             }
             KeyCode::Char('r') => return self.control(Control::Rescan),
             KeyCode::Char('w')
@@ -1673,15 +1701,12 @@ impl App {
     }
 
     fn home_visible(&self) -> bool {
-        self.view == View::Home
-            && self.screen.is_none()
-            && self.settings.is_none()
-            && self.setup.is_none()
+        self.view == View::Home && !self.overlay.is_page()
     }
 
     fn open_guardrails(&mut self) {
         self.guardrails = guardrails::Status::load(&self.configuration);
-        self.modal = Modal::Guardrails(guardrails::Picker::default());
+        self.overlay = Overlay::Guardrails(guardrails::Picker::default());
         self.focus = None;
     }
 
@@ -1705,10 +1730,7 @@ impl App {
             return;
         }
         if self.workspace.open
-            && self.modal.is_none()
-            && self.setup.is_none()
-            && self.screen.is_none()
-            && self.settings.is_none()
+            && self.overlay.is_none()
             && frame.area().width >= 70
             && frame.area().height >= 10
         {
@@ -1717,7 +1739,7 @@ impl App {
                 .draw(frame, area, &self.palette, &self.configuration);
             return;
         }
-        if let Modal::Commands(menu) = &mut self.modal
+        if let Overlay::Commands(menu) = &mut self.overlay
             && frame.area().width >= 70
             && frame.area().height >= 10
         {
@@ -1725,14 +1747,14 @@ impl App {
             return;
         }
         self.draw_page(frame, now);
-        if let Modal::ScopePicker(picker) = &self.modal
+        if let Overlay::ScopePicker(picker) = &self.overlay
             && frame.area().width >= 70
             && frame.area().height >= 10
         {
             picker.draw(frame, frame.area(), &self.palette, &self.configuration.home);
             return;
         }
-        if let Modal::Guardrails(picker) = &mut self.modal {
+        if let Overlay::Guardrails(picker) = &mut self.overlay {
             picker.draw(frame, &self.palette, &self.guardrails);
             return;
         }
@@ -1769,7 +1791,7 @@ impl App {
             footer,
         } = PageLayout::new(
             area,
-            if !self.targets.rail.is_empty() || self.setup.is_some() {
+            if !self.targets.rail.is_empty() || self.overlay.is_setup() {
                 area.width
             } else if self.home_visible() {
                 50
@@ -1808,7 +1830,7 @@ impl App {
         let scanning = match &self.scan {
             ScanState::Loading(_, _, progress)
                 if matches!(self.view, View::Home | View::Recommendations)
-                    && self.screen.is_none() =>
+                    && !self.overlay.is_screen() =>
             {
                 Some(progress)
             }
@@ -1817,19 +1839,17 @@ impl App {
         let show_tabs = scanning.is_some() || scan_tabs;
         let show_inner_tabs = self.targets.rail.is_empty() && show_tabs;
         let detail_heading;
-        let heading = if let Some(screen) = &self.screen {
-            screen.title()
-        } else if let Some(settings) = &self.settings {
-            settings.heading()
-        } else if show_tabs {
-            "gentrail / Scan results"
-        } else if detail {
-            detail_heading = self.recommendations.heading();
-            &detail_heading
-        } else {
-            "gentrail"
+        let heading = match &self.overlay {
+            Overlay::Screen(screen) => screen.title(),
+            Overlay::Settings(settings) => settings.heading(),
+            _ if show_tabs => "gentrail / Scan results",
+            _ if detail => {
+                detail_heading = self.recommendations.heading();
+                &detail_heading
+            }
+            _ => "gentrail",
         };
-        let heading = if self.setup.is_some() || scanning.is_some() {
+        let heading = if self.overlay.is_setup() || scanning.is_some() {
             ""
         } else if self.targets.rail.is_empty() {
             heading
@@ -1856,11 +1876,11 @@ impl App {
         if self.targets.rail.is_empty()
             && self.view != View::Home
             && !detail
-            && self.screen.is_none()
+            && !self.overlay.is_screen()
         {
             self.targets.home = Rect::new(header.x, header.y, 8, 1);
         }
-        if let Some(settings) = &mut self.settings {
+        if let Overlay::Settings(settings) = &mut self.overlay {
             let settings_area = if !self.targets.rail.is_empty() && main.width >= 104 {
                 Rect {
                     y: area.y,
@@ -1873,7 +1893,7 @@ impl App {
             settings.draw(palette, frame, settings_area, footer);
             return;
         }
-        if let Some(setup) = &mut self.setup {
+        if let Overlay::Setup(setup) = &mut self.overlay {
             let subheader_right = setup.project_label();
             let footer_items = setup.footer_items();
             let shell_body =
@@ -1894,7 +1914,8 @@ impl App {
             return;
         }
         if let ScanState::Loading(_, _, progress) = &self.scan
-            && (!matches!(self.view, View::Home | View::Recommendations) || self.screen.is_some())
+            && (!matches!(self.view, View::Home | View::Recommendations)
+                || self.overlay.is_screen())
         {
             frame.render_widget(
                 Paragraph::new(scan_indicator(progress, now))
@@ -1903,7 +1924,7 @@ impl App {
                 header,
             );
         }
-        if self.screen.is_none()
+        if !self.overlay.is_screen()
             && self.active_view() == View::Recommendations
             && self
                 .recommendations
@@ -1951,7 +1972,7 @@ impl App {
             draw_key_footer(frame, footer, palette, &[("esc", "cancel"), ("q", "quit")]);
             return;
         }
-        if self.screen.is_none() && show_inner_tabs {
+        if !self.overlay.is_screen() && show_inner_tabs {
             frame.render_widget(
                 Tabs::new(self.scan_tabs().iter().map(|&(_, label)| label))
                     .select(self.tab_index())
@@ -1977,12 +1998,12 @@ impl App {
                 column = column.saturating_add(width + 3);
             }
         }
-        let body = if self.screen.is_none() && !show_inner_tabs {
+        let body = if !self.overlay.is_screen() && !show_inner_tabs {
             tabs.union(body)
         } else {
             body
         };
-        let body = if self.screen.is_none() {
+        let body = if !self.overlay.is_screen() {
             if let Some(notice) = &self.notice {
                 let [note, remaining] =
                     Layout::vertical([Constraint::Length(1), Constraint::Min(0)]).areas(body);
@@ -2028,14 +2049,14 @@ impl App {
                 .focus
                 .push((Focus::Tabs, self.targets.tabs[self.tab_index()]));
         }
-        let preview_evidence = self.screen.is_none()
+        let preview_evidence = !self.overlay.is_screen()
             && self.view == View::Recommendations
             && self.recommendations.showing_preview_evidence();
-        let help = if matches!(self.modal, Modal::ScopePicker(_)) {
+        let help = if matches!(self.overlay, Overlay::ScopePicker(_)) {
             "↑↓ move  ⏎ select  esc close"
         } else if preview_evidence {
             "↑↓ move  e preview  esc back  q quit"
-        } else if !self.targets.rail.is_empty() && self.screen.is_none() && !detail {
+        } else if !self.targets.rail.is_empty() && !self.overlay.is_screen() && !detail {
             "↑↓ Move  ←→ Pages  Enter Open  r Rescan  q Quit"
         } else if scan_tabs && self.view == View::Progress {
             if matches!(&self.scan,ScanState::Ready(report) if self.progress.selected(report).is_some())
@@ -2046,7 +2067,7 @@ impl App {
             }
         } else if scan_tabs {
             "←→ Tabs  g Review scan  r Rescan  s Settings  Esc Home"
-        } else if let Some(screen) = &self.screen {
+        } else if let Overlay::Screen(screen) = &self.overlay {
             screen.footer_hint()
         } else if self.view == View::Home {
             "Enter Select  Esc Exit  q Quit  ^K Menu"
@@ -2099,7 +2120,7 @@ impl App {
                 .style(Style::default().fg(palette.muted)),
             quiet,
         );
-        if let Some(screen) = &mut self.screen {
+        if let Overlay::Screen(screen) = &mut self.overlay {
             let screen_area = if !self.targets.rail.is_empty() && screen.has_overview() {
                 Rect {
                     y: area.y,

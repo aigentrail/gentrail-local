@@ -39,7 +39,7 @@ impl Session {
     ) {
         self.controls = Controls::default();
         let layout = PageLayout::new(area, if area.width >= 115 { area.width } else { 82 });
-        if self.rule.is_some() {
+        if self.rule().is_some() {
             self.draw_rule(frame, palette, layout, analysis);
             return;
         }
@@ -51,9 +51,10 @@ impl Session {
         let roomy = main.height >= 21;
         let gap = u16::from(roomy);
         let undo = matches!(self.turn, Turn::Local(Operation::Undo));
-        let Some(preview) = self.preview.as_ref() else {
+        let Proposal::Guidance(guidance) = &self.proposal else {
             return;
         };
+        let preview = &guidance.preview;
         let next = self.next();
         let item = &analysis.recommendations[self.indices[next]];
         draw_header(
@@ -333,7 +334,9 @@ impl Session {
         layout: PageLayout,
         analysis: &Analysis,
     ) {
-        let Some(rule) = &self.rule else { return };
+        let Proposal::Rule(rule) = &self.proposal else {
+            return;
+        };
 
         let policy = &rule.policy;
         let item = &analysis.recommendations[self.indices[self.next()]];
@@ -643,7 +646,7 @@ impl Session {
     }
 
     fn action_height(&self, area: Rect) -> u16 {
-        2 + u16::from(self.can_message()) + u16::from(self.rule.is_none() && area.height >= 13)
+        2 + u16::from(self.can_message()) + u16::from(self.rule().is_none() && area.height >= 13)
     }
 
     fn review_limit(&self, area: Rect, gap: u16) -> u16 {
@@ -734,7 +737,7 @@ impl Session {
             .fg(palette.text)
             .add_modifier(Modifier::BOLD);
         let muted = Style::default().fg(palette.muted);
-        match &self.guardrail {
+        match self.guardrail() {
             Some(Guardrail::Ready(preview)) => {
                 let mut lines = vec![
                     Line::styled(
@@ -820,7 +823,7 @@ impl Session {
         for (focus, label) in [
             (
                 Focus::Approve,
-                if let Some(rule) = &self.rule {
+                if let Some(rule) = self.rule() {
                     match rule.stage {
                         Stage::Observe if rule.save_only => "1. Save rule only",
                         Stage::Observe => "1. Track only",
@@ -846,18 +849,17 @@ impl Session {
                 Focus::Skip,
                 if chat {
                     if self
-                        .rule
-                        .as_ref()
+                        .rule()
                         .is_some_and(|rule| rule.policy.current.is_some())
                         && self.indices.len() == 1
                     {
                         "3. Cancel"
-                    } else if self.rule.is_some() {
+                    } else if self.rule().is_some() {
                         "3. Skip rule"
                     } else {
                         "3. Skip change"
                     }
-                } else if undo || (self.rule.is_some() && self.indices.len() == 1) {
+                } else if undo || (self.rule().is_some() && self.indices.len() == 1) {
                     "2. Cancel"
                 } else {
                     "2. Skip change"
@@ -902,11 +904,11 @@ impl Session {
                             self.agent_label(),
                             start.elapsed().as_secs()
                         )
-                    } else if more && self.rule.is_some() {
+                    } else if more && self.rule().is_some() {
                         "PgDn Review".into()
                     } else if more {
                         "PgDn to read diff before approving".into()
-                    } else if self.rule.is_some() && !self.show_markers {
+                    } else if self.rule().is_some() && !self.show_markers {
                         "^D Details".into()
                     } else if self.show_markers {
                         "^D Back to preview".into()
@@ -965,9 +967,9 @@ impl Session {
                 )
             };
             &chat_help
-        } else if self.method == Some(Method::Guidance) {
+        } else if self.alternative_rule().is_some() {
             "↑↓ Move   Enter Select   ^G Review rule   Esc Back"
-        } else if let Some(rule) = &self.rule
+        } else if let Some(rule) = self.rule()
             && rule.policy.current.is_none()
         {
             if rule.save_only {
