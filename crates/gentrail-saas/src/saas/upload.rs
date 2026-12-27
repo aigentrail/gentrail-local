@@ -3,7 +3,7 @@
 use super::{
     CHECKPOINT_FLUSH_EVERY_SESSIONS, CollectContext, CollectedImport, Connection, HistoryCoverage,
     HistoryImportReport, HistoryImportState, ImportOptions, ImportProgress, SessionMeta,
-    ThrottleState, batch_encoder, bulk_http_agent, collect, epoch_scope_key,
+    ThrottleState, batch_encoder, bulk_http_agent, collect, epoch_scope_key, otlp_proto,
     progress::{SILENT_MS, Speed},
     receipts, save_import_state, send_batch_with_retry,
 };
@@ -32,7 +32,8 @@ struct Session {
 #[derive(Default)]
 struct Batch {
     index: usize,
-    spans: Vec<Vec<u8>>,
+    spans: Vec<otlp_proto::Span>,
+    span_count: usize,
     sessions: Vec<(Arc<Session>, usize)>,
     span_bytes: usize,
 }
@@ -103,7 +104,7 @@ impl Writer {
         units: I,
     ) -> Result<(), String>
     where
-        I: IntoIterator<Item = Result<Vec<Vec<u8>>, String>>,
+        I: IntoIterator<Item = Vec<otlp_proto::Span>>,
     {
         if total_spans == 0 {
             return Ok(());
@@ -121,13 +122,12 @@ impl Writer {
         self.totals.spans.fetch_add(total_spans, Ordering::Relaxed);
         let mut emitted = 0_usize;
         for unit in units {
-            let unit = unit?;
             if unit.is_empty() {
                 continue;
             }
             emitted += unit.len();
             // Never split an observation root from its tool span.
-            let bytes: usize = unit.iter().map(|s| s.len() + 1).sum();
+            let bytes: usize = unit.iter().map(|s| s.estimated_json_bytes() + 1).sum();
             if !self.batch.spans.is_empty()
                 && (self.batch.spans.len() + unit.len() > self.max_spans
                     || self.batch.span_bytes + bytes > self.max_bytes)
@@ -142,6 +142,7 @@ impl Writer {
                 self.batch.sessions.push((Arc::clone(&session), unit.len()));
             }
             self.batch.span_bytes += bytes;
+            self.batch.span_count += unit.len();
             self.batch.spans.extend(unit);
         }
         debug_assert_eq!(emitted, total_spans);
@@ -317,7 +318,7 @@ impl Upload<'_> {
             (Some(_), Some(_)) | (None, None) => {}
         }
         let report = &mut state.report;
-        report.spans_submitted += batch.spans.len();
+        report.spans_submitted += batch.span_count;
         report.spans_accepted += receipt.accepted;
         report.spans_rejected += receipt.rejected;
         report.spans_unverified += receipt.unverified;
@@ -339,7 +340,7 @@ impl Upload<'_> {
         }
         // Partial success does not say *which* spans landed. Leave every
         // affected session pending, including any spanning multiple batches.
-        if receipt.accepted != batch.spans.len() {
+        if receipt.accepted != batch.span_count {
             return Ok(());
         }
         let Some(epoch) = state.active_epoch else {
@@ -412,8 +413,8 @@ impl Upload<'_> {
             let http = bulk_http_agent();
             while !throttle.abort.load(Ordering::Acquire) {
                 let next = receiver.lock().unwrap_or_else(|e| e.into_inner()).recv();
-                let Ok(batch) = next else { break };
-                let body = encoder.gzip(&batch.spans)?;
+                let Ok(mut batch) = next else { break };
+                let body = encoder.gzip(std::mem::take(&mut batch.spans))?;
                 {
                     let mut state = lock();
                     state.open_requests += 1;
@@ -425,7 +426,7 @@ impl Upload<'_> {
                     &auth,
                     encoder.format(),
                     &body,
-                    batch.spans.len(),
+                    batch.span_count,
                     batch.index,
                     self.options,
                     &throttle,

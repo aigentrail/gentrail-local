@@ -8,6 +8,7 @@
 use super::{
     TokenCounts,
     fast_jsonl::{FastLine, FastUsage},
+    otlp_proto::{KeyValue, kv_int_array, kv_str_array},
 };
 use gentrail_core::{
     agent::{Agent, Denial},
@@ -16,7 +17,6 @@ use gentrail_core::{
     usage::{Tokens, request_cost_micros, supporting_purpose},
 };
 use serde::Deserialize;
-use serde_json::{Value, json};
 use std::collections::{BTreeMap, HashSet};
 
 /// The purposes that omp is known to write. Any other text is sent as `other`,
@@ -101,7 +101,7 @@ impl SideCounts {
     /// requests and approvals before it: nothing if there were none, because an
     /// older omp doesn't record them. Call this for every record of the file, so
     /// that the counts don't change with the dates of the import.
-    pub fn observe(&mut self, agent: Agent, record: &FastLine<'_>, at_ns: u64) -> Vec<Value> {
+    pub fn observe(&mut self, agent: Agent, record: &FastLine<'_>, at_ns: u64) -> Vec<KeyValue> {
         if agent != Agent::Omp {
             return Vec::new();
         }
@@ -168,7 +168,7 @@ impl SideCounts {
         }
     }
 
-    fn report(&mut self) -> Vec<Value> {
+    fn report(&mut self) -> Vec<KeyValue> {
         let mut purposes = Counts::<3>::new();
         for side in self.requests.drain(..) {
             let cost = side.cost_micros.unwrap_or(0);
@@ -212,13 +212,13 @@ fn lists<const N: usize>(
     names: &str,
     keys: [&str; N],
     counts: &Counts<N>,
-) -> Vec<Value> {
-    let list = |key: &str, values: Vec<Value>| json!({ "key": format!("{prefix}.{key}"), "value": { "arrayValue": { "values": values } } });
-    let text = |name: &String| json!({ "stringValue": name });
-    let mut attrs = vec![list(names, counts.keys().map(text).collect())];
+) -> Vec<KeyValue> {
+    let mut attrs = vec![kv_str_array(format!("{prefix}.{names}"), counts.keys())];
     attrs.extend(keys.iter().enumerate().map(|(index, key)| {
-        let number = |totals: &[u64; N]| json!({ "intValue": totals[index].to_string() });
-        list(key, counts.values().map(number).collect())
+        kv_int_array(
+            format!("{prefix}.{key}"),
+            counts.values().map(|totals| totals[index] as i64),
+        )
     }));
     attrs
 }

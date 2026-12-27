@@ -279,7 +279,7 @@ pub fn verify_reporting(conn: &Connection) -> Result<(), String> {
     }
 }
 
-pub(super) fn send(conn: &Connection, spans: &[Value], timeout: Duration) {
+pub(super) fn send<T: serde::Serialize>(conn: &Connection, spans: &[T], timeout: Duration) {
     let payload = json!({
         "resourceSpans": [{
             "resource": {

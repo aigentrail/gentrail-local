@@ -9,7 +9,7 @@
 use super::{
     CollectContext, CollectTarget, CollectedImport, Connection, ProjectNames, SESSION_FOLDERS_MAX,
     fast_jsonl::{FastMessage, FastTimestamp},
-    hex_id, live, process_jsonl_file,
+    hex_id, live, otlp_proto, process_jsonl_file,
 };
 use gentrail_core::{
     agent::Agent,
@@ -17,7 +17,6 @@ use gentrail_core::{
     scope::Scope,
 };
 use serde::Deserialize;
-use serde_json::Value;
 use std::{
     collections::BTreeMap,
     fs,
@@ -61,7 +60,7 @@ pub(super) struct Wanted {
 struct Found {
     session: String,
     entry: String,
-    span: Value,
+    span: otlp_proto::Span,
 }
 
 impl Wanted {
@@ -70,7 +69,7 @@ impl Wanted {
             && message.timestamp.as_ref().and_then(FastTimestamp::to_ns) == Some(self.at_ns)
     }
 
-    pub fn found(&self, session: &str, entry: &str, span: Value) {
+    pub fn found(&self, session: &str, entry: &str, span: otlp_proto::Span) {
         *self.found.lock().unwrap_or_else(|e| e.into_inner()) = Some(Found {
             session: session.to_owned(),
             entry: entry.to_owned(),
@@ -203,7 +202,12 @@ pub fn report(home: &Path, agent: Agent, event: &[u8]) -> Option<()> {
         wanted.take()
     })?;
     let list = noted_file(home, &conn.client, &conn.agent_id, &found.session);
-    note(&list, &found.entry, found.span["traceId"].as_str()?).ok()?;
+    note(
+        &list,
+        &found.entry,
+        &otlp_proto::hex_encode(&found.span.trace_id),
+    )
+    .ok()?;
     live::send(&conn, &[found.span], HTTP_TIMEOUT);
     Some(())
 }

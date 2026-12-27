@@ -6,8 +6,10 @@ use super::{
     CollectContext, CollectedImport, FileFingerprint, SessionMeta, SubagentMeta, TokenCounts,
     ToolResult, build_tool_observation_spans, build_usage_record_span, call_outcomes,
     clean_session_ref, coverage, fast_jsonl, file_fingerprint, fingerprint_matches, hex_id,
-    live_usage, parse_timestamp_ns, path_key, rollout, sanitize_tool_args,
-    sanitize_tool_args_from_reader, side_counts, timestamp_value_ns, tool_failed, usage_span_id,
+    live_usage,
+    otlp_proto::{self, KeyValue, Span},
+    parse_timestamp_ns, path_key, rollout, sanitize_tool_args, sanitize_tool_args_from_reader,
+    side_counts, timestamp_value_ns, tool_failed, usage_span_id_bytes,
 };
 use gentrail_core::{
     agent::Agent, compressed, report::Source, result_size::result_characters, scope::Scope,
@@ -197,7 +199,7 @@ fn read_next_line(reader: &mut impl BufRead, line_buf: &mut Vec<u8>) -> Result<b
 /// Everything one JSONL session file contributes to an import.
 struct ParsedSession {
     session_id: String,
-    usage_units: Vec<Vec<Vec<u8>>>,
+    usage_units: Vec<Vec<Span>>,
     usage_count: usize,
     seen_tools: BTreeSet<String>,
     tool_calls: Vec<ParsedToolCall>,
@@ -273,7 +275,7 @@ impl ParsedSession {
             all_units.extend(self.usage_units);
             for tc in self.tool_calls {
                 let result = self.results.get(&tc.call_id).copied().unwrap_or_default();
-                let pair = build_tool_observation_spans(
+                let [root, tool] = build_tool_observation_spans(
                     ctx.agent_id,
                     ctx.client_name,
                     &self.session_id,
@@ -284,11 +286,7 @@ impl ParsedSession {
                     tc.at_ns,
                     &tc.subagent,
                 );
-                let root_bytes = serde_json::to_vec(&pair[0])
-                    .map_err(|e| format!("serialize history span: {e}"))?;
-                let tool_bytes = serde_json::to_vec(&pair[1])
-                    .map_err(|e| format!("serialize history span: {e}"))?;
-                all_units.push(vec![root_bytes, tool_bytes]);
+                all_units.push(vec![root, tool]);
             }
             encoded_units = Some(all_units);
         }
@@ -320,7 +318,7 @@ impl ParsedSession {
                     },
                 },
                 total_spans,
-                all_units.into_iter().map(Ok),
+                all_units,
             )?;
         }
         Ok(Outcome::Imported)
@@ -353,7 +351,7 @@ struct JsonlSessionCollector<'a> {
     parent_session_id: Option<String>,
     forked_from: Option<String>,
     cwd_known: bool,
-    project: Option<Value>,
+    project: Option<KeyValue>,
     raw_session_id: String,
     admitted: bool,
     codex: rollout::Rollout,
@@ -490,7 +488,7 @@ impl<'a> JsonlSessionCollector<'a> {
         tokens: TokenCounts,
         at_ns: u64,
         subagent: &SubagentMeta,
-    ) -> Value {
+    ) -> Span {
         let key = format!("import:{}#{record_idx}", self.path_text);
         let group = self.turn.as_deref().unwrap_or(&key);
         let turn_id = hex_id(&format!("{}\0{group}", self.raw_session_id), 16);
@@ -606,7 +604,7 @@ impl<'a> JsonlSessionCollector<'a> {
         record_idx: usize,
         at_ns: u64,
         subagent: &SubagentMeta,
-        extra_attrs: Vec<Value>,
+        extra_attrs: Vec<KeyValue>,
     ) -> LineDecision {
         if msg.role.as_deref() == Some("toolResult")
             && let Some(cid) = msg.result_call_id()
@@ -637,16 +635,16 @@ impl<'a> JsonlSessionCollector<'a> {
         }
         if self.ctx.collect_spans {
             let mut span = self.build_usage_span(record_idx, model, tokens, at_ns, subagent);
-            if let Some(attrs) = span["attributes"].as_array_mut() {
-                attrs.extend(extra_attrs);
-            }
+            span.attributes.extend(extra_attrs);
             if live_usage::supports(self.agent)
                 && let Some(entry) = rec.id.as_deref().filter(|id| !id.is_empty())
             {
                 match self.noted.trace_id(self.ctx, &self.raw_session_id, entry) {
                     Ok(Some(trace_id)) => {
-                        span["spanId"] = json!(usage_span_id(trace_id));
-                        span["traceId"] = json!(trace_id);
+                        if let Some(bytes) = otlp_proto::hex_decode(trace_id) {
+                            span.span_id = usage_span_id_bytes(trace_id);
+                            span.trace_id = bytes;
+                        }
                     }
                     Ok(None) => {}
                     Err(_) => return LineDecision::Failed,
@@ -656,9 +654,7 @@ impl<'a> JsonlSessionCollector<'a> {
                     return LineDecision::Continue;
                 }
             }
-            if let Ok(encoded) = serde_json::to_vec(&span) {
-                self.session.usage_units.push(vec![encoded]);
-            }
+            self.session.usage_units.push(vec![span]);
         }
         self.note_omp_request(record_idx, rec.id.as_deref(), at_ns, usage, false);
         self.session.usage_count += 1;
@@ -787,9 +783,7 @@ impl<'a> JsonlSessionCollector<'a> {
         }
         if self.ctx.collect_spans {
             let span = self.build_usage_span(record_idx, model, tokens, at_ns, subagent);
-            if let Ok(encoded) = serde_json::to_vec(&span) {
-                self.session.usage_units.push(vec![encoded]);
-            }
+            self.session.usage_units.push(vec![span]);
         }
         self.session.usage_count += 1;
     }
@@ -1080,9 +1074,7 @@ pub(super) fn process_custom_jsonl_file(
                 &subagent,
                 project.clone(),
             );
-            let encoded =
-                serde_json::to_vec(&span).map_err(|e| format!("serialize history span: {e}"))?;
-            session.usage_units.push(vec![encoded]);
+            session.usage_units.push(vec![span]);
         }
         session.usage_count += 1;
     }

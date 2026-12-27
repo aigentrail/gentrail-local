@@ -6,11 +6,10 @@
 //! record of the file reports them, apart from its own call. A call after the
 //! last usage record waits until the session goes on.
 use super::{
-    attr_int,
     fast_jsonl::{FastLine, FastMessage},
+    otlp_proto::{KeyValue, kv_int, kv_int_array, kv_str_array},
 };
 use gentrail_core::agent::Agent;
-use serde_json::{Value, json};
 use std::collections::{BTreeMap, HashSet};
 
 /// The server takes no more models than this from one usage record.
@@ -43,7 +42,7 @@ impl CallOutcomes {
     /// calls: nothing if the history doesn't tell, because zero would claim that
     /// none failed. Call this for every record of the file. A usage record would
     /// otherwise change with the dates of the import.
-    pub fn observe(&mut self, agent: Agent, record: &FastLine<'_>, at_ns: u64) -> Vec<Value> {
+    pub fn observe(&mut self, agent: Agent, record: &FastLine<'_>, at_ns: u64) -> Vec<KeyValue> {
         if !supports(agent) {
             return Vec::new();
         }
@@ -69,7 +68,7 @@ impl CallOutcomes {
         model: &str,
         message: &FastMessage<'_>,
         request: Option<Request>,
-    ) -> Vec<Value> {
+    ) -> Vec<KeyValue> {
         let Some(reason) = message.stop_reason.as_deref() else {
             return Vec::new();
         };
@@ -108,8 +107,8 @@ impl CallOutcomes {
     }
 
     /// What the usage record of a call says about it and the calls that waited.
-    fn report(&mut self, failed: bool) -> Vec<Value> {
-        let mut attrs = vec![attr_int("gentrail.usage.failed_calls", i64::from(failed))];
+    fn report(&mut self, failed: bool) -> Vec<KeyValue> {
+        let mut attrs = vec![kv_int("gentrail.usage.failed_calls", i64::from(failed))];
         let mut models = BTreeMap::<String, (i64, i64)>::new();
         for call in self.waiting.drain(..) {
             if models.len() < MODELS_MAX || models.contains_key(&call.model) {
@@ -119,22 +118,15 @@ impl CallOutcomes {
             }
         }
         if !models.is_empty() {
-            let list = |key: &str, value: fn((&String, &(i64, i64))) -> Value| {
-                let values: Vec<_> = models.iter().map(value).collect();
-                json!({ "key": key, "value": { "arrayValue": { "values": values } } })
-            };
             attrs.extend([
-                list(
-                    "gentrail.usage.tokenless.models",
-                    |(model, _)| json!({ "stringValue": model }),
-                ),
-                list(
+                kv_str_array("gentrail.usage.tokenless.models", models.keys()),
+                kv_int_array(
                     "gentrail.usage.tokenless.calls",
-                    |(_, (count, _))| json!({ "intValue": count.to_string() }),
+                    models.values().map(|&(count, _)| count),
                 ),
-                list(
+                kv_int_array(
                     "gentrail.usage.tokenless.failed",
-                    |(_, (_, failed))| json!({ "intValue": failed.to_string() }),
+                    models.values().map(|&(_, failed)| failed),
                 ),
             ]);
         }

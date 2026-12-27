@@ -1106,34 +1106,34 @@ pub(crate) struct SubagentMeta {
 }
 
 impl SubagentMeta {
-    pub(crate) fn extra_attrs(&self) -> Vec<Value> {
+    pub(crate) fn extra_attrs(&self) -> Vec<otlp_proto::KeyValue> {
         let mut attrs = Vec::new();
         if self.is_subagent {
-            attrs.push(attr_str("gentrail.subagent", "true"));
+            attrs.push(otlp_proto::kv_str("gentrail.subagent", "true"));
         }
         if self.is_advisor {
-            attrs.push(attr_str("gentrail.advisor", "true"));
+            attrs.push(otlp_proto::kv_str("gentrail.advisor", "true"));
         }
         if let Some(parent) = self
             .parent_session_id
             .as_deref()
             .filter(|s| !s.trim().is_empty())
         {
-            attrs.push(attr_str("gentrail.parent_session_id", parent));
+            attrs.push(otlp_proto::kv_str("gentrail.parent_session_id", parent));
         }
         if let Some(child) = self
             .child_session_id
             .as_deref()
             .filter(|s| !s.trim().is_empty())
         {
-            attrs.push(attr_str("gentrail.child_session_id", child));
+            attrs.push(otlp_proto::kv_str("gentrail.child_session_id", child));
         }
         if let Some(call) = self
             .parent_tool_call_id
             .as_deref()
             .filter(|s| !s.trim().is_empty())
         {
-            attrs.push(attr_str("gentrail.parent_tool_call_id", call));
+            attrs.push(otlp_proto::kv_str("gentrail.parent_tool_call_id", call));
         }
         attrs
     }
@@ -1160,71 +1160,79 @@ fn build_tool_observation_spans(
     result: ToolResult,
     at_ns: u64,
     subagent: &SubagentMeta,
-) -> [Value; 2] {
+) -> [otlp_proto::Span; 2] {
+    use otlp_proto::{Span, Status, hex_encode, id_bytes, kv_int, kv_str};
     let writer = subagent.writer(session_id);
-    let trace_id = tool_observation_trace_id(agent_id, client_name, writer, call_id);
+    let trace_key =
+        format!("execution\0{client_name}\0history-import\0{agent_id}\0{writer}\0{call_id}");
+    let trace_id = id_bytes(&trace_key, 16);
+    let trace_hex = hex_encode(&trace_id);
     let extra_attrs = subagent.extra_attrs();
-    let root_span_id = hex_id(&format!("{trace_id}:Tool observation"), 8);
-    let tool_span_id = hex_id(&format!("{trace_id}\0tool"), 8);
+    let root_span_id = id_bytes(&format!("{trace_hex}:Tool observation"), 8);
+    let tool_span_id = id_bytes(&format!("{trace_hex}\0tool"), 8);
     let (status_str, status_code, output_text) = result.outcome.status();
     let args_json = serde_json::to_string(sanitized_args).unwrap_or_else(|_| "{}".to_owned());
-    let at_str = at_ns.to_string();
 
     let mut root_attrs = vec![
-        attr_str("aigentrail.evidence.kind", "execution"),
-        attr_str("gen_ai.operation.name", "invoke_agent"),
-        attr_str("aigentrail.agent.id", agent_id),
-        attr_str("gen_ai.agent.id", agent_id),
-        attr_str("agent.name", agent_id),
-        attr_str("gen_ai.agent.name", agent_id),
-        attr_str("gen_ai.tool.call.id", call_id),
-        attr_str("session.id", session_id),
-        attr_str("source", client_name),
-        attr_str("input.value", &format!("Observed tool: {tool_name}")),
-        attr_str("output.value", output_text),
-        attr_str("aigentrail.invocation.status", status_str),
-        attr_int("aigentrail.tool.count", 1),
+        kv_str("aigentrail.evidence.kind", "execution"),
+        kv_str("gen_ai.operation.name", "invoke_agent"),
+        kv_str("aigentrail.agent.id", agent_id),
+        kv_str("gen_ai.agent.id", agent_id),
+        kv_str("agent.name", agent_id),
+        kv_str("gen_ai.agent.name", agent_id),
+        kv_str("gen_ai.tool.call.id", call_id),
+        kv_str("session.id", session_id),
+        kv_str("source", client_name),
+        kv_str("input.value", format!("Observed tool: {tool_name}")),
+        kv_str("output.value", output_text),
+        kv_str("aigentrail.invocation.status", status_str),
+        kv_int("aigentrail.tool.count", 1),
     ];
     root_attrs.extend(extra_attrs.iter().cloned());
 
     let mut tool_attrs = vec![
-        attr_str("openinference.span.kind", "TOOL"),
-        attr_str("gen_ai.operation.name", "execute_tool"),
-        attr_str("tool.name", tool_name),
-        attr_str("gen_ai.tool.name", tool_name),
-        attr_str("aigentrail.agent.id", agent_id),
-        attr_str("agent.name", agent_id),
-        attr_str("session.id", session_id),
-        attr_str("gen_ai.tool.call.id", call_id),
-        attr_str("input.value", &args_json),
-        attr_str("output.value", output_text),
+        kv_str("openinference.span.kind", "TOOL"),
+        kv_str("gen_ai.operation.name", "execute_tool"),
+        kv_str("tool.name", tool_name),
+        kv_str("gen_ai.tool.name", tool_name),
+        kv_str("aigentrail.agent.id", agent_id),
+        kv_str("agent.name", agent_id),
+        kv_str("session.id", session_id),
+        kv_str("gen_ai.tool.call.id", call_id),
+        kv_str("input.value", args_json),
+        kv_str("output.value", output_text),
     ];
     // Leave an unknown size out, because zero would claim an empty result.
     let characters = result.characters.and_then(|size| i64::try_from(size).ok());
-    tool_attrs.extend(characters.map(|size| attr_int("gentrail.tool.result.characters", size)));
+    tool_attrs.extend(characters.map(|size| kv_int("gentrail.tool.result.characters", size)));
     tool_attrs.extend(extra_attrs);
 
-    let root = json!({
-        "traceId": trace_id,
-        "spanId": root_span_id,
-        "name": "Tool observation",
-        "kind": 1,
-        "startTimeUnixNano": at_str,
-        "endTimeUnixNano": at_str,
-        "status": { "code": status_code },
-        "attributes": root_attrs,
+    let status = Some(Status {
+        message: String::new(),
+        code: i32::from(status_code),
     });
-    let tool = json!({
-        "traceId": trace_id,
-        "spanId": tool_span_id,
-        "parentSpanId": root_span_id,
-        "name": tool_name,
-        "kind": 1,
-        "startTimeUnixNano": at_str,
-        "endTimeUnixNano": at_str,
-        "status": { "code": status_code },
-        "attributes": tool_attrs,
-    });
+    let root = Span {
+        trace_id: trace_id.clone(),
+        span_id: root_span_id.clone(),
+        parent_span_id: Vec::new(),
+        name: "Tool observation".to_owned(),
+        kind: 1,
+        start_time_unix_nano: at_ns,
+        end_time_unix_nano: at_ns,
+        status: status.clone(),
+        attributes: root_attrs,
+    };
+    let tool = Span {
+        trace_id,
+        span_id: tool_span_id,
+        parent_span_id: root_span_id,
+        name: tool_name.to_owned(),
+        kind: 1,
+        start_time_unix_nano: at_ns,
+        end_time_unix_nano: at_ns,
+        status,
+        attributes: tool_attrs,
+    };
     [root, tool]
 }
 
@@ -1268,8 +1276,9 @@ fn build_usage_record_span(
     tokens: TokenCounts,
     at_ns: u64,
     subagent: &SubagentMeta,
-    project: Option<Value>,
-) -> Value {
+    project: Option<otlp_proto::KeyValue>,
+) -> otlp_proto::Span {
+    use otlp_proto::{Span, hex_encode, id_bytes, kv_int, kv_str};
     let total = tokens.total().unwrap_or(i64::MAX);
     let cache_write = match (tokens.cache_write_5m, tokens.cache_write_1h) {
         (Some(short), Some(long)) => Some(short.saturating_add(long)),
@@ -1279,28 +1288,28 @@ fn build_usage_record_span(
     let trace_key = format!(
         "usage\0{client_name}\0history-import\0{agent_id}\0{writer}\0{record_key}\0{model}"
     );
-    let trace_id = hex_id(&trace_key, 16);
-    let at_str = at_ns.to_string();
+    let trace_id = id_bytes(&trace_key, 16);
+    let span_id = usage_span_id_bytes(&hex_encode(&trace_id));
     let mut attrs = vec![
-        attr_str("aigentrail.evidence.kind", "execution"),
-        attr_str("gen_ai.operation.name", "invoke_agent"),
-        attr_str("aigentrail.agent.id", agent_id),
-        attr_str("gen_ai.agent.id", agent_id),
-        attr_str("agent.name", agent_id),
-        attr_str("gen_ai.agent.name", agent_id),
-        attr_str("session.id", session_id),
-        attr_str("source", client_name),
-        attr_str("input.value", &format!("Model usage: {model}")),
-        attr_str("output.value", &format!("1 model call, {total} tokens")),
-        attr_str("aigentrail.invocation.status", "ok"),
-        attr_str("gentrail.usage.record", "true"),
-        attr_str("gentrail.usage.turn_id", turn_id),
-        attr_str("gen_ai.request.model", model),
-        attr_int("gentrail.usage.calls", 1),
-        attr_int("gen_ai.usage.total_tokens", total),
+        kv_str("aigentrail.evidence.kind", "execution"),
+        kv_str("gen_ai.operation.name", "invoke_agent"),
+        kv_str("aigentrail.agent.id", agent_id),
+        kv_str("gen_ai.agent.id", agent_id),
+        kv_str("agent.name", agent_id),
+        kv_str("gen_ai.agent.name", agent_id),
+        kv_str("session.id", session_id),
+        kv_str("source", client_name),
+        kv_str("input.value", format!("Model usage: {model}")),
+        kv_str("output.value", format!("1 model call, {total} tokens")),
+        kv_str("aigentrail.invocation.status", "ok"),
+        kv_str("gentrail.usage.record", "true"),
+        kv_str("gentrail.usage.turn_id", turn_id),
+        kv_str("gen_ai.request.model", model),
+        kv_int("gentrail.usage.calls", 1),
+        kv_int("gen_ai.usage.total_tokens", total),
         // Always answer. A missing value means that an older client didn't
         // look, and must not read as "no subagents".
-        attr_str(
+        kv_str(
             "gentrail.usage.subagent",
             if subagent.is_subagent {
                 "true"
@@ -1326,23 +1335,25 @@ fn build_usage_record_span(
             ),
         ]
         .into_iter()
-        .filter_map(|(key, count)| Some(attr_int(key, count?))),
+        .filter_map(|(key, count)| Some(kv_int(key, count?))),
     );
     attrs.extend(subagent.extra_attrs());
     attrs.extend(project);
-    json!({
-        "traceId": trace_id,
-        "spanId": usage_span_id(&trace_id),
-        "name": "Model usage",
-        "kind": 1,
-        "startTimeUnixNano": at_str,
-        "endTimeUnixNano": at_str,
-        "attributes": attrs,
-    })
+    Span {
+        trace_id,
+        span_id,
+        parent_span_id: Vec::new(),
+        name: "Model usage".to_owned(),
+        kind: 1,
+        start_time_unix_nano: at_ns,
+        end_time_unix_nano: at_ns,
+        status: None,
+        attributes: attrs,
+    }
 }
 
-fn usage_span_id(trace_id: &str) -> String {
-    hex_id(&format!("{trace_id}:Model usage"), 8)
+fn usage_span_id_bytes(trace_id_hex: &str) -> Vec<u8> {
+    otlp_proto::id_bytes(&format!("{trace_id_hex}:Model usage"), 8)
 }
 
 /// Compatibility entry point for callers that only have a policy decision.
@@ -1989,19 +2000,19 @@ fn batch_encoder(
     conn: &Connection,
     format: OtlpWireFormat,
 ) -> Result<otlp_proto::BatchEncoder, String> {
-    let resource = json!({
-        "attributes": [
-            attr_str("service.name", "gentrail-local"),
-            attr_str("service.version", env!("CARGO_PKG_VERSION")),
-            attr_str("gentrail.agent_id", &conn.agent_id),
-            attr_str("gentrail.client", &conn.client),
-        ]
-    });
-    let scope = json!({
-        "name": "gentrail.guard",
-        "version": env!("CARGO_PKG_VERSION"),
-    });
-    otlp_proto::BatchEncoder::new(format, &resource, &scope)
+    let resource = otlp_proto::Resource {
+        attributes: vec![
+            otlp_proto::kv_str("service.name", "gentrail-local"),
+            otlp_proto::kv_str("service.version", env!("CARGO_PKG_VERSION")),
+            otlp_proto::kv_str("gentrail.agent_id", &conn.agent_id),
+            otlp_proto::kv_str("gentrail.client", &conn.client),
+        ],
+    };
+    let scope = otlp_proto::InstrumentationScope {
+        name: "gentrail.guard".to_owned(),
+        version: env!("CARGO_PKG_VERSION").to_owned(),
+    };
+    otlp_proto::BatchEncoder::new(format, resource, scope)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -2137,7 +2148,7 @@ impl CollectedImport {
         units: I,
     ) -> Result<(), String>
     where
-        I: IntoIterator<Item = Result<Vec<Vec<u8>>, String>>,
+        I: IntoIterator<Item = Vec<otlp_proto::Span>>,
     {
         self.writer
             .as_mut()

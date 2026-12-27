@@ -366,7 +366,6 @@ pub(super) fn collect(
                         };
                         let project = project_attr(ctx.project_names, ctx.home, None);
                         let mut encoded_units = Vec::with_capacity(usage_count + tool_count);
-                        let mut encode_err = None;
                         for usage in session
                             .usage_records
                             .iter()
@@ -394,48 +393,27 @@ pub(super) fn collect(
                                 &subagent_meta,
                                 project.clone(),
                             );
-                            match encode(&span) {
-                                Ok(bytes) => encoded_units.push(vec![bytes]),
-                                Err(err) => {
-                                    encode_err = Some(err);
-                                    break;
-                                }
-                            }
+                            encoded_units.push(vec![span]);
                         }
-                        if encode_err.is_none() {
-                            for call in session
-                                .tool_calls
-                                .iter()
-                                .filter(|call| selected(call.at_ns))
-                            {
-                                let [root, tool] = build_tool_observation_spans(
-                                    ctx.agent_id,
-                                    ctx.client_name,
-                                    effective_session_id,
-                                    &call.call_id,
-                                    &call.tool_name,
-                                    &call.args,
-                                    call.failed.map_or_else(ToolResult::default, |failed| {
-                                        ToolResult::new(failed, call.characters)
-                                    }),
-                                    call.at_ns,
-                                    &subagent_meta,
-                                );
-                                match (encode(&root), encode(&tool)) {
-                                    (Ok(r), Ok(t)) => encoded_units.push(vec![r, t]),
-                                    (Err(err), _) | (_, Err(err)) => {
-                                        encode_err = Some(err);
-                                        break;
-                                    }
-                                }
-                            }
-                        }
-                        if let Some(err) = encode_err {
-                            if let Ok(mut slot) = first_err.lock() {
-                                slot.get_or_insert(err);
-                            }
-                            aborted.store(true, std::sync::atomic::Ordering::Release);
-                            return;
+                        for call in session
+                            .tool_calls
+                            .iter()
+                            .filter(|call| selected(call.at_ns))
+                        {
+                            let [root, tool] = build_tool_observation_spans(
+                                ctx.agent_id,
+                                ctx.client_name,
+                                effective_session_id,
+                                &call.call_id,
+                                &call.tool_name,
+                                &call.args,
+                                call.failed.map_or_else(ToolResult::default, |failed| {
+                                    ToolResult::new(failed, call.characters)
+                                }),
+                                call.at_ns,
+                                &subagent_meta,
+                            );
+                            encoded_units.push(vec![root, tool]);
                         }
                         units_opt = Some(encoded_units);
                     }
@@ -467,7 +445,7 @@ pub(super) fn collect(
                                     }),
                             },
                             total_spans,
-                            encoded_units.into_iter().map(Ok),
+                            encoded_units,
                         )
                     {
                         if let Ok(mut slot) = first_err.lock() {
@@ -484,8 +462,4 @@ pub(super) fn collect(
         return Err(err);
     }
     Ok(())
-}
-
-fn encode(span: &serde_json::Value) -> Result<Vec<u8>, String> {
-    serde_json::to_vec(span).map_err(|e| format!("serialize history span: {e}"))
 }

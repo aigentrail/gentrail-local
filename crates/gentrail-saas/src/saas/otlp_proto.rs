@@ -1,8 +1,8 @@
-//! OTLP/HTTP binary protobuf encoding of the spans the importer already builds
-//! as OTLP/JSON. Every span crosses one conversion, so both wire formats carry
-//! identical attributes, ids and timestamps. Messages and field tags follow
-//! `opentelemetry/proto/collector/trace/v1/trace_service.proto`.
-use serde_json::Value;
+//! Typed OTLP trace spans encoded directly as either OTLP/HTTP JSON or binary
+//! protobuf without intermediate `serde_json::Value` trees. Messages and field
+//! tags follow `opentelemetry/proto/collector/trace/v1/trace_service.proto`.
+use serde::ser::{Serialize, SerializeMap, SerializeStruct, Serializer};
+use sha2::{Digest, Sha256};
 use std::io::Write;
 
 /// Serialization of history batches posted to `/v1/traces`.
@@ -143,8 +143,221 @@ pub struct ArrayValue {
     pub values: Vec<AnyValue>,
 }
 
-// Attribute arrays never nest deeply in emitted spans. Bound recursion anyway.
-const ANY_VALUE_DEPTH_MAX: u8 = 4;
+pub(super) fn kv_str(key: impl Into<String>, value: impl Into<String>) -> KeyValue {
+    KeyValue {
+        key: key.into(),
+        value: Some(AnyValue {
+            value: Some(any_value::Value::String(value.into())),
+        }),
+    }
+}
+
+pub(super) fn kv_int(key: impl Into<String>, value: i64) -> KeyValue {
+    KeyValue {
+        key: key.into(),
+        value: Some(AnyValue {
+            value: Some(any_value::Value::Int(value)),
+        }),
+    }
+}
+
+pub(super) fn kv_str_array(
+    key: impl Into<String>,
+    values: impl IntoIterator<Item = impl Into<String>>,
+) -> KeyValue {
+    KeyValue {
+        key: key.into(),
+        value: Some(AnyValue {
+            value: Some(any_value::Value::Array(ArrayValue {
+                values: values
+                    .into_iter()
+                    .map(|value| AnyValue {
+                        value: Some(any_value::Value::String(value.into())),
+                    })
+                    .collect(),
+            })),
+        }),
+    }
+}
+
+pub(super) fn kv_int_array(
+    key: impl Into<String>,
+    values: impl IntoIterator<Item = i64>,
+) -> KeyValue {
+    KeyValue {
+        key: key.into(),
+        value: Some(AnyValue {
+            value: Some(any_value::Value::Array(ArrayValue {
+                values: values
+                    .into_iter()
+                    .map(|value| AnyValue {
+                        value: Some(any_value::Value::Int(value)),
+                    })
+                    .collect(),
+            })),
+        }),
+    }
+}
+
+pub(super) fn id_bytes(seed: &str, size_bytes: usize) -> Vec<u8> {
+    let digest = Sha256::digest(seed.as_bytes());
+    digest[..size_bytes].to_vec()
+}
+
+const HEX_DIGITS: &[u8; 16] = b"0123456789abcdef";
+
+pub(super) fn hex_encode(bytes: &[u8]) -> String {
+    let mut out = String::with_capacity(bytes.len() * 2);
+    for &byte in bytes {
+        out.push(HEX_DIGITS[usize::from(byte >> 4)] as char);
+        out.push(HEX_DIGITS[usize::from(byte & 0x0f)] as char);
+    }
+    out
+}
+
+pub(super) fn hex_decode(text: &str) -> Option<Vec<u8>> {
+    if !text.len().is_multiple_of(2) {
+        return None;
+    }
+    let nibble = |byte: u8| match byte {
+        b'0'..=b'9' => Some(byte - b'0'),
+        b'a'..=b'f' => Some(byte - b'a' + 10),
+        b'A'..=b'F' => Some(byte - b'A' + 10),
+        _ => None,
+    };
+    text.as_bytes()
+        .as_chunks::<2>()
+        .0
+        .iter()
+        .map(|&[high, low]| Some((nibble(high)? << 4) | nibble(low)?))
+        .collect()
+}
+
+struct HexSlice<'a>(&'a [u8]);
+
+impl Serialize for HexSlice<'_> {
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        let mut stack = [0u8; 32];
+        if self.0.len() <= 16 {
+            for (index, &byte) in self.0.iter().enumerate() {
+                stack[index * 2] = HEX_DIGITS[usize::from(byte >> 4)];
+                stack[index * 2 + 1] = HEX_DIGITS[usize::from(byte & 0x0f)];
+            }
+            let len = self.0.len() * 2;
+            let text = std::str::from_utf8(&stack[..len]).unwrap_or_default();
+            return serializer.serialize_str(text);
+        }
+        serializer.serialize_str(&hex_encode(self.0))
+    }
+}
+
+impl Serialize for Resource {
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        let mut state = serializer.serialize_struct("Resource", 1)?;
+        state.serialize_field("attributes", &self.attributes)?;
+        state.end()
+    }
+}
+
+impl Serialize for InstrumentationScope {
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        let mut state = serializer.serialize_struct("InstrumentationScope", 2)?;
+        state.serialize_field("name", &self.name)?;
+        state.serialize_field("version", &self.version)?;
+        state.end()
+    }
+}
+
+impl Serialize for Status {
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        let count = if self.message.is_empty() { 1 } else { 2 };
+        let mut state = serializer.serialize_struct("Status", count)?;
+        if !self.message.is_empty() {
+            state.serialize_field("message", &self.message)?;
+        }
+        state.serialize_field("code", &self.code)?;
+        state.end()
+    }
+}
+
+impl Serialize for ArrayValue {
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        let mut state = serializer.serialize_struct("ArrayValue", 1)?;
+        state.serialize_field("values", &self.values)?;
+        state.end()
+    }
+}
+
+impl Serialize for AnyValue {
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        let mut map = serializer.serialize_map(Some(usize::from(self.value.is_some())))?;
+        match &self.value {
+            Some(any_value::Value::String(s)) => map.serialize_entry("stringValue", s)?,
+            Some(any_value::Value::Bool(b)) => map.serialize_entry("boolValue", b)?,
+            Some(any_value::Value::Int(n)) => map.serialize_entry("intValue", &n.to_string())?,
+            Some(any_value::Value::Double(d)) => map.serialize_entry("doubleValue", d)?,
+            Some(any_value::Value::Array(arr)) => map.serialize_entry("arrayValue", arr)?,
+            None => {}
+        }
+        map.end()
+    }
+}
+
+impl Serialize for KeyValue {
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        let mut state = serializer.serialize_struct("KeyValue", 2)?;
+        state.serialize_field("key", &self.key)?;
+        state.serialize_field("value", &self.value)?;
+        state.end()
+    }
+}
+
+impl Serialize for Span {
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        let fields =
+            7 + usize::from(!self.parent_span_id.is_empty()) + usize::from(self.status.is_some());
+        let mut state = serializer.serialize_struct("Span", fields)?;
+        state.serialize_field("traceId", &HexSlice(&self.trace_id))?;
+        state.serialize_field("spanId", &HexSlice(&self.span_id))?;
+        if !self.parent_span_id.is_empty() {
+            state.serialize_field("parentSpanId", &HexSlice(&self.parent_span_id))?;
+        }
+        state.serialize_field("name", &self.name)?;
+        state.serialize_field("kind", &self.kind)?;
+        state.serialize_field("startTimeUnixNano", &self.start_time_unix_nano.to_string())?;
+        state.serialize_field("endTimeUnixNano", &self.end_time_unix_nano.to_string())?;
+        if let Some(status) = &self.status {
+            state.serialize_field("status", status)?;
+        }
+        state.serialize_field("attributes", &self.attributes)?;
+        state.end()
+    }
+}
+
+impl Span {
+    /// Conservative estimate of OTLP/JSON bytes for batch sizing without
+    /// serializing each span twice.
+    pub(super) fn estimated_json_bytes(&self) -> usize {
+        fn any_bytes(value: &AnyValue) -> usize {
+            match &value.value {
+                Some(any_value::Value::String(s)) => 20 + s.len(),
+                Some(any_value::Value::Bool(_)) => 20,
+                Some(any_value::Value::Int(_)) => 36,
+                Some(any_value::Value::Double(_)) => 36,
+                Some(any_value::Value::Array(arr)) => {
+                    28 + arr.values.iter().map(|v| any_bytes(v) + 1).sum::<usize>()
+                }
+                None => 4,
+            }
+        }
+        let attrs: usize = self
+            .attributes
+            .iter()
+            .map(|kv| 20 + kv.key.len() + kv.value.as_ref().map_or(4, any_bytes))
+            .sum();
+        200 + self.name.len() + attrs
+    }
+}
 
 /// Gzipped request bodies for one connection's history batches.
 pub(super) enum BatchEncoder {
@@ -161,15 +374,15 @@ pub(super) enum BatchEncoder {
 impl BatchEncoder {
     pub(super) fn new(
         format: OtlpWireFormat,
-        resource: &Value,
-        scope: &Value,
+        resource: Resource,
+        scope: InstrumentationScope,
     ) -> Result<Self, String> {
         Ok(match format {
             OtlpWireFormat::Json => {
-                let resource = serde_json::to_vec(resource)
+                let resource = serde_json::to_vec(&resource)
                     .map_err(|e| format!("encode OTLP resource: {e}"))?;
                 let scope =
-                    serde_json::to_vec(scope).map_err(|e| format!("encode OTLP scope: {e}"))?;
+                    serde_json::to_vec(&scope).map_err(|e| format!("encode OTLP scope: {e}"))?;
                 let mut prefix = Vec::with_capacity(resource.len() + scope.len() + 64);
                 prefix.extend_from_slice(br#"{"resourceSpans":[{"resource":"#);
                 prefix.extend_from_slice(&resource);
@@ -181,15 +394,7 @@ impl BatchEncoder {
                     suffix: br#"]}]}]}"#.to_vec(),
                 }
             }
-            OtlpWireFormat::Protobuf => Self::Protobuf {
-                resource: Resource {
-                    attributes: attributes(&resource["attributes"])?,
-                },
-                scope: InstrumentationScope {
-                    name: string_field(scope, "name"),
-                    version: string_field(scope, "version"),
-                },
-            },
+            OtlpWireFormat::Protobuf => Self::Protobuf { resource, scope },
         })
     }
 
@@ -209,8 +414,8 @@ impl BatchEncoder {
         }
     }
 
-    /// `spans` holds OTLP/JSON span objects as produced by the collectors.
-    pub(super) fn gzip(&self, spans: &[Vec<u8>]) -> Result<Vec<u8>, String> {
+    /// Encode and gzip typed spans directly without an intermediate JSON DOM.
+    pub(super) fn gzip(&self, spans: Vec<Span>) -> Result<Vec<u8>, String> {
         let mut encoder = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::fast());
         match self {
             Self::Json { prefix, suffix } => {
@@ -223,8 +428,7 @@ impl BatchEncoder {
                             .write_all(b",")
                             .map_err(|e| format!("gzip OTLP separator: {e}"))?;
                     }
-                    encoder
-                        .write_all(span)
+                    serde_json::to_writer(&mut encoder, span)
                         .map_err(|e| format!("gzip OTLP span: {e}"))?;
                 }
                 encoder
@@ -237,10 +441,7 @@ impl BatchEncoder {
                         resource: Some(resource.clone()),
                         scope_spans: vec![ScopeSpans {
                             scope: Some(scope.clone()),
-                            spans: spans
-                                .iter()
-                                .map(|raw| span_from_json(raw))
-                                .collect::<Result<_, _>>()?,
+                            spans,
                         }],
                     }],
                 };
@@ -255,211 +456,95 @@ impl BatchEncoder {
     }
 }
 
-/// Convert one OTLP/JSON span into its protobuf message.
-pub(super) fn span_from_json(raw: &[u8]) -> Result<Span, String> {
-    let span: Value = serde_json::from_slice(raw).map_err(|e| format!("decode OTLP span: {e}"))?;
-    let status = match span.get("status") {
-        None | Some(Value::Null) => None,
-        Some(status) => Some(Status {
-            message: string_field(status, "message"),
-            code: small_int(&status["code"], "status code")?,
-        }),
-    };
-    Ok(Span {
-        trace_id: hex_bytes(&span["traceId"], 16, "traceId")?,
-        span_id: hex_bytes(&span["spanId"], 8, "spanId")?,
-        parent_span_id: match span.get("parentSpanId") {
-            None | Some(Value::Null) => Vec::new(),
-            Some(parent) => hex_bytes(parent, 8, "parentSpanId")?,
-        },
-        name: string_field(&span, "name"),
-        kind: small_int(&span["kind"], "span kind")?,
-        start_time_unix_nano: unix_nanos(&span["startTimeUnixNano"])?,
-        end_time_unix_nano: unix_nanos(&span["endTimeUnixNano"])?,
-        attributes: attributes(&span["attributes"])?,
-        status,
-    })
-}
-
-fn attributes(list: &Value) -> Result<Vec<KeyValue>, String> {
-    let Some(items) = list.as_array() else {
-        return match list {
-            Value::Null => Ok(Vec::new()),
-            _ => Err("OTLP attributes must be an array".into()),
-        };
-    };
-    items
-        .iter()
-        .map(|item| {
-            let key = item["key"]
-                .as_str()
-                .ok_or("OTLP attribute key must be a string")?;
-            Ok(KeyValue {
-                key: key.to_owned(),
-                value: Some(any_value(&item["value"], 0)?),
-            })
-        })
-        .collect()
-}
-
-fn any_value(value: &Value, depth: u8) -> Result<AnyValue, String> {
-    if depth > ANY_VALUE_DEPTH_MAX {
-        return Err("OTLP attribute value nests too deeply".into());
-    }
-    let Some(object) = value.as_object().filter(|o| o.len() == 1) else {
-        return Err("OTLP attribute value must hold exactly one field".into());
-    };
-    let inner = match object.iter().next().map(|(key, raw)| (key.as_str(), raw)) {
-        Some(("stringValue", Value::String(s))) => any_value::Value::String(s.clone()),
-        Some(("boolValue", Value::Bool(b))) => any_value::Value::Bool(*b),
-        Some(("intValue", raw)) => any_value::Value::Int(
-            raw.as_i64()
-                .or_else(|| raw.as_str()?.parse().ok())
-                .ok_or("OTLP intValue must be a 64-bit integer")?,
-        ),
-        Some(("doubleValue", raw)) => {
-            any_value::Value::Double(raw.as_f64().ok_or("OTLP doubleValue must be a number")?)
-        }
-        Some(("arrayValue", raw)) => any_value::Value::Array(ArrayValue {
-            values: match raw.get("values") {
-                None | Some(Value::Null) => Vec::new(),
-                Some(Value::Array(items)) => items
-                    .iter()
-                    .map(|item| any_value(item, depth + 1))
-                    .collect::<Result<_, _>>()?,
-                Some(_) => return Err("OTLP arrayValue.values must be an array".into()),
-            },
-        }),
-        _ => return Err("unsupported OTLP attribute value".into()),
-    };
-    Ok(AnyValue { value: Some(inner) })
-}
-
-fn string_field(object: &Value, key: &str) -> String {
-    object[key].as_str().unwrap_or_default().to_owned()
-}
-
-fn small_int(value: &Value, label: &str) -> Result<i32, String> {
-    match value {
-        Value::Null => Ok(0),
-        _ => value
-            .as_i64()
-            .and_then(|n| i32::try_from(n).ok())
-            .ok_or_else(|| format!("OTLP {label} must be a 32-bit integer")),
-    }
-}
-
-// OTLP/JSON encodes fixed64 timestamps as decimal strings.
-fn unix_nanos(value: &Value) -> Result<u64, String> {
-    value
-        .as_u64()
-        .or_else(|| value.as_str()?.parse().ok())
-        .ok_or_else(|| "OTLP timestamps must be unsigned nanoseconds".into())
-}
-
-fn hex_bytes(value: &Value, size_bytes: usize, label: &str) -> Result<Vec<u8>, String> {
-    let text = value
-        .as_str()
-        .ok_or_else(|| format!("OTLP {label} must be a hex string"))?;
-    if text.len() != size_bytes * 2 {
-        return Err(format!("OTLP {label} must be {size_bytes} bytes"));
-    }
-    let nibble = |byte: u8| -> Result<u8, String> {
-        match byte {
-            b'0'..=b'9' => Ok(byte - b'0'),
-            b'a'..=b'f' => Ok(byte - b'a' + 10),
-            b'A'..=b'F' => Ok(byte - b'A' + 10),
-            _ => Err(format!("OTLP {label} must be a hex string")),
-        }
-    };
-    text.as_bytes()
-        .as_chunks::<2>()
-        .0
-        .iter()
-        .map(|&[high, low]| Ok((nibble(high)? << 4) | nibble(low)?))
-        .collect()
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
+    use hegel::{TestCase, generators as gs};
     use prost::Message as _;
-    use serde_json::json;
+    use serde_json::{Value, json};
 
-    // Exhaustive: Every attribute variant survives JSON to protobuf conversion intact.
+    // Exhaustive: Every span field and attribute variant encodes identically in OTLP/JSON and protobuf.
     #[test]
-    fn span_conversion_preserves_every_emitted_field() -> Result<(), String> {
-        let raw = json!({
-            "traceId": "000102030405060708090a0b0c0d0e0f",
-            "spanId": "a0a1a2a3a4a5a6a7",
-            "parentSpanId": "b0b1b2b3b4b5b6b7",
-            "name": "bash",
-            "kind": 1,
-            "startTimeUnixNano": "1767225600000000000",
-            "endTimeUnixNano": "1767225600000000001",
-            "status": { "code": 2 },
-            "attributes": [
-                { "key": "s", "value": { "stringValue": "[EMAIL]" } },
-                { "key": "i", "value": { "intValue": "-42" } },
-                { "key": "b", "value": { "boolValue": true } },
-                { "key": "d", "value": { "doubleValue": 0.5 } },
-                { "key": "a", "value": { "arrayValue": { "values": [
-                    { "stringValue": "x" }, { "intValue": 7 }
-                ] } } }
-            ]
-        });
-        let bytes = serde_json::to_vec(&raw).map_err(|e| e.to_string())?;
-        let span = span_from_json(&bytes)?;
+    fn typed_span_encodes_every_field_for_json_and_protobuf() -> Result<(), String> {
+        let span = Span {
+            trace_id: (0u8..16).collect(),
+            span_id: (0xa0u8..0xa8).collect(),
+            parent_span_id: (0xb0u8..0xb8).collect(),
+            name: "bash".into(),
+            kind: 1,
+            start_time_unix_nano: 1_767_225_600_000_000_000,
+            end_time_unix_nano: 1_767_225_600_000_000_001,
+            status: Some(Status {
+                message: String::new(),
+                code: 2,
+            }),
+            attributes: vec![
+                kv_str("s", "[EMAIL]"),
+                kv_int("i", -42),
+                KeyValue {
+                    key: "b".into(),
+                    value: Some(AnyValue {
+                        value: Some(any_value::Value::Bool(true)),
+                    }),
+                },
+                KeyValue {
+                    key: "d".into(),
+                    value: Some(AnyValue {
+                        value: Some(any_value::Value::Double(0.5)),
+                    }),
+                },
+                KeyValue {
+                    key: "a".into(),
+                    value: Some(AnyValue {
+                        value: Some(any_value::Value::Array(ArrayValue {
+                            values: vec![
+                                AnyValue {
+                                    value: Some(any_value::Value::String("x".into())),
+                                },
+                                AnyValue {
+                                    value: Some(any_value::Value::Int(7)),
+                                },
+                            ],
+                        })),
+                    }),
+                },
+            ],
+        };
         let decoded = Span::decode(span.encode_to_vec().as_slice()).map_err(|e| e.to_string())?;
         assert_eq!(decoded, span);
-        assert_eq!(span.trace_id, (0u8..16).collect::<Vec<_>>());
-        assert_eq!(span.parent_span_id.len(), 8);
-        assert_eq!(span.start_time_unix_nano, 1_767_225_600_000_000_000);
+        let as_json: Value = serde_json::to_value(&span).map_err(|e| e.to_string())?;
         assert_eq!(
-            span.status,
-            Some(Status {
-                message: String::new(),
-                code: 2
+            as_json,
+            json!({
+                "traceId": "000102030405060708090a0b0c0d0e0f",
+                "spanId": "a0a1a2a3a4a5a6a7",
+                "parentSpanId": "b0b1b2b3b4b5b6b7",
+                "name": "bash",
+                "kind": 1,
+                "startTimeUnixNano": "1767225600000000000",
+                "endTimeUnixNano": "1767225600000000001",
+                "status": { "code": 2 },
+                "attributes": [
+                    { "key": "s", "value": { "stringValue": "[EMAIL]" } },
+                    { "key": "i", "value": { "intValue": "-42" } },
+                    { "key": "b", "value": { "boolValue": true } },
+                    { "key": "d", "value": { "doubleValue": 0.5 } },
+                    { "key": "a", "value": { "arrayValue": { "values": [
+                        { "stringValue": "x" }, { "intValue": "7" }
+                    ] } } }
+                ]
             })
-        );
-        let values: Vec<_> = span.attributes.iter().map(|kv| kv.value.clone()).collect();
-        assert_eq!(
-            values,
-            [
-                any_value::Value::String("[EMAIL]".into()),
-                any_value::Value::Int(-42),
-                any_value::Value::Bool(true),
-                any_value::Value::Double(0.5),
-                any_value::Value::Array(ArrayValue {
-                    values: vec![
-                        AnyValue {
-                            value: Some(any_value::Value::String("x".into()))
-                        },
-                        AnyValue {
-                            value: Some(any_value::Value::Int(7))
-                        },
-                    ],
-                }),
-            ]
-            .map(|v| Some(AnyValue { value: Some(v) }))
         );
         Ok(())
     }
 
-    // Regression: Malformed ids and values fail the batch instead of uploading uncorrelatable spans.
-    #[test]
-    fn span_conversion_rejects_malformed_ids_and_values() {
-        for bad in [
-            json!({ "traceId": "zz", "spanId": "a0a1a2a3a4a5a6a7" }),
-            json!({ "traceId": "000102030405060708090a0b0c0d0e0g", "spanId": "a0a1a2a3a4a5a6a7" }),
-            json!({ "traceId": "000102030405060708090a0b0c0d0e0f", "spanId": "a0a1a2a3a4a5a6a7",
-                    "startTimeUnixNano": "-1" }),
-            json!({ "traceId": "000102030405060708090a0b0c0d0e0f", "spanId": "a0a1a2a3a4a5a6a7",
-                    "startTimeUnixNano": "1", "endTimeUnixNano": "1",
-                    "attributes": [{ "key": "k", "value": { "mapValue": {} } }] }),
-        ] {
-            let bytes = serde_json::to_vec(&bad).unwrap_or_default();
-            assert!(span_from_json(&bytes).is_err(), "{bad}");
-        }
+    #[hegel::test]
+    fn hex_roundtrip_and_invalid_rejection(tc: TestCase) {
+        let bytes = tc.draw(gs::vecs(gs::integers::<u8>()).max_size(32));
+        let encoded = hex_encode(&bytes);
+        assert_eq!(encoded.len(), bytes.len() * 2);
+        assert_eq!(hex_decode(&encoded), Some(bytes));
+        assert_eq!(hex_decode("zz"), None);
+        assert_eq!(hex_decode("abc"), None);
     }
 }

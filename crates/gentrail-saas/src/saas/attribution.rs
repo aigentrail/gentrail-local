@@ -1,5 +1,10 @@
 //! Who made the model calls in a session file, and for which project.
-use super::{Connection, attr_str, clean_session_ref, fast_jsonl::FastLine, sanitize_arg_string};
+use super::{
+    Connection, clean_session_ref,
+    fast_jsonl::FastLine,
+    otlp_proto::{KeyValue, kv_str},
+    sanitize_arg_string,
+};
 use gentrail_core::agent::Agent;
 use serde_json::Value;
 use std::{
@@ -155,9 +160,13 @@ impl ProjectNames {
 
 /// The usage record attribute that names a session's project, or says why
 /// there is no name. Only the folder's own name is ever sent, never its path.
-pub(super) fn project_attr(names: ProjectNames, home: &Path, cwd: Option<&str>) -> Option<Value> {
+pub(super) fn project_attr(
+    names: ProjectNames,
+    home: &Path,
+    cwd: Option<&str>,
+) -> Option<KeyValue> {
     static NAME: OnceLock<Option<regex::Regex>> = OnceLock::new();
-    let state = |reason| Some(attr_str("gentrail.session.project_state", reason));
+    let state = |reason| Some(kv_str("gentrail.session.project_state", reason));
     match names {
         ProjectNames::Unsupported => return None,
         ProjectNames::Hidden => return state("hidden"),
@@ -176,7 +185,7 @@ pub(super) fn project_attr(names: ProjectNames, home: &Path, cwd: Option<&str>) 
             if plain.is_some_and(|re| re.is_match(name))
                 && sanitize_arg_string(name, 64) == name =>
         {
-            Some(attr_str("gentrail.session.project", name))
+            Some(kv_str("gentrail.session.project", name))
         }
         _ => state("withheld"),
     }
