@@ -379,7 +379,7 @@ struct Payload<'a> {
 
 #[derive(Default, Deserialize)]
 #[serde(default)]
-struct Entry<'a> {
+pub(crate) struct Entry<'a> {
     #[serde(rename = "type", borrow)]
     kind: Option<Cow<'a, str>>,
     timestamp: Option<DateTime<Utc>>,
@@ -447,7 +447,38 @@ struct Entry<'a> {
     attachment: Option<&'a RawValue>,
 }
 
-impl Entry<'_> {
+impl<'a> Entry<'a> {
+    /// Extract the session scope directory without re-parsing the record JSON.
+    /// Rejects non-string `payload.cwd` values to match `Scope::includes_session`.
+    pub(crate) fn scope_directory(&self, source: Source) -> Result<Option<Cow<'a, str>>, String> {
+        let payload_cwd = match self.payload.as_ref().and_then(|payload| payload.cwd) {
+            None => None,
+            Some(raw) => {
+                let text = raw.get().trim_ascii_start();
+                if text == "null" {
+                    None
+                } else if text.starts_with('"') {
+                    Some(
+                        serde_json::from_str::<Cow<'a, str>>(text)
+                            .map_err(|_| "invalid session scope metadata".to_owned())?,
+                    )
+                } else {
+                    return Err("invalid session scope metadata".into());
+                }
+            }
+        };
+        Ok(match source {
+            Source::Claude => self.cwd.clone(),
+            Source::Codex
+                if matches!(self.kind.as_deref(), Some("session_meta" | "turn_context")) =>
+            {
+                payload_cwd
+            }
+            Source::Pi | Source::Omp if self.kind.as_deref() == Some("session") => self.cwd.clone(),
+            Source::Codex | Source::Pi | Source::Omp | Source::Agy => None,
+        })
+    }
+
     /// Whether the texts before this record left the context of the model.
     fn starts_over(&self, source: Source) -> bool {
         let kind = self.kind.as_deref();
@@ -494,6 +525,29 @@ const MODEL_NAME_CHARS_MAX: usize = 80;
 fn model_name(name: Option<&str>) -> Option<String> {
     let name = name?.trim();
     (!name.is_empty()).then(|| name.chars().take(MODEL_NAME_CHARS_MAX).collect())
+}
+
+// Stack-only transient value: boxing would add a heap allocation per JSONL line.
+#[allow(clippy::large_enum_variant)]
+pub(crate) enum ParsedLine<'a> {
+    Entry(Entry<'a>),
+    Null,
+    Invalid,
+}
+
+pub(crate) fn parse_line(raw: &[u8]) -> Result<ParsedLine<'_>, String> {
+    if raw.len() > RECORD_BYTES_MAX {
+        return Err("local record size limit exceeded".into());
+    }
+    // serde_json otherwise replaces malformed UTF-8 inside JSON strings.
+    let Ok(text) = std::str::from_utf8(raw) else {
+        return Ok(ParsedLine::Invalid);
+    };
+    match serde_json::from_str::<Option<Entry<'_>>>(text) {
+        Ok(Some(entry)) => Ok(ParsedLine::Entry(entry)),
+        Ok(None) => Ok(ParsedLine::Null),
+        Err(_) => Ok(ParsedLine::Invalid),
+    }
 }
 
 impl RecordState {
@@ -674,39 +728,48 @@ impl RecordState {
         add_to_stretches(&mut self.stretches, timestamp.timestamp_millis());
     }
 
+    #[cfg(test)]
     pub(crate) fn record(
         &mut self,
         raw: &[u8],
         source: Source,
         report: &mut Report,
     ) -> Result<(), String> {
+        let parsed = parse_line(raw)?;
+        self.record_parsed(raw, parsed, source, report)
+    }
+
+    pub(crate) fn record_parsed(
+        &mut self,
+        raw: &[u8],
+        parsed: ParsedLine<'_>,
+        source: Source,
+        report: &mut Report,
+    ) -> Result<(), String> {
         self.source = Some(source);
         self.timestamp = None;
         let before = event_totals(report);
-        self.record_inner(raw, source, report)?;
+        self.record_inner(raw, parsed, source, report)?;
         self.capture(&before, &event_totals(report))
     }
 
     fn record_inner(
         &mut self,
         raw: &[u8],
+        parsed: ParsedLine<'_>,
         source: Source,
         report: &mut Report,
     ) -> Result<(), String> {
-        if raw.len() > RECORD_BYTES_MAX {
-            return Err("local record size limit exceeded".into());
-        }
-        // serde_json otherwise replaces malformed UTF-8 inside JSON strings.
-        let entry = std::str::from_utf8(raw)
-            .ok()
-            .and_then(|text| serde_json::from_str::<Option<Entry>>(text).ok())
-            .map(Option::unwrap_or_default);
-        let Some(entry) = entry else {
-            report.coverage.invalid_records += 1;
-            self.mark_unreadable();
-            self.frustration = Default::default();
-            self.sequence.break_chain();
-            return Ok(());
+        let entry = match parsed {
+            ParsedLine::Entry(entry) => entry,
+            ParsedLine::Null => Entry::default(),
+            ParsedLine::Invalid => {
+                report.coverage.invalid_records += 1;
+                self.mark_unreadable();
+                self.frustration = Default::default();
+                self.sequence.break_chain();
+                return Ok(());
+            }
         };
         let Some(timestamp) = entry.timestamp.filter(|date| {
             date.timestamp() != -62_135_596_800 || date.timestamp_subsec_nanos() != 0

@@ -1742,6 +1742,13 @@ fn scan_file_records_impl(
         (attribution, state)
     };
     let mut buf_reader = BufReader::with_capacity(LINE_READER_CAPACITY, reader);
+    let outside = |state, report: &Report| JsonLinesScanOutcome {
+        ended_with_newline: false,
+        attribution_selected: false,
+        pre_finish_coverage: report.coverage.clone(),
+        state,
+        modified_history_indices: Vec::new(),
+    };
     let mut record = Vec::new();
     let mut skipping_record = false;
     let mut last_byte: Option<u8> = None;
@@ -1752,20 +1759,17 @@ fn scan_file_records_impl(
             Err(_) => return Err(READ_FAILED.into()),
         };
         if available.is_empty() {
-            if !record.is_empty() {
-                match attribution.admit(&record, source, scope, &mut report.coverage)? {
-                    Admission::Read => record_line(&record, source, &mut state, report)?,
-                    Admission::Skip => {}
-                    Admission::Outside => {
-                        return Ok(JsonLinesScanOutcome {
-                            ended_with_newline: false,
-                            attribution_selected: false,
-                            pre_finish_coverage: report.coverage.clone(),
-                            state,
-                            modified_history_indices: Vec::new(),
-                        });
-                    }
-                }
+            if !record.is_empty()
+                && !process_jsonl_record(
+                    &mut attribution,
+                    &record,
+                    source,
+                    scope,
+                    &mut state,
+                    report,
+                )?
+            {
+                return Ok(outside(state, report));
             }
             if matches!(attribution, Attribution::Awaiting { skipped: 1.. }) {
                 report.coverage.unsupported_files += 1;
@@ -1803,13 +1807,7 @@ fn scan_file_records_impl(
             if !skipping_record && record.len() + content.len() >= RECORD_BYTES_MAX {
                 report.coverage.bound().oversized_records += 1;
                 if !matches!(scope, Scope::User) {
-                    return Ok(JsonLinesScanOutcome {
-                        ended_with_newline: false,
-                        attribution_selected: false,
-                        pre_finish_coverage: report.coverage.clone(),
-                        state,
-                        modified_history_indices: Vec::new(),
-                    });
+                    return Ok(outside(state, report));
                 }
                 record.clear();
                 let events = state.history.take();
@@ -1828,36 +1826,31 @@ fn scan_file_records_impl(
                 continue;
             }
             if newline && record.is_empty() {
-                match attribution.admit(content, source, scope, &mut report.coverage)? {
-                    Admission::Read => record_line(content, source, &mut state, report)?,
-                    Admission::Skip => {}
-                    Admission::Outside => {
-                        return Ok(JsonLinesScanOutcome {
-                            ended_with_newline: false,
-                            attribution_selected: false,
-                            pre_finish_coverage: report.coverage.clone(),
-                            state,
-                            modified_history_indices: Vec::new(),
-                        });
-                    }
+                if !process_jsonl_record(
+                    &mut attribution,
+                    content,
+                    source,
+                    scope,
+                    &mut state,
+                    report,
+                )? {
+                    return Ok(outside(state, report));
                 }
             } else {
                 record.extend_from_slice(content);
                 if newline {
-                    match attribution.admit(&record, source, scope, &mut report.coverage)? {
-                        Admission::Read => record_line(&record, source, &mut state, report)?,
-                        Admission::Skip => {}
-                        Admission::Outside => {
-                            return Ok(JsonLinesScanOutcome {
-                                ended_with_newline: false,
-                                attribution_selected: false,
-                                pre_finish_coverage: report.coverage.clone(),
-                                state,
-                                modified_history_indices: Vec::new(),
-                            });
-                        }
-                    }
+                    let keep = process_jsonl_record(
+                        &mut attribution,
+                        &record,
+                        source,
+                        scope,
+                        &mut state,
+                        report,
+                    )?;
                     record.clear();
+                    if !keep {
+                        return Ok(outside(state, report));
+                    }
                 }
             }
         }
@@ -1877,17 +1870,12 @@ enum Admission {
 }
 
 impl Attribution {
-    fn admit(
+    fn apply(
         &mut self,
-        record: &[u8],
-        source: Source,
-        scope: &Scope,
+        included: Option<bool>,
         coverage: &mut Coverage,
     ) -> Result<Admission, String> {
-        if record.iter().all(u8::is_ascii_whitespace) {
-            return Ok(Admission::Skip);
-        }
-        match (scope.includes_session(record, source)?, &mut *self) {
+        match (included, &mut *self) {
             (Some(true), Self::Awaiting { skipped }) => {
                 // Never replay preamble text into analysis or a detector.
                 coverage.unattributed_records += *skipped;
@@ -1910,17 +1898,56 @@ impl Attribution {
     }
 }
 
-fn record_line(
-    record: &[u8],
+/// Admit and record one JSONL line in a single JSON parse. Returns `Ok(false)`
+/// when the session is outside the requested scope and the caller should stop.
+fn process_jsonl_record(
+    attribution: &mut Attribution,
+    raw: &[u8],
     source: Source,
+    scope: &Scope,
     state: &mut crate::records::RecordState,
     report: &mut Report,
-) -> Result<(), String> {
-    let record = record.strip_suffix(b"\r").unwrap_or(record);
-    if source == Source::Agy {
-        crate::agy::record_json(record, state, report)
-    } else {
-        state.record(record, source, report)
+) -> Result<bool, String> {
+    if raw.iter().all(u8::is_ascii_whitespace) {
+        return Ok(true);
     }
-    .map_err(|_| "local scan record analysis failed".into())
+    let record = raw.strip_suffix(b"\r").unwrap_or(raw);
+    if source == Source::Agy {
+        let included = scope.includes_session(record, source)?;
+        return match attribution.apply(included, &mut report.coverage)? {
+            Admission::Read => {
+                crate::agy::record_json(record, state, report)
+                    .map_err(|_| "local scan record analysis failed".to_owned())?;
+                Ok(true)
+            }
+            Admission::Skip => Ok(true),
+            Admission::Outside => Ok(false),
+        };
+    }
+    let parsed = crate::records::parse_line(record)
+        .map_err(|_| "local scan record analysis failed".to_owned())?;
+    let admission = if matches!(scope, Scope::User) {
+        Admission::Read
+    } else {
+        let included = match &parsed {
+            crate::records::ParsedLine::Entry(entry) => {
+                let directory = entry.scope_directory(source)?;
+                scope.admits_directory(directory.as_deref())?
+            }
+            crate::records::ParsedLine::Null | crate::records::ParsedLine::Invalid => {
+                scope.includes_session(record, source)?
+            }
+        };
+        attribution.apply(included, &mut report.coverage)?
+    };
+    match admission {
+        Admission::Read => {
+            state
+                .record_parsed(record, parsed, source, report)
+                .map_err(|_| "local scan record analysis failed".to_owned())?;
+            Ok(true)
+        }
+        Admission::Skip => Ok(true),
+        Admission::Outside => Ok(false),
+    }
 }

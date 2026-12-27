@@ -616,14 +616,28 @@ impl<'a> JsonlSessionCollector<'a> {
         let subagent = self.update_identity(rec.record_session_id(), rec_subagent, rec_parent_call);
         // Only a person starts a task. Messages that the app adds, or that
         // the main agent sends to a subagent, belong to the current one.
+        let mut parsed_content = None;
         if !rec.is_meta
             && (self.file_is_subagent || !rec_subagent)
-            && rec
-                .message
-                .as_ref()
-                .is_some_and(fast_jsonl::FastMessage::has_user_prompt)
+            && let Some(msg) = rec.message.as_ref()
+            && msg.role.as_deref() == Some("user")
         {
-            self.turn = Some(format!("prompt:{record_idx}"));
+            let has_prompt = match msg.raw_content_kind() {
+                fast_jsonl::RawContentKind::Text => true,
+                fast_jsonl::RawContentKind::Array => {
+                    let parsed = msg.parse_content();
+                    let has_text = matches!(
+                        parsed,
+                        Some(fast_jsonl::FastContent::Blocks { has_text: true, .. })
+                    );
+                    parsed_content = parsed;
+                    has_text
+                }
+                fast_jsonl::RawContentKind::Other => false,
+            };
+            if has_prompt {
+                self.turn = Some(format!("prompt:{record_idx}"));
+            }
         }
         let at_ns = rec.timestamp_ns(self.fallback_ns);
         let selected = self.window.contains(&at_ns);
@@ -639,27 +653,38 @@ impl<'a> JsonlSessionCollector<'a> {
         let Some(msg) = rec.message.as_ref() else {
             return LineDecision::Continue;
         };
-        self.observe_fast_message(&rec, msg, record_idx, at_ns, &subagent, extra_attrs)
+        self.observe_fast_message(
+            &rec,
+            msg,
+            parsed_content,
+            record_idx,
+            at_ns,
+            &subagent,
+            extra_attrs,
+        )
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn observe_fast_message(
         &mut self,
         rec: &fast_jsonl::FastLine<'_>,
         msg: &fast_jsonl::FastMessage<'_>,
+        parsed_content: Option<fast_jsonl::FastContent<'_>>,
         record_idx: usize,
         at_ns: u64,
         subagent: &SubagentMeta,
         extra_attrs: Vec<KeyValue>,
     ) -> LineDecision {
-        if msg.role.as_deref() == Some("toolResult")
-            && let Some(cid) = msg.result_call_id()
+        if msg.role.as_deref() == Some("toolResult") {
+            if let Some(cid) = msg.result_call_id() {
+                let characters = msg.content_size();
+                self.session
+                    .record_result(cid, ToolResult::new(msg.failed(), characters));
+            }
+        } else if let Some(fast_jsonl::FastContent::Blocks { blocks, .. }) =
+            parsed_content.or_else(|| msg.parse_content())
         {
-            let characters = msg.content.as_ref().and_then(fast_jsonl::Content::size);
-            self.session
-                .record_result(cid, ToolResult::new(msg.failed(), characters));
-        }
-        if let Some(fast_jsonl::FastContent::Blocks { blocks, .. }) = msg.content() {
-            self.observe_fast_blocks(blocks, record_idx, at_ns, subagent);
+            self.observe_fast_blocks(&blocks, record_idx, at_ns, subagent);
         }
         let Some(usage) = &msg.usage else {
             return LineDecision::Continue;
@@ -1092,13 +1117,8 @@ pub(super) fn process_custom_jsonl_file(
         .then(|| path.parent()?.parent()?.file_name()?.to_str())
         .flatten()
         .and_then(clean_session_ref);
-    let scope_root = match ctx.scope {
-        Scope::User => None,
-        Scope::Dir(root) | Scope::Repo(root) => Some(root.as_path()),
-    };
     let parse_args = ctx.collect_spans && !ctx.strip_args;
-
-    let mut admitted = scope_root.is_none();
+    let mut admitted = matches!(ctx.scope, Scope::User);
     let mut file_is_subagent = path_is_subagent;
     let mut parent_session_id = path_parent_session.clone();
     let mut parent_tool_call_id = None;
@@ -1120,12 +1140,12 @@ pub(super) fn process_custom_jsonl_file(
         let record_index = record_count;
         record_count += 1;
         let record = field_map.project(&val);
-        if let Some(root) = scope_root {
-            match record.cwd.map(|cwd| cwd_in_scope(cwd, root)) {
-                Some(Some(true)) => admitted = true,
-                Some(Some(false) | None) => return Ok(Outcome::Excluded),
-                None if !admitted => continue,
-                None => {}
+        if !matches!(ctx.scope, Scope::User) {
+            match ctx.scope.admits_directory(record.cwd) {
+                Ok(Some(true)) => admitted = true,
+                Ok(Some(false)) | Err(_) => return Ok(Outcome::Excluded),
+                Ok(None) if !admitted => continue,
+                Ok(None) => {}
             }
         }
         if !cwd_known && let Some(cwd) = record.cwd {
@@ -1328,15 +1348,4 @@ fn observe_turn(record: &Value, index: usize, turn: &mut Option<String>) {
     {
         *turn = Some(format!("prompt:{index}"));
     }
-}
-
-/// `None` when a recorded directory is ambiguous, which excludes the session.
-fn cwd_in_scope(cwd: &str, root: &Path) -> Option<bool> {
-    let directory = Path::new(cwd);
-    let ambiguous = !directory.is_absolute()
-        || cwd.len() > 4096
-        || directory
-            .components()
-            .any(|part| part == std::path::Component::ParentDir);
-    (!ambiguous).then(|| directory.starts_with(root))
 }

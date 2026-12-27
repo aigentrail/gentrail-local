@@ -37,6 +37,35 @@ impl OptStr<'_> {
     }
 }
 
+macro_rules! ignore_json_values {
+    ($fallback:expr; $($method:ident($ty:ty)),* $(,)?) => {
+        $(
+            fn $method<E: serde::de::Error>(self, _: $ty) -> Result<Self::Value, E> {
+                Ok($fallback)
+            }
+        )*
+    };
+}
+
+macro_rules! ignore_json_containers {
+    ($fallback:expr) => {
+        fn visit_unit<E: serde::de::Error>(self) -> Result<Self::Value, E> {
+            Ok($fallback)
+        }
+        fn visit_none<E: serde::de::Error>(self) -> Result<Self::Value, E> {
+            Ok($fallback)
+        }
+        fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> Result<Self::Value, A::Error> {
+            while seq.next_element::<IgnoredAny>()?.is_some() {}
+            Ok($fallback)
+        }
+        fn visit_map<M: MapAccess<'de>>(self, mut map: M) -> Result<Self::Value, M::Error> {
+            while map.next_entry::<IgnoredAny, IgnoredAny>()?.is_some() {}
+            Ok($fallback)
+        }
+    };
+}
+
 impl<'de: 'a, 'a> Deserialize<'de> for OptStr<'a> {
     fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
         struct OptStrVisitor;
@@ -63,18 +92,7 @@ impl<'de: 'a, 'a> Deserialize<'de> for OptStr<'a> {
             fn visit_none<E: serde::de::Error>(self) -> Result<Self::Value, E> {
                 Ok(OptStr::Missing)
             }
-            fn visit_bool<E: serde::de::Error>(self, _: bool) -> Result<Self::Value, E> {
-                Ok(OptStr::Invalid)
-            }
-            fn visit_i64<E: serde::de::Error>(self, _: i64) -> Result<Self::Value, E> {
-                Ok(OptStr::Invalid)
-            }
-            fn visit_u64<E: serde::de::Error>(self, _: u64) -> Result<Self::Value, E> {
-                Ok(OptStr::Invalid)
-            }
-            fn visit_f64<E: serde::de::Error>(self, _: f64) -> Result<Self::Value, E> {
-                Ok(OptStr::Invalid)
-            }
+            ignore_json_values!(OptStr::Invalid; visit_bool(bool), visit_i64(i64), visit_u64(u64), visit_f64(f64));
             fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> Result<Self::Value, A::Error> {
                 while seq.next_element::<IgnoredAny>()?.is_some() {}
                 Ok(OptStr::Invalid)
@@ -334,7 +352,13 @@ pub(super) struct FastMessage<'a> {
     )]
     pub stop_reason: Option<Cow<'a, str>>,
     #[serde(default, borrow)]
-    pub content: Option<Content<'a>>,
+    pub content: Option<&'a RawValue>,
+}
+
+pub(super) enum RawContentKind {
+    Text,
+    Array,
+    Other,
 }
 
 impl<'a> FastMessage<'a> {
@@ -345,16 +369,33 @@ impl<'a> FastMessage<'a> {
             .or(self.tool_call_id_snake.as_deref())
     }
 
-    pub fn content(&self) -> Option<&FastContent<'a>> {
-        self.content.as_ref().map(|content| &content.parsed)
+    /// Cheap first-byte check on raw `message.content` so string prompts and
+    /// non-array payloads never trigger a second JSON parse.
+    pub fn raw_content_kind(&self) -> RawContentKind {
+        match self
+            .content
+            .and_then(|raw| raw.get().trim_ascii_start().as_bytes().first())
+        {
+            Some(b'"') => RawContentKind::Text,
+            Some(b'[') => RawContentKind::Array,
+            _ => RawContentKind::Other,
+        }
     }
 
-    pub fn has_user_prompt(&self) -> bool {
-        self.role.as_deref() == Some("user")
-            && matches!(
-                self.content(),
-                Some(FastContent::Text) | Some(FastContent::Blocks { has_text: true, .. })
-            )
+    /// Parse array `message.content` into tool blocks lazily, skipping strings
+    /// and scalar/object payloads completely.
+    pub fn parse_content(&self) -> Option<FastContent<'a>> {
+        let raw = self.content?;
+        let text = raw.get().trim_ascii_start();
+        if text.as_bytes().first() != Some(&b'[') {
+            return None;
+        }
+        serde_json::from_str::<FastContent<'a>>(text).ok()
+    }
+
+    /// Characters of text, for the content of a tool result.
+    pub fn content_size(&self) -> Option<u64> {
+        result_characters(self.content?.get())
     }
 
     pub fn failed(&self) -> bool {
@@ -413,8 +454,58 @@ pub(super) struct FastUsage {
 }
 
 fn de_recorded_cost<'de, D: Deserializer<'de>>(deserializer: D) -> Result<Option<f64>, D::Error> {
-    let cost = serde_json::Value::deserialize(deserializer)?;
-    Ok(cost["total"].as_f64().filter(|usd| *usd >= 0.0))
+    struct IsTotal(bool);
+    impl<'de> Deserialize<'de> for IsTotal {
+        fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+            struct KeyVisitor;
+            impl Visitor<'_> for KeyVisitor {
+                type Value = IsTotal;
+                fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+                    f.write_str("cost field name")
+                }
+                fn visit_str<E: serde::de::Error>(self, v: &str) -> Result<Self::Value, E> {
+                    Ok(IsTotal(v == "total"))
+                }
+            }
+            deserializer.deserialize_str(KeyVisitor)
+        }
+    }
+
+    struct CostVisitor;
+    impl<'de> Visitor<'de> for CostVisitor {
+        type Value = Option<f64>;
+        fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+            f.write_str("recorded cost object")
+        }
+        fn visit_map<M: MapAccess<'de>>(self, mut map: M) -> Result<Self::Value, M::Error> {
+            let mut total = None;
+            while let Some(IsTotal(is_total)) = map.next_key::<IsTotal>()? {
+                if is_total {
+                    let raw = map.next_value::<&'de RawValue>()?;
+                    total = raw
+                        .get()
+                        .parse::<f64>()
+                        .ok()
+                        .filter(|usd| usd.is_finite() && *usd >= 0.0);
+                } else {
+                    map.next_value::<IgnoredAny>()?;
+                }
+            }
+            Ok(total)
+        }
+        fn visit_unit<E: serde::de::Error>(self) -> Result<Self::Value, E> {
+            Ok(None)
+        }
+        fn visit_none<E: serde::de::Error>(self) -> Result<Self::Value, E> {
+            Ok(None)
+        }
+        fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> Result<Self::Value, A::Error> {
+            while seq.next_element::<IgnoredAny>()?.is_some() {}
+            Ok(None)
+        }
+        ignore_json_values!(None; visit_bool(bool), visit_i64(i64), visit_u64(u64), visit_f64(f64), visit_str(&str));
+    }
+    deserializer.deserialize_any(CostVisitor)
 }
 
 impl FastUsage {
@@ -515,28 +606,7 @@ impl<'a> FastBlock<'a> {
     }
 }
 
-pub(super) struct Content<'a> {
-    raw: &'a RawValue,
-    parsed: FastContent<'a>,
-}
-
-impl Content<'_> {
-    /// Characters of text, for the content of a tool result.
-    pub fn size(&self) -> Option<u64> {
-        result_characters(self.raw.get())
-    }
-}
-
-impl<'de: 'a, 'a> Deserialize<'de> for Content<'a> {
-    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
-        let raw = <&RawValue>::deserialize(deserializer)?;
-        let parsed = serde_json::from_str(raw.get()).map_err(serde::de::Error::custom)?;
-        Ok(Self { raw, parsed })
-    }
-}
-
 pub(super) enum FastContent<'a> {
-    Text,
     Blocks {
         has_text: bool,
         blocks: Vec<(usize, FastBlock<'a>)>,
@@ -551,18 +621,6 @@ impl<'de: 'a, 'a> Deserialize<'de> for FastContent<'a> {
             type Value = FastContent<'a>;
             fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
                 f.write_str("message content")
-            }
-            fn visit_str<E: serde::de::Error>(self, _: &str) -> Result<Self::Value, E> {
-                Ok(FastContent::Text)
-            }
-            fn visit_borrowed_str<E: serde::de::Error>(
-                self,
-                _: &'de str,
-            ) -> Result<Self::Value, E> {
-                Ok(FastContent::Text)
-            }
-            fn visit_string<E: serde::de::Error>(self, _: String) -> Result<Self::Value, E> {
-                Ok(FastContent::Text)
             }
             fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> Result<Self::Value, A::Error> {
                 let mut has_text = false;
@@ -586,22 +644,11 @@ impl<'de: 'a, 'a> Deserialize<'de> for FastContent<'a> {
             fn visit_none<E: serde::de::Error>(self) -> Result<Self::Value, E> {
                 Ok(FastContent::Other)
             }
-            fn visit_bool<E: serde::de::Error>(self, _: bool) -> Result<Self::Value, E> {
-                Ok(FastContent::Other)
-            }
-            fn visit_i64<E: serde::de::Error>(self, _: i64) -> Result<Self::Value, E> {
-                Ok(FastContent::Other)
-            }
-            fn visit_u64<E: serde::de::Error>(self, _: u64) -> Result<Self::Value, E> {
-                Ok(FastContent::Other)
-            }
-            fn visit_f64<E: serde::de::Error>(self, _: f64) -> Result<Self::Value, E> {
-                Ok(FastContent::Other)
-            }
             fn visit_map<M: MapAccess<'de>>(self, mut map: M) -> Result<Self::Value, M::Error> {
                 while map.next_entry::<IgnoredAny, IgnoredAny>()?.is_some() {}
                 Ok(FastContent::Other)
             }
+            ignore_json_values!(FastContent::Other; visit_bool(bool), visit_i64(i64), visit_u64(u64), visit_f64(f64), visit_str(&str));
         }
         deserializer.deserialize_any(ContentVisitor(std::marker::PhantomData))
     }
@@ -668,26 +715,8 @@ impl<'de: 'a, 'a> Deserialize<'de> for FastTimestamp<'a> {
             fn visit_i64<E: serde::de::Error>(self, v: i64) -> Result<Self::Value, E> {
                 Ok(u64::try_from(v).map_or(FastTimestamp::Other, FastTimestamp::Num))
             }
-            fn visit_f64<E: serde::de::Error>(self, _: f64) -> Result<Self::Value, E> {
-                Ok(FastTimestamp::Other)
-            }
-            fn visit_bool<E: serde::de::Error>(self, _: bool) -> Result<Self::Value, E> {
-                Ok(FastTimestamp::Other)
-            }
-            fn visit_unit<E: serde::de::Error>(self) -> Result<Self::Value, E> {
-                Ok(FastTimestamp::Other)
-            }
-            fn visit_none<E: serde::de::Error>(self) -> Result<Self::Value, E> {
-                Ok(FastTimestamp::Other)
-            }
-            fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> Result<Self::Value, A::Error> {
-                while seq.next_element::<IgnoredAny>()?.is_some() {}
-                Ok(FastTimestamp::Other)
-            }
-            fn visit_map<M: MapAccess<'de>>(self, mut map: M) -> Result<Self::Value, M::Error> {
-                while map.next_entry::<IgnoredAny, IgnoredAny>()?.is_some() {}
-                Ok(FastTimestamp::Other)
-            }
+            ignore_json_values!(FastTimestamp::Other; visit_f64(f64), visit_bool(bool));
+            ignore_json_containers!(FastTimestamp::Other);
         }
         deserializer.deserialize_any(TsVisitor(std::marker::PhantomData))
     }
@@ -716,15 +745,7 @@ impl<'de> Deserialize<'de> for FastErrorPresent {
             fn visit_str<E: serde::de::Error>(self, v: &str) -> Result<Self::Value, E> {
                 Ok(FastErrorPresent(!v.trim().is_empty()))
             }
-            fn visit_i64<E: serde::de::Error>(self, _: i64) -> Result<Self::Value, E> {
-                Ok(FastErrorPresent(true))
-            }
-            fn visit_u64<E: serde::de::Error>(self, _: u64) -> Result<Self::Value, E> {
-                Ok(FastErrorPresent(true))
-            }
-            fn visit_f64<E: serde::de::Error>(self, _: f64) -> Result<Self::Value, E> {
-                Ok(FastErrorPresent(true))
-            }
+            ignore_json_values!(FastErrorPresent(true); visit_i64(i64), visit_u64(u64), visit_f64(f64));
             fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> Result<Self::Value, A::Error> {
                 while seq.next_element::<IgnoredAny>()?.is_some() {}
                 Ok(FastErrorPresent(true))
@@ -767,49 +788,10 @@ fn outcome_failed(
 pub(super) fn de_opt_str<'de, D: Deserializer<'de>>(
     deserializer: D,
 ) -> Result<Option<Cow<'de, str>>, D::Error> {
-    struct StrVisitor;
-    impl<'de> Visitor<'de> for StrVisitor {
-        type Value = Option<Cow<'de, str>>;
-        fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-            f.write_str("optional string")
-        }
-        fn visit_borrowed_str<E: serde::de::Error>(self, v: &'de str) -> Result<Self::Value, E> {
-            Ok(Some(Cow::Borrowed(v)))
-        }
-        fn visit_str<E: serde::de::Error>(self, v: &str) -> Result<Self::Value, E> {
-            Ok(Some(Cow::Owned(v.to_owned())))
-        }
-        fn visit_string<E: serde::de::Error>(self, v: String) -> Result<Self::Value, E> {
-            Ok(Some(Cow::Owned(v)))
-        }
-        fn visit_unit<E: serde::de::Error>(self) -> Result<Self::Value, E> {
-            Ok(None)
-        }
-        fn visit_none<E: serde::de::Error>(self) -> Result<Self::Value, E> {
-            Ok(None)
-        }
-        fn visit_bool<E: serde::de::Error>(self, _: bool) -> Result<Self::Value, E> {
-            Ok(None)
-        }
-        fn visit_i64<E: serde::de::Error>(self, _: i64) -> Result<Self::Value, E> {
-            Ok(None)
-        }
-        fn visit_u64<E: serde::de::Error>(self, _: u64) -> Result<Self::Value, E> {
-            Ok(None)
-        }
-        fn visit_f64<E: serde::de::Error>(self, _: f64) -> Result<Self::Value, E> {
-            Ok(None)
-        }
-        fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> Result<Self::Value, A::Error> {
-            while seq.next_element::<IgnoredAny>()?.is_some() {}
-            Ok(None)
-        }
-        fn visit_map<M: MapAccess<'de>>(self, mut map: M) -> Result<Self::Value, M::Error> {
-            while map.next_entry::<IgnoredAny, IgnoredAny>()?.is_some() {}
-            Ok(None)
-        }
-    }
-    deserializer.deserialize_any(StrVisitor)
+    Ok(match OptStr::deserialize(deserializer)? {
+        OptStr::Str(value) => Some(value),
+        OptStr::Missing | OptStr::Invalid => None,
+    })
 }
 
 fn de_opt_bool<'de, D: Deserializer<'de>>(deserializer: D) -> Result<Option<bool>, D::Error> {
@@ -822,32 +804,8 @@ fn de_opt_bool<'de, D: Deserializer<'de>>(deserializer: D) -> Result<Option<bool
         fn visit_bool<E: serde::de::Error>(self, v: bool) -> Result<Self::Value, E> {
             Ok(Some(v))
         }
-        fn visit_unit<E: serde::de::Error>(self) -> Result<Self::Value, E> {
-            Ok(None)
-        }
-        fn visit_none<E: serde::de::Error>(self) -> Result<Self::Value, E> {
-            Ok(None)
-        }
-        fn visit_str<E: serde::de::Error>(self, _: &str) -> Result<Self::Value, E> {
-            Ok(None)
-        }
-        fn visit_i64<E: serde::de::Error>(self, _: i64) -> Result<Self::Value, E> {
-            Ok(None)
-        }
-        fn visit_u64<E: serde::de::Error>(self, _: u64) -> Result<Self::Value, E> {
-            Ok(None)
-        }
-        fn visit_f64<E: serde::de::Error>(self, _: f64) -> Result<Self::Value, E> {
-            Ok(None)
-        }
-        fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> Result<Self::Value, A::Error> {
-            while seq.next_element::<IgnoredAny>()?.is_some() {}
-            Ok(None)
-        }
-        fn visit_map<M: MapAccess<'de>>(self, mut map: M) -> Result<Self::Value, M::Error> {
-            while map.next_entry::<IgnoredAny, IgnoredAny>()?.is_some() {}
-            Ok(None)
-        }
+        ignore_json_values!(None; visit_str(&str), visit_i64(i64), visit_u64(u64), visit_f64(f64));
+        ignore_json_containers!(None);
     }
     deserializer.deserialize_any(BoolVisitor)
 }
@@ -869,29 +827,8 @@ fn de_opt_i64<'de, D: Deserializer<'de>>(deserializer: D) -> Result<Option<i64>,
         fn visit_u64<E: serde::de::Error>(self, v: u64) -> Result<Self::Value, E> {
             Ok(i64::try_from(v).ok())
         }
-        fn visit_f64<E: serde::de::Error>(self, _: f64) -> Result<Self::Value, E> {
-            Ok(None)
-        }
-        fn visit_bool<E: serde::de::Error>(self, _: bool) -> Result<Self::Value, E> {
-            Ok(None)
-        }
-        fn visit_str<E: serde::de::Error>(self, _: &str) -> Result<Self::Value, E> {
-            Ok(None)
-        }
-        fn visit_unit<E: serde::de::Error>(self) -> Result<Self::Value, E> {
-            Ok(None)
-        }
-        fn visit_none<E: serde::de::Error>(self) -> Result<Self::Value, E> {
-            Ok(None)
-        }
-        fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> Result<Self::Value, A::Error> {
-            while seq.next_element::<IgnoredAny>()?.is_some() {}
-            Ok(None)
-        }
-        fn visit_map<M: MapAccess<'de>>(self, mut map: M) -> Result<Self::Value, M::Error> {
-            while map.next_entry::<IgnoredAny, IgnoredAny>()?.is_some() {}
-            Ok(None)
-        }
+        ignore_json_values!(None; visit_f64(f64), visit_bool(bool), visit_str(&str));
+        ignore_json_containers!(None);
     }
     deserializer.deserialize_any(I64Visitor)
 }
