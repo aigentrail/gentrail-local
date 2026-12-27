@@ -541,107 +541,20 @@ pub(crate) struct StreamMetadata {
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
-pub(crate) enum StreamImportBody {
-    #[default]
-    None,
-    UserInput,
-    PlannerResponse(Vec<StreamToolCall>),
-    RunCommand(StreamScanRunCommand),
-    McpTool(StreamScanMcpTool),
-    Generic(StreamScanGeneric),
-}
-
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
-pub(crate) struct StreamImportStep {
-    pub kind: i32,
-    pub status: i32,
-    pub metadata: Option<StreamMetadata>,
-    pub body: StreamImportBody,
-}
-
-/// Stream-decode a `steps.step_payload` row for SaaS history import.
-/// Skips all prompt and response blobs on disk, and keeps only the byte ranges of
-/// tool outputs, so that their characters can be counted.
-pub(crate) fn decode_import_step_stream<S: BlobSource + ?Sized>(
-    source: &S,
-) -> Result<StreamImportStep, WireError> {
-    let mut reader = WireReader::new(source);
-    let limit = source.len();
-    let mut step = StreamImportStep::default();
-
-    while let Some((field, wire_type)) = reader.read_tag(limit)? {
-        match (field, wire_type) {
-            (1, 0) => step.kind = reader.read_varint(limit)? as i32,
-            (4, 0) => step.status = reader.read_varint(limit)? as i32,
-            (5, 2) => {
-                let range = reader.read_len_range(limit)?;
-                let md = step.metadata.get_or_insert_with(StreamMetadata::default);
-                decode_metadata_into(&mut reader, range.end, 1, md, false)?;
-            }
-            (19, 2) => {
-                let range = reader.read_len_range(limit)?;
-                reader.pos = range.end;
-                step.body = StreamImportBody::UserInput;
-            }
-            (20, 2) => {
-                let range = reader.read_len_range(limit)?;
-                if !matches!(step.body, StreamImportBody::PlannerResponse(_)) {
-                    step.body = StreamImportBody::PlannerResponse(Vec::new());
-                }
-                if let StreamImportBody::PlannerResponse(calls) = &mut step.body {
-                    decode_import_planner_into(&mut reader, range.end, 1, calls)?;
-                }
-            }
-            (28, 2) => {
-                let range = reader.read_len_range(limit)?;
-                if !matches!(step.body, StreamImportBody::RunCommand(_)) {
-                    step.body = StreamImportBody::RunCommand(StreamScanRunCommand::default());
-                }
-                if let StreamImportBody::RunCommand(cmd) = &mut step.body {
-                    decode_scan_run_command_into(&mut reader, range.end, 1, cmd)?;
-                }
-            }
-            (47, 2) => {
-                let range = reader.read_len_range(limit)?;
-                if !matches!(step.body, StreamImportBody::McpTool(_)) {
-                    step.body = StreamImportBody::McpTool(StreamScanMcpTool::default());
-                }
-                if let StreamImportBody::McpTool(mcp) = &mut step.body {
-                    decode_scan_mcp_into(&mut reader, range.end, 1, mcp, false)?;
-                }
-            }
-            (140, 2) => {
-                let range = reader.read_len_range(limit)?;
-                if !matches!(step.body, StreamImportBody::Generic(_)) {
-                    step.body = StreamImportBody::Generic(StreamScanGeneric::default());
-                }
-                if let StreamImportBody::Generic(generic) = &mut step.body {
-                    decode_scan_generic_into(&mut reader, range.end, 1, generic)?;
-                }
-            }
-            (1 | 4 | 5 | 19 | 20 | 28 | 47 | 140, _) => return Err(WireError::InvalidWireType),
-            (f, wt) => reader.skip_field(f, wt, limit, 0)?,
-        }
-    }
-
-    Ok(step)
-}
-
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub(crate) struct StreamCommandOutput {
     pub full: ByteRange,
     pub truncated: ByteRange,
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
-pub(crate) struct StreamScanUserInput {
+pub(crate) struct StreamUserInput {
     pub query: ByteRange,
     pub user_response: ByteRange,
     pub text_items: Vec<ByteRange>,
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
-pub(crate) struct StreamScanPlannerResponse {
+pub(crate) struct StreamPlannerResponse {
     pub response: ByteRange,
     pub modified_response: ByteRange,
     pub tool_calls: Vec<StreamToolCall>,
@@ -649,7 +562,7 @@ pub(crate) struct StreamScanPlannerResponse {
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
-pub(crate) struct StreamScanRunCommand {
+pub(crate) struct StreamRunCommand {
     pub exit_code: Option<i32>,
     pub stdout: ByteRange,
     pub stderr: ByteRange,
@@ -662,44 +575,47 @@ pub(crate) struct StreamScanRunCommand {
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
-pub(crate) struct StreamScanMcpTool {
+pub(crate) struct StreamMcpTool {
     pub tool_call: Option<StreamToolCall>,
     pub result_string: Option<ByteRange>,
     pub user_rejected: bool,
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
-pub(crate) struct StreamScanGeneric {
+pub(crate) struct StreamGeneric {
     pub result: Option<ByteRange>,
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
-pub(crate) enum StreamScanBody {
+pub(crate) enum StreamBody {
     #[default]
     None,
-    UserInput(StreamScanUserInput),
-    PlannerResponse(StreamScanPlannerResponse),
-    RunCommand(StreamScanRunCommand),
-    McpTool(StreamScanMcpTool),
-    Generic(StreamScanGeneric),
+    UserInput(StreamUserInput),
+    PlannerResponse(StreamPlannerResponse),
+    RunCommand(StreamRunCommand),
+    McpTool(StreamMcpTool),
+    Generic(StreamGeneric),
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
-pub(crate) struct StreamScanStep {
+pub(crate) struct StreamStep {
     pub kind: i32,
     pub status: i32,
     pub metadata: Option<StreamMetadata>,
-    pub body: StreamScanBody,
+    pub body: StreamBody,
 }
 
-/// Stream-decode a `steps.step_payload` row for local `gentrail scan`, keeping
-/// byte ranges for large text payloads so PII scanning streams in O(1) memory.
-pub(crate) fn decode_scan_step_stream<S: BlobSource + ?Sized>(
+/// Stream-decode a `steps.step_payload` row keeping byte ranges for large text
+/// payloads so scan and history import stream in O(1) memory. When `for_scan`
+/// is false (SaaS import), `UserInput` body fields and invalid-JSON UTF-8
+/// checks are skipped.
+pub(crate) fn decode_step_stream<S: BlobSource + ?Sized>(
     source: &S,
-) -> Result<StreamScanStep, WireError> {
+    for_scan: bool,
+) -> Result<StreamStep, WireError> {
     let mut reader = WireReader::new(source);
     let limit = source.len();
-    let mut step = StreamScanStep::default();
+    let mut step = StreamStep::default();
 
     while let Some((field, wire_type)) = reader.read_tag(limit)? {
         match (field, wire_type) {
@@ -708,52 +624,55 @@ pub(crate) fn decode_scan_step_stream<S: BlobSource + ?Sized>(
             (5, 2) => {
                 let range = reader.read_len_range(limit)?;
                 let md = step.metadata.get_or_insert_with(StreamMetadata::default);
-                decode_metadata_into(&mut reader, range.end, 1, md, true)?;
+                decode_metadata_into(&mut reader, range.end, 1, md, for_scan)?;
             }
             (19, 2) => {
                 let range = reader.read_len_range(limit)?;
-                if !matches!(step.body, StreamScanBody::UserInput(_)) {
-                    step.body = StreamScanBody::UserInput(StreamScanUserInput::default());
+                if !matches!(step.body, StreamBody::UserInput(_)) {
+                    step.body = StreamBody::UserInput(StreamUserInput::default());
                 }
-                if let StreamScanBody::UserInput(ui) = &mut step.body {
-                    decode_scan_user_input_into(&mut reader, range.end, 1, ui)?;
+                if for_scan {
+                    if let StreamBody::UserInput(ui) = &mut step.body {
+                        decode_user_input_into(&mut reader, range.end, 1, ui)?;
+                    }
+                } else {
+                    reader.pos = range.end;
                 }
             }
             (20, 2) => {
                 let range = reader.read_len_range(limit)?;
-                if !matches!(step.body, StreamScanBody::PlannerResponse(_)) {
-                    step.body =
-                        StreamScanBody::PlannerResponse(StreamScanPlannerResponse::default());
+                if !matches!(step.body, StreamBody::PlannerResponse(_)) {
+                    step.body = StreamBody::PlannerResponse(StreamPlannerResponse::default());
                 }
-                if let StreamScanBody::PlannerResponse(pr) = &mut step.body {
-                    decode_scan_planner_into(&mut reader, range.end, 1, pr)?;
+                if let StreamBody::PlannerResponse(pr) = &mut step.body {
+                    decode_planner_into(&mut reader, range.end, 1, pr, for_scan)?;
                 }
             }
             (28, 2) => {
                 let range = reader.read_len_range(limit)?;
-                if !matches!(step.body, StreamScanBody::RunCommand(_)) {
-                    step.body = StreamScanBody::RunCommand(StreamScanRunCommand::default());
+                if !matches!(step.body, StreamBody::RunCommand(_)) {
+                    step.body = StreamBody::RunCommand(StreamRunCommand::default());
                 }
-                if let StreamScanBody::RunCommand(cmd) = &mut step.body {
-                    decode_scan_run_command_into(&mut reader, range.end, 1, cmd)?;
+                if let StreamBody::RunCommand(cmd) = &mut step.body {
+                    decode_run_command_into(&mut reader, range.end, 1, cmd)?;
                 }
             }
             (47, 2) => {
                 let range = reader.read_len_range(limit)?;
-                if !matches!(step.body, StreamScanBody::McpTool(_)) {
-                    step.body = StreamScanBody::McpTool(StreamScanMcpTool::default());
+                if !matches!(step.body, StreamBody::McpTool(_)) {
+                    step.body = StreamBody::McpTool(StreamMcpTool::default());
                 }
-                if let StreamScanBody::McpTool(mcp) = &mut step.body {
-                    decode_scan_mcp_into(&mut reader, range.end, 1, mcp, true)?;
+                if let StreamBody::McpTool(mcp) = &mut step.body {
+                    decode_mcp_into(&mut reader, range.end, 1, mcp, for_scan)?;
                 }
             }
             (140, 2) => {
                 let range = reader.read_len_range(limit)?;
-                if !matches!(step.body, StreamScanBody::Generic(_)) {
-                    step.body = StreamScanBody::Generic(StreamScanGeneric::default());
+                if !matches!(step.body, StreamBody::Generic(_)) {
+                    step.body = StreamBody::Generic(StreamGeneric::default());
                 }
-                if let StreamScanBody::Generic(generic) = &mut step.body {
-                    decode_scan_generic_into(&mut reader, range.end, 1, generic)?;
+                if let StreamBody::Generic(generic) = &mut step.body {
+                    decode_generic_into(&mut reader, range.end, 1, generic)?;
                 }
             }
             (1 | 4 | 5 | 19 | 20 | 28 | 47 | 140, _) => return Err(WireError::InvalidWireType),
@@ -868,35 +787,11 @@ fn decode_tool_call_into<S: BlobSource + ?Sized>(
     Ok(())
 }
 
-fn decode_import_planner_into<S: BlobSource + ?Sized>(
+fn decode_user_input_into<S: BlobSource + ?Sized>(
     reader: &mut WireReader<'_, S>,
     limit: u64,
     depth: u8,
-    calls: &mut Vec<StreamToolCall>,
-) -> Result<(), WireError> {
-    if depth >= DEPTH_MAX {
-        return Err(WireError::DepthExceeded);
-    }
-    while let Some((field, wire_type)) = reader.read_tag(limit)? {
-        match (field, wire_type) {
-            (7, 2) => {
-                let range = reader.read_len_range(limit)?;
-                let mut tc = StreamToolCall::default();
-                decode_tool_call_into(reader, range.end, depth + 1, &mut tc, false)?;
-                calls.push(tc);
-            }
-            (7, _) => return Err(WireError::InvalidWireType),
-            (f, wt) => reader.skip_field(f, wt, limit, depth)?,
-        }
-    }
-    Ok(())
-}
-
-fn decode_scan_user_input_into<S: BlobSource + ?Sized>(
-    reader: &mut WireReader<'_, S>,
-    limit: u64,
-    depth: u8,
-    out: &mut StreamScanUserInput,
+    out: &mut StreamUserInput,
 ) -> Result<(), WireError> {
     if depth >= DEPTH_MAX {
         return Err(WireError::DepthExceeded);
@@ -935,11 +830,12 @@ fn decode_scan_user_input_into<S: BlobSource + ?Sized>(
     Ok(())
 }
 
-fn decode_scan_planner_into<S: BlobSource + ?Sized>(
+fn decode_planner_into<S: BlobSource + ?Sized>(
     reader: &mut WireReader<'_, S>,
     limit: u64,
     depth: u8,
-    out: &mut StreamScanPlannerResponse,
+    out: &mut StreamPlannerResponse,
+    for_scan: bool,
 ) -> Result<(), WireError> {
     if depth >= DEPTH_MAX {
         return Err(WireError::DepthExceeded);
@@ -950,7 +846,7 @@ fn decode_scan_planner_into<S: BlobSource + ?Sized>(
             (7, 2) => {
                 let range = reader.read_len_range(limit)?;
                 let mut tc = StreamToolCall::default();
-                decode_tool_call_into(reader, range.end, depth + 1, &mut tc, true)?;
+                decode_tool_call_into(reader, range.end, depth + 1, &mut tc, for_scan)?;
                 out.tool_calls.push(tc);
             }
             (8, 2) => out.modified_response = reader.read_range_skip_body(limit)?,
@@ -986,11 +882,11 @@ fn decode_command_output_into<S: BlobSource + ?Sized>(
     Ok(())
 }
 
-fn decode_scan_run_command_into<S: BlobSource + ?Sized>(
+fn decode_run_command_into<S: BlobSource + ?Sized>(
     reader: &mut WireReader<'_, S>,
     limit: u64,
     depth: u8,
-    out: &mut StreamScanRunCommand,
+    out: &mut StreamRunCommand,
 ) -> Result<(), WireError> {
     if depth >= DEPTH_MAX {
         return Err(WireError::DepthExceeded);
@@ -1039,11 +935,11 @@ fn decode_scan_run_command_into<S: BlobSource + ?Sized>(
     Ok(())
 }
 
-fn decode_scan_mcp_into<S: BlobSource + ?Sized>(
+fn decode_mcp_into<S: BlobSource + ?Sized>(
     reader: &mut WireReader<'_, S>,
     limit: u64,
     depth: u8,
-    out: &mut StreamScanMcpTool,
+    out: &mut StreamMcpTool,
     validate: bool,
 ) -> Result<(), WireError> {
     if depth >= DEPTH_MAX {
@@ -1067,11 +963,11 @@ fn decode_scan_mcp_into<S: BlobSource + ?Sized>(
     Ok(())
 }
 
-fn decode_scan_generic_into<S: BlobSource + ?Sized>(
+fn decode_generic_into<S: BlobSource + ?Sized>(
     reader: &mut WireReader<'_, S>,
     limit: u64,
     depth: u8,
-    out: &mut StreamScanGeneric,
+    out: &mut StreamGeneric,
 ) -> Result<(), WireError> {
     if depth >= DEPTH_MAX {
         return Err(WireError::DepthExceeded);
@@ -1080,6 +976,7 @@ fn decode_scan_generic_into<S: BlobSource + ?Sized>(
         match (field, wire_type) {
             (2, 2) => {
                 let range = reader.read_len_range(limit)?;
+                out.result.get_or_insert(ByteRange::EMPTY);
                 while let Some((res_field, res_wt)) = reader.read_tag(range.end)? {
                     match (res_field, res_wt) {
                         (1, 2) => out.result = Some(reader.read_range_skip_body(range.end)?),
@@ -1336,7 +1233,84 @@ mod tests {
         wire.extend(std::iter::repeat_n(b'p', pad_len));
         wire.extend_from_slice(&step.encode_to_vec());
 
-        let base_report = || crate::report::Report {
+        let prost_step = proto::Step::decode(wire.as_slice()).unwrap();
+        let decoded = decode_step_stream(wire.as_slice(), true).unwrap();
+
+        let read_str = |range: ByteRange| -> String {
+            let bytes = read_range_exact_bytes(wire.as_slice(), range).unwrap();
+            String::from_utf8(bytes).unwrap()
+        };
+        let to_tool = |call: &StreamToolCall| proto::ToolCall {
+            id: call.id.clone(),
+            name: call.name.clone(),
+            arguments_json: read_str(call.arguments_range),
+            ..Default::default()
+        };
+        let to_output = |out: &Option<StreamCommandOutput>| {
+            out.as_ref().map(|o| proto::CommandOutput {
+                full: read_str(o.full),
+                truncated: read_str(o.truncated),
+            })
+        };
+        let materialized = proto::Step {
+            kind: decoded.kind,
+            status: decoded.status,
+            metadata: decoded.metadata.as_ref().map(|m| proto::Metadata {
+                created_at: m.created_at.as_ref().map(|ts| proto::Timestamp {
+                    seconds: ts.seconds,
+                    nanos: ts.nanos,
+                }),
+                tool_call: m.tool_call.as_ref().map(to_tool),
+                generation_id: m.generation_id.clone(),
+                modified_tool_call: m.modified_tool_call.as_ref().map(to_tool),
+            }),
+            body: match &decoded.body {
+                StreamBody::None => None,
+                StreamBody::UserInput(ui) => Some(proto::Body::UserInput(proto::UserInput {
+                    query: read_str(ui.query),
+                    user_response: read_str(ui.user_response),
+                    items: ui
+                        .text_items
+                        .iter()
+                        .map(|&r| proto::TextItem {
+                            body: Some(proto::TextBody::Text(read_str(r))),
+                        })
+                        .collect(),
+                })),
+                StreamBody::PlannerResponse(pr) => {
+                    Some(proto::Body::PlannerResponse(proto::PlannerResponse {
+                        response: read_str(pr.response),
+                        modified_response: read_str(pr.modified_response),
+                        tool_calls: pr.tool_calls.iter().map(to_tool).collect(),
+                        steps: Vec::new(),
+                    }))
+                }
+                StreamBody::RunCommand(cmd) => Some(proto::Body::RunCommand(proto::RunCommand {
+                    exit_code: cmd.exit_code,
+                    stdout: read_str(cmd.stdout),
+                    stderr: read_str(cmd.stderr),
+                    stdout_output: to_output(&cmd.stdout_output),
+                    stderr_output: to_output(&cmd.stderr_output),
+                    combined_output: to_output(&cmd.combined_output),
+                    combined_output_snapshot: to_output(&cmd.combined_output_snapshot),
+                    user_rejected: cmd.user_rejected,
+                    timed_out: cmd.timed_out,
+                })),
+                StreamBody::McpTool(mcp) => Some(proto::Body::McpTool(proto::McpTool {
+                    tool_call: mcp.tool_call.as_ref().map(to_tool),
+                    result_string: mcp.result_string.map(read_str),
+                    user_rejected: mcp.user_rejected,
+                })),
+                StreamBody::Generic(generic) => Some(proto::Body::Generic(proto::Generic {
+                    result: generic.result.map(|r| proto::GenericResult {
+                        result: read_str(r),
+                    }),
+                })),
+            },
+        };
+        assert_eq!(materialized, prost_step);
+
+        let mut stream_report = crate::report::Report {
             schema_version: 1,
             window_start: "2026-05-01T00:00:00Z".parse().unwrap(),
             window_end_exclusive: "2026-05-31T00:00:00Z".parse().unwrap(),
@@ -1353,14 +1327,7 @@ mod tests {
             problems: Vec::new(),
             verification: None,
         };
-
-        let mut prost_report = base_report();
-        let mut prost_state = crate::records::RecordState::default();
-        crate::agy::record_proto(&wire, &mut prost_state, &mut prost_report).unwrap();
-
-        let mut stream_report = base_report();
         let mut stream_state = crate::records::RecordState::default();
-        let decoded = decode_scan_step_stream(wire.as_slice()).unwrap();
         crate::agy::record_stream_step(
             wire.as_slice(),
             decoded,
@@ -1369,10 +1336,16 @@ mod tests {
         )
         .unwrap();
 
-        assert_eq!(stream_report, prost_report);
+        assert_eq!(stream_report.agy.tasks, u64::from(variant == 0));
+        assert_eq!(stream_report.agy.tool_calls, u64::from(variant >= 1));
         assert_eq!(
-            stream_state.unresolved_calls(),
-            prost_state.unresolved_calls()
+            stream_report.agy.failed_tool_calls,
+            u64::from(variant == 2 && !rejected && exit_code != 0)
         );
+        assert_eq!(
+            stream_report.agy.potential_pii_outputs,
+            u64::from(variant >= 1 && has_pii)
+        );
+        assert_eq!(stream_state.unresolved_calls(), u64::from(variant == 1));
     }
 }

@@ -2,15 +2,14 @@
 use crate::agy_proto as proto;
 
 use chrono::{DateTime, Utc};
-#[cfg(test)]
 use prost::Message;
 use serde::Deserialize;
 use serde_json::Value;
 
 use crate::agy_proto_stream::{
-    AgyModelUsage, BlobSliceReader, BlobSource, ByteRange, StreamCommandOutput, StreamImportBody,
-    StreamImportStep, StreamScanBody, StreamScanRunCommand, StreamScanStep, StreamTimestamp,
-    StreamToolCall, read_range_exact_bytes, read_range_prefix_utf8,
+    AgyModelUsage, BlobSliceReader, BlobSource, ByteRange, StreamBody, StreamCommandOutput,
+    StreamRunCommand, StreamStep, StreamTimestamp, StreamToolCall, decode_step_stream,
+    read_range_exact_bytes, read_range_prefix_utf8,
 };
 use crate::pii::RECORD_BYTES_MAX;
 use crate::records::{CallPhase, RecordState};
@@ -25,9 +24,8 @@ pub(crate) fn record_proto(
     report: &mut Report,
 ) -> Result<(), String> {
     check_size(raw)?;
-    // prost's default recursion limit remains enabled.
-    match Step::decode(raw) {
-        Ok(step) => record(step, state, report),
+    match decode_step_stream(raw, true) {
+        Ok(step) => record_stream_step(raw, step, state, report),
         Err(_) => {
             report.coverage.invalid_records += 1;
             Ok(())
@@ -42,13 +40,14 @@ pub(crate) fn record_json(
 ) -> Result<(), String> {
     check_size(raw)?;
     // Keep serde_json's default recursion bound and reject lossy UTF-8 decoding.
-    let step = std::str::from_utf8(raw)
-        .ok()
-        .and_then(|text| serde_json::from_str::<JsonStep>(text).ok())
-        .and_then(|step| step.into_proto().ok());
-    match step {
-        Some(step) => record(step, state, report),
-        None => {
+    let Some(step) = decode_step_json(raw) else {
+        report.coverage.invalid_records += 1;
+        return Ok(());
+    };
+    let wire = step.encode_to_vec();
+    match decode_step_stream(wire.as_slice(), true) {
+        Ok(step) => record_stream_step(wire.as_slice(), step, state, report),
+        Err(_) => {
             report.coverage.invalid_records += 1;
             Ok(())
         }
@@ -62,17 +61,11 @@ fn check_size(raw: &[u8]) -> Result<(), String> {
     Ok(())
 }
 
-fn record(step: Step, state: &mut RecordState, report: &mut Report) -> Result<(), String> {
-    let before = crate::records::event_totals(report);
-    record_inner(step, state, report)?;
-    state.capture(&before, &crate::records::event_totals(report))
-}
-
 /// Process a streamed protobuf `Step` directly from a `BlobSource` without
 /// allocating large outputs, prompts, or unknown fields in RAM.
 pub(crate) fn record_stream_step<S: BlobSource + ?Sized>(
     source: &S,
-    step: StreamScanStep,
+    step: StreamStep,
     state: &mut RecordState,
     report: &mut Report,
 ) -> Result<(), String> {
@@ -106,18 +99,17 @@ fn stream_command_output(output: Option<&StreamCommandOutput>) -> Option<ByteRan
 ///
 /// `outputs` are the whole and the cut-off text of the combined output, its
 /// snapshot, stdout and stderr. `streams` are stdout and stderr in older steps.
-fn whole_output<T: Copy>(
-    outputs: [Option<(T, T)>; 4],
-    streams: [T; 2],
-    is_empty: fn(T) -> bool,
-) -> Option<Vec<T>> {
-    if outputs.iter().flatten().any(|(_, cut)| !is_empty(*cut)) {
+fn whole_output(
+    outputs: [Option<(ByteRange, ByteRange)>; 4],
+    streams: [ByteRange; 2],
+) -> Option<Vec<ByteRange>> {
+    if outputs.iter().flatten().any(|(_, cut)| !cut.is_empty()) {
         return None;
     }
-    let whole = |output: Option<(T, T)>| {
+    let whole = |output: Option<(ByteRange, ByteRange)>| {
         output
             .map(|(whole, _)| whole)
-            .filter(|text| !is_empty(*text))
+            .filter(|text| !text.is_empty())
     };
     let [combined, snapshot, stdout, stderr] = outputs;
     if let Some(text) = whole(combined).or_else(|| whole(snapshot)) {
@@ -128,39 +120,13 @@ fn whole_output<T: Copy>(
         whole(stdout).unwrap_or(older_stdout),
         whole(stderr).unwrap_or(older_stderr),
     ];
-    texts.retain(|text| !is_empty(*text));
+    texts.retain(|text| !text.is_empty());
     (!texts.is_empty() || outputs.iter().any(Option::is_some)).then_some(texts)
-}
-
-/// Characters of a tool's output in one step, or `None` if they are unknown.
-fn output_characters(body: &Body) -> Option<u64> {
-    fn copies(output: &Option<proto::CommandOutput>) -> Option<(&str, &str)> {
-        let output = output.as_ref()?;
-        Some((&output.full, &output.truncated))
-    }
-    let count = |text: &str| text.chars().count() as u64;
-    let body = match body {
-        Body::RunCommand(body) => body,
-        Body::McpTool(body) => return body.result_string.as_deref().map(count),
-        Body::Generic(body) => return body.result.as_ref().map(|result| count(&result.result)),
-        _ => return None,
-    };
-    let texts = whole_output(
-        [
-            copies(&body.combined_output),
-            copies(&body.combined_output_snapshot),
-            copies(&body.stdout_output),
-            copies(&body.stderr_output),
-        ],
-        [body.stdout.as_str(), body.stderr.as_str()],
-        str::is_empty,
-    )?;
-    Some(texts.into_iter().map(count).sum())
 }
 
 fn stream_command_characters<S: BlobSource + ?Sized>(
     source: &S,
-    body: &StreamScanRunCommand,
+    body: &StreamRunCommand,
 ) -> Option<u64> {
     let copies = |output: &Option<StreamCommandOutput>| {
         output
@@ -175,7 +141,6 @@ fn stream_command_characters<S: BlobSource + ?Sized>(
             copies(&body.stderr_output),
         ],
         [body.stdout, body.stderr],
-        ByteRange::is_empty,
     )?;
     stream_characters(source, texts)
 }
@@ -249,7 +214,7 @@ fn record_stream_call<S: BlobSource + ?Sized>(
 
 fn record_stream_inner<S: BlobSource + ?Sized>(
     source: &S,
-    step: StreamScanStep,
+    step: StreamStep,
     state: &mut RecordState,
     report: &mut Report,
 ) -> Result<(), String> {
@@ -278,7 +243,7 @@ fn record_stream_inner<S: BlobSource + ?Sized>(
     });
     let counts = &mut report.agy;
     match (step.kind, step.body) {
-        (14, StreamScanBody::UserInput(body)) => {
+        (14, StreamBody::UserInput(body)) => {
             if !body.query.is_empty()
                 || !body.user_response.is_empty()
                 || !body.text_items.is_empty()
@@ -311,7 +276,7 @@ fn record_stream_inner<S: BlobSource + ?Sized>(
                 state.user_prompt(&text, timestamp, counts);
             }
         }
-        (15, StreamScanBody::PlannerResponse(body)) => {
+        (15, StreamBody::PlannerResponse(body)) => {
             let text_range = if body.modified_response.is_empty() {
                 body.response
             } else {
@@ -327,7 +292,7 @@ fn record_stream_inner<S: BlobSource + ?Sized>(
         }
         (kind, body) => {
             let nested_call = match &body {
-                StreamScanBody::McpTool(body) => body.tool_call.as_ref(),
+                StreamBody::McpTool(body) => body.tool_call.as_ref(),
                 _ => None,
             };
             let call = metadata_call.or(nested_call);
@@ -338,7 +303,7 @@ fn record_stream_inner<S: BlobSource + ?Sized>(
             let mut rejected = false;
             let mut failure_range = ByteRange::EMPTY;
             let supported = match (kind, &body) {
-                (21, StreamScanBody::RunCommand(body)) => {
+                (21, StreamBody::RunCommand(body)) => {
                     rejected = body.user_rejected;
                     failed |= body.exit_code.is_some_and(|code| code != 0) || body.timed_out;
                     let combined = stream_command_output(body.combined_output.as_ref())
@@ -382,7 +347,7 @@ fn record_stream_inner<S: BlobSource + ?Sized>(
                     }
                     true
                 }
-                (38, StreamScanBody::McpTool(body)) => {
+                (38, StreamBody::McpTool(body)) => {
                     rejected = body.user_rejected;
                     if let Some(range) = body.result_string {
                         count_stream_range(source, range, state, counts)?;
@@ -391,7 +356,7 @@ fn record_stream_inner<S: BlobSource + ?Sized>(
                         false
                     }
                 }
-                (132, StreamScanBody::Generic(body)) => {
+                (132, StreamBody::Generic(body)) => {
                     if let Some(range) = body.result.filter(|r| !r.is_empty()) {
                         count_stream_range(source, range, state, counts)?;
                         true
@@ -416,16 +381,7 @@ fn record_stream_inner<S: BlobSource + ?Sized>(
                 } else {
                     String::new()
                 };
-                let characters = outcome.and_then(|_| match &body {
-                    StreamScanBody::RunCommand(cmd) => stream_command_characters(source, cmd),
-                    StreamScanBody::McpTool(mcp) => {
-                        stream_characters(source, vec![mcp.result_string?])
-                    }
-                    StreamScanBody::Generic(generic) => {
-                        stream_characters(source, vec![generic.result?])
-                    }
-                    _ => None,
-                });
+                let characters = outcome.and_then(|_| stream_body_characters(source, &body));
                 state.count_output_size(&call.id, characters);
                 state.result(
                     &call.id,
@@ -440,175 +396,13 @@ fn record_stream_inner<S: BlobSource + ?Sized>(
     Ok(())
 }
 
-fn record_inner(step: Step, state: &mut RecordState, report: &mut Report) -> Result<(), String> {
-    let Some(created) = step
-        .metadata
-        .as_ref()
-        .and_then(|metadata| metadata.created_at.as_ref())
-    else {
-        report.coverage.undated_records += 1;
-        return Ok(());
-    };
-    let timestamp = u32::try_from(created.nanos)
-        .ok()
-        .filter(|nanos| *nanos < 1_000_000_000)
-        .and_then(|nanos| DateTime::<Utc>::from_timestamp(created.seconds, nanos));
-    let Some(timestamp) = timestamp else {
-        report.coverage.invalid_records += 1;
-        return Ok(());
-    };
-    state.set_timestamp(timestamp);
-    if timestamp < report.window_start || timestamp >= report.window_end_exclusive {
-        return Ok(());
+fn stream_body_characters<S: BlobSource + ?Sized>(source: &S, body: &StreamBody) -> Option<u64> {
+    match body {
+        StreamBody::RunCommand(cmd) => stream_command_characters(source, cmd),
+        StreamBody::McpTool(mcp) => stream_characters(source, vec![mcp.result_string?]),
+        StreamBody::Generic(generic) => stream_characters(source, vec![generic.result?]),
+        _ => None,
     }
-    state.extend_span(timestamp);
-    let metadata_call = step.metadata.as_ref().and_then(|metadata| {
-        metadata
-            .modified_tool_call
-            .as_ref()
-            .or(metadata.tool_call.as_ref())
-    });
-    let counts = &mut report.agy;
-    match (step.kind, step.body) {
-        (14, Some(Body::UserInput(body))) => {
-            // Query wins, then userResponse, then text items. Count a prompt once.
-            if !body.query.is_empty() || !body.user_response.is_empty()
-                || body.items.iter().any(|item| matches!(&item.body, Some(proto::TextBody::Text(text)) if !text.is_empty())) {
-                counts.tasks += 1;
-                let text = if !body.query.is_empty() { body.query.clone() }
-                    else if !body.user_response.is_empty() { body.user_response.clone() }
-                    else { body.items.iter().filter_map(|item| match &item.body {
-                        Some(proto::TextBody::Text(text)) => Some(text.as_str()), _ => None
-                    }).collect::<Vec<_>>().join("\n") };
-                state.user_prompt(&text, timestamp, counts);
-            }
-        }
-        (15, Some(Body::PlannerResponse(body))) => {
-            let text = if body.modified_response.is_empty() {
-                body.response
-            } else {
-                body.modified_response
-            };
-            if text.is_empty() && !body.steps.is_empty() {
-                report.coverage.unsupported_records += 1;
-            }
-            state.count_output(&text, counts)?;
-            for call in &body.tool_calls {
-                record_call(call, state, counts, CallPhase::Requested)?;
-            }
-        }
-        (kind, body) => {
-            let nested_call = match &body {
-                Some(Body::McpTool(body)) => body.tool_call.as_ref(),
-                _ => None,
-            };
-            let call = metadata_call.or(nested_call);
-            if let Some(call) = call {
-                record_call(call, state, counts, CallPhase::Executed)?;
-            }
-            let mut failed = step.status == 7;
-            let mut rejected = false;
-            let mut failure_output = "";
-            let supported = match (kind, body.as_ref()) {
-                (21, Some(Body::RunCommand(body))) => {
-                    rejected = body.user_rejected;
-                    failed |= body.exit_code.is_some_and(|code| code != 0) || body.timed_out;
-                    let combined = command_output(body.combined_output.as_ref())
-                        .or_else(|| command_output(body.combined_output_snapshot.as_ref()));
-                    if let Some(text) = combined {
-                        failure_output = text;
-                        state.count_output(text, counts)?;
-                    } else {
-                        let stdout =
-                            command_output(body.stdout_output.as_ref()).unwrap_or(&body.stdout);
-                        let stderr =
-                            command_output(body.stderr_output.as_ref()).unwrap_or(&body.stderr);
-                        failure_output = stderr;
-                        state.count_output(&format!("{stdout}\n{stderr}"), counts)?;
-                    }
-                    true
-                }
-                (38, Some(Body::McpTool(body))) => {
-                    rejected = body.user_rejected;
-                    if let Some(text) = &body.result_string {
-                        state.count_output(text, counts)?;
-                        true
-                    } else {
-                        false
-                    }
-                }
-                (132, Some(Body::Generic(body))) => {
-                    if let Some(result) = body
-                        .result
-                        .as_ref()
-                        .filter(|result| !result.result.is_empty())
-                    {
-                        state.count_output(&result.result, counts)?;
-                        true
-                    } else {
-                        false
-                    }
-                }
-                _ => false,
-            };
-            if !supported || call.is_none() {
-                report.coverage.unsupported_records += 1;
-            }
-            if let Some(call) = call {
-                let outcome = match step.status {
-                    3 | 7 if !rejected => Some(failed),
-                    3..=7 | 12 => None,
-                    _ => return Ok(()),
-                };
-                let characters = outcome.and_then(|_| output_characters(body.as_ref()?));
-                state.count_output_size(&call.id, characters);
-                state.result(
-                    &call.id,
-                    outcome,
-                    failure_output,
-                    counts,
-                    &mut report.coverage,
-                );
-            }
-        }
-    }
-    Ok(())
-}
-
-fn command_output(output: Option<&proto::CommandOutput>) -> Option<&str> {
-    output.and_then(|output| {
-        if !output.full.is_empty() {
-            Some(output.full.as_str())
-        } else if !output.truncated.is_empty() {
-            Some(output.truncated.as_str())
-        } else {
-            None
-        }
-    })
-}
-
-fn record_call(
-    call: &proto::ToolCall,
-    state: &mut RecordState,
-    counts: &mut Counts,
-    phase: CallPhase,
-) -> Result<(), String> {
-    // Empty IDs cannot safely correlate independent calls.
-    if call.id.is_empty() || call.name.is_empty() {
-        return Err("Antigravity tool call lacks identity".into());
-    }
-    if !call.invalid_json_str.is_empty() || !call.invalid_json_err.is_empty() {
-        return Err("invalid Antigravity tool arguments".into());
-    }
-    let input = if call.arguments_json.is_empty() {
-        None
-    } else {
-        Some(
-            serde_json::from_str::<Value>(&call.arguments_json)
-                .map_err(|_| "invalid Antigravity tool arguments".to_owned())?,
-        )
-    };
-    state.call(&call.id, &call.name, input.as_ref(), phase, counts)
 }
 
 #[derive(Deserialize)]
@@ -821,26 +615,6 @@ fn timestamp_parts_ns(seconds: i64, nanos: i32, fallback_ns: u64) -> u64 {
         .unwrap_or(fallback_ns)
 }
 
-fn step_timestamp_ns(step: &Step, fallback_ns: u64) -> u64 {
-    step.metadata
-        .as_ref()
-        .and_then(|m| m.created_at.as_ref())
-        .map_or(fallback_ns, |ts| {
-            timestamp_parts_ns(ts.seconds, ts.nanos, fallback_ns)
-        })
-}
-
-fn sanitize_json_tool_args(call: &proto::ToolCall, parse_args: bool, client_name: &str) -> Value {
-    if !parse_args
-        || call.arguments_json.is_empty()
-        || !call.invalid_json_str.is_empty()
-        || !call.invalid_json_err.is_empty()
-    {
-        return serde_json::json!({});
-    }
-    crate::pii::sanitize_tool_args_from_reader(client_name, call.arguments_json.as_bytes())
-}
-
 fn sanitize_stream_tool_args<S: BlobSource + ?Sized>(
     source: &S,
     call: &StreamToolCall,
@@ -911,7 +685,7 @@ impl AgyImportAccumulator {
     pub(crate) fn push_stream_step<S: BlobSource + ?Sized>(
         &mut self,
         source: &S,
-        step: StreamImportStep,
+        step: StreamStep,
     ) {
         let index = self.step_index;
         self.step_index += 1;
@@ -922,7 +696,7 @@ impl AgyImportAccumulator {
             .map_or(self.fallback_ns, |ts| {
                 timestamp_parts_ns(ts.seconds, ts.nanos, self.fallback_ns)
             });
-        if step.kind == 14 && matches!(step.body, StreamImportBody::UserInput) {
+        if step.kind == 14 && matches!(step.body, StreamBody::UserInput(_)) {
             self.prompt = Some(index);
         }
         if let Some(md) = &step.metadata {
@@ -934,8 +708,8 @@ impl AgyImportAccumulator {
             .and_then(|m| m.modified_tool_call.as_ref().or(m.tool_call.as_ref()));
 
         match (step.kind, &step.body) {
-            (15, StreamImportBody::PlannerResponse(calls)) => {
-                for call in calls {
+            (15, StreamBody::PlannerResponse(planner)) => {
+                for call in &planner.tool_calls {
                     if call.id.is_empty()
                         || call.name.is_empty()
                         || self.calls_by_id.contains_key(&call.id)
@@ -960,7 +734,7 @@ impl AgyImportAccumulator {
             }
             (_, body) => {
                 let nested_call = match body {
-                    StreamImportBody::McpTool(mcp) => mcp.tool_call.as_ref(),
+                    StreamBody::McpTool(mcp) => mcp.tool_call.as_ref(),
                     _ => None,
                 };
                 let Some(call) = metadata_call.or(nested_call) else {
@@ -971,23 +745,14 @@ impl AgyImportAccumulator {
                 }
                 let mut failed = step.status == 7;
                 let mut rejected = false;
-                if let StreamImportBody::RunCommand(cmd) = body {
+                if let StreamBody::RunCommand(cmd) = body {
                     rejected = cmd.user_rejected;
                     failed |= cmd.exit_code.is_some_and(|code| code != 0) || cmd.timed_out;
-                } else if let StreamImportBody::McpTool(mcp) = body {
+                } else if let StreamBody::McpTool(mcp) = body {
                     rejected = mcp.user_rejected;
                 }
                 let outcome = (!rejected && matches!(step.status, 3 | 7)).then_some(failed);
-                let characters = outcome.and_then(|_| match body {
-                    StreamImportBody::RunCommand(cmd) => stream_command_characters(source, cmd),
-                    StreamImportBody::McpTool(mcp) => {
-                        stream_characters(source, vec![mcp.result_string?])
-                    }
-                    StreamImportBody::Generic(generic) => {
-                        stream_characters(source, vec![generic.result?])
-                    }
-                    _ => None,
-                });
+                let characters = outcome.and_then(|_| stream_body_characters(source, body));
                 let args =
                     sanitize_stream_tool_args(source, call, self.parse_args, self.client_name);
                 self.upsert_executed_call(AgyImportToolCall {
@@ -1003,81 +768,12 @@ impl AgyImportAccumulator {
     }
 
     pub fn push_json_line(&mut self, raw: &[u8]) {
-        if let Some(step) = decode_step_json(raw) {
-            self.push_json_step(step);
-        }
-    }
-
-    pub(crate) fn push_json_step(&mut self, step: Step) {
-        let index = self.step_index;
-        self.step_index += 1;
-        let at_ns = step_timestamp_ns(&step, self.fallback_ns);
-        if step.kind == 14 && matches!(step.body, Some(Body::UserInput(_))) {
-            self.prompt = Some(index);
-        }
-        if let Some(md) = &step.metadata {
-            self.record_generation(&md.generation_id, at_ns);
-        }
-        let metadata_call = step
-            .metadata
-            .as_ref()
-            .and_then(|m| m.modified_tool_call.as_ref().or(m.tool_call.as_ref()));
-
-        match (step.kind, &step.body) {
-            (15, Some(Body::PlannerResponse(body))) => {
-                for call in &body.tool_calls {
-                    if call.id.is_empty()
-                        || call.name.is_empty()
-                        || self.calls_by_id.contains_key(&call.id)
-                    {
-                        continue;
-                    }
-                    let args = sanitize_json_tool_args(call, self.parse_args, self.client_name);
-                    self.call_order.push(call.id.clone());
-                    self.calls_by_id.insert(
-                        call.id.clone(),
-                        AgyImportToolCall {
-                            call_id: call.id.clone(),
-                            tool_name: call.name.clone(),
-                            args,
-                            failed: None,
-                            characters: None,
-                            at_ns,
-                        },
-                    );
-                }
-            }
-            (_, body) => {
-                let nested_call = match body {
-                    Some(Body::McpTool(mcp)) => mcp.tool_call.as_ref(),
-                    _ => None,
-                };
-                let Some(call) = metadata_call.or(nested_call) else {
-                    return;
-                };
-                if call.id.is_empty() || call.name.is_empty() {
-                    return;
-                }
-                let mut failed = step.status == 7;
-                let mut rejected = false;
-                if let Some(Body::RunCommand(cmd)) = body {
-                    rejected = cmd.user_rejected;
-                    failed |= cmd.exit_code.is_some_and(|code| code != 0) || cmd.timed_out;
-                } else if let Some(Body::McpTool(mcp)) = body {
-                    rejected = mcp.user_rejected;
-                }
-                let outcome = (!rejected && matches!(step.status, 3 | 7)).then_some(failed);
-                let characters = outcome.and_then(|_| output_characters(body.as_ref()?));
-                let args = sanitize_json_tool_args(call, self.parse_args, self.client_name);
-                self.upsert_executed_call(AgyImportToolCall {
-                    call_id: call.id.clone(),
-                    tool_name: call.name.clone(),
-                    args,
-                    failed: outcome,
-                    characters,
-                    at_ns,
-                });
-            }
+        let Some(step) = decode_step_json(raw) else {
+            return;
+        };
+        let wire = step.encode_to_vec();
+        if let Ok(stream_step) = decode_step_stream(wire.as_slice(), false) {
+            self.push_stream_step(wire.as_slice(), stream_step);
         }
     }
 

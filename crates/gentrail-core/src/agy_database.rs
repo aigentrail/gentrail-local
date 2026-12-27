@@ -6,9 +6,7 @@
 //! streams every protobuf blob incrementally via `sqlite3_blob_open`.
 
 use crate::agy::AgyImportAccumulator;
-use crate::agy_proto_stream::{
-    decode_gen_metadata_stream, decode_import_step_stream, decode_scan_step_stream,
-};
+use crate::agy_proto_stream::{decode_gen_metadata_stream, decode_step_stream};
 use crate::records::RecordState;
 use crate::report::Report;
 use rusqlite::config::DbConfig;
@@ -481,7 +479,7 @@ fn scan_connection(
         };
         prefix_payload_bytes += blob.len() as i64;
         last_new_row = Some((rowid, true));
-        match decode_scan_step_stream(&blob) {
+        match decode_step_stream(&blob, true) {
             Ok(step) => crate::agy::record_stream_step(&blob, step, &mut state, report)?,
             Err(_) => report.coverage.invalid_records += 1,
         }
@@ -652,7 +650,7 @@ fn extract_session_from_connection(
                                     rowid,
                                     true,
                                 ) {
-                                    Ok(blob) => match decode_import_step_stream(&blob) {
+                                    Ok(blob) => match decode_step_stream(&blob, false) {
                                         Ok(step) => acc.push_stream_step(&blob, step),
                                         Err(_) => complete = false,
                                     },
