@@ -4,8 +4,15 @@
 //! seeking past unknown or unneeded length-delimited fields in O(1) without
 //! allocating or reading skipped bytes from SQLite overflow pages.
 
-use crate::agy::AgyModelUsage;
 use std::io;
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct AgyModelUsage {
+    pub model: String,
+    pub input_tokens: i64,
+    pub output_tokens: i64,
+    pub cache_read_tokens: i64,
+}
 
 const BUF_BYTES: usize = 8192;
 const DEPTH_MAX: u8 = 64;

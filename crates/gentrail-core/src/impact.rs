@@ -1,10 +1,9 @@
 //! Scope-local observed rates. These comparisons do not estimate causal effects.
-use crate::analysis::Recommendation;
 use crate::comparison::{COMPARE_DAYS, Comparison, Measure, Reason, Window, compare};
 use crate::history::History;
-use crate::recommendation_state::scope_key;
 use crate::report::{Report, Source};
-use crate::scope::Scope;
+use crate::scope::{Scope, scope_key};
+use crate::taxonomy::Recommendation;
 use chrono::{DateTime, Duration, Utc};
 use rusqlite::{OptionalExtension, params};
 use serde::{Deserialize, Serialize};
@@ -848,7 +847,7 @@ mod tests {
             std::fs::write(root.join(format!("{index}.jsonl")), content).unwrap();
         }
         for _ in 0..2 {
-            let analysis = crate::analysis::scan(home.path(), end(), &Scope::User).unwrap();
+            let analysis = crate::scan::analyze(home.path(), end(), &Scope::User).unwrap();
             assert!(analysis.recommendations.is_empty());
             let history = History::open(home.path()).unwrap();
             let sample = snapshot(&history, &Scope::User).unwrap().unwrap();

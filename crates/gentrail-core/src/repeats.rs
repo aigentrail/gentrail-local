@@ -11,10 +11,11 @@
 mod tests;
 
 use crate::about::{file_name, read_path, without_range};
-use crate::agent::ToolClass;
-use crate::analysis::Operation;
-use crate::findings::{Facts, plain_name};
-use crate::report::Source;
+use crate::report::Facts;
+use crate::source::{Source, plain_name};
+pub(crate) use crate::taxonomy::Log;
+use crate::taxonomy::{Again, Earlier, Operation, ToolClass};
+pub use crate::taxonomy::{AgentRepeats, What};
 use crate::verification::{Act, edited_files, is_scratch, sessions_of, unwrap_header};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -34,96 +35,6 @@ const EDITS_KEPT: usize = 512;
 const RUNS_KEPT: usize = 256;
 const TRAIL_KEPT: usize = 64;
 const SWAPS_KEPT: usize = 64;
-/// Far above every limit. It only bounds a broken file.
-const FOUND_KEPT: usize = 4096;
-/// Changes of files closer than this are kept as one.
-const CHANGE_GAP_MS: i64 = 60_000;
-const CHANGES_KEPT: usize = 256;
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum What {
-    /// The same task for the same type of subagent.
-    Delegation,
-    Read,
-    Search,
-    /// An edit that put back what an earlier one had replaced.
-    TakenBack,
-}
-
-/// One thing that was done again.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-struct Again {
-    what: What,
-    /// The agent type or the last part of the path.
-    name: String,
-    /// Tells two files with the same name apart.
-    file: u64,
-    /// A copy of a session repeats its calls.
-    call: u64,
-    characters: u64,
-    /// What the record says that this run cost, in millionths of a dollar.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    cost: Option<u64>,
-    /// Only for a delegation.
-    run: Option<Earlier>,
-}
-
-/// The run that already had the same task.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
-struct Earlier {
-    start: i64,
-    end: i64,
-    /// When the same task was given again.
-    again: i64,
-    /// The work of the earlier run is in this file.
-    inside: bool,
-}
-
-/// What one session file did again, and when it changed files.
-#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
-pub(crate) struct Log {
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    again: Vec<Again>,
-    /// In order of time, in milliseconds.
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    changes: Vec<(i64, i64)>,
-    /// The first and last record.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub(crate) span: Option<(i64, i64)>,
-}
-
-impl Log {
-    pub(crate) fn is_empty(&self) -> bool {
-        *self == Self::default()
-    }
-
-    pub(crate) fn change(&mut self, at: i64) {
-        let first = self
-            .changes
-            .partition_point(|&(_, to)| to < at - CHANGE_GAP_MS);
-        let (mut from, mut to, mut end) = (at, at, first);
-        while let Some(&(next_from, next_to)) = self.changes.get(end)
-            && next_from <= at + CHANGE_GAP_MS
-        {
-            (from, to, end) = (from.min(next_from), to.max(next_to), end + 1);
-        }
-        self.changes.splice(first..end, [(from, to)]);
-        // Too many: the last two become one, which can only hide a repeat.
-        if self.changes.len() > CHANGES_KEPT
-            && let Some((_, to)) = self.changes.pop()
-            && let Some(last) = self.changes.last_mut()
-        {
-            last.1 = to;
-        }
-    }
-
-    fn add(&mut self, again: Again) {
-        if self.again.len() < FOUND_KEPT {
-            self.again.push(again);
-        }
-    }
-}
 
 fn hash(parts: &[&str]) -> u64 {
     let mut digest = Sha256::new();
@@ -858,18 +769,6 @@ pub(crate) fn seen(facts: &Facts) -> Vec<Seen<'_>> {
         }
     }
     seen
-}
-
-/// How often one agent did it.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
-pub struct AgentRepeats {
-    pub agent: Source,
-    pub times: u64,
-    pub sessions: u64,
-    /// The size of what was read again. Zero for the other kinds.
-    pub characters: u64,
-    /// What the repeated runs cost. `None` unless the records say it for each.
-    pub cost_micros: Option<u64>,
 }
 
 /// What is above the limits, by kind, project and name. A delegation has no

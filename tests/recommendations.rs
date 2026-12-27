@@ -1,10 +1,8 @@
 #![allow(clippy::unwrap_used)]
 mod support;
 
-use gentrail_local::{
-    analysis::{self, State},
-    scope::Scope,
-};
+use gentrail_core::recommendation_state;
+use gentrail_local::{analysis::State, scan, scope::Scope};
 use hegel::{TestCase, generators as gs};
 use serde_json::json;
 use std::{collections::BTreeMap, fs, process::Command};
@@ -68,7 +66,7 @@ fn only_recurring_patterns_survive_cache_and_selected_handoff(tc: TestCase) {
         .unwrap();
     }
     expected.retain(|_, sessions| *sessions >= 2);
-    let scan = || analysis::scan(home.path(), end.parse().unwrap(), &Scope::User).unwrap();
+    let scan = || scan::analyze(home.path(), end.parse().unwrap(), &Scope::User).unwrap();
     let result = scan();
     assert_eq!(result, scan());
     assert_eq!(
@@ -115,7 +113,7 @@ fn only_recurring_patterns_survive_cache_and_selected_handoff(tc: TestCase) {
             .iter()
             .all(|other| other.id == item.id || !text.contains(&other.action))
     );
-    analysis::set_dismissed(home.path(), &Scope::User, item, true).unwrap();
+    recommendation_state::set_dismissed_at_home(home.path(), &Scope::User, item, true).unwrap();
     assert!(!preview().status.success());
     assert!(
         scan()

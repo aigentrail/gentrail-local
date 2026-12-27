@@ -146,7 +146,7 @@ pub(crate) fn run_fix(
     let (home, end) = scan_inputs(home, end)?;
     let end = scan::window_end(end)?;
     let handoff = if let Some(id) = recommendation {
-        let result = analysis::scan(&home, end, &scope)?;
+        let result = scan::analyze(&home, end, &scope)?;
         let item = result
             .recommendations
             .iter()

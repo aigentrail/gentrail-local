@@ -1,7 +1,70 @@
 //! The size of a tool's result. Only this number may leave the machine.
+use regex::Regex;
 use serde::Deserialize;
-use serde_json::value::RawValue;
+use serde_json::{Value, value::RawValue};
 use std::borrow::Cow;
+use std::sync::LazyLock;
+
+#[expect(clippy::expect_used, reason = "static regex")]
+static EXIT_CODE: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r"(?m-u)^(?:Process exited with code|Process exited with status|Exit code:)[ \t]*(-?[0-9]+)[ \t\r]*$")
+        .expect("static exit status pattern")
+});
+
+pub(crate) fn exit_code_text(text: &str) -> Option<i64> {
+    #[derive(Default, Deserialize)]
+    #[serde(default)]
+    struct ExitStatus {
+        exit_code: Option<i64>,
+        metadata: Option<Metadata>,
+    }
+    #[derive(Default, Deserialize)]
+    #[serde(default)]
+    struct Metadata {
+        exit_code: Option<i64>,
+    }
+    if let Ok(status) = serde_json::from_str::<Option<ExitStatus>>(text)
+        && let Some(code) = status.and_then(|status| {
+            status
+                .exit_code
+                .or(status.metadata.and_then(|metadata| metadata.exit_code))
+        })
+    {
+        return Some(code);
+    }
+    // Never infer status from a command printing an exit-code lookalike.
+    let header = text
+        .split_once("Output:")
+        .map_or(text, |(header, _)| header);
+    EXIT_CODE.captures(header)?[1].parse().ok()
+}
+
+pub(crate) fn exit_code(raw: Option<&Value>) -> Option<i64> {
+    let value = raw?;
+    let text = match value {
+        Value::String(text) => Cow::Borrowed(text.as_str()),
+        Value::Array(blocks) => {
+            let mut text = String::new();
+            for block in blocks {
+                if matches!(
+                    block.get("type").and_then(Value::as_str),
+                    Some("text" | "output_text")
+                ) {
+                    text.push_str(
+                        block
+                            .get("text")
+                            .and_then(Value::as_str)
+                            .unwrap_or_default(),
+                    );
+                    text.push('\n');
+                }
+            }
+            Cow::Owned(text)
+        }
+        _ => Cow::Borrowed(""),
+    };
+    exit_code_text(&text)
+}
 
 /// Counts the characters of text in a tool's result: a string, a list of content
 /// blocks, or an MCP result that holds such a list. Agents give other tools a

@@ -6,9 +6,8 @@
 use crate::comparison::{Comparison, Reason, Window, compare};
 use crate::findings::{Facts, Problem, plain_name};
 use crate::history::History;
-use crate::recommendation_state::scope_key;
 use crate::report::{CallOutcomes, Report};
-use crate::scope::Scope;
+use crate::scope::{Scope, scope_key};
 use chrono::{DateTime, Duration, Utc};
 use rusqlite::{Connection, TransactionBehavior, params};
 use serde::{Deserialize, Serialize};

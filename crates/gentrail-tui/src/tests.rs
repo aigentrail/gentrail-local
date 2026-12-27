@@ -2079,7 +2079,7 @@ fn see_page_always_explains_projects_spend_and_savings() -> Result<(), Box<dyn s
             ),
         )?;
         let end = "2026-02-01T00:00:00Z".parse()?;
-        Ok(gentrail_core::analysis::scan(
+        Ok(gentrail_core::scan::analyze(
             home.path(),
             end,
             &Scope::User,
@@ -2116,7 +2116,7 @@ fn see_page_always_explains_projects_spend_and_savings() -> Result<(), Box<dyn s
             ),
     )?;
     let end = "2026-02-01T00:00:00Z".parse()?;
-    let expensive = || gentrail_core::analysis::scan(home.path(), end, &Scope::User);
+    let expensive = || gentrail_core::scan::analyze(home.path(), end, &Scope::User);
     let parts = [
         "$0.48  Unused cache writes  100.0% of $0.48 · low confidence",
         "$0.31  Simple reads         50.0% of $1.10, minus $0.24 counted above",
@@ -2589,7 +2589,7 @@ fn problems_page(home: &std::path::Path, day: i64) -> Result<App, String> {
     let mut app = app(Theme::Dark);
     app.configuration.home = home.to_owned();
     let end = change_day() + chrono::Duration::days(day);
-    let analysis = gentrail_core::analysis::scan(home, end, &app.configuration.scope)?;
+    let analysis = gentrail_core::scan::analyze(home, end, &app.configuration.scope)?;
     app.scan = ScanState::Ready(Box::new(analysis));
     app.view = View::Problems;
     Ok(app)

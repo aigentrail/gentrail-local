@@ -1,6 +1,6 @@
 #![allow(clippy::unwrap_used)]
 
-use gentrail_local::{analysis, history::History, scope::Scope};
+use gentrail_local::{analysis, history::History, scan, scope::Scope};
 use hegel::{TestCase, generators as gs};
 use serde_json::json;
 use std::{collections::BTreeMap, fs};
@@ -90,10 +90,10 @@ fn nix_recovery_counts_only_matching_repeated_failures_and_survives_cache(tc: Te
         .unwrap();
     }
     let end = "2026-02-01T00:00:00Z".parse().unwrap();
-    let first = analysis::scan(home.path(), end, &Scope::User).unwrap();
+    let first = scan::analyze(home.path(), end, &Scope::User).unwrap();
     assert_eq!(
         first,
-        analysis::scan(home.path(), end, &Scope::User).unwrap()
+        scan::analyze(home.path(), end, &Scope::User).unwrap()
     );
     let item = first
         .recommendations
@@ -137,7 +137,7 @@ fn nix_recovery_counts_only_matching_repeated_failures_and_survives_cache(tc: Te
     drop(database);
     assert_eq!(
         first,
-        analysis::scan(home.path(), end, &Scope::User).unwrap()
+        scan::analyze(home.path(), end, &Scope::User).unwrap()
     );
 }
 
@@ -197,7 +197,7 @@ fn nix_recovery_rejects_unmatched_targets_ambiguous_shells_and_broken_chains(tc:
         .unwrap();
     }
     let end = "2026-02-01T00:00:00Z".parse().unwrap();
-    let first = analysis::scan(home.path(), end, &Scope::User).unwrap();
+    let first = scan::analyze(home.path(), end, &Scope::User).unwrap();
     assert!(
         !first
             .recommendations
@@ -206,7 +206,7 @@ fn nix_recovery_rejects_unmatched_targets_ambiguous_shells_and_broken_chains(tc:
     );
     assert_eq!(
         first,
-        analysis::scan(home.path(), end, &Scope::User).unwrap()
+        scan::analyze(home.path(), end, &Scope::User).unwrap()
     );
 }
 
@@ -288,11 +288,11 @@ fn repeated_context_requires_large_identical_results_and_inputs_without_interrup
     }
     expected.retain(|_, count| *count >= 2);
     let end = "2026-02-01T00:00:00Z".parse().unwrap();
-    let first = analysis::scan(home.path(), end, &Scope::User).unwrap();
+    let first = scan::analyze(home.path(), end, &Scope::User).unwrap();
     assert_eq!(observed(&first), expected);
     assert_eq!(
         first,
-        analysis::scan(home.path(), end, &Scope::User).unwrap()
+        scan::analyze(home.path(), end, &Scope::User).unwrap()
     );
     assert!(
         first
@@ -317,7 +317,7 @@ fn repeated_context_requires_large_identical_results_and_inputs_without_interrup
     drop(database);
     assert_eq!(
         first,
-        analysis::scan(home.path(), end, &Scope::User).unwrap()
+        scan::analyze(home.path(), end, &Scope::User).unwrap()
     );
 }
 
@@ -393,11 +393,11 @@ fn retry_and_recovery_sequences_agree_with_changed_invocations_not_failure_count
     }
     expected.retain(|_, count| *count >= 2);
     let end = "2026-02-01T00:00:00Z".parse().unwrap();
-    let first = analysis::scan(home.path(), end, &Scope::User).unwrap();
+    let first = scan::analyze(home.path(), end, &Scope::User).unwrap();
     assert_eq!(observed(&first), expected);
     assert_eq!(
         first,
-        analysis::scan(home.path(), end, &Scope::User).unwrap()
+        scan::analyze(home.path(), end, &Scope::User).unwrap()
     );
     assert!(
         !String::from_utf8_lossy(&fs::read(home.path().join(".gentrail/history.db")).unwrap())
@@ -483,11 +483,11 @@ fn wrapped_successes_preserve_positive_workflows_without_promoting_decoys(tc: Te
     }
     expected.retain(|_, count| *count >= 2);
     let end = "2026-02-01T00:00:00Z".parse().unwrap();
-    let first = analysis::scan(home.path(), end, &Scope::User).unwrap();
+    let first = scan::analyze(home.path(), end, &Scope::User).unwrap();
     assert_eq!(observed(&first), expected);
     assert_eq!(
         first,
-        analysis::scan(home.path(), end, &Scope::User).unwrap()
+        scan::analyze(home.path(), end, &Scope::User).unwrap()
     );
 }
 
@@ -531,7 +531,7 @@ fn unchanged_retries_follow_the_shared_rule() {
             .unwrap();
         }
         let end = "2026-02-01T00:00:00Z".parse().unwrap();
-        let found = analysis::scan(home.path(), end, &Scope::User)
+        let found = scan::analyze(home.path(), end, &Scope::User)
             .unwrap()
             .recommendations
             .iter()

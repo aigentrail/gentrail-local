@@ -4,7 +4,7 @@ mod support;
 
 use chrono::{DateTime, Duration, Utc};
 use gentrail_core::{comparison::State, findings::Problem, problem_changes};
-use gentrail_local::{analysis, fix, hook, saas, scope};
+use gentrail_local::{analysis, fix, hook, saas, scan, scope};
 use saas::{Connection, ImportOptions, WhenUnreachable, import_history_with_options, suggestions};
 use scope::Scope;
 use serde_json::{Value, json};
@@ -358,7 +358,7 @@ impl Session {
 }
 
 fn scan(home: &Path, end: DateTime<Utc>) -> analysis::Analysis {
-    analysis::scan(home, end, USER).unwrap()
+    scan::analyze(home, end, USER).unwrap()
 }
 
 /// The new findings of a scan.

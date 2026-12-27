@@ -3,7 +3,7 @@
 //!
 //! A name comes from a session file, so it is data and can hold anything, such
 //! as an instruction for an agent. It is kept apart from
-//! [`Recommendation`](crate::analysis::Recommendation), which is what reaches an
+//! [`Recommendation`], which is what reaches an
 //! instruction file, a skill or a prompt. Names stay on this computer.
 
 #[cfg(test)]
@@ -11,10 +11,8 @@
 #[path = "about_tests.rs"]
 mod tests;
 
-use crate::agent::ToolClass;
-use crate::analysis::{Operation, Pattern, Recommendation};
-use crate::findings::plain_name;
-use crate::report::format_count;
+use crate::source::{format_count, is_opaque_token, plain_name};
+use crate::taxonomy::{Operation, Pattern, Recommendation, ToolClass};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::collections::BTreeMap;
@@ -381,7 +379,7 @@ fn last_part(path: &str) -> Option<&str> {
 /// The name of a file. A long random one can hold a secret, so it is unknown.
 fn base_name(path: &str) -> Option<String> {
     last_part(path)
-        .filter(|name| !crate::records::is_opaque_token(name))
+        .filter(|name| !is_opaque_token(name))
         .map(plain_name)
 }
 
@@ -420,7 +418,7 @@ pub(crate) fn missing_program(output: &str) -> Option<String> {
         let name = name.rsplit('/').next()?;
         (name.len() <= PROGRAM_BYTES_MAX
             && !name.is_empty()
-            && !crate::records::is_opaque_token(name)
+            && !is_opaque_token(name)
             && name
                 .bytes()
                 .all(|b| b.is_ascii_alphanumeric() || b"._+-".contains(&b)))

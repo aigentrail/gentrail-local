@@ -1,4 +1,5 @@
 use super::*;
+use crate::taxonomy::{CHANGE_GAP_MS, CHANGES_KEPT};
 use serde_json::json;
 
 fn log(changes: impl IntoIterator<Item = i64>) -> Log {

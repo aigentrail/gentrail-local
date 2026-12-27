@@ -4,11 +4,7 @@
 use chrono::{DateTime, Duration, Utc};
 use gentrail_core::comparison::{Comparison, Reason, State, Trend};
 use gentrail_core::{findings::Problem, problem_changes, recommendation_state};
-use gentrail_local::{
-    analysis::{self, Analysis},
-    history::History,
-    scope::Scope,
-};
+use gentrail_local::{analysis::Analysis, history::History, scan, scope::Scope};
 use serde_json::{Value, json};
 use std::{fs, io::Write, path::Path};
 
@@ -65,7 +61,7 @@ fn approval(denied: bool) -> Value {
 }
 
 fn scan(home: &Path, end: DateTime<Utc>) -> Analysis {
-    analysis::scan(home, end, USER).unwrap()
+    scan::analyze(home, end, USER).unwrap()
 }
 
 /// The problem that starts like this, marked on the day of the change.

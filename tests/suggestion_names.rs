@@ -4,10 +4,11 @@ mod support;
 
 use gentrail_core::{llm_scan, recommendation_state};
 use gentrail_local::{
-    analysis::{self, Analysis},
+    analysis::Analysis,
     fix,
     history::History,
     saas::{Connection, WhenUnreachable, build_otlp_payload},
+    scan,
     scope::Scope,
 };
 use serde_json::{Value, json};
@@ -86,7 +87,7 @@ fn history(tool: &str, file: &str, project: &str) -> tempfile::TempDir {
 }
 
 fn scan(home: &Path) -> Analysis {
-    analysis::scan(home, END.parse().unwrap(), &Scope::User).unwrap()
+    scan::analyze(home, END.parse().unwrap(), &Scope::User).unwrap()
 }
 
 fn line(analysis: &Analysis, id: &str) -> String {

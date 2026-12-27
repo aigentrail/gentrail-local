@@ -5,6 +5,11 @@
 #[cfg(test)]
 #[path = "history_tests.rs"]
 mod tests;
+pub use crate::events::Event;
+pub(crate) use crate::events::{CoreCounts, EVENTS_MAX};
+#[cfg(unix)]
+pub use crate::hook_files::open_history_readonly as open_readonly;
+pub(crate) use crate::report::merge_coverage;
 use crate::report::{Counts, Coverage, Projects, Report, Source};
 use crate::scope::Scope;
 use chrono::{DateTime, Utc};
@@ -13,45 +18,9 @@ use serde::Serialize;
 use sha2::{Digest, Sha256};
 use std::path::Path;
 
-pub(crate) const EVENTS_MAX: usize = 200_000;
 pub(crate) const TAIL_CURSOR_SCHEMA_VERSION: u32 = 1;
 const TAIL_CURSOR_BYTES_MAX: usize = (1 << 20) - 4096;
 const DATABASE_ERROR: &str = "cannot read or update local history";
-
-#[derive(Clone, Default, serde::Serialize, serde::Deserialize)]
-pub(crate) struct CoreCounts {
-    pub tasks: u64,
-    pub tool_calls: u64,
-    pub failed_tool_calls: u64,
-    pub retry_loops: u64,
-    pub potentially_risky_actions: u64,
-    pub potential_pii_outputs: u64,
-    pub frustration: crate::frustration::FrustrationSignals,
-}
-
-impl CoreCounts {
-    pub(crate) fn from_counts(counts: &Counts) -> Self {
-        Self {
-            tasks: counts.tasks,
-            tool_calls: counts.tool_calls,
-            failed_tool_calls: counts.failed_tool_calls,
-            retry_loops: counts.retry_loops,
-            potentially_risky_actions: counts.potentially_risky_actions,
-            potential_pii_outputs: counts.potential_pii_outputs,
-            frustration: counts.frustration,
-        }
-    }
-
-    pub(crate) fn apply_to(&self, counts: &mut Counts) {
-        counts.tasks = self.tasks;
-        counts.tool_calls = self.tool_calls;
-        counts.failed_tool_calls = self.failed_tool_calls;
-        counts.retry_loops = self.retry_loops;
-        counts.potentially_risky_actions = self.potentially_risky_actions;
-        counts.potential_pii_outputs = self.potential_pii_outputs;
-        counts.frustration = self.frustration;
-    }
-}
 
 #[derive(Clone, serde::Serialize, serde::Deserialize)]
 pub(crate) enum TailKind {
@@ -86,48 +55,6 @@ pub(crate) struct TailCursor {
     pub state: crate::records::RecordState,
 }
 
-#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
-pub struct Event {
-    pub timestamp: DateTime<Utc>,
-    pub counts: Counts,
-    #[serde(skip)]
-    pub(crate) diagnostics: crate::agent::Diagnostics,
-    #[serde(skip)]
-    pub(crate) patterns: Vec<crate::analysis::Pattern>,
-    #[serde(skip)]
-    pub(crate) subjects: Vec<crate::about::Subject>,
-}
-
-impl Event {
-    pub(crate) fn delta(timestamp: DateTime<Utc>, before: &Counts, after: &Counts) -> Self {
-        Self {
-            timestamp,
-            diagnostics: Default::default(),
-            patterns: Vec::new(),
-            subjects: Vec::new(),
-            counts: Counts {
-                tasks: after.tasks - before.tasks,
-                tool_calls: after.tool_calls - before.tool_calls,
-                failed_tool_calls: after.failed_tool_calls - before.failed_tool_calls,
-                retry_loops: after.retry_loops - before.retry_loops,
-                potentially_risky_actions: after.potentially_risky_actions
-                    - before.potentially_risky_actions,
-                potential_pii_outputs: after.potential_pii_outputs - before.potential_pii_outputs,
-                frustration: crate::frustration::FrustrationSignals {
-                    correction_turns: after.frustration.correction_turns
-                        - before.frustration.correction_turns,
-                    repeated_prompts: after.frustration.repeated_prompts
-                        - before.frustration.repeated_prompts,
-                    rapid_aborts: after.frustration.rapid_aborts - before.frustration.rapid_aborts,
-                    tool_failure_streaks: after.frustration.tool_failure_streaks
-                        - before.frustration.tool_failure_streaks,
-                },
-                ..Counts::default()
-            },
-        }
-    }
-}
-
 /// A batch contains replacement session summaries, never source paths or text.
 /// A receiver must replace each session's previous revision, not add both revisions.
 #[derive(PartialEq, Eq, Serialize)]
@@ -153,56 +80,6 @@ pub struct History {
     _lock: crate::hook_files::FileLock,
 }
 
-#[cfg(unix)]
-pub fn open_readonly(home: &Path, limit: i32) -> Result<Option<Connection>, String> {
-    use rusqlite::OpenFlags;
-    use std::os::unix::fs::MetadataExt;
-    if !home.is_absolute() {
-        return Err(DATABASE_ERROR.into());
-    }
-    let home = home.canonicalize().map_err(|_| DATABASE_ERROR)?;
-    let directory = home.join(".gentrail");
-    let path = directory.join("history.db");
-    let owner = home.metadata().map_err(|_| DATABASE_ERROR)?.uid();
-    for entry in [&directory, &path] {
-        let metadata = match entry.symlink_metadata() {
-            Ok(metadata) => metadata,
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
-                return Ok(None);
-            }
-            Err(_) => return Err(DATABASE_ERROR.into()),
-        };
-        if metadata.uid() != owner
-            || metadata.mode() & 0o077 != 0
-            || (if entry == &directory {
-                !metadata.is_dir()
-            } else {
-                !metadata.is_file() || metadata.nlink() != 1
-            })
-        {
-            return Err(DATABASE_ERROR.into());
-        }
-    }
-    let db = Connection::open_with_flags(
-        path,
-        OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NOFOLLOW,
-    )
-    .map_err(|_| DATABASE_ERROR)?;
-    db.busy_timeout(std::time::Duration::from_millis(20))
-        .map_err(|_| DATABASE_ERROR)?;
-    db.execute_batch("PRAGMA query_only=ON; PRAGMA trusted_schema=OFF")
-        .map_err(|_| DATABASE_ERROR)?;
-    db.set_limit(rusqlite::limits::Limit::SQLITE_LIMIT_LENGTH, limit)
-        .map_err(|_| DATABASE_ERROR)?;
-    let application: u32 = db
-        .query_row("PRAGMA application_id", [], |row| row.get(0))
-        .map_err(|_| DATABASE_ERROR)?;
-    if application != 0x47545248 {
-        return Err(DATABASE_ERROR.into());
-    }
-    Ok(Some(db))
-}
-
 impl History {
     pub fn open(home: &Path) -> Result<Self, String> {
         use cap_fs_ext::DirExt;
@@ -212,7 +89,7 @@ impl History {
         use std::os::unix::fs::PermissionsExt;
         let home = crate::hook_files::canonicalize(home).map_err(|_| "cannot open history home")?;
         let database_path = home.join(".gentrail").join("history.db");
-        let home = crate::scan::open_home(&home).map_err(|_| "cannot open history home")?;
+        let home = crate::hook_files::open_home(&home).map_err(|_| "cannot open history home")?;
         let builder = crate::hook_files::private_directory_builder();
         match home.create_dir_with(".gentrail", &builder) {
             Ok(()) => {}
@@ -878,7 +755,7 @@ struct LocalMetadata {
     #[serde(flatten)]
     diagnostics: crate::agent::Diagnostics,
     #[serde(default)]
-    patterns: Vec<crate::analysis::Pattern>,
+    patterns: Vec<crate::taxonomy::Pattern>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     subjects: Vec<crate::about::Subject>,
 }
@@ -1002,27 +879,6 @@ fn target_key(target: &str) -> Result<String, String> {
         return Err("invalid local sync target".into());
     }
     Ok(format!("{:x}", Sha256::digest(target.as_bytes())))
-}
-
-pub(crate) fn merge_coverage(target: &mut Coverage, value: &Coverage) {
-    target.files += value.files;
-    target.missing_roots += value.missing_roots;
-    target.unreadable_entries += value.unreadable_entries;
-    target.unsupported_files += value.unsupported_files;
-    target.outside_scope_files += value.outside_scope_files;
-    target.unattributed_records += value.unattributed_records;
-    target.invalid_records += value.invalid_records;
-    target.unsupported_records += value.unsupported_records;
-    target.undated_records += value.undated_records;
-    target.unmatched_tool_results += value.unmatched_tool_results;
-    target.unknown_tool_outcomes += value.unknown_tool_outcomes;
-    target.unresolved_tool_calls += value.unresolved_tool_calls;
-    if let Some(bounds) = &value.bounded {
-        let target = target.bound();
-        target.oversized_records += bounds.oversized_records;
-        target.skipped_files += bounds.skipped_files;
-        target.traversal_limited |= bounds.traversal_limited;
-    }
 }
 
 fn read_count(row: &rusqlite::Row<'_>, index: usize) -> rusqlite::Result<u64> {

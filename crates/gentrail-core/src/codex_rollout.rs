@@ -1,6 +1,6 @@
 //! Convert native Codex rollout events into the same tool/usage records as
 //! message-based harnesses. Never forward prompts, tool output or patch text.
-use crate::report::{LimitWindow, PlanLimit};
+use crate::source::{LimitWindow, PlanLimit};
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -178,7 +178,7 @@ impl Rollout {
                 let result = decoded.as_ref().unwrap_or(raw);
                 let failed = tool_failed(p)
                     || tool_failed(result)
-                    || crate::records::exit_code(p.get("output")).is_some_and(|code| code != 0);
+                    || crate::result_size::exit_code(p.get("output")).is_some_and(|code| code != 0);
                 if !failed
                     && raw.is_null()
                     && p["status"] != "completed"

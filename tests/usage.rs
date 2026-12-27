@@ -1,7 +1,6 @@
 #![allow(clippy::unwrap_used)]
 
 use gentrail_local::{
-    analysis,
     report::{ProjectMetrics, Report},
     saas::{Connection, WhenUnreachable, build_otlp_payload},
     scan,
@@ -56,7 +55,7 @@ fn scan_all_ways(home: &Path, end: &str) -> Report {
         ("cached again", scan::scan_cached(home, end, &Scope::User)),
         (
             "analysis",
-            analysis::scan(home, end, &Scope::User).map(|analysis| analysis.report),
+            scan::analyze(home, end, &Scope::User).map(|analysis| analysis.report),
         ),
     ] {
         let report = report.unwrap();

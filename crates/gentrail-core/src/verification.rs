@@ -6,12 +6,12 @@
 //! read is unknown. Only counts leave this module, and they stay on this
 //! computer.
 
-use crate::repeats::Log;
-use crate::report::Source;
 use crate::shell::{
     CheckKind, Unwrapped, basename, check_kind, is_edit_tool, segment_is_shipping, shell_command,
     shell_tokens, unwrap_wrappers,
 };
+use crate::source::{Source, format_count};
+use crate::taxonomy::Log;
 use crate::test_output::{
     Runner, runner, shows_failure, shows_failure_of, shows_pass, without_colors,
 };
@@ -1071,7 +1071,7 @@ impl Summary {
         let percent = self
             .verified_percent()
             .map_or_else(String::new, |percent| format!(" ({percent}% of known)"));
-        let count = crate::report::format_count;
+        let count = format_count;
         let mut lines = vec![format!(
             "Tested after the last edit: {} verified, {} not verified, {} unknown{percent}",
             count(self.verified),

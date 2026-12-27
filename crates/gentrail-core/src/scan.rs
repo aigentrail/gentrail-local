@@ -3,6 +3,8 @@
 mod tests;
 
 use crate::analysis::{Analysis, Observations};
+pub use crate::hook_files::open_home;
+use crate::pii::RECORD_BYTES_MAX;
 use crate::report::{Counts, Coverage, Projects, Report, Source};
 use crate::scope::Scope;
 use cap_fs_ext::DirExt;
@@ -13,7 +15,6 @@ use std::io::{self, BufRead, BufReader, Read, Seek, SeekFrom};
 use std::path::Path;
 use std::time::SystemTime;
 
-pub(crate) const RECORD_BYTES_MAX: usize = crate::pii::RECORD_BYTES_MAX;
 const ANALYSIS_VERSION: &str = "analysis-v38";
 const PREFIX_HASH_WINDOW: usize = 4096;
 const LINE_READER_CAPACITY: usize = 64 * 1024;
@@ -415,13 +416,6 @@ fn scan_impl(
         }
     }
     Ok(analysis)
-}
-
-// Resolve one component at a time so no intermediate symlink is ever followed.
-pub fn open_home(home: &Path) -> io::Result<Dir> {
-    crate::hook_files::open_directory(home, false)
-        .map_err(io::Error::other)?
-        .ok_or_else(|| io::Error::from(io::ErrorKind::NotFound))
 }
 
 #[derive(Default)]

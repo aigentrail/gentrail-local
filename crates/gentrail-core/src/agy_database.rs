@@ -238,11 +238,11 @@ pub(crate) struct SqliteResume {
     pub prefix_count: i64,
     pub prefix_payload_bytes: i64,
     pub last_row_hash: [u8; 32],
-    pub core_counts: crate::history::CoreCounts,
+    pub core_counts: crate::events::CoreCounts,
     pub prior_enrichments: crate::report::Counts,
     pub pre_finish_coverage: crate::report::Coverage,
     pub state: RecordState,
-    pub prior_events: Vec<crate::history::Event>,
+    pub prior_events: Vec<crate::events::Event>,
 }
 
 pub(crate) struct SqliteTailState {
@@ -343,7 +343,7 @@ fn verify_steps_prefix(
 pub(crate) fn scan_path(
     path: &Path,
     report: &mut Report,
-    history: &mut Option<Vec<crate::history::Event>>,
+    history: &mut Option<Vec<crate::events::Event>>,
     detector: Option<crate::records::ScanDetector>,
 ) -> Result<(), String> {
     scan_path_incremental(path, report, history, detector, None).map(|_| ())
@@ -354,7 +354,7 @@ pub(crate) fn scan_path(
 pub(crate) fn scan_path_incremental(
     path: &Path,
     report: &mut Report,
-    history: &mut Option<Vec<crate::history::Event>>,
+    history: &mut Option<Vec<crate::events::Event>>,
     detector: Option<crate::records::ScanDetector>,
     resume: Option<SqliteResume>,
 ) -> Result<SqliteScanOutcome, String> {
@@ -373,7 +373,7 @@ fn scan_connection(
     connection: &Connection,
     watchdog: &AtomicU32,
     report: &mut Report,
-    history: &mut Option<Vec<crate::history::Event>>,
+    history: &mut Option<Vec<crate::events::Event>>,
     detector: Option<crate::records::ScanDetector>,
     resume: Option<SqliteResume>,
 ) -> Result<SqliteScanOutcome, String> {

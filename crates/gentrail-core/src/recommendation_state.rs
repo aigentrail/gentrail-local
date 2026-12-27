@@ -1,12 +1,13 @@
 //! Scope-local recommendation lifecycle. Only generated summaries enter this store.
-use crate::analysis::{Evidence, Recommendation, State};
 use crate::history::History;
 use crate::scope::Scope;
+pub(crate) use crate::scope::scope_key;
+use crate::taxonomy::{Evidence, Recommendation, State};
 use chrono::{DateTime, NaiveDate, Utc};
 use rusqlite::{Connection, OptionalExtension, TransactionBehavior, params};
 use serde::{Deserialize, Serialize};
-use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, BTreeSet};
+use std::path::Path;
 
 const ITEMS_MAX: usize = 256;
 // The store keeps the sessions with the most matches. A fresh scan lists all.
@@ -70,7 +71,7 @@ struct ReportEnrichments {
     #[serde(default)]
     projects: BTreeMap<String, crate::report::ProjectMetrics>,
     #[serde(default)]
-    problems: Vec<crate::findings::Problem>,
+    problems: Vec<crate::report::Problem>,
     #[serde(default)]
     verification: Option<crate::verification::Summary>,
     #[serde(default)]
@@ -235,15 +236,34 @@ pub(crate) fn set_dismissed(
     transaction.commit().map_err(|_| ERROR.into())
 }
 
-pub(crate) fn scope_key(scope: &Scope) -> String {
-    let mut hash = Sha256::new();
-    hash.update(b"gentrail-recommendations\0");
-    hash.update(scope.name());
-    if let Scope::Dir(path) | Scope::Repo(path) = scope {
-        hash.update([0]);
-        hash.update(path.as_os_str().as_encoded_bytes());
+pub fn set_dismissed_at_home(
+    home: &Path,
+    scope: &Scope,
+    item: &Recommendation,
+    dismissed: bool,
+) -> Result<(), String> {
+    set_dismissed(&mut History::open(home)?, scope, item, dismissed)
+}
+
+impl crate::presidio::Settings {
+    pub fn save(&self, tx: &rusqlite::Transaction<'_>) -> Result<(), String> {
+        crate::presidio::Client::endpoint(&self.origin)?;
+        let previous = Self::load(tx)?;
+        if previous == *self {
+            return Ok(());
+        }
+        if previous.scan_origin() != self.scan_origin() {
+            invalidate_reports(tx)?;
+            tx.execute("UPDATE sessions SET fingerprint=''", [])
+                .map_err(|_| crate::presidio::SETTINGS_ERROR)?;
+        }
+        tx.execute(
+            "INSERT OR REPLACE INTO local_presidio(id,origin,scans,text_checks,hooks) VALUES(1,?,?,?,?)",
+            rusqlite::params![self.origin, self.scans, self.text_checks, self.hooks],
+        )
+        .map_err(|_| crate::presidio::SETTINGS_ERROR)?;
+        Ok(())
     }
-    format!("{:x}", hash.finalize())
 }
 
 pub fn previous_scan(

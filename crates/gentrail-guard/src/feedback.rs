@@ -2,7 +2,7 @@
 //! `gentrail feedback` (CLI / agent) and the TUI Connect menu.
 
 use crate::doctor;
-use gentrail_core::{analysis, scan, scope::Scope};
+use gentrail_core::{scan, scope::Scope};
 use serde_json::{Value, json};
 use std::path::Path;
 
@@ -11,7 +11,7 @@ use std::path::Path;
 /// raw transcripts or secrets.
 pub fn build_bundle(home: &Path, scope: &Scope, note: Option<&str>) -> Result<Value, String> {
     let end = scan::window_end(None)?;
-    let result = analysis::scan(home, end, scope)?;
+    let result = scan::analyze(home, end, scope)?;
     let doctor_report = doctor::run(home, scope, false);
 
     let rules_path = home.join(".config/gentrail/rules.json");

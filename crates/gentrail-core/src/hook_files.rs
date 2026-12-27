@@ -287,3 +287,64 @@ pub fn test_home() -> std::io::Result<tempfile::TempDir> {
     // The write guards reject symlinked ancestors, including macOS /var.
     tempfile::tempdir_in(std::env::temp_dir().canonicalize()?)
 }
+
+// Resolve one component at a time so no intermediate symlink is ever followed.
+pub fn open_home(home: &Path) -> std::io::Result<Dir> {
+    open_directory(home, false)
+        .map_err(std::io::Error::other)?
+        .ok_or_else(|| std::io::Error::from(std::io::ErrorKind::NotFound))
+}
+
+#[cfg(unix)]
+pub fn open_history_readonly(
+    home: &Path,
+    limit: i32,
+) -> Result<Option<rusqlite::Connection>, String> {
+    const DATABASE_ERROR: &str = "cannot read or update local history";
+    use rusqlite::{Connection, OpenFlags};
+    use std::os::unix::fs::MetadataExt;
+    if !home.is_absolute() {
+        return Err(DATABASE_ERROR.into());
+    }
+    let home = home.canonicalize().map_err(|_| DATABASE_ERROR)?;
+    let directory = home.join(".gentrail");
+    let path = directory.join("history.db");
+    let owner = home.metadata().map_err(|_| DATABASE_ERROR)?.uid();
+    for entry in [&directory, &path] {
+        let metadata = match entry.symlink_metadata() {
+            Ok(metadata) => metadata,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                return Ok(None);
+            }
+            Err(_) => return Err(DATABASE_ERROR.into()),
+        };
+        if metadata.uid() != owner
+            || metadata.mode() & 0o077 != 0
+            || (if entry == &directory {
+                !metadata.is_dir()
+            } else {
+                !metadata.is_file() || std::os::unix::fs::MetadataExt::nlink(&metadata) != 1
+            })
+        {
+            return Err(DATABASE_ERROR.into());
+        }
+    }
+    let db = Connection::open_with_flags(
+        path,
+        OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NOFOLLOW,
+    )
+    .map_err(|_| DATABASE_ERROR)?;
+    db.busy_timeout(std::time::Duration::from_millis(20))
+        .map_err(|_| DATABASE_ERROR)?;
+    db.execute_batch("PRAGMA query_only=ON; PRAGMA trusted_schema=OFF")
+        .map_err(|_| DATABASE_ERROR)?;
+    db.set_limit(rusqlite::limits::Limit::SQLITE_LIMIT_LENGTH, limit)
+        .map_err(|_| DATABASE_ERROR)?;
+    let application: u32 = db
+        .query_row("PRAGMA application_id", [], |row| row.get(0))
+        .map_err(|_| DATABASE_ERROR)?;
+    if application != 0x47545248 {
+        return Err(DATABASE_ERROR.into());
+    }
+    Ok(Some(db))
+}

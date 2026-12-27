@@ -8,16 +8,15 @@ use serde::Deserialize;
 use serde_json::Value;
 
 use crate::agy_proto_stream::{
-    BlobSliceReader, BlobSource, ByteRange, StreamCommandOutput, StreamImportBody,
+    AgyModelUsage, BlobSliceReader, BlobSource, ByteRange, StreamCommandOutput, StreamImportBody,
     StreamImportStep, StreamScanBody, StreamScanRunCommand, StreamScanStep, StreamTimestamp,
     StreamToolCall, read_range_exact_bytes, read_range_prefix_utf8,
 };
+use crate::pii::RECORD_BYTES_MAX;
 use crate::records::{CallPhase, RecordState};
 use crate::report::{Counts, Report};
 use proto::{Body, Step};
 use std::io::Read as _;
-
-use crate::scan::RECORD_BYTES_MAX;
 
 #[cfg(test)]
 pub(crate) fn record_proto(
@@ -738,14 +737,6 @@ fn enum_number(value: &Value, status: bool) -> Result<i32, ()> {
         .iter()
         .find_map(|(variant, number)| (*variant == name).then_some(*number))
         .ok_or(())
-}
-
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub(crate) struct AgyModelUsage {
-    pub model: String,
-    pub input_tokens: i64,
-    pub output_tokens: i64,
-    pub cache_read_tokens: i64,
 }
 
 #[derive(Clone, Debug)]

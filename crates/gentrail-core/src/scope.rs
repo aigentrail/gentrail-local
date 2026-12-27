@@ -1,5 +1,6 @@
-use crate::report::Source;
+use crate::source::Source;
 use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
 use std::path::{Component, Path, PathBuf};
 
 #[derive(Deserialize)]
@@ -119,4 +120,15 @@ impl Scope {
         }
         Ok(Some(directory.starts_with(root)))
     }
+}
+
+pub(crate) fn scope_key(scope: &Scope) -> String {
+    let mut hash = Sha256::new();
+    hash.update(b"gentrail-recommendations\0");
+    hash.update(scope.name());
+    if let Scope::Dir(path) | Scope::Repo(path) = scope {
+        hash.update([0]);
+        hash.update(path.as_os_str().as_encoded_bytes());
+    }
+    format!("{:x}", hash.finalize())
 }

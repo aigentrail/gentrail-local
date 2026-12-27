@@ -12,13 +12,17 @@ mod tests;
 
 use crate::agent::{Diagnostics, ToolApprovals};
 use crate::comparison::Measure;
-use crate::repeats::{AgentRepeats, What, above_limits};
-use crate::report::{CallOutcomes, ProjectMetrics, Report, Source, SupportingUsage, format_count};
-use crate::usage::{UNKNOWN_MODEL, usd, usd_number};
-use chrono::{DateTime, NaiveDate, Utc};
-use serde::{Deserialize, Serialize};
+use crate::events::Event;
+use crate::repeats::{What, above_limits};
+pub(crate) use crate::report::Session;
+use crate::report::{CallOutcomes, Report, Source, SupportingUsage, format_count};
+pub use crate::report::{Facts, ModelCalls, Problem, PurposeSpend, SessionRow, ToolDenials};
+pub use crate::source::plain_name;
+use crate::usage::{LocalCounts, LocalCoverage, UNKNOWN_MODEL, match_parts, usd, usd_number};
+use chrono::{DateTime, Utc};
+use serde::Serialize;
 use serde_json::{Value, json};
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeMap;
 
 const FAILING_CALLS_MIN: u64 = 50;
 const FAILING_FAILED_MIN: u64 = 10;
@@ -31,70 +35,6 @@ const PRICED_SESSIONS_MIN: u64 = 20;
 const TOP_SHARE_PERCENT_MIN: u64 = 50;
 const SPEND_MICROS_MIN: u64 = 25_000_000;
 const SESSION_ROWS_MAX: usize = 10;
-const NAME_CHARS_MAX: usize = 64;
-
-/// A name as plain text on one line, shortened.
-pub fn plain_name(name: &str) -> String {
-    // Characters that are invisible or change the direction of the text.
-    let hidden = |c: char| {
-        matches!(c,
-            '\u{ad}' | '\u{61c}' | '\u{180e}' | '\u{200b}'..='\u{200f}'
-            | '\u{2028}'..='\u{202e}' | '\u{2060}'..='\u{2064}' | '\u{2066}'..='\u{2069}'
-            | '\u{feff}' | '\u{fff9}'..='\u{fffb}' | '\u{e0000}'..='\u{e007f}')
-    };
-    let mut plain = String::new();
-    let mut length = 0;
-    let mut space = false;
-    for c in name.chars() {
-        if c.is_whitespace() || c.is_control() {
-            space = !plain.is_empty();
-            continue;
-        }
-        if hidden(c) {
-            continue;
-        }
-        if length + usize::from(space) >= NAME_CHARS_MAX {
-            plain.push('…');
-            break;
-        }
-        if space {
-            plain.push(' ');
-            length += 1;
-            space = false;
-        }
-        plain.push(c);
-        length += 1;
-    }
-    plain
-}
-
-/// What the findings need and the report's totals lose: which agent it was, and
-/// each session on its own.
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
-pub struct Facts {
-    agents: BTreeMap<Source, ProjectMetrics>,
-    pub(crate) sessions: Vec<Session>,
-    /// The approvals by tool in each session, with the time of its first event.
-    pub(crate) approvals: Vec<(Source, DateTime<Utc>, BTreeMap<String, ToolApprovals>)>,
-    /// What each session file edited and tested.
-    pub(crate) checks: Vec<(Source, crate::verification::Timeline)>,
-}
-
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub(crate) struct Session {
-    pub(crate) agent: Source,
-    pub(crate) project: String,
-    pub(crate) first: Option<DateTime<Utc>>,
-    date: Option<NaiveDate>,
-    /// `None` when any part of the session has no known cost.
-    pub(crate) cost_micros: Option<u64>,
-    pub(crate) calls: BTreeMap<String, CallOutcomes>,
-    pub(crate) supporting: BTreeMap<String, SupportingUsage>,
-    models: BTreeSet<String>,
-    pub(crate) active_ms: u64,
-    /// The place of this file in [`Facts::checks`].
-    pub(crate) check: Option<usize>,
-}
 
 impl Session {
     /// The list price of each model in the session, to see later if it changed.
@@ -117,7 +57,7 @@ impl Facts {
     pub(crate) fn add_approvals<'a>(
         &mut self,
         agent: Source,
-        events: impl Iterator<Item = &'a crate::history::Event>,
+        events: impl Iterator<Item = &'a Event>,
     ) {
         let mut first = DateTime::<Utc>::MAX_UTC;
         let mut tools = BTreeMap::<String, ToolApprovals>::new();
@@ -178,72 +118,6 @@ impl Facts {
             });
         }
     }
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
-pub struct ModelCalls {
-    pub agent: Source,
-    pub calls: u64,
-    pub failed: u64,
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
-pub struct PurposeSpend {
-    pub agent: Source,
-    #[serde(flatten)]
-    pub usage: SupportingUsage,
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
-pub struct ToolDenials {
-    pub agent: Source,
-    pub requests: u64,
-    pub denied: u64,
-}
-
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-pub struct SessionRow {
-    pub agent: Source,
-    pub project: String,
-    pub date: Option<NaiveDate>,
-    pub cost_micros: u64,
-}
-
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(tag = "kind", rename_all = "snake_case")]
-pub enum Problem {
-    FailingModel {
-        model: String,
-        agents: Vec<ModelCalls>,
-        /// The calls of all other models. `None` when there was no other one.
-        others: Option<CallOutcomes>,
-    },
-    BackgroundSpend {
-        purpose: String,
-        agents: Vec<PurposeSpend>,
-    },
-    ApprovalDeadEnd {
-        tool: String,
-        agents: Vec<ToolDenials>,
-    },
-    SessionCosts {
-        priced: u64,
-        unknown: u64,
-        total_micros: u64,
-        top_sessions: u64,
-        top_micros: u64,
-        /// The most expensive of the top sessions.
-        sessions: Vec<SessionRow>,
-    },
-    /// Work that was done again in the same session.
-    Repeated {
-        what: What,
-        /// The agent type or the file. Empty for a search.
-        name: String,
-        /// Empty for a delegation.
-        project: String,
-        agents: Vec<AgentRepeats>,
-    },
 }
 
 fn percent(part: u64, total: u64) -> u64 {
@@ -911,4 +785,99 @@ pub fn plain_text(report: &Report) -> String {
     }
     output.push('\n');
     output
+}
+
+impl Report {
+    /// The report with its usage totals, for JSON output.
+    pub fn with_usage(&self) -> impl Serialize {
+        #[derive(Serialize)]
+        struct ScanOutput<'a> {
+            schema_version: u32,
+            #[serde(serialize_with = "crate::report::serialize_timestamp")]
+            window_start: DateTime<Utc>,
+            #[serde(serialize_with = "crate::report::serialize_timestamp")]
+            window_end_exclusive: DateTime<Utc>,
+            claude: LocalCounts<'a>,
+            codex: LocalCounts<'a>,
+            pi: LocalCounts<'a>,
+            omp: LocalCounts<'a>,
+            agy: LocalCounts<'a>,
+            coverage: LocalCoverage<'a>,
+            usage: Value,
+            findings: Value,
+            #[serde(skip_serializing_if = "Option::is_none")]
+            verification: Option<Value>,
+        }
+        // Naming every field makes a new one a compile error here.
+        let Report {
+            schema_version,
+            window_start,
+            window_end_exclusive,
+            claude,
+            codex,
+            pi,
+            omp,
+            agy,
+            coverage,
+            diagnostics: _,
+            projects: _,
+            by_agent: _,
+            facts: _,
+            problems: _,
+            verification,
+        } = self;
+        let local = |source, counts| LocalCounts {
+            counts,
+            local: self.local_counts(source, counts),
+        };
+        ScanOutput {
+            schema_version: *schema_version,
+            window_start: *window_start,
+            window_end_exclusive: *window_end_exclusive,
+            claude: local(Source::Claude, claude),
+            codex: local(Source::Codex, codex),
+            pi: local(Source::Pi, pi),
+            omp: local(Source::Omp, omp),
+            agy: local(Source::Agy, agy),
+            coverage: LocalCoverage {
+                totals: coverage,
+                by_agent: self.coverage_by_agent(),
+            },
+            usage: self.usage_json(),
+            findings: self.findings_json(),
+            verification: verification.as_ref().map(|summary| summary.json()),
+        }
+    }
+
+    /// The problems that name their subject. See `findings`.
+    fn findings_json(&self) -> Value {
+        self.problems.iter().map(|problem| problem.json()).collect()
+    }
+
+    /// Adds the local-only counts to a report that was serialized as is.
+    pub fn add_local_counts(&self, value: &mut Value) {
+        if let Some(object) = value.as_object_mut() {
+            object.insert("findings".to_owned(), self.findings_json());
+            if let Some(verification) = &self.verification {
+                object.insert("verification".to_owned(), verification.json());
+            }
+        }
+        if let Some(coverage) = value.get_mut("coverage").and_then(Value::as_object_mut) {
+            coverage.insert("by_agent".to_owned(), self.coverage_by_agent());
+        }
+        if let Some(summary) = value.get_mut("summary").and_then(Value::as_object_mut) {
+            let [categories, tools, pii] = match_parts(&self.totals(), &self.diagnostics);
+            summary.insert("risky_command_categories".to_owned(), categories);
+            summary.insert("risky_command_tools".to_owned(), tools);
+            summary.insert("pii_match_categories".to_owned(), pii);
+        }
+        for (source, counts) in self.sources() {
+            if let Some(agent) = value
+                .get_mut(source.identity().0)
+                .and_then(Value::as_object_mut)
+            {
+                agent.extend(self.local_counts(source, counts));
+            }
+        }
+    }
 }

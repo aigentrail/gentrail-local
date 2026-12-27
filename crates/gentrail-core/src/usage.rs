@@ -3,44 +3,17 @@
 use crate::agent::{Approvals, Denial, Diagnostics, RiskPattern, ToolClass};
 use crate::model_prices::{self, ModelPrice};
 use crate::report::{
-    CallOutcomes, Counts, Coverage, LARGE_OUTPUT_CHARACTERS, OutputSizes, PlanLimit,
+    AGENT_COUNT, CallOutcomes, Counts, Coverage, LARGE_OUTPUT_CHARACTERS, OutputSizes, PlanLimit,
     ProjectMetrics, Report, Source, SupportingUsage, format_count,
 };
 use crate::savings::{Savings, SavingsRow};
-use chrono::{DateTime, Utc};
+use crate::scope::Scope;
+#[cfg(test)]
+pub(crate) use crate::tokens::cents;
+pub use crate::tokens::{Tokens, usd};
+pub(crate) use crate::tokens::{UNKNOWN_MODEL, short_list, usd_number};
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value, json};
-use std::collections::btree_map::Entry;
-
-/// Token counts of one or more model responses. `cache_write_1h` is a part of
-/// `cache_write`. The other counts don't overlap.
-#[derive(Clone, Copy, Default, Debug, PartialEq, Eq, Serialize, Deserialize)]
-pub struct Tokens {
-    pub input: u64,
-    pub output: u64,
-    pub cache_read: u64,
-    pub cache_write: u64,
-    pub cache_write_1h: u64,
-}
-
-impl Tokens {
-    pub fn total(&self) -> u64 {
-        self.input
-            .saturating_add(self.output)
-            .saturating_add(self.cache_read)
-            .saturating_add(self.cache_write)
-    }
-
-    pub(crate) fn combine(self, other: Self, with: fn(u64, u64) -> u64) -> Self {
-        Self {
-            input: with(self.input, other.input),
-            output: with(self.output, other.output),
-            cache_read: with(self.cache_read, other.cache_read),
-            cache_write: with(self.cache_write, other.cache_write),
-            cache_write_1h: with(self.cache_write_1h, other.cache_write_1h),
-        }
-    }
-}
 
 /// One model response, from one or more log records.
 #[derive(Clone, Default, Debug, Serialize, Deserialize)]
@@ -57,10 +30,7 @@ pub(crate) struct Response {
     pub purpose: Option<String>,
 }
 
-/// A model that the log leaves out, or one of too many.
-pub(crate) const UNKNOWN_MODEL: &str = "unknown";
 const MODELS_MAX: usize = 32;
-const LIMITS_MAX: usize = 16;
 
 /// A purpose that the log leaves out or that isn't a plain label.
 const UNKNOWN_PURPOSE: &str = "unknown";
@@ -221,40 +191,6 @@ fn text(value: Option<String>, partial: bool) -> String {
     value.map_or_else(|| "unknown".into(), |value| value + suffix)
 }
 
-/// A small amount must not read as free.
-pub fn usd(micros: u64) -> String {
-    if (1..10_000).contains(&micros) {
-        "<$0.01".into()
-    } else {
-        dollars(cents(micros))
-    }
-}
-
-/// Half a cent rounds up.
-pub(crate) fn cents(micros: u64) -> u64 {
-    micros.saturating_add(5_000) / 10_000
-}
-
-pub(crate) fn dollars(cents: u64) -> String {
-    format!("${}.{:02}", cents / 100, cents % 100)
-}
-
-/// An amount for JSON output, which doesn't round it.
-pub(crate) fn usd_number(micros: u64) -> f64 {
-    micros as f64 / 1_000_000.0
-}
-
-/// The first two names and how many more there are.
-pub(crate) fn short_list<'a>(names: impl IntoIterator<Item = &'a str>) -> String {
-    let mut names: Vec<_> = names.into_iter().collect();
-    let more = names.split_off(names.len().min(2)).len();
-    let mut names = names.join(", ");
-    if more > 0 {
-        names.push_str(&format!(" and {more} more"));
-    }
-    names
-}
-
 impl SupportingUsage {
     fn json(&self) -> Map<String, Value> {
         let priced = self.tokens > self.unpriced_tokens;
@@ -297,21 +233,6 @@ impl ProjectMetrics {
                 characters,
                 over_20000_characters: (characters > LARGE_OUTPUT_CHARACTERS).into(),
             });
-    }
-
-    /// Limits are a state and not a sum, so only the newest record counts.
-    pub(crate) fn record_limit(&mut self, limit: PlanLimit) {
-        let id = limit.limit.clone().unwrap_or_default();
-        let known = self.plan_limits.len();
-        match self.plan_limits.entry(id) {
-            Entry::Occupied(mut newest) if limit.recorded_at >= newest.get().recorded_at => {
-                newest.insert(limit);
-            }
-            Entry::Vacant(free) if known < LIMITS_MAX => {
-                free.insert(limit);
-            }
-            _ => {}
-        }
     }
 
     /// Null when no plan limit was recorded. That doesn't mean that there is none.
@@ -460,11 +381,11 @@ impl ProjectMetrics {
 /// `Counts` leaves some totals out of its own serialized form because `connect`
 /// uploads that form. Local scan output adds them back.
 #[derive(Serialize)]
-struct LocalCounts<'a> {
+pub(crate) struct LocalCounts<'a> {
     #[serde(flatten)]
-    counts: &'a Counts,
+    pub(crate) counts: &'a Counts,
     #[serde(flatten)]
-    local: Map<String, Value>,
+    pub(crate) local: Map<String, Value>,
 }
 
 /// The parts of a total. What no part explains is `unknown`, so they always add up.
@@ -488,7 +409,7 @@ fn parts(total: u64, known: impl IntoIterator<Item = (Option<&'static str>, u64)
 
 /// The categories of risky actions, the tools they were found in, and the kinds
 /// of personal data matches.
-fn match_parts(counts: &Counts, diagnostics: &Diagnostics) -> [Value; 3] {
+pub(crate) fn match_parts(counts: &Counts, diagnostics: &Diagnostics) -> [Value; 3] {
     let risky = counts.potentially_risky_actions;
     // A call can be in more than one category.
     let categorized = diagnostics.risks.iter().sum::<u64>();
@@ -529,14 +450,14 @@ fn approvals_json(approvals: &Approvals) -> Value {
 
 /// `Coverage` leaves the agents out of its own serialized form for the same reason.
 #[derive(Serialize)]
-struct LocalCoverage<'a> {
+pub(crate) struct LocalCoverage<'a> {
     #[serde(flatten)]
-    totals: &'a Coverage,
-    by_agent: Value,
+    pub(crate) totals: &'a Coverage,
+    pub(crate) by_agent: Value,
 }
 
 impl Report {
-    fn local_counts(&self, source: Source, counts: &Counts) -> Map<String, Value> {
+    pub(crate) fn local_counts(&self, source: Source, counts: &Counts) -> Map<String, Value> {
         let none = Diagnostics::default();
         let detail = self.by_agent.get(&source);
         let diagnostics = detail.map_or(&none, |detail| &detail.diagnostics);
@@ -557,7 +478,7 @@ impl Report {
 
     /// The coverage of each scanned agent, with the field names of the totals.
     /// The entries add up to the totals.
-    fn coverage_by_agent(&self) -> Value {
+    pub(crate) fn coverage_by_agent(&self) -> Value {
         let mut agents: Map<String, Value> = self
             .by_agent
             .iter()
@@ -605,96 +526,176 @@ impl Report {
         json
     }
 
-    /// The report with its usage totals, for JSON output.
-    pub fn with_usage(&self) -> impl Serialize {
-        #[derive(Serialize)]
-        struct ScanOutput<'a> {
-            schema_version: u32,
-            #[serde(serialize_with = "crate::report::serialize_timestamp")]
-            window_start: DateTime<Utc>,
-            #[serde(serialize_with = "crate::report::serialize_timestamp")]
-            window_end_exclusive: DateTime<Utc>,
-            claude: LocalCounts<'a>,
-            codex: LocalCounts<'a>,
-            pi: LocalCounts<'a>,
-            omp: LocalCounts<'a>,
-            agy: LocalCounts<'a>,
-            coverage: LocalCoverage<'a>,
-            usage: Value,
-            findings: Value,
-            #[serde(skip_serializing_if = "Option::is_none")]
-            verification: Option<Value>,
-        }
-        // Naming every field makes a new one a compile error here.
-        let Report {
-            schema_version,
-            window_start,
-            window_end_exclusive,
-            claude,
-            codex,
-            pi,
-            omp,
-            agy,
-            coverage,
-            diagnostics: _,
-            projects: _,
-            by_agent: _,
-            facts: _,
-            problems: _,
-            verification,
-        } = self;
-        let local = |source, counts| LocalCounts {
-            counts,
-            local: self.local_counts(source, counts),
-        };
-        ScanOutput {
-            schema_version: *schema_version,
-            window_start: *window_start,
-            window_end_exclusive: *window_end_exclusive,
-            claude: local(Source::Claude, claude),
-            codex: local(Source::Codex, codex),
-            pi: local(Source::Pi, pi),
-            omp: local(Source::Omp, omp),
-            agy: local(Source::Agy, agy),
-            coverage: LocalCoverage {
-                totals: coverage,
-                by_agent: self.coverage_by_agent(),
-            },
-            usage: self.usage_json(),
-            findings: self.findings_json(),
-            verification: verification.as_ref().map(|summary| summary.json()),
-        }
+    pub fn plain_text(&self, scope: &Scope) -> String {
+        self.text(scope, None)
     }
 
-    /// The problems that name their subject. See `findings`.
-    fn findings_json(&self) -> Value {
-        self.problems.iter().map(|problem| problem.json()).collect()
-    }
+    /// `most_failed` is a line with the name of a tool, for a person to read.
+    pub(crate) fn text(&self, scope: &Scope, most_failed: Option<String>) -> String {
+        let mut output = format!(
+            "gentrail / local scan\n{} — {} · UTC, end exclusive\nScope: {} · last 30 days · source logs read-only\n\n",
+            self.window_start.format("%Y-%m-%d"),
+            self.window_end_exclusive.format("%Y-%m-%d"),
+            scope.name(),
+        );
+        if self.coverage.bounded.is_some() {
+            output.push_str("PARTIAL TOTALS · capacity limits reached. Coverage below.\n\n");
+        }
+        let total = self.totals();
+        let rows: Vec<[String; 7]> = self
+            .agents()
+            .into_iter()
+            .chain([("Total", &total)])
+            .map(|(name, counts)| {
+                [
+                    name.to_owned(),
+                    format_count(counts.tasks),
+                    format_count(counts.tool_calls),
+                    format_count(counts.failed_tool_calls),
+                    format_count(counts.retry_loops),
+                    format_count(counts.potentially_risky_actions),
+                    format_count(counts.potential_pii_outputs),
+                ]
+            })
+            .collect();
+        let headers = ["Agent", "Tasks", "Calls", "Failed", "Loops", "Risky", "PII"];
+        let mut widths = headers.map(str::len);
+        for row in &rows {
+            for (width, value) in widths.iter_mut().zip(row) {
+                *width = (*width).max(value.len());
+            }
+        }
+        for (index, row) in std::iter::once(headers.map(str::to_owned))
+            .chain(rows)
+            .enumerate()
+        {
+            if index == AGENT_COUNT + 1 {
+                output.push('\n');
+            }
+            for (column, (value, width)) in row.iter().zip(widths).enumerate() {
+                if column > 0 {
+                    output.push_str("  ");
+                    output.push_str(&format!("{value:>width$}"));
+                } else {
+                    output.push_str(&format!("{value:<width$}"));
+                }
+            }
+            output.push('\n');
+            if index == 0 {
+                output.push_str(&widths.map(|width| "─".repeat(width)).join("  "));
+                output.push('\n');
+            }
+        }
+        if let Some(verification) = &self.verification {
+            output.push('\n');
+            for (index, line) in verification.lines().iter().enumerate() {
+                output.push_str(if index == 0 { "" } else { "  " });
+                output.push_str(line);
+                output.push('\n');
+            }
+        }
+        if !self.projects.is_empty() {
+            let usage = self.usage();
+            output.push_str("\nTokens & spend: ");
+            match usage.tokens {
+                None => output.push_str("unknown\n"),
+                Some(tokens) => output.push_str(&format!(
+                    "{} tokens ({} in · {} out · {} cache read · {} cache write) · spend {}\n",
+                    usage.tokens_text(),
+                    format_count(tokens.input),
+                    format_count(tokens.output),
+                    format_count(tokens.cache_read),
+                    format_count(tokens.cache_write),
+                    usage.cost_text(),
+                )),
+            }
+            for note in &usage.notes {
+                output.push_str(&format!("  {note}\n"));
+            }
+            if usage.cost_micros.is_some() {
+                output.push_str(&format!("Potential savings: {}", usage.savings_text()));
+                if let Some(savings) = &usage.savings {
+                    output.push_str(&format!(
+                        " ({}% of the known spend)",
+                        savings.recoverable_pct
+                    ));
+                }
+                output.push('\n');
+            }
+            let rows = usage.savings_rows();
+            for row in &rows {
+                output.push_str(&format!("  {row}\n"));
+            }
+            if let Some(line) = most_failed.filter(|_| !rows.is_empty()) {
+                output.push_str(&format!("  {line}\n"));
+            }
+        }
 
-    /// Adds the local-only counts to a report that was serialized as is.
-    pub fn add_local_counts(&self, value: &mut Value) {
-        if let Some(object) = value.as_object_mut() {
-            object.insert("findings".to_owned(), self.findings_json());
-            if let Some(verification) = &self.verification {
-                object.insert("verification".to_owned(), verification.json());
+        if total.potentially_risky_actions == 0 && total.potential_pii_outputs == 0 {
+            output.push_str("\nSecurity: No security or PII violations detected in this window.\n");
+        }
+
+        output.push_str("\nSession friction\n");
+        let headers = [
+            "Agent",
+            "Messages after a failed call",
+            "Repeated prompts",
+            "Rapid aborts",
+            "Tool failure streaks",
+        ];
+        let rows: Vec<_> = self
+            .agents()
+            .into_iter()
+            .chain([("Total", &total)])
+            .map(|(name, counts)| {
+                let signals = counts.frustration;
+                [
+                    name.to_owned(),
+                    format_count(signals.correction_turns),
+                    format_count(signals.repeated_prompts),
+                    format_count(signals.rapid_aborts),
+                    format_count(signals.tool_failure_streaks),
+                ]
+            })
+            .collect();
+        let mut widths = headers.map(str::len);
+        for row in &rows {
+            for (width, value) in widths.iter_mut().zip(row) {
+                *width = (*width).max(value.len());
             }
         }
-        if let Some(coverage) = value.get_mut("coverage").and_then(Value::as_object_mut) {
-            coverage.insert("by_agent".to_owned(), self.coverage_by_agent());
-        }
-        if let Some(summary) = value.get_mut("summary").and_then(Value::as_object_mut) {
-            let [categories, tools, pii] = match_parts(&self.totals(), &self.diagnostics);
-            summary.insert("risky_command_categories".to_owned(), categories);
-            summary.insert("risky_command_tools".to_owned(), tools);
-            summary.insert("pii_match_categories".to_owned(), pii);
-        }
-        for (source, counts) in self.sources() {
-            if let Some(agent) = value
-                .get_mut(source.identity().0)
-                .and_then(Value::as_object_mut)
-            {
-                agent.extend(self.local_counts(source, counts));
+        for row in std::iter::once(headers.map(str::to_owned)).chain(rows) {
+            for (index, (value, width)) in row.iter().zip(widths).enumerate() {
+                if index == 0 {
+                    output.push_str(&format!("{value:<width$}"));
+                } else {
+                    output.push_str(&format!("  {value:>width$}"));
+                }
             }
+            output.push('\n');
         }
+        let coverage = &self.coverage;
+        output.push_str(&format!(
+            "\nCoverage: {} files · {} missing roots · {} unreadable · {} unsupported files\nRecords: {} invalid · {} unsupported · {} undated\nOutcomes: {} unmatched · {} unknown · {} unresolved\n",
+            coverage.files, coverage.missing_roots, coverage.unreadable_entries, coverage.unsupported_files,
+            coverage.invalid_records, coverage.unsupported_records, coverage.undated_records,
+            coverage.unmatched_tool_results, coverage.unknown_tool_outcomes, coverage.unresolved_tool_calls,
+        ));
+        if coverage.unattributed_records > 0 {
+            output.push_str(&format!(
+                "Skipped before project metadata: {} records\n",
+                coverage.unattributed_records
+            ));
+        }
+        if let Some(bounds) = &coverage.bounded {
+            output.push_str(&format!(
+                "Limits: {} oversized records · {} skipped files · traversal limited: {}\n",
+                bounds.oversized_records, bounds.skipped_files, bounds.traversal_limited,
+            ));
+        }
+        if !matches!(scope, Scope::User) {
+            output.push_str("Antigravity has no repo/dir attribution.\n");
+        }
+        output
     }
 }

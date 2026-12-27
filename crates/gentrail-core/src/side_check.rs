@@ -13,9 +13,8 @@ mod tests;
 
 use crate::comparison::{Comparison, Measure, State, Trend, Window, cost, trend};
 use crate::history::History;
-use crate::recommendation_state::scope_key;
 use crate::report::{Report, Source, format_count};
-use crate::scope::Scope;
+use crate::scope::{Scope, scope_key};
 use crate::verification;
 use chrono::{DateTime, Utc};
 use rusqlite::{Connection, OptionalExtension, params};

@@ -1528,7 +1528,7 @@ impl Panel {
             State::Dismissed => false,
             State::Resolved => return,
         };
-        match gentrail_core::analysis::set_dismissed(
+        match gentrail_core::recommendation_state::set_dismissed_at_home(
             &configuration.home,
             &configuration.scope,
             item,

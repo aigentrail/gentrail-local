@@ -1,6 +1,6 @@
 //! Personal priorities are local to this home, not a project or an export.
-use crate::analysis::{Goal, Recommendation};
 use crate::history::History;
+use crate::taxonomy::{Goal, Recommendation, State};
 use rusqlite::OptionalExtension;
 use std::path::Path;
 
@@ -150,7 +150,7 @@ impl Ranking {
     pub(crate) fn learn(&mut self, items: &[Recommendation]) {
         self.affinity.fill(0);
         for item in items {
-            let weight = if item.state == crate::analysis::State::Dismissed {
+            let weight = if item.state == State::Dismissed {
                 -1
             } else if self.applied.contains(&item.id) {
                 1

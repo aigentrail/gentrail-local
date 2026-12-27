@@ -1,7 +1,7 @@
 //! How much of a plan is used, as the agents themselves report it. Nothing here
 //! asks a provider, reads a credential or keeps a balance.
 use crate::codex_rollout::plan_limit;
-use crate::report::{LimitWindow, PlanLimit};
+use crate::source::{LimitWindow, PlanLimit};
 use chrono::{DateTime, SubsecRound, Utc};
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use serde_json::Value;

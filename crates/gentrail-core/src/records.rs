@@ -1,23 +1,25 @@
 use crate::about::Subject;
 use std::borrow::Cow;
 use std::collections::HashMap;
-use std::sync::LazyLock;
 
 use chrono::{DateTime, Utc};
-use regex::Regex;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use serde_json::value::RawValue;
 use sha2::{Digest, Sha256};
 
 use crate::agent::{Diagnostics, RiskPattern, ToolClass};
-use crate::pii::Match;
+use crate::events::{EVENTS_MAX, Event};
+use crate::pii::{Match, RECORD_BYTES_MAX};
 use crate::repeats::{Ask, Tracker};
 use crate::report::{Counts, Coverage, Report, Source};
+use crate::result_size::exit_code_text;
+use crate::sequence::Sequence;
+use crate::source::is_opaque_token;
+use crate::taxonomy::{Operation, Pattern};
 use crate::usage::{Response, Tokens};
 use crate::verification::{Act, At, Moves, Timeline, edit_of};
 
-use crate::scan::RECORD_BYTES_MAX;
 const PENDING_MAX: usize = 4096;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -34,7 +36,7 @@ struct PendingCall {
     tool_name: String,
     pii: PiiInput,
     history_index: Option<usize>,
-    operation: crate::analysis::Operation,
+    operation: Operation,
     replay: [Option<(crate::test_signal::Tool, bool)>; 2],
     exact_test: Option<crate::test_signal::ExactTest>,
     act: Act,
@@ -100,7 +102,7 @@ pub struct RecordState {
     #[serde(skip)]
     pub(crate) detector: Option<ScanDetector>,
     #[serde(skip)]
-    pub(crate) history: Option<Vec<crate::history::Event>>,
+    pub(crate) history: Option<Vec<Event>>,
     #[serde(skip)]
     pub(crate) base_history_len: usize,
     #[serde(skip)]
@@ -118,7 +120,7 @@ pub struct RecordState {
     same_tool_failures: u32,
     diagnostics: Diagnostics,
     frustration: crate::frustration::SessionSignals,
-    sequence: crate::analysis::Sequence,
+    sequence: Sequence,
     /// The matches of the current record and what they were about.
     #[serde(default)]
     subjects: Vec<Subject>,
@@ -635,7 +637,7 @@ impl RecordState {
                 .potentially_risky_actions
                 .checked_add_signed(self.history_risk_adjustment)
                 .ok_or("invalid local history risk correction")?;
-            let mut event = crate::history::Event::delta(timestamp, &before, after);
+            let mut event = Event::delta(timestamp, &before, after);
             event.diagnostics = std::mem::take(&mut self.diagnostics);
             event.patterns = std::mem::take(&mut self.sequence.matches);
             event.subjects = std::mem::take(&mut self.subjects);
@@ -645,7 +647,7 @@ impl RecordState {
                 || event.diagnostics.approvals.is_some()
             {
                 self.active = true;
-                if events.len() == crate::history::EVENTS_MAX {
+                if events.len() == EVENTS_MAX {
                     return Err("local history event limit exceeded".into());
                 }
                 events.push(event);
@@ -1553,7 +1555,7 @@ impl RecordState {
         counts.potentially_risky_actions += u64::from(!risks.is_empty());
         let tool_class = ToolClass::from_name(name);
         diagnostics.risk_add(&risks, tool_class);
-        let operation = crate::analysis::Operation::detect(tool_class, input);
+        let operation = Operation::detect(tool_class, input);
         use crate::test_signal::{self, Tool};
         let tool = Tool::for_call(self.source, name);
         let exact_test = test_signal::ExactTest::detect(operation, input);
@@ -1642,7 +1644,7 @@ impl RecordState {
         Ok(())
     }
 
-    fn subject(&self, pattern: crate::analysis::Pattern, call: &PendingCall) -> Subject {
+    fn subject(&self, pattern: Pattern, call: &PendingCall) -> Subject {
         Subject {
             pattern: Some(pattern),
             tool: call.tool_name.clone(),
@@ -1842,7 +1844,7 @@ impl RecordState {
         let missing = self.diagnostics.missing_commands;
         self.diagnostics.failure(pending.tool, output);
         if self.diagnostics.missing_commands > missing {
-            let mut subject = self.subject(crate::analysis::Pattern::MissingCommand, &pending);
+            let mut subject = self.subject(Pattern::MissingCommand, &pending);
             subject.command = crate::about::missing_program(output).unwrap_or_default();
             self.subjects.push(subject);
         }
@@ -1870,12 +1872,6 @@ impl RecordState {
         }
     }
 }
-
-#[expect(clippy::expect_used, reason = "static regex")]
-static EXIT_CODE: LazyLock<Regex> = LazyLock::new(|| {
-    Regex::new(r"(?m-u)^(?:Process exited with code|Process exited with status|Exit code:)[ \t]*(-?[0-9]+)[ \t\r]*$")
-        .expect("static exit status pattern")
-});
 
 /// Sums only the counters a history event records. `Report::totals` also
 /// merges every map, which dominated the per-record cost.
@@ -1959,39 +1955,6 @@ fn normalize_input(input: Option<&Value>) -> Result<String, String> {
     normalize_and_raw_input(input).map(|(normalized, _)| normalized)
 }
 
-pub(crate) fn exit_code(raw: Option<&Value>) -> Option<i64> {
-    let raw = raw.and_then(|value| serde_json::value::to_raw_value(value).ok());
-    exit_code_text(&output_text(raw.as_deref()))
-}
-
-fn exit_code_text(text: &str) -> Option<i64> {
-    #[derive(Default, Deserialize)]
-    #[serde(default)]
-    struct ExitStatus {
-        exit_code: Option<i64>,
-        metadata: Option<Metadata>,
-    }
-    #[derive(Default, Deserialize)]
-    #[serde(default)]
-    struct Metadata {
-        exit_code: Option<i64>,
-    }
-    if let Ok(status) = serde_json::from_str::<Option<ExitStatus>>(text)
-        && let Some(code) = status.and_then(|status| {
-            status
-                .exit_code
-                .or(status.metadata.and_then(|metadata| metadata.exit_code))
-        })
-    {
-        return Some(code);
-    }
-    // Never infer status from a command printing an exit-code lookalike.
-    let header = text
-        .split_once("Output:")
-        .map_or(text, |(header, _)| header);
-    EXIT_CODE.captures(header)?[1].parse().ok()
-}
-
 fn normalize_error_signature(output: &str) -> Option<String> {
     let lines: Vec<&str> = output
         .lines()
@@ -2042,23 +2005,12 @@ fn is_noise_error_header(line: &str) -> bool {
         || lower == "error"
 }
 
-fn sanitize_tool_name(name: &str, class: crate::agent::ToolClass) -> String {
+fn sanitize_tool_name(name: &str, class: ToolClass) -> String {
     if name.is_empty() || name.len() > 32 || is_opaque_token(name) {
         class.name().to_owned()
     } else {
         name.to_owned()
     }
-}
-
-pub(crate) fn is_opaque_token(token: &str) -> bool {
-    let trimmed = token.trim_matches(|c: char| !c.is_ascii_alphanumeric() && c != '-' && c != '_');
-    if trimmed.len() < 16 {
-        return false;
-    }
-    let has_digit = trimmed.bytes().any(|b| b.is_ascii_digit());
-    let has_alpha = trimmed.bytes().any(|b| b.is_ascii_alphabetic());
-    let has_sep = trimmed.bytes().any(|b| b == b'-' || b == b'_');
-    has_alpha && (has_digit || has_sep)
 }
 
 fn normalize_prompt_signature(text: &str) -> Option<String> {
@@ -2086,6 +2038,7 @@ fn normalize_prompt_signature(text: &str) -> Option<String> {
 #[allow(clippy::unwrap_used)]
 mod tests {
     use super::*;
+    use crate::result_size::exit_code;
     use serde_json::json;
 
     fn report() -> Report {

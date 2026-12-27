@@ -2,7 +2,7 @@
 //! `tools/sync-model-prices.sh` into `model_prices.tsv`. The table is parsed
 //! once into a sorted slice, so lookups are binary searches with no allocation.
 
-use crate::usage::Tokens;
+use crate::tokens::Tokens;
 use std::sync::OnceLock;
 
 const SOURCE: &str = include_str!("model_prices.tsv");

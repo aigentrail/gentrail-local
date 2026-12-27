@@ -8,7 +8,7 @@ use crate::pii::{self, Finding, Kind};
 
 const RESPONSE_BYTES_MAX: u64 = 1 << 20;
 
-const SETTINGS_ERROR: &str = "Cannot read Presidio settings. Check your local history.";
+pub(crate) const SETTINGS_ERROR: &str = "Cannot read Presidio settings. Check your local history.";
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Settings {
@@ -51,22 +51,6 @@ impl Settings {
         Ok(settings)
     }
 
-    pub fn save(&self, tx: &rusqlite::Transaction<'_>) -> Result<(), String> {
-        Client::endpoint(&self.origin)?;
-        let previous = Self::load(tx)?;
-        if previous == *self {
-            return Ok(());
-        }
-        if previous.scan_origin() != self.scan_origin() {
-            crate::recommendation_state::invalidate_reports(tx)?;
-            tx.execute("UPDATE sessions SET fingerprint=''", [])
-                .map_err(|_| SETTINGS_ERROR)?;
-        }
-        tx.execute("INSERT OR REPLACE INTO local_presidio(id,origin,scans,text_checks,hooks) VALUES(1,?,?,?,?)",
-            rusqlite::params![self.origin, self.scans, self.text_checks, self.hooks]).map_err(|_| SETTINGS_ERROR)?;
-        Ok(())
-    }
-
     pub fn scan_origin(&self) -> Option<&str> {
         self.scans.then_some(&self.origin)
     }
@@ -74,7 +58,8 @@ impl Settings {
     // Hook and text commands must not create history or wait for a scan's writer lock.
     #[cfg(unix)]
     pub fn read(home: &Path) -> Result<Self, String> {
-        let Some(db) = crate::history::open_readonly(home, 8192).map_err(|_| SETTINGS_ERROR)?
+        let Some(db) =
+            crate::hook_files::open_history_readonly(home, 8192).map_err(|_| SETTINGS_ERROR)?
         else {
             return Ok(Self::default());
         };
@@ -111,7 +96,7 @@ impl Client {
             .transpose()
     }
 
-    fn endpoint(url: &str) -> Result<String, String> {
+    pub(crate) fn endpoint(url: &str) -> Result<String, String> {
         let invalid = "Presidio URL must be an HTTP(S) loopback origin without credentials, path, query or fragment";
         if url.len() > 4096
             || !url.bytes().all(|byte| byte.is_ascii_graphic())

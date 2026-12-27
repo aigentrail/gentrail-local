@@ -652,7 +652,7 @@ mod properties {
         fs::write(root.join("session.jsonl"), format!("{call}\n{result}\n")).unwrap();
         let end = "2026-02-01T00:00:00Z".parse().unwrap();
         for _ in 0..2 {
-            let analysis = gentrail_core::analysis::scan(home, end, &Scope::User).unwrap();
+            let analysis = gentrail_core::scan::analyze(home, end, &Scope::User).unwrap();
             let template = if python { Tool::PiPython } else { Tool::Pi };
             let replay = analysis.diagnostics.replay[template as usize];
             assert_eq!(

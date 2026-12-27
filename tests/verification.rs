@@ -6,7 +6,7 @@ mod support;
 
 use chrono::{DateTime, Utc};
 use gentrail_core::verification::{Reason, Summary};
-use gentrail_core::{analysis, scan, scope::Scope};
+use gentrail_core::{scan, scope::Scope};
 use rusqlite::Connection;
 use serde_json::{Value, json};
 use std::{fs, io::Write, path::Path, process::Command};
@@ -487,7 +487,7 @@ fn end() -> DateTime<Utc> {
 }
 
 fn summary(home: &Path) -> Summary {
-    analysis::scan(home, end(), &Scope::User)
+    scan::analyze(home, end(), &Scope::User)
         .unwrap()
         .report
         .verification

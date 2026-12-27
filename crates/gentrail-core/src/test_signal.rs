@@ -1,7 +1,7 @@
 //! Pure test-command classification and replay counters.
 
-use crate::analysis::{Operation, Recommendation, TestEnvironment};
-use crate::report::Source;
+use crate::source::Source;
+use crate::taxonomy::{Operation, Recommendation, TestEnvironment};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 

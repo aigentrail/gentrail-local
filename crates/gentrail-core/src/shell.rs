@@ -1,7 +1,6 @@
 //! The shell command parser and the lists of edit tools, shipping commands and
 //! check commands. The live rule and the history scan read the same lists.
-use crate::agent::ToolClass;
-use crate::analysis::{Operation, TestEnvironment};
+use crate::taxonomy::{Operation, TestEnvironment, ToolClass};
 use serde_json::Value;
 
 const COMMAND_TOKENS_MAX: usize = 256;

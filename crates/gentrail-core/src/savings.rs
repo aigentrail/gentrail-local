@@ -4,9 +4,10 @@
 //! the parts before it leave over, so the net amounts add up to the total exactly
 //! and never exceed the spend.
 use crate::model_prices::{self, ModelPrice};
-use crate::report::{ProjectMetrics, format_count};
-use crate::usage::{Tokens, cents, dollars, short_list, usd, usd_number};
-use serde::{Deserialize, Serialize};
+use crate::report::ProjectMetrics;
+use crate::source::format_count;
+pub use crate::tokens::{RoutineTurns, SavingsBasis};
+use crate::tokens::{Tokens, cents, dollars, short_list, usd, usd_number};
 use serde_json::{Value, json};
 use std::collections::BTreeSet;
 
@@ -15,7 +16,6 @@ const CHEAPER_MODEL: &str = "claude-sonnet-5-6";
 /// The models that it can stand in for. The other frontier models have no cheaper
 /// model of the same vendor here, so their turns are left out.
 const COMPARED_FAMILY: &str = "claude-opus-";
-const MODELS_MAX: usize = 8;
 
 fn is_frontier_model(name: &str) -> bool {
     name.contains("opus")
@@ -28,33 +28,6 @@ fn is_frontier_model(name: &str) -> bool {
 fn turns_text(count: u64) -> String {
     let unit = if count == 1 { "turn" } else { "turns" };
     format!("{} {unit}", format_count(count))
-}
-
-/// The usage that the estimate starts from. All of it is a part of the spend.
-#[derive(Clone, Default, Debug, PartialEq, Eq, Serialize, Deserialize)]
-pub struct SavingsBasis {
-    /// Cache tokens of responses with a list price.
-    pub cache_read_tokens: u64,
-    pub cache_write_tokens: u64,
-    /// What these cache writes cost beyond reading the same tokens from the cache.
-    pub cache_write_premium_micros: u64,
-    /// Cache writes with a recorded cost but no list price.
-    pub cache_write_tokens_left_out: u64,
-    pub routine: RoutineTurns,
-    /// Routine turns on a frontier model that has no cheaper model to compare with.
-    pub routine_turns_left_out: u64,
-}
-
-/// Turns on a frontier model that only read or search and would cost less on
-/// [`CHEAPER_MODEL`].
-#[derive(Clone, Default, Debug, PartialEq, Eq, Serialize, Deserialize)]
-pub struct RoutineTurns {
-    pub turns: u64,
-    pub models: BTreeSet<String>,
-    pub tokens: Tokens,
-    pub cost_micros: u64,
-    /// The part of `SavingsBasis::cache_write_premium_micros` in these turns.
-    pub cache_write_premium_micros: u64,
 }
 
 impl SavingsBasis {
@@ -97,42 +70,6 @@ impl SavingsBasis {
             }
         }
         self.merge(&response);
-    }
-
-    pub(crate) fn merge(&mut self, other: &Self) {
-        for (total, more) in [
-            (&mut self.cache_read_tokens, other.cache_read_tokens),
-            (&mut self.cache_write_tokens, other.cache_write_tokens),
-            (
-                &mut self.cache_write_premium_micros,
-                other.cache_write_premium_micros,
-            ),
-            (
-                &mut self.cache_write_tokens_left_out,
-                other.cache_write_tokens_left_out,
-            ),
-            (
-                &mut self.routine_turns_left_out,
-                other.routine_turns_left_out,
-            ),
-            (&mut self.routine.turns, other.routine.turns),
-            (&mut self.routine.cost_micros, other.routine.cost_micros),
-            (
-                &mut self.routine.cache_write_premium_micros,
-                other.routine.cache_write_premium_micros,
-            ),
-        ] {
-            *total = total.saturating_add(more);
-        }
-        self.routine.tokens = self
-            .routine
-            .tokens
-            .combine(other.routine.tokens, u64::saturating_add);
-        for model in &other.routine.models {
-            if self.routine.models.len() < MODELS_MAX {
-                self.routine.models.insert(model.clone());
-            }
-        }
     }
 }
 

@@ -97,71 +97,7 @@ pub fn detect(path: Option<&OsStr>) -> Vec<InstalledAgent> {
         .collect()
 }
 
-#[derive(
-    Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, serde::Serialize, serde::Deserialize,
-)]
-pub enum ToolClass {
-    Shell,
-    Read,
-    Write,
-    Search,
-    Web,
-    Other,
-}
-
-impl ToolClass {
-    pub const ALL: [Self; 6] = [
-        Self::Shell,
-        Self::Read,
-        Self::Write,
-        Self::Search,
-        Self::Web,
-        Self::Other,
-    ];
-
-    pub fn from_name(name: &str) -> Self {
-        match name.to_ascii_lowercase().as_str() {
-            "bash" | "shell" | "exec_command" | "shell_command" | "run_command" | "command" => {
-                Self::Shell
-            }
-            "read" | "read_file" | "view_file" => Self::Read,
-            "write"
-            | "write_file"
-            | "edit"
-            | "edit_file"
-            | "apply_patch"
-            | "replace_file_content" => Self::Write,
-            "grep" | "glob" | "search" | "find" | "grep_search" | "find_by_name" => Self::Search,
-            "webfetch" | "websearch" | "web" | "browser" | "read_url_content" | "search_web" => {
-                Self::Web
-            }
-            _ => Self::Other,
-        }
-    }
-
-    /// The key in JSON output. `None` for a tool that Gentrail doesn't recognize.
-    pub fn id(self) -> Option<&'static str> {
-        match self {
-            Self::Shell => Some("shell"),
-            Self::Read => Some("file_read"),
-            Self::Write => Some("file_write"),
-            Self::Search => Some("search"),
-            Self::Web => Some("web"),
-            Self::Other => None,
-        }
-    }
-
-    pub fn name(self) -> &'static str {
-        match self {
-            Self::Shell => "Shell",
-            Self::Read => "File read",
-            Self::Write => "File write",
-            Self::Search => "Search",
-            Self::Web => "Web",
-            Self::Other => "Other / unrecognized",
-        }
-    }
-}
+pub use crate::taxonomy::ToolClass;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub enum RiskPattern {
@@ -368,7 +304,7 @@ impl Diagnostics {
         let approvals = self.approvals.get_or_insert_default();
         approvals.requests += 1;
         let denial = Denial::from_reason(reason);
-        if let Some(by_name) = approvals.tool(&crate::findings::plain_name(name)) {
+        if let Some(by_name) = approvals.tool(&crate::source::plain_name(name)) {
             by_name.requests += 1;
             by_name.denied_no_ui += u64::from(!approved && denial == Some(Denial::NoInteractiveUi));
         }

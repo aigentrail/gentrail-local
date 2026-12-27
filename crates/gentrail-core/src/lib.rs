@@ -19,6 +19,7 @@ pub mod compressed;
 pub mod diagnostics;
 pub mod dst;
 pub mod error_classifier;
+mod events;
 pub mod factory;
 pub mod findings;
 pub mod frustration;
@@ -48,15 +49,19 @@ pub mod risk;
 pub mod savings;
 pub mod scan;
 pub mod scope;
+mod sequence;
 #[doc(hidden)]
 pub mod shell;
 mod side_check;
+mod source;
 mod sqlite_snapshot;
 pub mod structures;
+mod taxonomy;
 #[doc(hidden)]
 pub mod test_output;
 #[doc(hidden)]
 pub mod test_signal;
+mod tokens;
 pub mod usage;
 pub mod verification;
 pub mod workspace_suggestions;

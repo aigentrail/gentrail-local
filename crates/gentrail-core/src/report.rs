@@ -1,30 +1,13 @@
+use crate::agent::ToolApprovals;
 use crate::frustration::FrustrationSignals;
-use crate::scope::Scope;
-use chrono::{DateTime, Utc};
+pub(crate) use crate::source::serialize_timestamp;
+pub use crate::source::{AGENT_COUNT, LimitWindow, PlanLimit, Source, format_count};
+use crate::taxonomy::{AgentRepeats, What};
+use chrono::{DateTime, NaiveDate, Utc};
 use serde::{Deserialize, Serialize};
+use std::collections::{BTreeMap, BTreeSet, btree_map::Entry};
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
-#[serde(rename_all = "lowercase")]
-pub enum Source {
-    Claude,
-    Codex,
-    Pi,
-    Omp,
-    Agy,
-}
-
-impl Source {
-    pub const ALL: [Source; 5] = [Self::Claude, Self::Codex, Self::Omp, Self::Pi, Self::Agy];
-    pub fn identity(self) -> (&'static str, &'static str) {
-        match self {
-            Self::Claude => ("claude", "Claude Code"),
-            Self::Codex => ("codex", "Codex"),
-            Self::Pi => ("pi", "pi"),
-            Self::Omp => ("omp", "omp"),
-            Self::Agy => ("agy", "Antigravity"),
-        }
-    }
-}
+const LIMITS_MAX: usize = 16;
 
 #[derive(Clone, Default, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ToolStats {
@@ -62,7 +45,7 @@ pub struct ProjectMetrics {
     /// What the savings estimate needs. `None` before the first response with a cost,
     /// and in a report that an older version saved.
     #[serde(default)]
-    pub savings_basis: Option<crate::savings::SavingsBasis>,
+    pub savings_basis: Option<crate::tokens::SavingsBasis>,
     pub duration_ms: u64,
     /// The time between records, without pauses over 30 minutes.
     #[serde(default)]
@@ -143,25 +126,117 @@ impl OutputSizes {
     }
 }
 
-/// What an agent recorded about a plan limit at one moment.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-pub struct PlanLimit {
-    pub plan: Option<String>,
-    pub limit: Option<String>,
-    pub recorded_at: DateTime<Utc>,
-    pub windows: Vec<LimitWindow>,
+pub(crate) type Projects = std::collections::BTreeMap<String, ProjectMetrics>;
+
+/// What the findings need and the report's totals lose: which agent it was, and
+/// each session on its own.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Facts {
+    pub(crate) agents: BTreeMap<Source, ProjectMetrics>,
+    pub(crate) sessions: Vec<Session>,
+    /// The approvals by tool in each session, with the time of its first event.
+    pub(crate) approvals: Vec<(Source, DateTime<Utc>, BTreeMap<String, ToolApprovals>)>,
+    /// What each session file edited and tested.
+    pub(crate) checks: Vec<(Source, crate::verification::Timeline)>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct Session {
+    pub(crate) agent: Source,
+    pub(crate) project: String,
+    pub(crate) first: Option<DateTime<Utc>>,
+    pub(crate) date: Option<NaiveDate>,
+    /// `None` when any part of the session has no known cost.
+    pub(crate) cost_micros: Option<u64>,
+    pub(crate) calls: BTreeMap<String, CallOutcomes>,
+    pub(crate) supporting: BTreeMap<String, SupportingUsage>,
+    pub(crate) models: BTreeSet<String>,
+    pub(crate) active_ms: u64,
+    /// The place of this file in [`Facts::checks`].
+    pub(crate) check: Option<usize>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
-pub struct LimitWindow {
-    pub window_minutes: Option<u64>,
-    pub used_basis_points: u64,
-    pub resets_at: Option<DateTime<Utc>>,
+pub struct ModelCalls {
+    pub agent: Source,
+    pub calls: u64,
+    pub failed: u64,
 }
 
-pub(crate) type Projects = std::collections::BTreeMap<String, ProjectMetrics>;
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PurposeSpend {
+    pub agent: Source,
+    #[serde(flatten)]
+    pub usage: SupportingUsage,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ToolDenials {
+    pub agent: Source,
+    pub requests: u64,
+    pub denied: u64,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SessionRow {
+    pub agent: Source,
+    pub project: String,
+    pub date: Option<NaiveDate>,
+    pub cost_micros: u64,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum Problem {
+    FailingModel {
+        model: String,
+        agents: Vec<ModelCalls>,
+        /// The calls of all other models. `None` when there was no other one.
+        others: Option<CallOutcomes>,
+    },
+    BackgroundSpend {
+        purpose: String,
+        agents: Vec<PurposeSpend>,
+    },
+    ApprovalDeadEnd {
+        tool: String,
+        agents: Vec<ToolDenials>,
+    },
+    SessionCosts {
+        priced: u64,
+        unknown: u64,
+        total_micros: u64,
+        top_sessions: u64,
+        top_micros: u64,
+        /// The most expensive of the top sessions.
+        sessions: Vec<SessionRow>,
+    },
+    /// Work that was done again in the same session.
+    Repeated {
+        what: What,
+        /// The agent type or the file. Empty for a search.
+        name: String,
+        /// Empty for a delegation.
+        project: String,
+        agents: Vec<AgentRepeats>,
+    },
+}
 
 impl ProjectMetrics {
+    /// Limits are a state and not a sum, so only the newest record counts.
+    pub(crate) fn record_limit(&mut self, limit: PlanLimit) {
+        let id = limit.limit.clone().unwrap_or_default();
+        let known = self.plan_limits.len();
+        match self.plan_limits.entry(id) {
+            Entry::Occupied(mut newest) if limit.recorded_at >= newest.get().recorded_at => {
+                newest.insert(limit);
+            }
+            Entry::Vacant(free) if known < LIMITS_MAX => {
+                free.insert(limit);
+            }
+            _ => {}
+        }
+    }
     pub fn merge(&mut self, other: &Self) {
         self.sessions = self.sessions.saturating_add(other.sessions);
         self.tool_calls = self.tool_calls.saturating_add(other.tool_calls);
@@ -376,11 +451,11 @@ pub struct Report {
     pub by_agent: std::collections::BTreeMap<Source, AgentDetail>,
     /// What `problems` is built from. Only a scan with local history fills it.
     #[serde(skip)]
-    pub facts: crate::findings::Facts,
+    pub facts: Facts,
     /// Problems that name a model, a purpose, a tool or a project. Only local
     /// output shows them.
     #[serde(skip)]
-    pub problems: Vec<crate::findings::Problem>,
+    pub problems: Vec<Problem>,
     /// Sessions with edits, by whether a test passed after the last one. Only a
     /// scan with local history fills it, and only local output shows it.
     #[serde(skip)]
@@ -410,7 +485,26 @@ impl PartialEq for Report {
     }
 }
 
-pub(crate) const AGENT_COUNT: usize = 5;
+pub(crate) fn merge_coverage(target: &mut Coverage, value: &Coverage) {
+    target.files += value.files;
+    target.missing_roots += value.missing_roots;
+    target.unreadable_entries += value.unreadable_entries;
+    target.unsupported_files += value.unsupported_files;
+    target.outside_scope_files += value.outside_scope_files;
+    target.unattributed_records += value.unattributed_records;
+    target.invalid_records += value.invalid_records;
+    target.unsupported_records += value.unsupported_records;
+    target.undated_records += value.undated_records;
+    target.unmatched_tool_results += value.unmatched_tool_results;
+    target.unknown_tool_outcomes += value.unknown_tool_outcomes;
+    target.unresolved_tool_calls += value.unresolved_tool_calls;
+    if let Some(bounds) = &value.bounded {
+        let target = target.bound();
+        target.oversized_records += bounds.oversized_records;
+        target.skipped_files += bounds.skipped_files;
+        target.traversal_limited |= bounds.traversal_limited;
+    }
+}
 
 impl Counts {
     pub(crate) fn merge_enrichments(&mut self, other: &Self) {
@@ -484,7 +578,7 @@ impl Report {
         self.pi.merge(&other.pi);
         self.omp.merge(&other.omp);
         self.agy.merge(&other.agy);
-        crate::history::merge_coverage(&mut self.coverage, &other.coverage);
+        merge_coverage(&mut self.coverage, &other.coverage);
         self.diagnostics.merge(other.diagnostics.clone());
         self.merge_projects(&other.projects);
     }
@@ -521,7 +615,7 @@ impl Report {
         ]
     }
 
-    fn agents(&self) -> [(&'static str, &Counts); AGENT_COUNT] {
+    pub(crate) fn agents(&self) -> [(&'static str, &Counts); AGENT_COUNT] {
         self.sources()
             .map(|(source, counts)| (source.identity().1, counts))
     }
@@ -545,207 +639,11 @@ impl Report {
             .max_by_key(|(name, stats)| (stats.failures, std::cmp::Reverse(*name)))?;
         Some(format!(
             "Most failed tool calls: `{}`, {} of {}",
-            crate::findings::plain_name(name),
+            crate::source::plain_name(name),
             format_count(stats.failures),
             format_count(total.failed_tool_calls)
         ))
     }
-
-    /// The report without names, so that it can go into a prompt for an agent.
-    pub fn plain_text(&self, scope: &Scope) -> String {
-        self.text(scope, None)
-    }
-
-    /// `most_failed` is a line with the name of a tool, for a person to read.
-    pub(crate) fn text(&self, scope: &Scope, most_failed: Option<String>) -> String {
-        let mut output = format!(
-            "gentrail / local scan\n{} — {} · UTC, end exclusive\nScope: {} · last 30 days · source logs read-only\n\n",
-            self.window_start.format("%Y-%m-%d"),
-            self.window_end_exclusive.format("%Y-%m-%d"),
-            scope.name(),
-        );
-        if self.coverage.bounded.is_some() {
-            output.push_str("PARTIAL TOTALS · capacity limits reached. Coverage below.\n\n");
-        }
-        let total = self.totals();
-        let rows: Vec<[String; 7]> = self
-            .agents()
-            .into_iter()
-            .chain([("Total", &total)])
-            .map(|(name, counts)| {
-                [
-                    name.to_owned(),
-                    format_count(counts.tasks),
-                    format_count(counts.tool_calls),
-                    format_count(counts.failed_tool_calls),
-                    format_count(counts.retry_loops),
-                    format_count(counts.potentially_risky_actions),
-                    format_count(counts.potential_pii_outputs),
-                ]
-            })
-            .collect();
-        let headers = ["Agent", "Tasks", "Calls", "Failed", "Loops", "Risky", "PII"];
-        let mut widths = headers.map(str::len);
-        for row in &rows {
-            for (width, value) in widths.iter_mut().zip(row) {
-                *width = (*width).max(value.len());
-            }
-        }
-        for (index, row) in std::iter::once(headers.map(str::to_owned))
-            .chain(rows)
-            .enumerate()
-        {
-            if index == AGENT_COUNT + 1 {
-                output.push('\n');
-            }
-            for (column, (value, width)) in row.iter().zip(widths).enumerate() {
-                if column > 0 {
-                    output.push_str("  ");
-                    output.push_str(&format!("{value:>width$}"));
-                } else {
-                    output.push_str(&format!("{value:<width$}"));
-                }
-            }
-            output.push('\n');
-            if index == 0 {
-                output.push_str(&widths.map(|width| "─".repeat(width)).join("  "));
-                output.push('\n');
-            }
-        }
-        if let Some(verification) = &self.verification {
-            output.push('\n');
-            for (index, line) in verification.lines().iter().enumerate() {
-                output.push_str(if index == 0 { "" } else { "  " });
-                output.push_str(line);
-                output.push('\n');
-            }
-        }
-        if !self.projects.is_empty() {
-            let usage = self.usage();
-            output.push_str("\nTokens & spend: ");
-            match usage.tokens {
-                None => output.push_str("unknown\n"),
-                Some(tokens) => output.push_str(&format!(
-                    "{} tokens ({} in · {} out · {} cache read · {} cache write) · spend {}\n",
-                    usage.tokens_text(),
-                    format_count(tokens.input),
-                    format_count(tokens.output),
-                    format_count(tokens.cache_read),
-                    format_count(tokens.cache_write),
-                    usage.cost_text(),
-                )),
-            }
-            for note in &usage.notes {
-                output.push_str(&format!("  {note}\n"));
-            }
-            if usage.cost_micros.is_some() {
-                output.push_str(&format!("Potential savings: {}", usage.savings_text()));
-                if let Some(savings) = &usage.savings {
-                    output.push_str(&format!(
-                        " ({}% of the known spend)",
-                        savings.recoverable_pct
-                    ));
-                }
-                output.push('\n');
-            }
-            let rows = usage.savings_rows();
-            for row in &rows {
-                output.push_str(&format!("  {row}\n"));
-            }
-            if let Some(line) = most_failed.filter(|_| !rows.is_empty()) {
-                output.push_str(&format!("  {line}\n"));
-            }
-        }
-
-        if total.potentially_risky_actions == 0 && total.potential_pii_outputs == 0 {
-            output.push_str("\nSecurity: No security or PII violations detected in this window.\n");
-        }
-
-        output.push_str("\nSession friction\n");
-        let headers = [
-            "Agent",
-            "Messages after a failed call",
-            "Repeated prompts",
-            "Rapid aborts",
-            "Tool failure streaks",
-        ];
-        let rows: Vec<_> = self
-            .agents()
-            .into_iter()
-            .chain([("Total", &total)])
-            .map(|(name, counts)| {
-                let signals = counts.frustration;
-                [
-                    name.to_owned(),
-                    format_count(signals.correction_turns),
-                    format_count(signals.repeated_prompts),
-                    format_count(signals.rapid_aborts),
-                    format_count(signals.tool_failure_streaks),
-                ]
-            })
-            .collect();
-        let mut widths = headers.map(str::len);
-        for row in &rows {
-            for (width, value) in widths.iter_mut().zip(row) {
-                *width = (*width).max(value.len());
-            }
-        }
-        for row in std::iter::once(headers.map(str::to_owned)).chain(rows) {
-            for (index, (value, width)) in row.iter().zip(widths).enumerate() {
-                if index == 0 {
-                    output.push_str(&format!("{value:<width$}"));
-                } else {
-                    output.push_str(&format!("  {value:>width$}"));
-                }
-            }
-            output.push('\n');
-        }
-        let coverage = &self.coverage;
-        output.push_str(&format!(
-            "\nCoverage: {} files · {} missing roots · {} unreadable · {} unsupported files\nRecords: {} invalid · {} unsupported · {} undated\nOutcomes: {} unmatched · {} unknown · {} unresolved\n",
-            coverage.files, coverage.missing_roots, coverage.unreadable_entries, coverage.unsupported_files,
-            coverage.invalid_records, coverage.unsupported_records, coverage.undated_records,
-            coverage.unmatched_tool_results, coverage.unknown_tool_outcomes, coverage.unresolved_tool_calls,
-        ));
-        if coverage.unattributed_records > 0 {
-            output.push_str(&format!(
-                "Skipped before project metadata: {} records\n",
-                coverage.unattributed_records
-            ));
-        }
-        if let Some(bounds) = &coverage.bounded {
-            output.push_str(&format!(
-                "Limits: {} oversized records · {} skipped files · traversal limited: {}\n",
-                bounds.oversized_records, bounds.skipped_files, bounds.traversal_limited,
-            ));
-        }
-        if !matches!(scope, Scope::User) {
-            output.push_str("Antigravity has no repo/dir attribution.\n");
-        }
-        output
-    }
-}
-
-pub fn format_count(value: u64) -> String {
-    let digits = value.to_string();
-    let mut formatted = String::with_capacity(digits.len() + digits.len() / 3);
-    for (index, digit) in digits.chars().enumerate() {
-        if index > 0 && (digits.len() - index).is_multiple_of(3) {
-            formatted.push(',');
-        }
-        formatted.push(digit);
-    }
-    formatted
-}
-
-pub(crate) fn serialize_timestamp<S: serde::Serializer>(
-    timestamp: &DateTime<Utc>,
-    serializer: S,
-) -> Result<S::Ok, S::Error> {
-    // Go's RFC3339Nano omits trailing fractional zeros, not just groups of three.
-    let formatted = timestamp.to_rfc3339_opts(chrono::SecondsFormat::Nanos, true);
-    let fraction_trimmed = formatted.trim_end_matches('Z').trim_end_matches('0');
-    serializer.serialize_str(&format!("{}Z", fraction_trimmed.trim_end_matches('.')))
 }
 
 #[cfg(test)]

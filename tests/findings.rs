@@ -4,10 +4,11 @@ mod support;
 use gentrail_core::factory::{FactoryConfig, score_analysis};
 use gentrail_core::{llm_scan, problem_changes, recommendation_state};
 use gentrail_local::{
-    analysis::{self, Analysis, Recommendation, State},
+    analysis::{Analysis, Recommendation, State},
     fix,
     history::History,
     saas::{Connection, WhenUnreachable, build_otlp_payload},
+    scan,
     scope::Scope,
 };
 use serde_json::{Value, json};
@@ -96,7 +97,7 @@ fn kind<'a>(findings: &'a Value, kind: &str) -> Vec<&'a Value> {
 }
 
 fn scan(home: &Path) -> Analysis {
-    analysis::scan(home, END.parse().unwrap(), &Scope::User).unwrap()
+    scan::analyze(home, END.parse().unwrap(), &Scope::User).unwrap()
 }
 
 #[test]
@@ -281,7 +282,7 @@ fn a_saved_decision_about_a_hidden_suggestion_stays() {
         action: "Run the tests.".into(),
         state: State::Open,
     };
-    analysis::set_dismissed(home.path(), &Scope::User, &item, true).unwrap();
+    recommendation_state::set_dismissed_at_home(home.path(), &Scope::User, &item, true).unwrap();
     for _ in 0..2 {
         let result = scan(home.path());
         assert_eq!(result.claude.tasks, 0);
