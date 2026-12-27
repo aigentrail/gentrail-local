@@ -251,6 +251,43 @@ impl Serialize for HexSlice<'_> {
     }
 }
 
+struct DecI64(i64);
+
+impl Serialize for DecI64 {
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        let mut buf = [0u8; 24];
+        let text = format_dec_u64(self.0.unsigned_abs(), self.0 < 0, &mut buf);
+        serializer.serialize_str(text)
+    }
+}
+
+struct DecU64(u64);
+
+impl Serialize for DecU64 {
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        let mut buf = [0u8; 24];
+        let text = format_dec_u64(self.0, false, &mut buf);
+        serializer.serialize_str(text)
+    }
+}
+
+fn format_dec_u64(mut value: u64, negative: bool, buf: &mut [u8; 24]) -> &str {
+    let mut pos = buf.len();
+    loop {
+        pos -= 1;
+        buf[pos] = b'0' + (value % 10) as u8;
+        value /= 10;
+        if value == 0 {
+            break;
+        }
+    }
+    if negative {
+        pos -= 1;
+        buf[pos] = b'-';
+    }
+    std::str::from_utf8(&buf[pos..]).unwrap_or("0")
+}
+
 impl Serialize for Resource {
     fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
         let mut state = serializer.serialize_struct("Resource", 1)?;
@@ -294,7 +331,7 @@ impl Serialize for AnyValue {
         match &self.value {
             Some(any_value::Value::String(s)) => map.serialize_entry("stringValue", s)?,
             Some(any_value::Value::Bool(b)) => map.serialize_entry("boolValue", b)?,
-            Some(any_value::Value::Int(n)) => map.serialize_entry("intValue", &n.to_string())?,
+            Some(any_value::Value::Int(n)) => map.serialize_entry("intValue", &DecI64(*n))?,
             Some(any_value::Value::Double(d)) => map.serialize_entry("doubleValue", d)?,
             Some(any_value::Value::Array(arr)) => map.serialize_entry("arrayValue", arr)?,
             None => {}
@@ -324,8 +361,8 @@ impl Serialize for Span {
         }
         state.serialize_field("name", &self.name)?;
         state.serialize_field("kind", &self.kind)?;
-        state.serialize_field("startTimeUnixNano", &self.start_time_unix_nano.to_string())?;
-        state.serialize_field("endTimeUnixNano", &self.end_time_unix_nano.to_string())?;
+        state.serialize_field("startTimeUnixNano", &DecU64(self.start_time_unix_nano))?;
+        state.serialize_field("endTimeUnixNano", &DecU64(self.end_time_unix_nano))?;
         if let Some(status) = &self.status {
             state.serialize_field("status", status)?;
         }
@@ -388,10 +425,10 @@ impl BatchEncoder {
                 prefix.extend_from_slice(&resource);
                 prefix.extend_from_slice(br#","scopeSpans":[{"scope":"#);
                 prefix.extend_from_slice(&scope);
-                prefix.extend_from_slice(br#","spans":["#);
+                prefix.extend_from_slice(br#","spans":"#);
                 Self::Json {
                     prefix,
-                    suffix: br#"]}]}]}"#.to_vec(),
+                    suffix: br#"}]}]}"#.to_vec(),
                 }
             }
             OtlpWireFormat::Protobuf => Self::Protobuf { resource, scope },
@@ -416,24 +453,18 @@ impl BatchEncoder {
 
     /// Encode and gzip typed spans directly without an intermediate JSON DOM.
     pub(super) fn gzip(&self, spans: Vec<Span>) -> Result<Vec<u8>, String> {
-        let mut encoder = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::fast());
-        match self {
+        let payload = match self {
             Self::Json { prefix, suffix } => {
-                encoder
-                    .write_all(prefix)
-                    .map_err(|e| format!("gzip OTLP prefix: {e}"))?;
-                for (index, span) in spans.iter().enumerate() {
-                    if index > 0 {
-                        encoder
-                            .write_all(b",")
-                            .map_err(|e| format!("gzip OTLP separator: {e}"))?;
-                    }
-                    serde_json::to_writer(&mut encoder, span)
-                        .map_err(|e| format!("gzip OTLP span: {e}"))?;
-                }
-                encoder
-                    .write_all(suffix)
-                    .map_err(|e| format!("gzip OTLP suffix: {e}"))?;
+                // Serialize into a single contiguous buffer before compressing so
+                // flate2 runs once on the batch instead of once per JSON token.
+                let mut buf = Vec::with_capacity(
+                    prefix.len() + suffix.len() + spans.len().saturating_mul(640),
+                );
+                buf.extend_from_slice(prefix);
+                serde_json::to_writer(&mut buf, &spans)
+                    .map_err(|e| format!("encode OTLP spans: {e}"))?;
+                buf.extend_from_slice(suffix);
+                buf
             }
             Self::Protobuf { resource, scope } => {
                 let request = ExportTraceServiceRequest {
@@ -445,11 +476,13 @@ impl BatchEncoder {
                         }],
                     }],
                 };
-                encoder
-                    .write_all(&prost::Message::encode_to_vec(&request))
-                    .map_err(|e| format!("gzip OTLP protobuf: {e}"))?;
+                prost::Message::encode_to_vec(&request)
             }
-        }
+        };
+        let mut encoder = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::fast());
+        encoder
+            .write_all(&payload)
+            .map_err(|e| format!("gzip OTLP batch: {e}"))?;
         encoder
             .finish()
             .map_err(|e| format!("finish gzip OTLP batch: {e}"))
