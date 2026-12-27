@@ -11,6 +11,7 @@ mod tests;
 
 use crate::agent::{Diagnostics, ToolApprovals};
 use crate::comparison::Measure;
+use crate::repeats::{AgentRepeats, What, above_limits};
 use crate::report::{CallOutcomes, ProjectMetrics, Report, Source, SupportingUsage, format_count};
 use crate::usage::{UNKNOWN_MODEL, usd, usd_number};
 use chrono::{DateTime, NaiveDate, Utc};
@@ -233,6 +234,15 @@ pub enum Problem {
         /// The most expensive of the top sessions.
         sessions: Vec<SessionRow>,
     },
+    /// Work that was done again in the same session.
+    Repeated {
+        what: What,
+        /// The agent type or the file. Empty for a search.
+        name: String,
+        /// Empty for a delegation.
+        project: String,
+        agents: Vec<AgentRepeats>,
+    },
 }
 
 fn percent(part: u64, total: u64) -> u64 {
@@ -282,6 +292,23 @@ const SESSIONS_STEP: &str =
 const FAILED_COST: &str = "A failed call usually records no tokens.";
 const DENIED_COST: &str = "A denied call records no cost of its own.";
 const NO_PRICE: &str = "Some requests have no list price.";
+const REPEATED_MAX: usize = 5;
+const REPEATED_COST: &str = "It is part of the cost of these sessions.";
+
+fn repeated_step(what: What) -> &'static str {
+    match what {
+        What::Delegation => {
+            "Ask the agent to reuse the first answer, unless something outside the project changed."
+        }
+        What::Read => {
+            "Ask the agent to note what it needs from a large file, and to read only the missing lines later."
+        }
+        What::Search => {
+            "Ask the agent to note the matches it needs, or to search in one folder first."
+        }
+        What::TakenBack => "Ask for a short plan before the agent changes this file again.",
+    }
+}
 
 impl Problem {
     pub(crate) fn measure(&self) -> Measure {
@@ -290,6 +317,7 @@ impl Problem {
             Self::BackgroundSpend { .. } => Measure::BackgroundSpend,
             Self::ApprovalDeadEnd { .. } => Measure::ApprovalDeadEnd,
             Self::SessionCosts { .. } => Measure::SessionCosts,
+            Self::Repeated { .. } => Measure::Matches,
         }
     }
 
@@ -299,6 +327,12 @@ impl Problem {
             Self::BackgroundSpend { .. } => "background_spend",
             Self::ApprovalDeadEnd { .. } => "approval_dead_end",
             Self::SessionCosts { .. } => "session_costs",
+            Self::Repeated { what, .. } => match what {
+                What::Delegation => "repeated_delegation",
+                What::Read => "later_reread",
+                What::Search => "later_repeated_search",
+                What::TakenBack => "edits_taken_back",
+            },
         }
     }
 
@@ -308,6 +342,7 @@ impl Problem {
             Self::FailingModel { agents, .. } => agents.iter().map(|row| row.agent).collect(),
             Self::BackgroundSpend { agents, .. } => agents.iter().map(|row| row.agent).collect(),
             Self::ApprovalDeadEnd { agents, .. } => agents.iter().map(|row| row.agent).collect(),
+            Self::Repeated { agents, .. } => agents.iter().map(|row| row.agent).collect(),
             Self::SessionCosts { .. } => Vec::new(),
         }
     }
@@ -315,6 +350,9 @@ impl Problem {
     /// The same for the same problem in a later scan. omp has its own steps, so
     /// it has its own entries.
     pub fn id(&self) -> String {
+        if let Self::Repeated { name, project, .. } = self {
+            return format!("{}/any/{project}/{name}", self.kind());
+        }
         let step = if self.agents().contains(&Source::Omp) {
             "omp"
         } else {
@@ -330,6 +368,12 @@ impl Problem {
             Self::BackgroundSpend { .. } => "Requests beside the conversation",
             Self::ApprovalDeadEnd { .. } => "Approvals that nobody could answer",
             Self::SessionCosts { .. } => "A few sessions hold most of the spend",
+            Self::Repeated { what, .. } => match what {
+                What::Delegation => "The same task was given to a subagent again",
+                What::Read => "The same file was read again later",
+                What::Search => "The same search ran again later",
+                What::TakenBack => "Edits were taken back",
+            },
         }
     }
 
@@ -346,6 +390,7 @@ impl Problem {
                 approval_step(first(agents.iter().map(|a| a.agent)))
             }
             Self::SessionCosts { .. } => SESSIONS_STEP,
+            Self::Repeated { what, .. } => repeated_step(*what),
         }
     }
 
@@ -356,6 +401,16 @@ impl Problem {
             Self::BackgroundSpend { purpose, .. } => Some(("purpose", purpose)),
             Self::ApprovalDeadEnd { tool, .. } => Some(("tool", tool)),
             Self::SessionCosts { .. } => None,
+            Self::Repeated {
+                what,
+                name,
+                project,
+                ..
+            } => Some(match what {
+                What::Delegation => ("agent_type", name),
+                What::Read | What::TakenBack => ("file", name),
+                What::Search => ("project", project),
+            }),
         }
     }
 
@@ -469,6 +524,67 @@ impl Problem {
                 }
                 lines
             }
+            Self::Repeated {
+                what,
+                project,
+                agents,
+                ..
+            } => {
+                let mut lines: Vec<_> = agents
+                    .iter()
+                    .map(|row| {
+                        let place = match what {
+                            What::Read | What::TakenBack => format!(" in {project}"),
+                            What::Delegation | What::Search => String::new(),
+                        };
+                        let size = match what {
+                            What::Read => {
+                                format!(", {} characters read again", format_count(row.characters))
+                            }
+                            What::Search => format!(
+                                ", {} characters returned again",
+                                format_count(row.characters)
+                            ),
+                            What::Delegation | What::TakenBack => match row.cost_micros {
+                                Some(micros) => format!(", {}", usd(micros)),
+                                None => String::new(),
+                            },
+                        };
+                        format!(
+                            "{}: {} times in {} sessions{place}{size}.",
+                            label(row.agent),
+                            format_count(row.times),
+                            format_count(row.sessions),
+                        )
+                    })
+                    .collect();
+                lines.push(
+                    match what {
+                        What::Delegation => {
+                            "Each time, an earlier run had finished, and the history shows no new request and no changed file since that run began."
+                        }
+                        What::Read => {
+                            "Each time, the text was the same, and the history shows no edit of the file and no summary of the conversation in between."
+                        }
+                        What::Search => {
+                            "Each time, the matches were the same, and the history shows no edit and no summary of the conversation in between."
+                        }
+                        What::TakenBack => {
+                            "Each time, a later edit put back the exact text that an earlier one had replaced. This can be on purpose, such as to see a test fail."
+                        }
+                    }
+                    .to_owned(),
+                );
+                let unknown = agents.iter().filter(|row| row.cost_micros.is_none());
+                let unknown: Vec<_> = unknown.map(|row| label(row.agent)).collect();
+                if unknown.len() == agents.len() {
+                    lines.push(format!("Cost: unknown. {REPEATED_COST}"));
+                } else if !unknown.is_empty() {
+                    let agents = unknown.join(" and ");
+                    lines.push(format!("Cost for {agents}: unknown. {REPEATED_COST}"));
+                }
+                lines
+            }
         }
     }
 
@@ -537,6 +653,29 @@ impl Problem {
                 })).collect::<Vec<_>>(),
                 "impact": impact(Some(*top_micros), None),
             }),
+            Self::Repeated {
+                what,
+                project,
+                agents,
+                ..
+            } => {
+                let known = agents
+                    .iter()
+                    .map(|row| row.cost_micros)
+                    .sum::<Option<u64>>();
+                json!({
+                    "agents": agents.iter().map(|row| json!({
+                        "agent": row.agent,
+                        "times": row.times,
+                        "sessions": row.sessions,
+                        "characters": matches!(what, What::Read | What::Search)
+                            .then_some(row.characters),
+                        "usd": row.cost_micros.map(usd_number),
+                    })).collect::<Vec<_>>(),
+                    "project": (*what != What::Delegation).then_some(project),
+                    "impact": impact(known, known.is_none().then_some(REPEATED_COST)),
+                })
+            }
         };
         entry["kind"] = self.kind().into();
         entry["title"] = self.title().into();
@@ -717,6 +856,31 @@ fn session_costs(facts: &Facts) -> Option<Problem> {
     })
 }
 
+/// The largest of each kind, so that one kind can't fill the page.
+fn repeated(facts: &Facts) -> Vec<Problem> {
+    let mut found: Vec<_> = above_limits(facts).into_iter().collect();
+    found.sort_by_key(|((what, ..), agents)| {
+        let characters: u64 = agents.iter().map(|row| row.characters).sum();
+        let times: u64 = agents.iter().map(|row| row.times).sum();
+        (*what, std::cmp::Reverse((characters, times)))
+    });
+    let mut shown = BTreeMap::<What, usize>::new();
+    found.retain(|((what, ..), _)| {
+        let count = shown.entry(*what).or_default();
+        *count += 1;
+        *count <= REPEATED_MAX
+    });
+    found
+        .into_iter()
+        .map(|((what, project, name), agents)| Problem::Repeated {
+            what,
+            name,
+            project,
+            agents,
+        })
+        .collect()
+}
+
 pub(crate) fn build(report: &Report) -> Vec<Problem> {
     let mut problems = failing_models(&report.facts);
     problems.extend(background_spend(&report.facts));
@@ -727,6 +891,7 @@ pub(crate) fn build(report: &Report) -> Vec<Problem> {
             .map(|(&agent, detail)| (agent, &detail.diagnostics)),
     ));
     problems.extend(session_costs(&report.facts));
+    problems.extend(repeated(&report.facts));
     problems
 }
 

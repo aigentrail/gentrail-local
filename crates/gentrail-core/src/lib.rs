@@ -41,6 +41,7 @@ pub mod problem_changes;
 pub mod recommendation_state;
 #[doc(hidden)]
 pub mod records;
+pub mod repeats;
 pub mod report;
 pub mod result_size;
 pub mod risk;

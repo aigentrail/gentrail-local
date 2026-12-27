@@ -1,6 +1,7 @@
 //! Local-only history without prompts, arguments or outputs. The only names it
 //! keeps for a session are its project folder, tools, models, test and build
-//! commands, missing programs and the base names of files read.
+//! commands, missing programs, types of subagents and the base names of files read
+//! or edited.
 #[cfg(test)]
 #[path = "history_tests.rs"]
 mod tests;

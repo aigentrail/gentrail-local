@@ -12,7 +12,7 @@ use crate::scope::Scope;
 use chrono::{DateTime, Duration, Utc};
 use rusqlite::{Connection, TransactionBehavior, params};
 use serde::{Deserialize, Serialize};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
 
 const ERROR: &str = "cannot read or update the changes to named problems";
@@ -100,6 +100,31 @@ fn count(facts: &Facts, problem: &Problem, start: DateTime<Utc>, end: DateTime<U
                 }
             }
             window.use_median();
+        }
+        Problem::Repeated {
+            what,
+            name,
+            project,
+            ..
+        } => {
+            let matched: BTreeSet<_> = crate::repeats::seen(facts)
+                .into_iter()
+                .filter(|item| {
+                    item.what == *what
+                        && item.name == name
+                        && (project.is_empty() || item.project == project)
+                })
+                .map(|item| item.session)
+                .collect();
+            let owners = crate::verification::sessions_of(&facts.checks);
+            for (session, _) in sessions() {
+                // The files of subagents belong to the session above them.
+                if let Some(place) = session.check.filter(|&place| owners[place] == place)
+                    && (project.is_empty() || session.project == *project)
+                {
+                    window.add_share(u64::from(matched.contains(&place)), 1);
+                }
+            }
         }
     }
     Ok(window)

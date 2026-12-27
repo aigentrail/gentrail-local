@@ -12,9 +12,10 @@ use sha2::{Digest, Sha256};
 
 use crate::agent::{Diagnostics, RiskPattern, ToolClass};
 use crate::pii::Match;
+use crate::repeats::{Ask, Tracker};
 use crate::report::{Counts, Coverage, Report, Source};
 use crate::usage::{Response, Tokens};
-use crate::verification::{Act, At, Timeline, edit_of};
+use crate::verification::{Act, At, Moves, Timeline, edit_of};
 
 use crate::scan::RECORD_BYTES_MAX;
 const PENDING_MAX: usize = 4096;
@@ -41,6 +42,8 @@ struct PendingCall {
     /// The command name and the file name, for the names of a suggestion.
     #[serde(default)]
     detail: (String, String),
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    ask: Option<Ask>,
 }
 
 /// What the PII checks found in the input of a call.
@@ -134,6 +137,8 @@ pub struct RecordState {
     /// The calls of omp whose commands still run, by the ID of the job.
     #[serde(default)]
     jobs: std::collections::BTreeMap<String, (Act, At)>,
+    #[serde(default)]
+    repeats: Tracker,
     /// Orders calls with the same time.
     calls_ordered: u32,
     session_metrics: crate::report::ProjectMetrics,
@@ -420,6 +425,64 @@ struct Entry<'a> {
     data: Option<&'a RawValue>,
     #[serde(borrow)]
     details: Option<&'a RawValue>,
+    // Claude Code: the kind of a `system` record, the ID of a record, and what a
+    // result or a queued message holds beside its text.
+    #[serde(borrow)]
+    subtype: Option<&'a RawValue>,
+    #[serde(rename = "isCompactSummary", borrow)]
+    is_compact_summary: Option<&'a RawValue>,
+    #[serde(borrow)]
+    uuid: Option<&'a RawValue>,
+    // The record before this one. `null` stands for the start.
+    #[serde(rename = "parentUuid", borrow, deserialize_with = "present_raw")]
+    parent_uuid: Option<&'a RawValue>,
+    // The same for pi and omp.
+    #[serde(rename = "parentId", borrow, deserialize_with = "present_raw")]
+    parent_id: Option<&'a RawValue>,
+    #[serde(rename = "toolUseResult", borrow)]
+    tool_use_result: Option<&'a RawValue>,
+    #[serde(borrow)]
+    attachment: Option<&'a RawValue>,
+}
+
+impl Entry<'_> {
+    /// Whether the texts before this record left the context of the model.
+    fn starts_over(&self, source: Source) -> bool {
+        let kind = self.kind.as_deref();
+        match source {
+            Source::Claude => {
+                let summary = self.is_compact_summary.map(RawValue::get) == Some("true");
+                let subtype = self.subtype.map(RawValue::get);
+                summary
+                    || (kind == Some("system")
+                        && matches!(
+                            subtype,
+                            Some("\"compact_boundary\"" | "\"microcompact_boundary\"")
+                        ))
+            }
+            Source::Codex => {
+                let payload = self.payload.as_ref();
+                let part = payload.and_then(|payload| payload.kind.as_deref());
+                matches!(
+                    (kind, part),
+                    (Some("compacted"), _)
+                        | (
+                            Some("event_msg"),
+                            Some("context_compacted" | "thread_rolled_back")
+                        )
+                        | (
+                            Some("response_item"),
+                            Some("compaction" | "compaction_summary" | "context_compaction")
+                        )
+                )
+            }
+            Source::Pi | Source::Omp => matches!(
+                kind,
+                Some("compaction" | "branch_summary" | "reset_boundary")
+            ),
+            Source::Agy => false,
+        }
+    }
 }
 
 /// Leaves room for a model name with every route prefix. A name cut before its end
@@ -504,6 +567,7 @@ impl RecordState {
     pub(crate) fn mark_unreadable(&mut self) {
         let time = self.last_ts.map_or(0, |time| time.timestamp_millis());
         self.checks.unseen((time, self.calls_ordered));
+        self.repeats.forget_texts();
     }
 
     pub(crate) fn mark_subagent(&mut self) {
@@ -527,6 +591,10 @@ impl RecordState {
         for (act, at) in self.jobs.values() {
             checks.add(act, *at, None, "");
         }
+        checks.log.span = self
+            .first_ts
+            .zip(self.last_ts)
+            .map(|(first, last)| (first.timestamp_millis(), last.timestamp_millis()));
         if self.active || metrics.tool_calls > 0 || counted {
             metrics.sessions = 1;
             // Antigravity and old Codex versions leave out the counts altogether. The
@@ -706,6 +774,7 @@ impl RecordState {
             self.saw_sidechain = true;
         }
         self.observe_response(&entry, content.as_ref(), source);
+        self.observe_context(&entry, content.as_ref(), source, timestamp);
         let counts = match source {
             Source::Claude => &mut report.claude,
             Source::Codex => &mut report.codex,
@@ -763,6 +832,7 @@ impl RecordState {
                             Some("tool_result") if entry.kind.as_deref() == Some("user") => {
                                 let id = block.tool_use_id.as_deref().unwrap_or_default();
                                 self.count_output_size(id, raw_characters(block.content));
+                                self.observe_delegated(id, entry.tool_use_result);
                                 self.tool_output(
                                     id,
                                     Some(block.is_error.unwrap_or(false)),
@@ -997,6 +1067,93 @@ impl RecordState {
         }
     }
 
+    /// Notes when the model lost what it had read, and how a subagent of Claude
+    /// Code ended in the background.
+    fn observe_context(
+        &mut self,
+        entry: &Entry,
+        content: Option<&Content>,
+        source: Source,
+        timestamp: DateTime<Utc>,
+    ) {
+        let at = timestamp.timestamp_millis();
+        if entry.starts_over(source) {
+            self.repeats.forget_texts();
+        }
+        let role = entry.message.as_ref().and_then(|it| it.role.as_deref());
+        let kind = entry.kind.as_deref();
+        let (id, parent, answer, request) = match source {
+            Source::Claude => {
+                let aside = entry.is_sidechain == Some(true) && self.checks.has_main();
+                self.repeats.step_aside(aside, at);
+                let text = match content {
+                    Some(Content::Text(text)) => !text.trim().is_empty(),
+                    Some(Content::Blocks(blocks)) => blocks
+                        .iter()
+                        .flatten()
+                        .any(|block| block.kind.as_deref() == Some("text")),
+                    _ => false,
+                };
+                let request = kind == Some("user") && text;
+                (
+                    entry.uuid,
+                    entry.parent_uuid,
+                    kind == Some("assistant"),
+                    request,
+                )
+            }
+            Source::Pi | Source::Omp => {
+                let message = kind == Some("message");
+                (
+                    entry.id,
+                    entry.parent_id,
+                    message && role == Some("assistant"),
+                    message && role == Some("user"),
+                )
+            }
+            Source::Codex | Source::Agy => return,
+        };
+        self.repeats.follow(
+            id.map(RawValue::get),
+            parent.map(RawValue::get),
+            answer,
+            request,
+        );
+        if source != Source::Claude {
+            return;
+        }
+        if request && let Some(content) = content {
+            self.repeats.notice(&content.text(), at);
+        } else if let Some(attachment) = entry.attachment
+            && attachment.get().contains("<task-notification>")
+            && let Some(attachment) = raw_value(Some(attachment))
+        {
+            // The message came while the agent worked, so it waited in the queue.
+            match &attachment["prompt"] {
+                Value::String(text) => self.repeats.notice(text, at),
+                blocks => {
+                    for block in blocks.as_array().into_iter().flatten() {
+                        self.repeats
+                            .notice(block["text"].as_str().unwrap_or_default(), at);
+                    }
+                }
+            }
+        }
+    }
+
+    /// Reads how a subagent ended from what a record holds beside the result.
+    fn observe_delegated(&mut self, id: &str, details: Option<&RawValue>) {
+        let key: [u8; 32] = Sha256::digest(id.as_bytes()).into();
+        if let Some(ask @ Ask::Tasks { .. }) = self
+            .pending
+            .get_mut(&key)
+            .and_then(|call| call.ask.as_mut())
+            && let Some(details) = raw_value(details)
+        {
+            Tracker::delegated(ask, &details);
+        }
+    }
+
     /// Counts an approval request once omp recorded how it ended.
     fn observe_approval(&mut self, entry: &Entry) {
         if raw_value(entry.custom_type)
@@ -1082,6 +1239,13 @@ impl RecordState {
     /// Judges the call of a job that ended. The message calls the ID `jobId`,
     /// a tool result `id`. omp marks a command `completed` only on exit code 0.
     fn end_job(&mut self, job: &Value) {
+        if job["type"] == "task"
+            && let Some(status) = job["status"].as_str().filter(|it| *it != "running")
+            && let Some(id) = job["jobId"].as_str().or_else(|| job["id"].as_str())
+        {
+            let at = self.timestamp.map_or(0, |time| time.timestamp_millis());
+            self.repeats.job_ended(id, status == "completed", at);
+        }
         let failed = match job["status"].as_str() {
             Some("completed") if job["exitCode"].as_i64().unwrap_or(0) == 0 => false,
             Some("failed") => true,
@@ -1111,6 +1275,7 @@ impl RecordState {
                 let files = proposed["files"].as_array().into_iter().flatten();
                 let act = edit_of(files.filter_map(Value::as_str));
                 self.checks.add(&act, at, Some(false), "");
+                self.repeats.rewritten();
             }
         }
     }
@@ -1242,6 +1407,9 @@ impl RecordState {
         if crate::frustration::is_internal_advisor_message(text) {
             return;
         }
+        if !text.trim().is_empty() && !crate::repeats::is_notice(text) {
+            self.repeats.new_request();
+        }
         if let Some(sig) = normalize_prompt_signature(text) {
             let sig_hash: [u8; 32] = Sha256::digest(sig.as_bytes()).into();
             if self.seen_prompts.len() < 64
@@ -1310,6 +1478,7 @@ impl RecordState {
             Some("toolResult") => {
                 let id = message.tool_call_id.as_deref().unwrap_or_default();
                 self.count_output_size(id, raw_characters(message.content));
+                self.observe_delegated(id, message.details);
                 if self.source == Some(Source::Omp)
                     && let Some(details) = raw_value(message.details)
                 {
@@ -1444,6 +1613,13 @@ impl RecordState {
             counts.combined_pii_signals += u64::from(found.combined);
             (self.count_new_call(name, tool_class, counts), found)
         };
+        let ask = self.repeats.ask(
+            self.source,
+            name,
+            (tool_class, operation, &act),
+            input,
+            at.0,
+        );
         self.pending.insert(
             key,
             PendingCall {
@@ -1459,6 +1635,7 @@ impl RecordState {
                 act,
                 at,
                 detail,
+                ask,
             },
         );
         debug_assert!(self.pending.len() <= PENDING_MAX);
@@ -1571,14 +1748,27 @@ impl RecordState {
         coverage: &mut Coverage,
     ) {
         let key: [u8; 32] = Sha256::digest(id.as_bytes()).into();
-        let pending = self.pending.remove(&key);
+        let mut pending = self.pending.remove(&key);
         // A result can be both unmatched and missing a status. Neither is a success.
         coverage.unmatched_tool_results += u64::from(pending.is_none());
         coverage.unknown_tool_outcomes += u64::from(failed.is_none());
-        if let Some(call) = &pending {
+        let mut ask = None;
+        if let Some(call) = &mut pending {
             self.checks.add(&call.act, call.at, failed, output);
+            if let Act::Shell { rewrites: true, .. }
+            | Act::Shell {
+                moves: Moves::Files,
+                ..
+            } = call.act
+            {
+                self.repeats.rewritten();
+            }
+            ask = call.ask.take();
         }
+        let now = self.timestamp.map_or(0, |time| time.timestamp_millis());
         let (Some(pending), Some(failed)) = (pending, failed) else {
+            self.repeats
+                .answer(&mut self.checks.log, id, ask, (failed, now, output));
             self.sequence.break_chain();
             self.frustration.outcome(false, &mut counts.frustration);
             self.failures = 0;
@@ -1597,6 +1787,8 @@ impl RecordState {
             self.diagnostics.replay[tool as usize].exact[test as usize].recoveries += 1;
         }
         self.frustration.outcome(failed, &mut counts.frustration);
+        self.repeats
+            .answer(&mut self.checks.log, id, ask, (Some(failed), now, output));
         for index in matched..self.sequence.matches.len() {
             let pattern = self.sequence.matches[index];
             let subject = self.subject(pattern, &pending);

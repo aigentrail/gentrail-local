@@ -291,23 +291,31 @@ pub(crate) fn detail(
             (name.unwrap_or_default().into(), String::new())
         }
         Operation::Read => {
-            let path = if tool == ToolClass::Shell {
-                command.and_then(cat_file)
-            } else {
-                const KEYS: [&str; 7] = [
-                    "file_path",
-                    "path",
-                    "TargetFile",
-                    "AbsolutePath",
-                    "filename",
-                    "file",
-                    "notebook_path",
-                ];
-                input_text(input, &KEYS)
-            };
-            (String::new(), path.and_then(base_name).unwrap_or_default())
+            let name = read_path(tool, input).and_then(base_name);
+            (String::new(), name.unwrap_or_default())
         }
         _ => Default::default(),
+    }
+}
+
+/// The one file that a read names.
+pub(crate) fn read_path(tool: ToolClass, input: &Value) -> Option<&str> {
+    const KEYS: [&str; 7] = [
+        "file_path",
+        "path",
+        "TargetFile",
+        "AbsolutePath",
+        "filename",
+        "file",
+        "notebook_path",
+    ];
+    if tool == ToolClass::Shell {
+        let command = input.as_str();
+        command
+            .or_else(|| input_text(input, &["command", "cmd"]))
+            .and_then(cat_file)
+    } else {
+        input_text(input, &KEYS)
     }
 }
 
@@ -345,26 +353,56 @@ fn cat_file(command: &str) -> Option<&str> {
     }
 }
 
-/// The last part of a path without a line range. A URL or a long random name
-/// can hold a secret, so it is unknown.
-fn base_name(path: &str) -> Option<String> {
-    if path.contains("://") || path.contains(['?', '\n']) {
-        return None;
-    }
-    let mut name = path
-        .trim_end_matches(['/', '\\'])
-        .rsplit(['/', '\\'])
-        .next()?;
-    while let Some((head, range)) = name.rsplit_once(':')
+/// omp can add a line range or `raw` to a path.
+pub(crate) fn without_range(mut path: &str) -> &str {
+    while let Some((head, range)) = path.rsplit_once(':')
         && (range == "raw"
             || range
                 .bytes()
                 .all(|b| b.is_ascii_digit() || b"-+,".contains(&b)))
     {
-        name = head;
+        path = head;
     }
-    (!name.is_empty() && !matches!(name, "." | "..") && !crate::records::is_opaque_token(name))
-        .then(|| plain_name(name))
+    path
+}
+
+/// The last part of a path without a line range. A URL can hold a secret, so it is
+/// unknown.
+fn last_part(path: &str) -> Option<&str> {
+    if path.contains("://") || path.contains(['?', '\n']) {
+        return None;
+    }
+    let path = path.trim_end_matches(['/', '\\']);
+    let name = without_range(path.rsplit(['/', '\\']).next()?);
+    (!matches!(name, "" | "." | "..")).then_some(name)
+}
+
+/// The name of a file. A long random one can hold a secret, so it is unknown.
+fn base_name(path: &str) -> Option<String> {
+    last_part(path)
+        .filter(|name| !crate::records::is_opaque_token(name))
+        .map(plain_name)
+}
+
+/// The same, but a long name made of ordinary words is known.
+pub(crate) fn file_name(path: &str) -> Option<String> {
+    let random = |word: &str| {
+        let bytes = word.as_bytes();
+        let digit = |byte: &u8| byte.is_ascii_digit();
+        let switches = bytes
+            .windows(2)
+            .filter(|two| digit(&two[0]) != digit(&two[1]));
+        bytes.len() >= 32
+            || (bytes.len() >= 8
+                && bytes.iter().any(digit)
+                && !bytes.iter().all(digit)
+                && (bytes.len() >= 16
+                    || bytes.iter().all(u8::is_ascii_hexdigit)
+                    || switches.count() >= 3))
+    };
+    last_part(path)
+        .filter(|name| !name.split(|c: char| !c.is_alphanumeric()).any(random))
+        .map(plain_name)
 }
 
 /// The program that a "command not found" line names.

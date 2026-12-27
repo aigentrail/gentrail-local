@@ -8,6 +8,17 @@ and this project adheres to
 
 ## [Unreleased]
 
+### Added
+
+- A scan now names work that an agent did again in the same session: the same
+  task for a subagent, the same large file or search read again after other
+  steps, and edits that were taken back. Each entry says how often, in how many
+  sessions, and one step. They are in `gentrail scan --text`, on the
+  **Problems** page and under `findings` in `gentrail scan --json`. They stay on
+  your computer, and nothing new is uploaded. The next scan reads your sessions
+  again. Not every agent records enough for each of them. See
+  [Work that was done again](docs/guide.md#work-that-was-done-again).
+
 ## [0.8.15] - 2026-12-26
 
 ### Added

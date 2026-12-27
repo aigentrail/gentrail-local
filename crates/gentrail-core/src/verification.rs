@@ -6,6 +6,7 @@
 //! read is unknown. Only counts leave this module, and they stay on this
 //! computer.
 
+use crate::repeats::Log;
 use crate::report::Source;
 use crate::shell::{
     CheckKind, Unwrapped, basename, check_kind, is_edit_tool, segment_is_shipping, shell_command,
@@ -58,6 +59,8 @@ pub(crate) enum Act {
         rewrites: bool,
         /// It ends later, so the result of the call says nothing about it.
         background: bool,
+        /// Git, a formatter or a generator changes the project without an edit.
+        moves: Moves,
     },
     Subagent,
 }
@@ -89,6 +92,7 @@ impl Act {
                     ships: false,
                     rewrites: false,
                     background: false,
+                    moves: Moves::Nothing,
                 },
                 None => Self::Nothing,
             };
@@ -135,7 +139,7 @@ fn is_docs(path: &str) -> bool {
 /// `local://` space, or an omp address that sends a message (`agent://`),
 /// controls a job (`proc://`) or changes a setting (`cfg://`). A relative path
 /// never is one.
-fn is_scratch(path: &str) -> bool {
+pub(crate) fn is_scratch(path: &str) -> bool {
     [
         "/tmp/",
         "/private/tmp/",
@@ -152,7 +156,7 @@ fn is_scratch(path: &str) -> bool {
 }
 
 /// The path in omp's header `[PATH]` or `[PATH#TAG]`. Other text stays as it is.
-fn unwrap_header(path: &str) -> &str {
+pub(crate) fn unwrap_header(path: &str) -> &str {
     let path = path.trim();
     let Some(inner) = path.strip_prefix('[').and_then(|it| it.strip_suffix(']')) else {
         return path;
@@ -185,7 +189,7 @@ pub(crate) fn edit_of<'a>(files: impl IntoIterator<Item = &'a str>) -> Act {
 }
 
 /// The files that the input of an edit tool names.
-fn edited_files(input: &Value) -> Vec<&str> {
+pub(crate) fn edited_files(input: &Value) -> Vec<&str> {
     let path = [
         "file_path",
         "path",
@@ -359,6 +363,29 @@ fn rewrites(words: &[String]) -> bool {
     })
 }
 
+/// What a command can change in the project without an edit.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+pub(crate) enum Moves {
+    Nothing,
+    /// Such as a new commit. The files stay as they are.
+    Commits,
+    Files,
+}
+
+fn moves(words: &[String]) -> Moves {
+    let word = |at: usize| words.get(at).map_or("", String::as_str);
+    match (basename(word(0)), word(1)) {
+        (
+            "git",
+            "" | "status" | "log" | "diff" | "show" | "blame" | "grep" | "rev-parse" | "ls-files",
+        ) => Moves::Nothing,
+        ("git", "add" | "commit" | "push" | "fetch" | "tag" | "branch") => Moves::Commits,
+        ("git" | "gofmt" | "rustfmt" | "prettier" | "nixfmt", _)
+        | ("cargo" | "go" | "nix", "fmt" | "generate") => Moves::Files,
+        _ => Moves::Nothing,
+    }
+}
+
 const NAMED: [(&str, Runner); 11] = [
     ("pytest", Runner::Pytest),
     ("unittest", Runner::Unittest),
@@ -437,9 +464,10 @@ fn shell_act(command: &str) -> Act {
             })
     };
     let (mut test, mut weaker, mut shipped, mut rewritten) = (None, None, false, false);
-    let mut checked = false;
+    let (mut checked, mut moved) = (false, Moves::Nothing);
     for (index, segment) in all.iter().enumerate() {
         rewritten |= rewrites(&segment.words);
+        moved = moved.max(moves(&segment.words));
         if ships(&segment.words) && !checked {
             shipped = true;
         }
@@ -472,7 +500,7 @@ fn shell_act(command: &str) -> Act {
     if test.is_none() && !all.iter().all(|segment| only_reads(&segment.words)) {
         test = named_test(command);
     }
-    if test.is_none() && weaker.is_none() && !shipped && !rewritten {
+    if test.is_none() && weaker.is_none() && !shipped && !rewritten && moved == Moves::Nothing {
         return Act::Nothing;
     }
     Act::Shell {
@@ -482,6 +510,7 @@ fn shell_act(command: &str) -> Act {
         rewrites: rewritten,
         // A commit or push in the same call still counts.
         background: !shipped && all.last().is_some_and(|last| last.then == "&"),
+        moves: moved,
     }
 }
 
@@ -550,6 +579,9 @@ pub struct Timeline {
     unseen: Option<At>,
     /// Latest call of a subagent. Its edits are unseen without its file.
     delegated: Option<At>,
+    /// What the file did again, and when it changed files.
+    #[serde(default, skip_serializing_if = "Log::is_empty")]
+    pub(crate) log: Log,
 }
 
 /// omp calls a session file `<time>_<id>.jsonl`. The files of its subagents are
@@ -609,12 +641,18 @@ impl Timeline {
         }
     }
 
-    fn is_subagent(&self) -> bool {
+    pub(crate) fn is_subagent(&self) -> bool {
         self.subagent || (self.parent.is_some() && !self.main)
+    }
+
+    /// The file has records of its own, so a subagent in it has another context.
+    pub(crate) fn has_main(&self) -> bool {
+        self.main
     }
 
     pub(crate) fn unseen(&mut self, at: At) {
         self.unseen = self.unseen.max(Some(at));
+        self.log.change(at.0);
     }
 
     /// Adds a call with its result. `failed` is `None` without a result.
@@ -626,6 +664,11 @@ impl Timeline {
                 || output.starts_with("[Request interrupted")
                 || output.contains("command not found"));
         let failed = failed.filter(|_| !never_ran);
+        if matches!(act, Act::Edit { .. }) && failed != Some(true)
+            || matches!(act, Act::Shell { moves, .. } if *moves > Moves::Nothing)
+        {
+            self.log.change(at.0);
+        }
         match *act {
             Act::Nothing => {}
             Act::Subagent => self.delegated = self.delegated.max(Some(at)),
@@ -641,6 +684,7 @@ impl Timeline {
                 ships,
                 rewrites,
                 background,
+                ..
             } => {
                 if rewrites {
                     self.unseen(at);
@@ -782,6 +826,25 @@ pub struct Summary {
     pub verified: u64,
     pub not_verified: u64,
     pub unknown: BTreeMap<Reason, u64>,
+}
+
+/// The place of the session that each file belongs to. The files of subagents
+/// belong to the session above them. Without it, a file stands for itself.
+pub(crate) fn sessions_of(timelines: &[(Source, Timeline)]) -> Vec<usize> {
+    let mains = || {
+        let all = timelines.iter().enumerate();
+        all.filter(|(_, (_, timeline))| !timeline.is_subagent())
+    };
+    let ids: BTreeMap<_, _> = mains()
+        .filter_map(|(index, (source, timeline))| Some(((*source, timeline.id?), index)))
+        .collect();
+    let above = |(index, (source, timeline)): (usize, &(Source, Timeline))| {
+        let parent = timeline.parent.filter(|_| timeline.is_subagent());
+        parent
+            .and_then(|id| ids.get(&(*source, id)).copied())
+            .unwrap_or(index)
+    };
+    timelines.iter().enumerate().map(above).collect()
 }
 
 /// The state of each session with an edit, at the place of its own file in

@@ -2466,6 +2466,64 @@ fn named_problems_have_their_own_page() -> Result<(), Box<dyn std::error::Error>
 }
 
 #[test]
+fn work_that_was_done_again_is_on_the_problems_page() -> Result<(), Box<dyn std::error::Error>> {
+    use gentrail_core::findings::Problem;
+    use gentrail_core::repeats::{AgentRepeats, What};
+    let row = |agent, characters, cost_micros| AgentRepeats {
+        agent,
+        times: 4,
+        sessions: 3,
+        characters,
+        cost_micros,
+    };
+    let repeated = |what, name: &str, project: &str, agents| Problem::Repeated {
+        what,
+        name: name.into(),
+        project: project.into(),
+        agents,
+    };
+    let mut app = app(Theme::Dark);
+    if let ScanState::Ready(analysis) = &mut app.scan {
+        analysis.report.problems = vec![
+            repeated(
+                What::Delegation,
+                "made-up-reviewer",
+                "",
+                vec![
+                    row(Source::Claude, 0, None),
+                    row(Source::Omp, 0, Some(480_000)),
+                ],
+            ),
+            repeated(
+                What::Read,
+                "schema.sql",
+                "made-up-shop",
+                vec![row(Source::Codex, 210_000, None)],
+            ),
+            repeated(
+                What::Search,
+                "",
+                "made-up-shop",
+                vec![row(Source::Pi, 96_000, None)],
+            ),
+            repeated(
+                What::TakenBack,
+                "billing.rs",
+                "made-up-shop",
+                vec![row(Source::Agy, 0, None)],
+            ),
+        ];
+    }
+    app.view = View::Problems;
+    for (name, width) in [("narrow", 90), ("wide", 150)] {
+        let mut terminal = Terminal::new(TestBackend::new(width, 48))?;
+        terminal.draw(|frame| app.draw(frame))?;
+        insta::assert_snapshot!(format!("problems_repeated_{name}"), screen_text(&terminal));
+    }
+    Ok(())
+}
+
+#[test]
 fn a_scan_without_problems_has_no_problems_page() -> Result<(), Box<dyn std::error::Error>> {
     let mut app = app(Theme::Dark);
     let mut terminal = Terminal::new(TestBackend::new(150, 40))?;

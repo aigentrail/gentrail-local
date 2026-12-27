@@ -199,6 +199,7 @@ in the time after it.
 | Requests beside the conversation      | Their cost per day on which a session started        | 7 of these active days        |
 | Approvals that nobody could answer    | Requests for this tool that were denied without a UI | 10 requests                   |
 | A few sessions hold most of the spend | Median cost of a session                             | 20 sessions with a known cost |
+| Work that was done again              | Sessions in which it happened                        | 10 sessions                   |
 
 | State            | When                                                            | What you see                                      |
 | ---------------- | --------------------------------------------------------------- | ------------------------------------------------- |
@@ -363,6 +364,9 @@ only in the local history.
 A cost that Gentrail doesn't know is shown as unknown, never as $0. Two agents
 share an entry when the name and the step are the same, with the counts of each.
 
+Four more entries are about
+[work that was done again](#work-that-was-done-again).
+
 Names come from your session files, so Gentrail treats them as text only. It
 shows them shortened and on one line, never writes them into an instruction file
 or a prompt for an agent, and doesn't upload these entries. The counts behind
@@ -373,6 +377,57 @@ Six suggestions are off for now. They came from the messages that you sent after
 a failed call, so a thank-you counted too. The reports call that count by this
 name and don't call those messages corrections. Decisions that you saved about
 these suggestions stay, and a change that you applied from one stays tracked.
+
+### Work that was done again
+
+These entries are about steps that an agent repeated in the same session. An
+entry needs at least 3 times in at least 2 sessions of one agent, because one
+time can be an accident and one session a special case. At most 5 of each kind
+are listed, the largest first.
+
+| Problem                                     | What counts                                                                                                                                     | Named by       | Agents                      |
+| ------------------------------------------- | ----------------------------------------------------------------------------------------------------------------------------------------------- | -------------- | --------------------------- |
+| The same task was given to a subagent again | The same agent type, text, model and effort, after an earlier run ended well. No new message from you and no changed file since that run began. | The agent type | Claude Code, omp            |
+| The same file was read again later          | The same read gave the same text of at least 16 KiB, with other steps in between, but no edit of a file with that name.                         | The file       | Claude Code, Codex, omp, pi |
+| The same search ran again later             | The same for a search, with no edit at all in between.                                                                                          | The project    | Claude Code, Codex, omp, pi |
+| Edits were taken back                       | An edit put back the exact text that an earlier edit of the same file had replaced.                                                             | The file       | All five                    |
+
+What doesn't count, because there can be a good reason:
+
+- A subagent that failed or was stopped, copies that start together or before
+  the first one ended, and a task after an edit, a formatter or a Git command
+  other than those that only read. The edits of the subagents count too. If the
+  history has no file of the subagent, its edits are unknown and nothing is
+  counted.
+- A read or search after a formatter or a Git command that can change files,
+  such as `git pull`.
+- A read or search after the agent summarized the conversation or you went back
+  to an earlier point, because the model no longer had the text. The same large
+  read twice in a row is only in the suggestion about it.
+- An edit that only added lines, such as a debug message, and one that was taken
+  back for a while and then made again, such as to see a test fail. If the edit
+  isn't made again, Gentrail can't tell a test from a change of mind.
+
+What Gentrail can't see:
+
+- Codex and Antigravity start a subagent and go on, and pi has none of its own.
+  Their histories don't show what these entries need.
+- Antigravity's history isn't read for the texts of its results, so its reads
+  and searches aren't compared.
+- An edit of a whole file, by line numbers or by a shell command doesn't show
+  the old text. This includes omp's edits by line tags.
+- A program that the agent ran can change files without a trace in the history.
+- omp empties older results of the same read in its history, and newer versions
+  of Claude Code answer a second read of an unchanged file with a short note.
+  The counts for these can be too low. Claude Code can also remove old results
+  from the model's view without a note in the history. The model then needed the
+  text again, and Gentrail can't tell.
+- A file whose name looks like a random key is left out.
+
+So a missing entry doesn't mean that nothing was repeated. The cost is unknown,
+because a single call has none of its own. Only omp records what one run of a
+subagent cost. No task, text or path is kept, only these names, the counts and
+hashes.
 
 ## Tested after the last edit
 
@@ -478,11 +533,12 @@ Only parts with a match are listed. All but the categories of risky actions add
 up to the total, and `unknown` is the part that the history doesn't explain.
 
 `findings` lists the [named problems](#named-problems). Each entry has `kind`
-(`failing_model`, `background_spend`, `approval_dead_end` or `session_costs`),
-`title`, `action`, `subject` (the `type` and `name` of the model, purpose or
-tool, or `null`) and `impact`: `usd`, or `null` with the `reason` that the cost
-is unknown. The other fields have the counts. It is an empty list if no problem
-reached its limit.
+(`failing_model`, `background_spend`, `approval_dead_end`, `session_costs`,
+`repeated_delegation`, `later_reread`, `later_repeated_search` or
+`edits_taken_back`), `title`, `action`, `subject` (the `type` and `name` of the
+model, purpose, tool, agent type, file or project, or `null`) and `impact`:
+`usd`, or `null` with the `reason` that the cost is unknown. The other fields
+have the counts. It is an empty list if no problem reached its limit.
 
 `usage.supporting_requests` is the part of the tokens and spend that omp used
 beside the conversation, split by purpose. It is `null` when the logs have no
