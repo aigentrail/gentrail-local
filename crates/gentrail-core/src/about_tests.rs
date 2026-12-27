@@ -109,3 +109,25 @@ fn only_base_names_and_program_names_are_kept() {
         None
     );
 }
+
+// Exhaustive: the kinds of file names, of which a random one can be a secret.
+#[test]
+fn a_long_file_name_is_known_unless_it_looks_random() {
+    for (path, name) in [
+        ("/work/src/verification_tests.rs", "verification_tests.rs"),
+        ("db/20260110_add_users.sql", "20260110_add_users.sql"),
+        ("src/sha256sum-table.txt:10-20", "sha256sum-table.txt"),
+    ] {
+        assert_eq!(file_name(path).as_deref(), Some(name));
+    }
+    for path in [
+        "/tmp/a1b2c3d4e5f6.json",
+        "logs/550e8400-e29b-41d4-a716-446655440000.jsonl",
+        "keys/MADEUPKEY0NOTREAL123",
+        "https://example.test/file.rs",
+        "src/file.rs?token=made-up",
+        "/",
+    ] {
+        assert_eq!(file_name(path), None, "{path}");
+    }
+}

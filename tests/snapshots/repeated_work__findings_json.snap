@@ -1,0 +1,126 @@
+---
+source: tests/repeated_work.rs
+expression: "serde_json::to_string_pretty(&report[\"findings\"]).unwrap()"
+---
+[
+  {
+    "action": "Ask the agent to reuse the first answer, unless something outside the project changed.",
+    "agents": [
+      {
+        "agent": "claude",
+        "characters": null,
+        "sessions": 3,
+        "times": 3,
+        "usd": null
+      },
+      {
+        "agent": "omp",
+        "characters": null,
+        "sessions": 3,
+        "times": 3,
+        "usd": 0.36
+      }
+    ],
+    "impact": {
+      "reason": "It is part of the cost of these sessions.",
+      "usd": null
+    },
+    "kind": "repeated_delegation",
+    "project": null,
+    "subject": {
+      "name": "secret-helper",
+      "type": "agent_type"
+    },
+    "title": "The same task was given to a subagent again"
+  },
+  {
+    "action": "Ask the agent to note what it needs from a large file, and to read only the missing lines later.",
+    "agents": [
+      {
+        "agent": "claude",
+        "characters": 49152,
+        "sessions": 3,
+        "times": 3,
+        "usd": null
+      },
+      {
+        "agent": "omp",
+        "characters": 49152,
+        "sessions": 3,
+        "times": 3,
+        "usd": null
+      }
+    ],
+    "impact": {
+      "reason": "It is part of the cost of these sessions.",
+      "usd": null
+    },
+    "kind": "later_reread",
+    "project": "made-up-shop",
+    "subject": {
+      "name": "secret-plan.rs",
+      "type": "file"
+    },
+    "title": "The same file was read again later"
+  },
+  {
+    "action": "Ask the agent to note the matches it needs, or to search in one folder first.",
+    "agents": [
+      {
+        "agent": "claude",
+        "characters": 49152,
+        "sessions": 3,
+        "times": 3,
+        "usd": null
+      },
+      {
+        "agent": "omp",
+        "characters": 49152,
+        "sessions": 3,
+        "times": 3,
+        "usd": null
+      }
+    ],
+    "impact": {
+      "reason": "It is part of the cost of these sessions.",
+      "usd": null
+    },
+    "kind": "later_repeated_search",
+    "project": "made-up-shop",
+    "subject": {
+      "name": "made-up-shop",
+      "type": "project"
+    },
+    "title": "The same search ran again later"
+  },
+  {
+    "action": "Ask for a short plan before the agent changes this file again.",
+    "agents": [
+      {
+        "agent": "claude",
+        "characters": null,
+        "sessions": 3,
+        "times": 3,
+        "usd": null
+      },
+      {
+        "agent": "omp",
+        "characters": null,
+        "sessions": 3,
+        "times": 3,
+        "usd": null
+      }
+    ],
+    "impact": {
+      "reason": "It is part of the cost of these sessions.",
+      "usd": null
+    },
+    "kind": "edits_taken_back",
+    "project": "made-up-shop",
+    "subject": {
+      "name": "secret-change.rs",
+      "type": "file"
+    },
+    "title": "Edits were taken back"
+  }
+]

@@ -1,0 +1,50 @@
+---
+source: tests/repeated_work.rs
+expression: part
+---
+ · last 30 days
+
+The same task was given to a subagent again: secret-helper
+  Claude Code: 3 times in 3 sessions.
+  omp: 3 times in 3 sessions, $0.36.
+  Each time, an earlier run had finished, and the history shows no new request and no changed file since that run began.
+  Cost for Claude Code: unknown. It is part of the cost of these sessions.
+  Step: Ask the agent to reuse the first answer, unless something outside the project changed.
+
+The same file was read again later: secret-plan.rs
+  Claude Code: 3 times in 3 sessions in made-up-shop, 49,152 characters read again.
+  omp: 3 times in 3 sessions in made-up-shop, 49,152 characters read again.
+  Each time, the text was the same, and the history shows no edit of the file and no summary of the conversation in between.
+  Cost: unknown. It is part of the cost of these sessions.
+  Step: Ask the agent to note what it needs from a large file, and to read only the missing lines later.
+
+The same search ran again later: made-up-shop
+  Claude Code: 3 times in 3 sessions, 49,152 characters returned again.
+  omp: 3 times in 3 sessions, 49,152 characters returned again.
+  Each time, the matches were the same, and the history shows no edit and no summary of the conversation in between.
+  Cost: unknown. It is part of the cost of these sessions.
+  Step: Ask the agent to note the matches it needs, or to search in one folder first.
+
+Edits were taken back: secret-change.rs
+  Claude Code: 3 times in 3 sessions in made-up-shop.
+  omp: 3 times in 3 sessions in made-up-shop.
+  Each time, a later edit put back the exact text that an earlier one had replaced. This can be on purpose, such as to see a test fail.
+  Cost: unknown. It is part of the cost of these sessions.
+  Step: Ask for a short plan before the agent changes this file again.
+
+Recommendations · last 30 days
+No open recommendations.
+
+gentrail / local scan
+2026-01-02 — 2026-02-01 · UTC, end exclusive
+Scope: user · last 30 days · source logs read-only
+
+Agent        Tasks  Calls  Failed  Loops  Risky  PII
+───────────  ─────  ─────  ──────  ─────  ─────  ───
+Claude Code      3     30       0      0      0    0
+Codex            0      0       0      0      0    0
+pi               0      0       0      0      0    0
+omp              3     30       0      0      0    0
+Antigravity      0      0       0      0      0    0
+
+Total            6     60       0      0      0    0
