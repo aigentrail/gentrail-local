@@ -19,6 +19,43 @@ env:
   RUSTUP_TOOLCHAIN: 1.99.1
 
 jobs:
+  policy:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          fetch-depth: 0
+      - uses: cachix/install-nix-action@3dc140bfc76c49fbd4dd958429132e3746bcb086 # v31
+        with:
+          github_access_token: ''
+      - uses: nix-community/cache-nix-action@7df957e333c1e5da7721f60227dbba6d06080569 # v7.0.2
+        with:
+          primary-key: policy-nix-${{ hashFiles('flake.lock', 'flake.nix') }}
+          save: ${{ github.event_name != 'pull_request' && github.ref == 'refs/heads/main' }}
+      - name: Formatting, ast-grep rules, and baseline ratchet
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          PR_BASE_SHA: ${{ github.event.pull_request.base.sha }}
+          PUSH_BEFORE_SHA: ${{ github.event.before }}
+        run: |
+          set -euo pipefail
+          POLICY_BASE=""
+          if [[ "$EVENT_NAME" == "pull_request" ]]; then
+            if [[ -z "$PR_BASE_SHA" ]]; then
+              echo "Missing pull_request.base.sha" >&2
+              exit 1
+            fi
+            POLICY_BASE="$PR_BASE_SHA"
+          elif [[ "$EVENT_NAME" == "push" ]]; then
+            if [[ -n "$PUSH_BEFORE_SHA" && "$PUSH_BEFORE_SHA" != "0000000000000000000000000000000000000000" ]]; then
+              POLICY_BASE="$PUSH_BEFORE_SHA"
+            fi
+          fi
+          export POLICY_BASE
+          nix develop . -c check-policy
+
   check:
     runs-on: ubuntu-24.04
     timeout-minutes: 20

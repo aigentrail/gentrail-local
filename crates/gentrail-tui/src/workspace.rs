@@ -9,6 +9,7 @@ use gentrail_saas::saas::suggestions::{self, View as Listing};
 use std::path::Path;
 
 #[cfg(test)]
+#[allow(clippy::unwrap_used)]
 #[path = "workspace_tests.rs"]
 mod tests;
 

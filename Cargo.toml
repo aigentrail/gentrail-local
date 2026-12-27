@@ -7,6 +7,7 @@ members = [
   "crates/gentrail-saas",
   "crates/gentrail-guard",
   "crates/gentrail-tui",
+  "tools/slop",
 ]
 default-members = [
   ".",

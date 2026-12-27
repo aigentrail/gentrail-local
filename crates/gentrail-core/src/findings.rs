@@ -6,6 +6,7 @@
 //! written to an instruction file or put into a prompt.
 
 #[cfg(test)]
+#[allow(clippy::unwrap_used)]
 #[path = "findings_tests.rs"]
 mod tests;
 

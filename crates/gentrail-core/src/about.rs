@@ -7,6 +7,7 @@
 //! instruction file, a skill or a prompt. Names stay on this computer.
 
 #[cfg(test)]
+#[allow(clippy::unwrap_used)]
 #[path = "about_tests.rs"]
 mod tests;
 

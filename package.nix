@@ -14,6 +14,7 @@ let
       ./.github/workflows/nightly-release.yml
       ./src
       ./tests
+      ./tools/slop
     ];
   };
   common = {

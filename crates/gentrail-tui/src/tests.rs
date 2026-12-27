@@ -2523,6 +2523,7 @@ fn work_that_was_done_again_is_on_the_problems_page() -> Result<(), Box<dyn std:
     Ok(())
 }
 
+// Integration: Render a problem-free scan and verify the Problems tab stays hidden and unreachable.
 #[test]
 fn a_scan_without_problems_has_no_problems_page() -> Result<(), Box<dyn std::error::Error>> {
     let mut app = app(Theme::Dark);
@@ -2534,6 +2535,7 @@ fn a_scan_without_problems_has_no_problems_page() -> Result<(), Box<dyn std::err
     Ok(())
 }
 
+// Integration: Navigate to the Problems view on a 90x13 terminal and scroll to the footer step.
 #[test]
 fn a_short_screen_reaches_the_problems_by_tabs() -> Result<(), Box<dyn std::error::Error>> {
     let mut app = app_with_problems();

@@ -12,6 +12,7 @@
 
 # Policy and CI
 !/.ast-grep/sgconfig.yml
+!/.ast-grep/sloppy-ceiling.tsv
 !/.ast-grep/rules/*.yml
 !/.ast-grep/tests/*.yml
 !/.github/workflows/*.yml
@@ -65,5 +66,8 @@
 !/tests/fixtures/*.sql
 !/tests/fixtures/README.md
 !/tools/dst-query.sh
+!/tools/slop/BUILD.bazel
+!/tools/slop/Cargo.toml
+!/tools/slop/src/main.rs
 !/tools/smoke-onboarding.sh
 !/tools/sync-model-prices.sh

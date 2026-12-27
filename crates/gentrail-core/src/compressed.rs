@@ -90,6 +90,7 @@ mod tests {
         Ok(out)
     }
 
+    // Integration: Decode single-frame and concatenated zstd Codex transcript fixtures.
     #[test]
     fn decodes_every_frame() -> io::Result<()> {
         assert_eq!(decode(COMPRESSED)?, PLAIN);
@@ -97,6 +98,7 @@ mod tests {
         Ok(())
     }
 
+    // Exhaustive: Every truncated prefix, plain file, and trailing byte after a zstd frame must error.
     #[test]
     fn a_shortened_or_damaged_file_is_an_error() {
         for len in 0..COMPRESSED.len() {
@@ -106,6 +108,7 @@ mod tests {
         assert!(decode(&[COMPRESSED, b"x"].concat()).is_err());
     }
 
+    // Exhaustive: Verify plain_name accepts only .jsonl.zst and rejects all other extensions.
     #[test]
     fn only_compressed_sessions_have_a_plain_name() {
         assert_eq!(plain_name("a.jsonl.zst"), Some("a.jsonl"));

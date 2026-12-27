@@ -1,5 +1,3 @@
-#![allow(clippy::unwrap_used)]
-
 use super::*;
 use crate::analysis::SharedKind;
 use crate::report::Source;

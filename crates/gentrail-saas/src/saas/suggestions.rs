@@ -384,7 +384,7 @@ mod tests {
     use super::*;
     use serde_json::json;
 
-    /// The answer in the contract, with fields that this version does not know.
+    // Exhaustive: Verify workspace suggestion parsing ignores unknown server fields and mismatched IDs.
     #[test]
     fn a_list_gives_a_kind_an_agent_and_numbers_only() {
         let (item, seq) = listed(json!({
@@ -412,7 +412,7 @@ mod tests {
         );
     }
 
-    /// The two reports in the contract, read and written again.
+    // Exhaustive: Round-trip both applied and rolled-back workspace report contract payloads.
     #[test]
     fn reports_are_the_bodies_of_the_contract() {
         for example in [

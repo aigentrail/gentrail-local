@@ -340,6 +340,7 @@ mod tests {
         assert_eq!(outcome("make test | tail", &finished), Outcome::Failed);
     }
 
+    // Exhaustive: Cover pass, fail, and incomplete Bun test summary lines behind a pipe.
     #[test]
     fn a_hidden_bun_test_is_read_from_its_summary() {
         let judge = |output: &str| {

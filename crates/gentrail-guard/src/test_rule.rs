@@ -508,8 +508,7 @@ mod properties {
         }
     }
 
-    // A Codex call matches the rules for Claude Code and for Codex, because both
-    // call the tool `Bash`. Each rule still acts, in either order.
+    // Integration: A Codex call matches both Claude and Codex rules across either rule order through hook::run.
     #[test]
     fn a_codex_call_obeys_the_rules_for_both_agents() {
         let root = gentrail_core::test_home().unwrap();

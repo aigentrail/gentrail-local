@@ -1,5 +1,3 @@
-#![allow(clippy::unwrap_used)]
-
 use super::*;
 use crate::agent::{Approvals, ToolApprovals, ToolClass};
 
@@ -26,6 +24,7 @@ fn subjects(problems: &[Problem]) -> Vec<&str> {
         .collect()
 }
 
+// Exhaustive: Exercise every threshold boundary (calls, failures, share, unnamed) for failing models.
 #[test]
 fn a_model_needs_enough_calls_failures_and_share() {
     for (total, failed, shown) in [
@@ -47,6 +46,7 @@ fn a_model_needs_enough_calls_failures_and_share() {
     assert!(failing_models(&unnamed).is_empty());
 }
 
+// Exhaustive: Check failing-model comparison output with and without peer models.
 #[test]
 fn a_failing_model_is_compared_with_the_other_models() {
     let facts = calls(&[
@@ -75,6 +75,7 @@ fn a_failing_model_is_compared_with_the_other_models() {
     );
 }
 
+// Exhaustive: Verify agent grouping and threshold filtering for failing-model steps.
 #[test]
 fn agents_share_an_entry_only_for_the_same_step() {
     // Pi and agy get the same general step. omp has its own.
@@ -122,6 +123,7 @@ fn usage(requests: u64, cost_micros: u64, tokens: u64, unpriced_tokens: u64) -> 
     }
 }
 
+// Exhaustive: Cover priced, unpriced, partially priced, and per-agent background spend thresholds.
 #[test]
 fn background_requests_show_from_a_dollar_and_unknown_cost_is_not_zero() {
     let omp = |usage| background_spend(&spend(Source::Omp, "composer-prediction", usage));
@@ -184,6 +186,7 @@ fn denials(tools: &[(&str, u64, u64)]) -> Diagnostics {
     }
 }
 
+// Exhaustive: Verify the five-denial threshold and detail text for approval dead ends.
 #[test]
 fn a_tool_needs_five_requests_that_nobody_could_answer() {
     let diagnostics = denials(&[("made_up_eval", 12, 5), ("made_up_read", 40, 4)]);
@@ -197,6 +200,7 @@ fn a_tool_needs_five_requests_that_nobody_could_answer() {
     );
 }
 
+// Exhaustive: Check every approval outcome branch (no-UI denial, user denial, allowed, unnamed).
 #[test]
 fn only_a_denial_without_a_ui_counts_and_the_real_name_is_kept() {
     let mut diagnostics = Diagnostics::default();
@@ -234,6 +238,7 @@ fn only_a_denial_without_a_ui_counts_and_the_real_name_is_kept() {
     );
 }
 
+// Regression: Legacy stored Approvals JSON without a tools map must still deserialize.
 #[test]
 fn approvals_stored_by_an_older_version_still_load() {
     let old: Approvals = serde_json::from_value(
@@ -277,6 +282,7 @@ fn skewed(count: usize, top: usize, large: u64, small: u64) -> Vec<Option<u64>> 
         .collect()
 }
 
+// Exhaustive: Exercise session count, spend share, and dollar-total boundaries for session costs.
 #[test]
 fn expensive_sessions_need_enough_sessions_share_and_money() {
     let shown = |costs: &[Option<u64>]| session_costs(&sessions(costs)).is_some();
@@ -296,6 +302,7 @@ fn expensive_sessions_need_enough_sessions_share_and_money() {
     assert!(!shown(&costs));
 }
 
+// Exhaustive: Verify top-session summary fields and truncation beyond ten sessions.
 #[test]
 fn expensive_sessions_list_the_top_ones_with_their_share() {
     let mut costs = skewed(24, 3, 30, 1);
@@ -318,6 +325,7 @@ fn expensive_sessions_list_the_top_ones_with_their_share() {
     assert_eq!(many.details(end, end).last().unwrap(), "  and 5 more");
 }
 
+// Exhaustive: Check control-character stripping, truncation, and blank-name handling in plain_name.
 #[test]
 fn names_are_one_short_line_of_plain_text() {
     let plain = plain_name(HOSTILE);
@@ -331,6 +339,7 @@ fn names_are_one_short_line_of_plain_text() {
     assert_eq!(plain_name(" \n\t "), "");
 }
 
+// Regression: Untrusted transcript names must never inject text into finding titles or steps.
 #[test]
 fn a_hostile_name_stays_out_of_the_title_and_the_step() {
     let long = "y".repeat(10_000);

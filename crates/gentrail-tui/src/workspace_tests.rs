@@ -1,6 +1,5 @@
 //! The whole flow through the keys a person presses, against a local server.
 #![cfg(unix)]
-#![allow(clippy::unwrap_used)]
 use super::*;
 use gentrail_core::impact::{Sample, record};
 use gentrail_core::report::Source;
@@ -235,6 +234,7 @@ impl Fixture {
     }
 }
 
+// Integration: Opening the recommendations view never contacts the workspace server until w is pressed.
 #[test]
 fn nothing_is_asked_until_the_view_is_opened() {
     let mut fixture = Fixture::new(sent(), 6, 90);
@@ -486,7 +486,7 @@ fn a_date_from_before_the_change_gives_no_numbers() {
     assert_eq!(outcome["reason"], "reapplied");
 }
 
-/// A workspace cannot put a word on the screen or in a file.
+// Integration: Untrusted server text fields cannot alter rendered TUI screens or written CLAUDE.md files.
 #[test]
 fn text_from_the_server_changes_nothing() {
     let mut extra = sent();
@@ -510,6 +510,7 @@ fn text_from_the_server_changes_nothing() {
     assert_eq!(seen[0], seen[1]);
 }
 
+// Integration: Apply a workspace suggestion with zero local matches and report zero evidence.
 #[test]
 fn a_suggestion_the_scan_did_not_find_can_be_applied() {
     let mut fixture = Fixture::new(sent(), 0, 90);
@@ -520,6 +521,7 @@ fn a_suggestion_the_scan_did_not_find_can_be_applied() {
     assert_eq!(fixture.last_report()["evidence"]["count"], 0);
 }
 
+// Integration: Queue a local approval when the server returns 503 and flush it on the next refresh.
 #[test]
 fn a_change_made_offline_is_sent_the_next_time() {
     let mut fixture = Fixture::new(sent(), 6, 90);
@@ -536,6 +538,7 @@ fn a_change_made_offline_is_sent_the_next_time() {
     assert!(!fixture.draw().contains("Not sent yet"));
 }
 
+// Integration: Detect manual edits and removals in CLAUDE.md and report them to the server.
 #[test]
 fn an_edit_or_removal_by_hand_is_reported() {
     let mut fixture = Fixture::new(sent(), 6, 90);
@@ -557,6 +560,7 @@ fn an_edit_or_removal_by_hand_is_reported() {
     );
 }
 
+// Integration: Send a dismissal to the server and surface a newer server request again.
 #[test]
 fn a_dismissal_is_sent_and_a_newer_request_shows_it_again() {
     let mut fixture = Fixture::new(sent(), 6, 90);
@@ -570,6 +574,7 @@ fn a_dismissal_is_sent_and_a_newer_request_shows_it_again() {
     assert!(fixture.draw().contains("Waiting for your review"));
 }
 
+// Integration: Roll back an applied change, accept a renewed request, and reapply it cleanly.
 #[test]
 fn an_undone_change_that_is_sent_again_waits_for_review() {
     let mut fixture = Fixture::new(sent(), 6, 90);
@@ -591,6 +596,7 @@ fn an_undone_change_that_is_sent_again_waits_for_review() {
     assert!(fixture.draw().contains("Applied, checked"));
 }
 
+// Regression: Clamp dismissal timestamps so clock skew never records a dismissal older than its request.
 #[test]
 fn a_dismissal_is_never_older_than_the_request_it_answers() {
     // The web sent it within the same second, or its clock is ahead.
@@ -603,6 +609,7 @@ fn a_dismissal_is_never_older_than_the_request_it_answers() {
     assert!(time(report["dismissal"]["at"].as_str().unwrap()) >= time(at));
 }
 
+// Integration: Keep local CLAUDE.md intact when the server reports a web-side dismissal.
 #[test]
 fn a_dismissal_on_the_web_leaves_an_applied_change() {
     let mut fixture = Fixture::new(sent(), 6, 150);
@@ -618,6 +625,7 @@ fn a_dismissal_on_the_web_leaves_an_applied_change() {
     assert!(fixture.file().is_some());
 }
 
+// Integration: Report unknown suggestion kinds as unsupported without displaying server text or writing files.
 #[test]
 fn an_unknown_kind_is_reported_without_its_text() {
     let mut unknown = sent();
@@ -636,6 +644,7 @@ fn an_unknown_kind_is_reported_without_its_text() {
     assert_eq!(fixture.file(), None);
 }
 
+// Integration: Render actionable messages for 404 and 403 workspace responses without sending reports.
 #[test]
 fn an_old_server_or_a_shared_key_is_said_in_words() {
     for (status, words) in [
@@ -651,6 +660,7 @@ fn an_old_server_or_a_shared_key_is_said_in_words() {
     }
 }
 
+// Integration: Repository scope refuses workspace sync and issues no HTTP requests.
 #[test]
 fn a_repository_scope_asks_nothing() {
     let mut fixture = Fixture::new(sent(), 6, 90);

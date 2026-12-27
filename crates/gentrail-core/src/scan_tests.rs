@@ -193,6 +193,7 @@ fn compressed_codex_sessions_count_like_the_original() -> Result<(), Box<dyn std
     Ok(())
 }
 
+// Integration: A truncated .jsonl.zst session is counted as skipped without losing valid sessions across scopes and cache.
 #[test]
 fn a_damaged_compressed_session_only_loses_itself() -> Result<(), Box<dyn std::error::Error>> {
     let header = r#"{"timestamp":"2026-01-03T00:00:00Z","type":"session_meta","payload":{"cwd":"/selected"}}"#;

@@ -652,6 +652,14 @@ dependencies = [
 ]
 
 [[package]]
+name = "gentrail-policy-ratchet"
+version = "0.8.15"
+dependencies = [
+ "serde",
+ "serde_json",
+]
+
+[[package]]
 name = "gentrail-saas"
 version = "0.8.15"
 dependencies = [

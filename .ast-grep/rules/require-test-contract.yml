@@ -15,6 +15,9 @@ rule:
   not:
     any:
       - follows:
+          stopBy:
+            not:
+              kind: line_comment
           kind: line_comment
           regex: '^// (Integration|Exhaustive|Regression): \S'
       - precedes:

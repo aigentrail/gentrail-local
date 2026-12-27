@@ -15,6 +15,11 @@ valid:
     // Regression: A partial frame used to consume the next record.
     #[test]
     fn framing() {}
+  - |
+    // Integration: A wrapped contract comment spanning two lines
+    // still documents the test immediately below it.
+    #[test]
+    fn wrapped_contract() {}
 invalid:
   - '#[test] fn example() {}'
   - 'mod inner { #[ test ] fn example() { assert_eq!(sum(1, 2), 3); } }'
@@ -22,6 +27,11 @@ invalid:
     // Integration:
     #[test]
     fn empty_reason() {}
+  - |
+    // Plain comment without a contract prefix
+    // even across multiple lines.
+    #[test]
+    fn missing_prefix() {}
   - |
     // Integration: These writes share a transaction.
     #[test] fn rollback() {}
