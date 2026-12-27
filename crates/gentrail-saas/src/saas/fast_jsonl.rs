@@ -12,10 +12,86 @@ use serde_json::value::RawValue;
 use std::borrow::Cow;
 use std::fmt;
 
+#[derive(Default)]
+pub(super) enum OptStr<'a> {
+    #[default]
+    Missing,
+    Str(Cow<'a, str>),
+    Invalid,
+}
+
+impl OptStr<'_> {
+    pub fn as_deref(&self) -> Option<&str> {
+        match self {
+            Self::Str(value) => Some(value.as_ref()),
+            Self::Missing | Self::Invalid => None,
+        }
+    }
+
+    pub fn checked(&self) -> Result<Option<&str>, ()> {
+        match self {
+            Self::Missing => Ok(None),
+            Self::Str(value) => Ok(Some(value.as_ref())),
+            Self::Invalid => Err(()),
+        }
+    }
+}
+
+impl<'de: 'a, 'a> Deserialize<'de> for OptStr<'a> {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        struct OptStrVisitor;
+        impl<'de> Visitor<'de> for OptStrVisitor {
+            type Value = OptStr<'de>;
+            fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+                f.write_str("optional string")
+            }
+            fn visit_borrowed_str<E: serde::de::Error>(
+                self,
+                v: &'de str,
+            ) -> Result<Self::Value, E> {
+                Ok(OptStr::Str(Cow::Borrowed(v)))
+            }
+            fn visit_str<E: serde::de::Error>(self, v: &str) -> Result<Self::Value, E> {
+                Ok(OptStr::Str(Cow::Owned(v.to_owned())))
+            }
+            fn visit_string<E: serde::de::Error>(self, v: String) -> Result<Self::Value, E> {
+                Ok(OptStr::Str(Cow::Owned(v)))
+            }
+            fn visit_unit<E: serde::de::Error>(self) -> Result<Self::Value, E> {
+                Ok(OptStr::Missing)
+            }
+            fn visit_none<E: serde::de::Error>(self) -> Result<Self::Value, E> {
+                Ok(OptStr::Missing)
+            }
+            fn visit_bool<E: serde::de::Error>(self, _: bool) -> Result<Self::Value, E> {
+                Ok(OptStr::Invalid)
+            }
+            fn visit_i64<E: serde::de::Error>(self, _: i64) -> Result<Self::Value, E> {
+                Ok(OptStr::Invalid)
+            }
+            fn visit_u64<E: serde::de::Error>(self, _: u64) -> Result<Self::Value, E> {
+                Ok(OptStr::Invalid)
+            }
+            fn visit_f64<E: serde::de::Error>(self, _: f64) -> Result<Self::Value, E> {
+                Ok(OptStr::Invalid)
+            }
+            fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> Result<Self::Value, A::Error> {
+                while seq.next_element::<IgnoredAny>()?.is_some() {}
+                Ok(OptStr::Invalid)
+            }
+            fn visit_map<M: MapAccess<'de>>(self, mut map: M) -> Result<Self::Value, M::Error> {
+                while map.next_entry::<IgnoredAny, IgnoredAny>()?.is_some() {}
+                Ok(OptStr::Invalid)
+            }
+        }
+        deserializer.deserialize_any(OptStrVisitor)
+    }
+}
+
 #[derive(Default, Deserialize)]
 pub(super) struct FastLine<'a> {
-    #[serde(rename = "type", default, borrow, deserialize_with = "de_opt_str")]
-    pub kind: Option<Cow<'a, str>>,
+    #[serde(rename = "type", default, borrow)]
+    pub kind: OptStr<'a>,
     #[serde(default, borrow, deserialize_with = "de_opt_str")]
     pub id: Option<Cow<'a, str>>,
     #[serde(rename = "sessionId", default, borrow, deserialize_with = "de_opt_str")]
@@ -61,8 +137,8 @@ pub(super) struct FastLine<'a> {
         deserialize_with = "de_opt_str"
     )]
     pub parent_session_id_snake: Option<Cow<'a, str>>,
-    #[serde(default, borrow, deserialize_with = "de_opt_str")]
-    pub cwd: Option<Cow<'a, str>>,
+    #[serde(default, borrow)]
+    pub cwd: OptStr<'a>,
     /// Why omp created this session from its parent. Absent in older files.
     #[serde(
         rename = "forkTrigger",
@@ -688,7 +764,7 @@ fn outcome_failed(
         || error_present
 }
 
-fn de_opt_str<'de, D: Deserializer<'de>>(
+pub(super) fn de_opt_str<'de, D: Deserializer<'de>>(
     deserializer: D,
 ) -> Result<Option<Cow<'de, str>>, D::Error> {
     struct StrVisitor;
@@ -776,7 +852,7 @@ fn de_opt_bool<'de, D: Deserializer<'de>>(deserializer: D) -> Result<Option<bool
     deserializer.deserialize_any(BoolVisitor)
 }
 
-fn de_lossy_bool<'de, D: Deserializer<'de>>(deserializer: D) -> Result<bool, D::Error> {
+pub(super) fn de_lossy_bool<'de, D: Deserializer<'de>>(deserializer: D) -> Result<bool, D::Error> {
     Ok(de_opt_bool(deserializer)?.unwrap_or(false))
 }
 

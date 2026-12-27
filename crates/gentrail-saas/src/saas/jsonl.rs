@@ -14,8 +14,10 @@ use super::{
 use gentrail_core::{
     agent::Agent, compressed, report::Source, result_size::result_characters, scope::Scope,
 };
-use serde_json::{Value, json};
+use serde::Deserialize;
+use serde_json::{Value, json, value::RawValue};
 use std::{
+    borrow::Cow,
     collections::{BTreeMap, BTreeSet},
     fs,
     io::{BufRead, BufReader, Read},
@@ -414,11 +416,14 @@ impl<'a> JsonlSessionCollector<'a> {
         }
     }
 
-    fn check_scope(&mut self, line_buf: &[u8]) -> ScopeDecision {
+    fn check_scope_directory(&mut self, directory: Result<Option<&str>, ()>) -> ScopeDecision {
         if matches!(self.ctx.scope, Scope::User) {
             return ScopeDecision::Include;
         }
-        match self.ctx.scope.includes_session(line_buf, self.source) {
+        let Ok(directory) = directory else {
+            return ScopeDecision::ExcludeFile;
+        };
+        match self.ctx.scope.admits_directory(directory) {
             Ok(Some(true)) => {
                 self.admitted = true;
                 ScopeDecision::Include
@@ -427,6 +432,46 @@ impl<'a> JsonlSessionCollector<'a> {
             Ok(None) if !self.admitted => ScopeDecision::SkipRecord,
             Ok(None) => ScopeDecision::Include,
         }
+    }
+
+    fn check_fast_scope(&mut self, rec: &fast_jsonl::FastLine<'_>) -> ScopeDecision {
+        if matches!(self.ctx.scope, Scope::User) {
+            return ScopeDecision::Include;
+        }
+        let Ok(kind) = rec.kind.checked() else {
+            return ScopeDecision::ExcludeFile;
+        };
+        let directory = match self.source {
+            Source::Claude => rec.cwd.checked(),
+            Source::Pi | Source::Omp if kind == Some("session") => rec.cwd.checked(),
+            Source::Codex | Source::Pi | Source::Omp | Source::Agy => Ok(None),
+        };
+        self.check_scope_directory(directory)
+    }
+
+    fn check_codex_scope(&mut self, val: &Value) -> ScopeDecision {
+        if matches!(self.ctx.scope, Scope::User) {
+            return ScopeDecision::Include;
+        }
+        let kind = match val.get("type") {
+            None | Some(Value::Null) => None,
+            Some(Value::String(kind)) => Some(kind.as_str()),
+            Some(_) => return ScopeDecision::ExcludeFile,
+        };
+        let directory = if matches!(kind, Some("session_meta" | "turn_context")) {
+            match val.get("payload") {
+                None | Some(Value::Null) => Ok(None),
+                Some(Value::Object(payload)) => match payload.get("cwd") {
+                    None | Some(Value::Null) => Ok(None),
+                    Some(Value::String(cwd)) => Ok(Some(cwd.as_str())),
+                    Some(_) => Err(()),
+                },
+                Some(_) => Err(()),
+            }
+        } else {
+            Ok(None)
+        };
+        self.check_scope_directory(directory)
     }
 
     fn latch_project(&mut self, cwd: Option<&str>) {
@@ -540,7 +585,7 @@ impl<'a> JsonlSessionCollector<'a> {
         };
         let record_idx = self.turn_idx;
         self.turn_idx += 1;
-        match self.check_scope(line_buf) {
+        match self.check_fast_scope(&rec) {
             ScopeDecision::Include => {}
             ScopeDecision::SkipRecord => return LineDecision::Continue,
             ScopeDecision::ExcludeFile => return LineDecision::ExcludeFile,
@@ -702,13 +747,35 @@ impl<'a> JsonlSessionCollector<'a> {
     }
 
     fn observe_codex_line(&mut self, line_buf: &[u8]) -> LineDecision {
-        let Ok(val) = serde_json::from_slice::<Value>(line_buf) else {
+        let Ok(probe) = serde_json::from_slice::<FastCodexProbe<'_>>(line_buf) else {
             self.lines_not_read += 1;
             return LineDecision::Continue;
         };
         let record_idx = self.turn_idx;
         self.turn_idx += 1;
-        match self.check_scope(line_buf) {
+        if !matches!(self.ctx.scope, Scope::User) && probe.kind.checked().is_err() {
+            return LineDecision::ExcludeFile;
+        }
+        if probe.can_skip_dom() {
+            if !self.admitted {
+                return LineDecision::Continue;
+            }
+            let at_ns = probe
+                .timestamp
+                .as_ref()
+                .and_then(fast_jsonl::FastTimestamp::to_ns)
+                .unwrap_or(self.fallback_ns);
+            let selected = self.window.contains(&at_ns);
+            if probe.skip_without_dom(selected) {
+                self.session.contains_future |= at_ns > *self.window.end();
+                return LineDecision::Continue;
+            }
+        }
+        let Ok(val) = serde_json::from_slice::<Value>(line_buf) else {
+            self.lines_not_read += 1;
+            return LineDecision::Continue;
+        };
+        match self.check_codex_scope(&val) {
             ScopeDecision::Include => {}
             ScopeDecision::SkipRecord => return LineDecision::Continue,
             ScopeDecision::ExcludeFile => return LineDecision::ExcludeFile,
@@ -832,6 +899,86 @@ impl<'a> JsonlSessionCollector<'a> {
                 self.session
                     .record_result(cid, ToolResult::new(tool_failed(block), None));
             }
+        }
+    }
+}
+
+#[derive(Default, Deserialize)]
+struct FastCodexProbe<'a> {
+    #[serde(rename = "type", default, borrow)]
+    kind: fast_jsonl::OptStr<'a>,
+    #[serde(
+        rename = "sessionId",
+        default,
+        borrow,
+        deserialize_with = "fast_jsonl::de_opt_str"
+    )]
+    session_id: Option<Cow<'a, str>>,
+    #[serde(
+        rename = "isSidechain",
+        default,
+        deserialize_with = "fast_jsonl::de_lossy_bool"
+    )]
+    is_sidechain: bool,
+    #[serde(
+        rename = "is_sidechain",
+        default,
+        deserialize_with = "fast_jsonl::de_lossy_bool"
+    )]
+    is_sidechain_snake: bool,
+    #[serde(default, borrow)]
+    timestamp: Option<fast_jsonl::FastTimestamp<'a>>,
+    #[serde(default, borrow)]
+    payload: Option<&'a RawValue>,
+    #[serde(default, borrow)]
+    message: Option<&'a RawValue>,
+}
+
+#[derive(Default, Deserialize)]
+struct CodexPayloadKind<'a> {
+    #[serde(
+        rename = "type",
+        default,
+        borrow,
+        deserialize_with = "fast_jsonl::de_opt_str"
+    )]
+    kind: Option<Cow<'a, str>>,
+}
+
+impl FastCodexProbe<'_> {
+    fn can_skip_dom(&self) -> bool {
+        self.message.is_none()
+            && self.session_id.as_deref().is_none_or(str::is_empty)
+            && !self.is_sidechain
+            && !self.is_sidechain_snake
+            && matches!(self.kind.as_deref(), Some("response_item" | "event_msg"))
+    }
+
+    fn skip_without_dom(&self, selected: bool) -> bool {
+        let payload_kind = self
+            .payload
+            .and_then(|raw| serde_json::from_str::<CodexPayloadKind<'_>>(raw.get()).ok())
+            .and_then(|payload| payload.kind);
+        match (self.kind.as_deref(), payload_kind.as_deref()) {
+            (
+                Some("event_msg"),
+                Some(
+                    "token_count" | "task_complete" | "turn_aborted" | "task_started"
+                    | "user_message",
+                ),
+            ) => false,
+            (
+                Some("response_item"),
+                Some(
+                    "function_call"
+                    | "custom_tool_call"
+                    | "local_shell_call"
+                    | "function_call_output"
+                    | "custom_tool_call_output",
+                ),
+            ) => !selected,
+            (Some("response_item" | "event_msg"), _) => true,
+            _ => false,
         }
     }
 }

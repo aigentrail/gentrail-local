@@ -7,7 +7,7 @@ use gentrail_cel::{Condition, MatchResult, Matcher};
 use gentrail_core::agent::Agent;
 use gentrail_core::scope::{Mode, Scope};
 use gentrail_core::test_signal::Tool;
-use serde::{Deserialize, Serialize};
+use serde::Serialize;
 use serde_json::{Value, json};
 use std::io::Read;
 use std::path::Path;
@@ -19,16 +19,6 @@ pub enum Outcome {
     Allow,
     Warn(String),
     Block(String),
-}
-
-#[derive(Deserialize)]
-struct Input {
-    session_id: Option<Value>,
-    /// Only Codex sends one.
-    turn_id: Option<Value>,
-    hook_event_name: String,
-    tool_name: String,
-    tool_input: Value,
 }
 
 #[derive(Serialize)]
@@ -115,7 +105,7 @@ pub fn agy_for_agent(
             obj.insert("is_subagent".to_owned(), json!(true));
         }
     }
-    match run_for_agent(scope, home, mode, agent, &mut event.to_string().as_bytes()) {
+    match run_for_agent_parsed(scope, home, mode, agent, None, Some(event)) {
         Outcome::Block(reason) => json!({"decision":"deny","reason":reason}),
         Outcome::Warn(reason) => json!({"decision":"ask","reason":reason}),
         Outcome::Allow => json!({}),
@@ -133,9 +123,31 @@ pub fn run_for_agent(
     agent: Option<Agent>,
     input: &mut impl Read,
 ) -> Outcome {
+    let mut raw_input = match read_bounded(input) {
+        Ok(bytes) => bytes,
+        Err(_) => return Outcome::Allow,
+    };
+    // Only a hook that was given nothing to check looks at the environment.
+    if raw_input.is_empty()
+        && let Some(event) = usage_event_from_environment()
+    {
+        raw_input = event;
+    }
+    let raw_json = serde_json::from_slice::<Value>(&raw_input).ok();
+    run_for_agent_parsed(scope, home, mode, agent, Some(&raw_input), raw_json)
+}
+
+fn run_for_agent_parsed(
+    scope: &Scope,
+    home: Option<&Path>,
+    mode: Mode,
+    agent: Option<Agent>,
+    raw_input: Option<&[u8]>,
+    raw_json: Option<Value>,
+) -> Outcome {
     let mut notice = None;
-    let outcome =
-        run_checked(scope, home, mode, agent, input, &mut notice).unwrap_or(Outcome::Allow);
+    let outcome = run_checked(scope, home, mode, agent, raw_input, raw_json, &mut notice)
+        .unwrap_or(Outcome::Allow);
     let (Mode::Enforce, Some(home), Some(notice)) = (mode, home, notice) else {
         return outcome;
     };
@@ -169,44 +181,35 @@ fn run_checked(
     home: Option<&Path>,
     mode: Mode,
     agent: Option<Agent>,
-    input: &mut impl Read,
+    raw_input: Option<&[u8]>,
+    raw_json: Option<Value>,
     notice: &mut Option<Notice>,
 ) -> Result<Outcome, String> {
-    let mut raw_input = read_bounded(input)?;
-    // Only a hook that was given nothing to check looks at the environment.
-    if raw_input.is_empty()
-        && let Some(event) = usage_event_from_environment()
-    {
-        raw_input = event;
-    }
-    let raw_json = serde_json::from_slice::<Value>(&raw_input).unwrap_or_default();
-    let event_name = raw_json["hook_event_name"].as_str();
+    let event_name = raw_json
+        .as_ref()
+        .and_then(|json| json["hook_event_name"].as_str());
     // A finished response is not a tool call, so no rule applies to it.
     if event_name == Some(gentrail_saas::saas::live_usage::EVENT)
         && let (Some(home), Some(agent)) = (home, agent)
     {
-        let _ = gentrail_saas::saas::live_usage::report(home, agent, &raw_input);
+        if let Some(raw) = raw_input {
+            let _ = gentrail_saas::saas::live_usage::report(home, agent, raw);
+        }
         return Ok(Outcome::Allow);
     }
     // The end of a task isn't a tool call either.
     if event_name == Some("Stop")
-        && let (Some(home), Some(agent)) = (home, agent)
+        && let (Some(home), Some(agent), Some(raw_json)) = (home, agent, raw_json.as_ref())
     {
         if let Ok(Some(conn)) = gentrail_saas::saas::Connection::load(home, agent) {
-            gentrail_saas::saas::guard_controls::after_task(home, &conn, &raw_json);
+            gentrail_saas::saas::guard_controls::after_task(home, &conn, raw_json);
         }
         return Ok(Outcome::Allow);
     }
-    let connected = match (home, agent) {
-        (Some(home), Some(agent)) => {
-            serde_json::from_slice::<gentrail_saas::saas::live::Event<'_>>(&raw_input)
-                .ok()
-                .map(|event| (home, agent, event))
-        }
-        _ => None,
-    };
     if let Some(event_name @ ("PostToolUse" | "PostToolUseFailure")) = event_name {
-        if let Some(tool_name) = raw_json["tool_name"].as_str() {
+        if let Some(raw_json) = raw_json.as_ref()
+            && let Some(tool_name) = raw_json["tool_name"].as_str()
+        {
             let session_id = raw_json["session_id"].as_str();
             let tool_input = raw_json.get("tool_input").unwrap_or(&Value::Null);
             let tool_response = raw_json.get("tool_response").unwrap_or(&Value::Null);
@@ -222,27 +225,43 @@ fn run_checked(
             );
             crate::session_guard::observe_post(home, session_id, tool_name, tool_input, &finished);
         }
-        if let Some((home, agent, event)) = &connected
-            && let Ok(Some(conn)) = gentrail_saas::saas::Connection::load(home, *agent)
+        if let (Some(home), Some(agent)) = (home, agent)
+            && let Ok(Some(conn)) = gentrail_saas::saas::Connection::load(home, agent)
         {
-            event.report_result(&conn);
-            if mode == Mode::Enforce {
-                event.count_result(home, &conn);
+            let owned;
+            let bytes = match raw_input {
+                Some(raw) => raw,
+                None => {
+                    owned = raw_json
+                        .as_ref()
+                        .and_then(|json| serde_json::to_vec(json).ok())
+                        .unwrap_or_default();
+                    &owned
+                }
+            };
+            if let Ok(event) = serde_json::from_slice::<gentrail_saas::saas::live::Event<'_>>(bytes)
+            {
+                event.report_result(&conn);
+                if mode == Mode::Enforce {
+                    event.count_result(home, &conn);
+                }
             }
         }
         return Ok(Outcome::Allow);
     }
-    let session_snapshot = serde_json::from_slice::<Input>(&raw_input)
-        .ok()
-        .filter(|parsed| parsed.hook_event_name == "PreToolUse")
-        .map(|parsed| {
-            crate::session_guard::observe_pre(
-                home,
-                parsed.session_id.as_ref().and_then(Value::as_str),
-                &parsed.tool_name,
-                &parsed.tool_input,
-            )
-        });
+    let session_snapshot = raw_json.as_ref().and_then(|parsed| {
+        if parsed.get("hook_event_name").and_then(Value::as_str) != Some("PreToolUse") {
+            return None;
+        }
+        let tool_name = parsed.get("tool_name").and_then(Value::as_str)?;
+        let tool_input = parsed.get("tool_input")?;
+        Some(crate::session_guard::observe_pre(
+            home,
+            parsed.get("session_id").and_then(Value::as_str),
+            tool_name,
+            tool_input,
+        ))
+    });
     let directory = storage(scope, home)?;
     let rules = match open_file(&directory, "rules.json", false) {
         Ok(mut file) => read_bounded(&mut file),
@@ -252,7 +271,7 @@ fn run_checked(
         Err(_) => Err("cannot open the file".into()),
     };
     let mut evaluation = evaluate(
-        &raw_input,
+        raw_json.as_ref(),
         rules,
         scope,
         mode,
@@ -265,14 +284,33 @@ fn run_checked(
         ..Evaluation::default()
     });
     *notice = evaluation.notice.take();
+    // Parse live::Event lazily only on connected Enforce PreToolUse calls.
+    let owned_raw;
+    let connected = if mode == Mode::Enforce
+        && event_name == Some("PreToolUse")
+        && let (Some(home), Some(agent)) = (home, agent)
+    {
+        let bytes = match raw_input {
+            Some(raw) => raw,
+            None => {
+                owned_raw = raw_json
+                    .as_ref()
+                    .and_then(|json| serde_json::to_vec(json).ok())
+                    .unwrap_or_default();
+                &owned_raw
+            }
+        };
+        serde_json::from_slice::<gentrail_saas::saas::live::Event<'_>>(bytes)
+            .ok()
+            .map(|event| (home, agent, event))
+    } else {
+        None
+    };
     // The workspace's controls count every call of a connected hook, also one
     // that a local rule stops.
     let mut connection = None;
     let mut stopped = None;
-    if mode == Mode::Enforce
-        && let Some((home, agent, event)) = &connected
-        && event.hook_event_name == "PreToolUse"
-    {
+    if let Some((home, agent, event)) = &connected {
         connection = gentrail_saas::saas::Connection::load(home, *agent)
             .ok()
             .flatten();
@@ -312,15 +350,12 @@ fn run_checked(
     let Some((home, agent, event)) = connected else {
         return Ok(local_outcome);
     };
-    if mode != Mode::Enforce || event.hook_event_name != "PreToolUse" {
-        return Ok(local_outcome);
-    }
     let mut combined = local_outcome;
     let mut remote = true;
     if let Ok(Some(bundle)) =
         gentrail_saas::saas::PolicyBundle::load_for(home, agent, connection.as_ref())
     {
-        let mut parsed = serde_json::from_slice::<Value>(&raw_input).unwrap_or_else(|_| json!({}));
+        let mut parsed = raw_json.unwrap_or_else(|| json!({}));
         if let Some(snapshot) = session_snapshot
             && let Some(obj) = parsed.as_object_mut()
         {
@@ -461,7 +496,7 @@ fn check_presidio(home: &Path, text: &str) -> Result<bool, String> {
 }
 
 fn evaluate(
-    input: &[u8],
+    input: Option<&Value>,
     rules: Result<Vec<u8>, String>,
     scope: &Scope,
     mode: Mode,
@@ -469,15 +504,24 @@ fn evaluate(
     agent: Option<Agent>,
     session: Option<crate::session_guard::SessionSnapshot>,
 ) -> Result<Evaluation, String> {
-    let input: Input = serde_json::from_slice(input).map_err(|_| "invalid hook input")?;
-    if input.hook_event_name != "PreToolUse"
-        || input.tool_name.is_empty()
-        || input.tool_name.len() > 256
-        || !input.tool_input.is_object()
+    let input = input.ok_or("invalid hook input")?;
+    let hook_event_name = input
+        .get("hook_event_name")
+        .and_then(Value::as_str)
+        .ok_or("invalid hook input")?;
+    let tool_name = input
+        .get("tool_name")
+        .and_then(Value::as_str)
+        .ok_or("invalid hook input")?;
+    let tool_input = input.get("tool_input").ok_or("invalid hook input")?;
+    if hook_event_name != "PreToolUse"
+        || tool_name.is_empty()
+        || tool_name.len() > 256
+        || !tool_input.is_object()
     {
         return Err("unsupported hook event".into());
     }
-    let text = serde_json::to_string(&input.tool_input).map_err(|_| "cannot analyze tool input")?;
+    let text = serde_json::to_string(tool_input).map_err(|_| "cannot analyze tool input")?;
     let pii_detected = gentrail_pii::contains_pii(&text)?
         || match home.map(|root| check_presidio(root, &text)).transpose() {
             Ok(detected) => detected.unwrap_or(false),
@@ -490,22 +534,19 @@ fn evaluate(
             }
         };
     // A hook without a connection isn't told which agent runs it.
-    let codex = agent.map_or(input.turn_id.is_some(), |agent| agent == Agent::Codex);
+    let has_turn_id = input.get("turn_id").is_some_and(|v| !v.is_null());
+    let codex = agent.map_or(has_turn_id, |agent| agent == Agent::Codex);
     let mut event = rule_event(
         codex,
-        &input.tool_name,
-        &input.tool_input,
+        tool_name,
+        tool_input,
         session.unwrap_or_default().to_json(),
     );
     event["pii_detected"] = json!(pii_detected);
     let rules = rules.and_then(|bytes| compile(&bytes));
+    let session_id = input.get("session_id").and_then(Value::as_str);
     let notice = notice(&rules, scope).map(|text| Notice {
-        session: input
-            .session_id
-            .as_ref()
-            .and_then(Value::as_str)
-            .unwrap_or_default()
-            .to_owned(),
+        session: session_id.unwrap_or_default().to_owned(),
         text,
     });
     let mut result = Evaluation {
@@ -543,7 +584,7 @@ fn evaluate(
         // room for one rule. Record the one for Codex if there is one.
         let codex_rule = tag.as_ref().is_some_and(|tag| tag.tool == Tool::Codex);
         if let Some(tag) = tag
-            && tag.tool.hook_name() == input.tool_name
+            && tag.tool.hook_name() == tool_name
             && if codex_rule {
                 codex
             } else {
@@ -557,11 +598,7 @@ fn evaluate(
                     && action == Action::Warn
                     && action > result.action,
                 attempt: if mode == Mode::Enforce && action == Action::Warn {
-                    tag.attempt(
-                        input.session_id.as_ref().and_then(Value::as_str),
-                        operation(&input.tool_name, &input.tool_input),
-                        &input.tool_input,
-                    )
+                    tag.attempt(session_id, operation(tool_name, tool_input), tool_input)
                 } else {
                     None
                 },

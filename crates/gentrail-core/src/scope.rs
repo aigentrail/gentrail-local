@@ -89,10 +89,9 @@ impl Scope {
     // Session metadata is an attribution hint, never a path to open. Unknown
     // formats and ambiguous paths must not silently widen a restricted scope.
     pub fn includes_session(&self, raw: &[u8], source: Source) -> Result<Option<bool>, String> {
-        let root = match self {
-            Self::User => return Ok(Some(true)),
-            Self::Repo(root) | Self::Dir(root) => root,
-        };
+        if matches!(self, Self::User) {
+            return Ok(Some(true));
+        }
         let raw = std::str::from_utf8(raw).map_err(|_| "invalid session scope metadata")?;
         let value: SessionMetadata =
             serde_json::from_str(raw).map_err(|_| "invalid session scope metadata")?;
@@ -106,10 +105,19 @@ impl Scope {
             Source::Pi | Source::Omp if value.kind.as_deref() == Some("session") => value.cwd,
             Source::Codex | Source::Pi | Source::Omp | Source::Agy => None,
         };
+        self.admits_directory(directory.as_deref())
+    }
+
+    /// Check a pre-extracted session directory without re-parsing the record JSON.
+    pub fn admits_directory(&self, directory: Option<&str>) -> Result<Option<bool>, String> {
+        let root = match self {
+            Self::User => return Ok(Some(true)),
+            Self::Repo(root) | Self::Dir(root) => root,
+        };
         let Some(directory) = directory else {
             return Ok(None);
         };
-        let directory = Path::new(&directory);
+        let directory = Path::new(directory);
         if !directory.is_absolute()
             || directory.as_os_str().len() > 4096
             || directory
