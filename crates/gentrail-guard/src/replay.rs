@@ -93,7 +93,8 @@ impl Rule {
         tool_input: &Value,
         session: crate::session_guard::SessionSnapshot,
     ) -> bool {
-        let mut event = crate::hook::rule_event(codex, tool_name, tool_input, session);
+        let mut event =
+            crate::rule_engine::rule_event(codex, tool_name, tool_input, session.to_json());
         if self.reads_pii {
             let found = gentrail_pii::contains_pii(&tool_input.to_string());
             event["pii_detected"] = json!(found.unwrap_or(false));

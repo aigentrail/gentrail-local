@@ -1,58 +1,24 @@
 //! PreToolUse decisions. Hook errors fail open, including audit I/O.
+use crate::rule_engine::{
+    AUDIT, AUDIT_MAX, AUDIT_OLD, Action, Decision, Entry, INPUT_MAX, compile, operation,
+    read_bounded, rule_event,
+};
 use gentrail_cel::{Condition, MatchResult, Matcher};
+use gentrail_core::agent::Agent;
 use gentrail_core::scope::{Mode, Scope};
+use gentrail_core::test_signal::Tool;
 use serde::{Deserialize, Serialize};
-use serde_json::{Value, json, value::RawValue};
+use serde_json::{Value, json};
 use std::io::Read;
 use std::path::Path;
 
-const INPUT_MAX: u64 = 1 << 20;
-const RULES_MAX: usize = 64;
-pub(crate) const AUDIT_MAX: u64 = 8 << 20;
-pub(crate) const AUDIT: &str = "hook-events.jsonl";
-/// The full audit file before the current one.
-pub(crate) const AUDIT_OLD: &str = "hook-events.old.jsonl";
 /// How many rules a notice names.
 const NAMED_MAX: usize = 3;
-
-#[derive(Clone, Copy, Default, PartialEq, Eq, PartialOrd, Ord, Deserialize, Serialize)]
-#[serde(rename_all = "UPPERCASE")]
-enum Action {
-    #[default]
-    Allow,
-    Log,
-    Warn,
-    Block,
-}
 
 pub enum Outcome {
     Allow,
     Warn(String),
     Block(String),
-}
-
-#[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
-struct Rules<'a> {
-    #[serde(borrow)]
-    rules: Vec<&'a RawValue>,
-}
-
-#[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
-struct Rule {
-    #[serde(default)]
-    name: String,
-    #[serde(default)]
-    message: String,
-    action: Action,
-    condition: Value,
-    #[serde(default = "enabled")]
-    enabled: bool,
-}
-
-fn enabled() -> bool {
-    true
 }
 
 #[derive(Deserialize)]
@@ -73,15 +39,15 @@ struct Record {
     pii_detected: bool,
     error: bool,
     #[serde(skip_serializing_if = "Option::is_none")]
-    nix_test: Option<crate::test_rule::Decision>,
+    nix_test: Option<Decision>,
     #[serde(skip_serializing_if = "Option::is_none")]
-    python3: Option<crate::test_rule::Decision>,
+    python3: Option<Decision>,
 }
 
 #[derive(Default)]
 struct Evaluation {
-    python3: Option<crate::test_rule::Decision>,
-    nix_test: Option<crate::test_rule::Decision>,
+    python3: Option<Decision>,
+    nix_test: Option<Decision>,
     action: Action,
     reason: String,
     pii_detected: bool,
@@ -106,7 +72,7 @@ pub fn agy_for_agent(
     scope: &Scope,
     home: Option<&Path>,
     mode: Mode,
-    agent: Option<crate::fix::Agent>,
+    agent: Option<Agent>,
     input: &mut impl Read,
 ) -> Value {
     let Some(payload) = read_bounded(input)
@@ -164,7 +130,7 @@ pub fn run_for_agent(
     scope: &Scope,
     home: Option<&Path>,
     mode: Mode,
-    agent: Option<crate::fix::Agent>,
+    agent: Option<Agent>,
     input: &mut impl Read,
 ) -> Outcome {
     let mut notice = None;
@@ -202,7 +168,7 @@ fn run_checked(
     scope: &Scope,
     home: Option<&Path>,
     mode: Mode,
-    agent: Option<crate::fix::Agent>,
+    agent: Option<Agent>,
     input: &mut impl Read,
     notice: &mut Option<Notice>,
 ) -> Result<Outcome, String> {
@@ -246,7 +212,7 @@ fn run_checked(
             let tool_response = raw_json.get("tool_response").unwrap_or(&Value::Null);
             // As for the other rules, only Codex sends a turn ID.
             let codex = agent.map_or(raw_json["turn_id"].is_string(), |agent| {
-                agent == crate::fix::Agent::Codex
+                agent == Agent::Codex
             });
             let finished = crate::check_result::Finished::hook(
                 event_name == "PostToolUseFailure",
@@ -482,18 +448,6 @@ fn evaluate_policy_bundle(
     (best_action, best_reason, escalate || !enabled)
 }
 
-pub(crate) fn read_bounded(input: &mut impl Read) -> Result<Vec<u8>, String> {
-    let mut bytes = Vec::new();
-    input
-        .take(INPUT_MAX + 1)
-        .read_to_end(&mut bytes)
-        .map_err(|_| "cannot read hook input")?;
-    if bytes.len() as u64 > INPUT_MAX {
-        return Err("hook input limit exceeded".into());
-    }
-    Ok(bytes)
-}
-
 fn check_presidio(home: &Path, text: &str) -> Result<bool, String> {
     let settings = gentrail_core::presidio::Settings::read(home)?;
     if !settings.hooks {
@@ -506,44 +460,13 @@ fn check_presidio(home: &Path, text: &str) -> Result<bool, String> {
     Ok(!client.detect(text)?.is_empty())
 }
 
-/// What a rule can read about a tool call, except `pii_detected`. The replay
-/// uses this too, so a rule finds in the history what it would find live.
-pub(crate) fn rule_event(
-    codex: bool,
-    tool_name: &str,
-    tool_input: &Value,
-    session: crate::session_guard::SessionSnapshot,
-) -> Value {
-    let operation = operation(tool_name, tool_input);
-    let exact = crate::test_rule::ExactTest::detect(operation, Some(tool_input));
-    let mut event = json!({
-        "codex": codex,
-        "direct_python3": crate::test_rule::python3(Some(tool_input)),
-        "direct_test": crate::test_rule::direct(operation),
-        "event_type": "tool_call",
-        "hook_event_name": "PreToolUse",
-        "session": session.to_json(),
-        "tool_input": tool_input,
-        "tool_name": tool_name,
-    });
-    for test in crate::test_rule::ExactTest::ALL {
-        event[test.field()] = json!(exact == Some(test));
-    }
-    event
-}
-
-fn operation(tool_name: &str, tool_input: &Value) -> gentrail_core::analysis::Operation {
-    let class = crate::fix::ToolClass::from_name(tool_name);
-    gentrail_core::analysis::Operation::detect(class, Some(tool_input))
-}
-
 fn evaluate(
     input: &[u8],
     rules: Result<Vec<u8>, String>,
     scope: &Scope,
     mode: Mode,
     home: Option<&Path>,
-    agent: Option<crate::fix::Agent>,
+    agent: Option<Agent>,
     session: Option<crate::session_guard::SessionSnapshot>,
 ) -> Result<Evaluation, String> {
     let input: Input = serde_json::from_slice(input).map_err(|_| "invalid hook input")?;
@@ -567,14 +490,12 @@ fn evaluate(
             }
         };
     // A hook without a connection isn't told which agent runs it.
-    let codex = agent.map_or(input.turn_id.is_some(), |agent| {
-        agent == crate::fix::Agent::Codex
-    });
+    let codex = agent.map_or(input.turn_id.is_some(), |agent| agent == Agent::Codex);
     let mut event = rule_event(
         codex,
         &input.tool_name,
         &input.tool_input,
-        session.unwrap_or_default(),
+        session.unwrap_or_default().to_json(),
     );
     event["pii_detected"] = json!(pii_detected);
     let rules = rules.and_then(|bytes| compile(&bytes));
@@ -613,19 +534,14 @@ fn evaluate(
                 });
             }
         };
-        let decision = if tag
-            .as_ref()
-            .is_some_and(|tag| tag.tool == crate::test_rule::Tool::PiPython)
-        {
+        let decision = if tag.as_ref().is_some_and(|tag| tag.tool == Tool::PiPython) {
             &mut result.python3
         } else {
             &mut result.nix_test
         };
         // The rule for Claude Code matches Codex calls too, and the record has
         // room for one rule. Record the one for Codex if there is one.
-        let codex_rule = tag
-            .as_ref()
-            .is_some_and(|tag| tag.tool == crate::test_rule::Tool::Codex);
+        let codex_rule = tag.as_ref().is_some_and(|tag| tag.tool == Tool::Codex);
         if let Some(tag) = tag
             && tag.tool.hook_name() == input.tool_name
             && if codex_rule {
@@ -634,7 +550,7 @@ fn evaluate(
                 decision.is_none()
             }
         {
-            *decision = Some(crate::test_rule::Decision {
+            *decision = Some(Decision {
                 revision: tag.revision,
                 warned: mode == Mode::Enforce
                     && matched
@@ -699,107 +615,6 @@ fn notice(rules: &Result<Vec<Entry>, String>, scope: &Scope) -> Option<String> {
             named.join(", ")
         )
     })
-}
-
-/// Accepts a file only if every rule can be read. Edits and restores use this,
-/// so they never rewrite or add what the hook would skip.
-pub(crate) fn validate(rules: &[u8]) -> Result<(), String> {
-    for entry in compile(rules)? {
-        entry
-            .rule
-            .map_err(|reason| format!("{}: {reason}", entry.label))?;
-    }
-    Ok(())
-}
-
-/// For each rule in the file, why the hook can't read it.
-pub(crate) fn unreadable(rules: &[u8]) -> Result<Vec<Option<String>>, String> {
-    let entries = compile(rules)?.into_iter();
-    Ok(entries.map(|entry| entry.rule.err()).collect())
-}
-
-type Compiled = (Action, String, Matcher, Option<crate::test_rule::Tag>);
-
-/// A rule in the file.
-struct Entry {
-    /// Its name, or its position if it has no usable one.
-    label: String,
-    enabled: bool,
-    /// `None` for a rule that is switched off.
-    rule: Result<Option<Compiled>, String>,
-}
-
-fn compile(rules: &[u8]) -> Result<Vec<Entry>, String> {
-    let file: Rules<'_> =
-        serde_json::from_slice(rules).map_err(|_| "it is not a valid list of rules")?;
-    if file.rules.len() > RULES_MAX {
-        return Err(format!("it has more than {RULES_MAX} rules"));
-    }
-    Ok(file
-        .rules
-        .into_iter()
-        .enumerate()
-        .map(|(index, raw)| {
-            let fields = serde_json::from_str::<Value>(raw.get()).unwrap_or_default();
-            let label = fields["name"]
-                .as_str()
-                .filter(|name| !name.trim().is_empty() && explains(name, 128))
-                .map_or_else(
-                    || format!("rule {}", index + 1),
-                    |name| format!("rule \"{name}\""),
-                );
-            Entry {
-                label,
-                enabled: fields["enabled"] != false,
-                rule: compile_rule(raw),
-            }
-        })
-        .collect())
-}
-
-fn explains(text: &str, max: usize) -> bool {
-    text.len() <= max && !text.chars().any(char::is_control)
-}
-
-fn compile_rule(raw: &RawValue) -> Result<Option<Compiled>, String> {
-    let rule: Rule = serde_json::from_str(raw.get())
-        .map_err(|_| "it has an unknown, missing or invalid field")?;
-    if !explains(&rule.name, 128) || !explains(&rule.message, 512) {
-        return Err("its name or message is too long or has control characters".into());
-    }
-    let condition = rule.condition.as_object().ok_or("invalid condition")?;
-    if condition.keys().any(|key| {
-        !matches!(
-            key.as_str(),
-            "cel" | "event_type" | "operator" | "field_checks" | "quota"
-        )
-    }) {
-        return Err("unknown field in the condition".into());
-    }
-    let mut condition: Condition =
-        serde_json::from_value(rule.condition).map_err(|_| "invalid condition")?;
-    if let Some(cel) = crate::test_rule::Tool::upgrade(&condition.cel) {
-        condition.cel = cel;
-    }
-    if !condition.operator.is_empty()
-        && !condition.operator.eq_ignore_ascii_case("AND")
-        && !condition.operator.eq_ignore_ascii_case("OR")
-    {
-        return Err("invalid operator in the condition".into());
-    }
-    if !rule.enabled {
-        return Ok(None);
-    }
-    let tag = crate::test_rule::Tag::parse(&rule.name);
-    let matcher = Matcher::new(&condition)?;
-    let reason = if !rule.message.trim().is_empty() {
-        rule.message
-    } else if !rule.name.trim().is_empty() {
-        rule.name
-    } else {
-        "Review the proposed tool call against the configured safety policy.".into()
-    };
-    Ok(Some((rule.action, reason, matcher, tag)))
 }
 
 fn storage(scope: &Scope, home: Option<&Path>) -> Result<cap_std::fs::Dir, String> {

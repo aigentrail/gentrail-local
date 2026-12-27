@@ -1,8 +1,8 @@
 //! User-wide protection hooks are independent of scoped rule enforcement.
 use crate::activity::{self, Event};
-use crate::hook;
 use crate::hooks::{self, Action, Agent, State};
 use crate::protection::Mode;
+use crate::rule_engine;
 use gentrail_core::hook_files::Target;
 use gentrail_core::presidio;
 use gentrail_core::scope::Scope;
@@ -567,7 +567,7 @@ impl Check {
         input: &mut impl Read,
     ) -> Option<Value> {
         let (event, _, matcher) = self.binding();
-        let payload = hook::read_bounded(input)
+        let payload = rule_engine::read_bounded(input)
             .ok()
             .and_then(|bytes| serde_json::from_slice::<Value>(&bytes).ok());
         let agy = matches!(self, Self::Invocation | Self::AgyInput | Self::AgyOutput);

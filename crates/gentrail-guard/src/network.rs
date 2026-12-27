@@ -14,7 +14,7 @@ pub(crate) fn validate_endpoint(value: &str) -> Result<(), String> {
     Ok(())
 }
 
-fn client(redirects: u32) -> ureq::Agent {
+pub(crate) fn client(redirects: u32) -> ureq::Agent {
     ureq::Agent::config_builder()
         .https_only(true)
         .proxy(None)
@@ -44,21 +44,6 @@ pub(crate) fn get(url: &str, limit: u64) -> Result<Vec<u8>, String> {
         .limit(limit)
         .read_to_vec()
         .map_err(|_| "release response failed or exceeded its size limit".into())
-}
-
-// A fresh agent has no stale pooled connection to replay. Mutation redirects
-// are disabled, and neither credentials nor response bodies are retained.
-pub(crate) fn post(upload: crate::connect::ApprovedUpload<'_>) -> Result<(), String> {
-    let (endpoint, payload) = upload.into_parts();
-    let response = client(0)
-        .post(endpoint)
-        .header("Content-Type", "application/json")
-        .send(payload)
-        .map_err(|_| "summary upload failed. No automatic retry was performed")?;
-    if !response.status().is_success() {
-        return Err("summary receiver refused the request. Nothing was retried".into());
-    }
-    Ok(())
 }
 
 #[cfg(test)]

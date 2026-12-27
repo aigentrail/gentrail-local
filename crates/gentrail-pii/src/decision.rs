@@ -8,8 +8,9 @@
 //! Stored history doesn't use this. Its arguments must stay the same between
 //! imports.
 
-use crate::sanitize::mask_arg_string;
+use crate::sanitize::{mask_arg_string, sanitize_args};
 use regex::bytes::{Regex, RegexBuilder};
+use serde_json::Value;
 use std::sync::LazyLock;
 
 /// What the text of an argument is written in.
@@ -167,9 +168,21 @@ fn has_condition(statement: &[u8], rest: &[u8]) -> bool {
             .is_some_and(|word| word.eq_ignore_ascii_case(b"where"))
 }
 
+/// Like `sanitize_tool_args`, for a policy decision only. A dangerous operation
+/// that the shortened command would hide is named at its end.
+pub fn sanitize_decision_args(client: &str, args: &Value) -> Value {
+    sanitize_args(client, args, |key, command, limit| {
+        let language = match key.to_ascii_lowercase().as_str() {
+            "query" | "sql" | "statement" => Language::Sql,
+            _ => Language::Shell,
+        };
+        shorten(language, command, limit)
+    })
+}
+
 /// Masks and cuts a command to `max` characters. A dangerous operation that
 /// would be lost is named at the end.
-pub(crate) fn shorten(language: Language, raw: &str, max: usize) -> String {
+fn shorten(language: Language, raw: &str, max: usize) -> String {
     let masked = mask_arg_string(raw);
     if masked == raw && masked.chars().count() <= max {
         return masked;

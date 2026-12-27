@@ -1,6 +1,6 @@
 //! Versioned logical backups. Only local, compiled-in names enter SQL. No archive
 //! can supply a file path, executable, service endpoint, consent record or query.
-use crate::hook;
+use crate::rule_engine;
 use gentrail_core::history::History;
 use gentrail_core::hook_files::{self, Target};
 use rusqlite::{
@@ -57,7 +57,7 @@ pub fn save(home: &Path, path: &Path) -> Result<(), String> {
         .transpose()?
         .flatten();
     if let Some(bytes) = &rules {
-        hook::validate(bytes)?;
+        rule_engine::validate(bytes)?;
     }
     let rules = rules
         .as_deref()
@@ -189,7 +189,7 @@ pub fn restore(home: &Path, path: &Path, replace: bool) -> Result<(), String> {
     }
     let rules: Option<String> = serde_json::from_str(&line()?).map_err(|_| INVALID)?;
     if let Some(text) = &rules {
-        hook::validate(text.as_bytes())?;
+        rule_engine::validate(text.as_bytes())?;
     }
     let home = home.canonicalize().map_err(|_| DATABASE)?;
     let mut history = open(&home)?;

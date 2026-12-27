@@ -34,7 +34,7 @@ pub fn run(report: &Report, options: Options, console: &mut Console<'_>) -> Resu
     writeln!(console.notice, "Local summary: {}", saved.display())
         .map_err(|_| "cannot write summary location")?;
     if let Some(upload) = preview(&payload, &options, console)? {
-        network::post(upload)?;
+        post(upload)?;
         writeln!(
             console.notice,
             "Summary uploaded once. No connection or automatic sync was installed."
@@ -117,15 +117,30 @@ fn save_summary(payload: &[u8], output: Option<&Path>) -> Result<PathBuf, String
 }
 
 /// Only a successful preview and consent can produce this single-use request.
-pub(crate) struct ApprovedUpload<'a> {
+struct ApprovedUpload<'a> {
     endpoint: &'a str,
     payload: &'a [u8],
 }
 
 impl<'a> ApprovedUpload<'a> {
-    pub(crate) fn into_parts(self) -> (&'a str, &'a [u8]) {
+    fn into_parts(self) -> (&'a str, &'a [u8]) {
         (self.endpoint, self.payload)
     }
+}
+
+// A fresh agent has no stale pooled connection to replay. Mutation redirects
+// are disabled, and neither credentials nor response bodies are retained.
+fn post(upload: ApprovedUpload<'_>) -> Result<(), String> {
+    let (endpoint, payload) = upload.into_parts();
+    let response = network::client(0)
+        .post(endpoint)
+        .header("Content-Type", "application/json")
+        .send(payload)
+        .map_err(|_| "summary upload failed. No automatic retry was performed")?;
+    if !response.status().is_success() {
+        return Err("summary receiver refused the request. Nothing was retried".into());
+    }
+    Ok(())
 }
 
 fn preview<'a>(

@@ -1,8 +1,8 @@
 //! Bounded policy templates. Neither transcripts nor pi can supply CEL or an action.
-use crate::{hook, hooks};
-use gentrail_core::analysis::{Operation, TestEnvironment};
+use crate::hooks;
+use crate::rule_engine::{self, Attempt, Decision, Tag};
 use gentrail_core::scope::{Mode, Scope};
-use serde::{Deserialize, Serialize};
+use serde::Deserialize;
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use std::path::{Path, PathBuf};
@@ -19,93 +19,6 @@ pub fn tool_agent(tool: Tool) -> hooks::Agent {
     }
 }
 
-pub(crate) struct Tag {
-    pub tool: Tool,
-    pub revision: u64,
-}
-impl Tag {
-    pub fn parse(name: &str) -> Option<Self> {
-        if let Some(suffix) = name.strip_prefix("gentrail:python3:v1:bash:") {
-            return Some(Self {
-                tool: Tool::PiPython,
-                revision: suffix.split(':').next()?.parse().ok()?,
-            });
-        }
-        let mut parts = name.strip_prefix("gentrail:nix-tests:v1:")?.split(':');
-        let tool = match parts.next()? {
-            "Bash" => Tool::Claude,
-            "bash" => Tool::Pi,
-            "exec_command" => Tool::Codex,
-            _ => return None,
-        };
-        Some(Self {
-            tool,
-            revision: parts.next()?.parse().ok()?,
-        })
-    }
-}
-#[derive(Serialize, Deserialize)]
-pub(crate) struct Decision {
-    pub revision: u64,
-    pub matched: bool,
-    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
-    pub warned: bool,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub attempt: Option<Attempt>,
-}
-
-// Compare only consecutive shell calls in one session. Never join on tool name
-// alone: a different test, another session or a later retry is not a correction.
-#[derive(Serialize, Deserialize)]
-pub(crate) struct Attempt {
-    session: u64,
-    target: Option<u64>,
-    time: i64,
-    wrapped: bool,
-}
-impl Tag {
-    pub fn attempt(
-        &self,
-        session: Option<&str>,
-        operation: Operation,
-        input: &Value,
-    ) -> Option<Attempt> {
-        let session = session.filter(|id| !id.is_empty() && id.len() <= 512)?;
-        let key = |bytes: &[u8]| {
-            let hash = Sha256::new()
-                .chain_update(self.revision.to_le_bytes())
-                .chain_update(session.as_bytes())
-                .chain_update([0])
-                .chain_update(bytes)
-                .finalize();
-            let mut key = [0; 8];
-            key.copy_from_slice(&hash[..8]);
-            u64::from_le_bytes(key)
-        };
-        let (target, wrapped) = if self.tool == Tool::PiPython {
-            let cmd = input.get("command")?.as_str()?.trim();
-            let python = cmd
-                .strip_prefix("nix develop -c ")
-                .or_else(|| cmd.strip_prefix("nix develop --command "));
-            let command = python.unwrap_or(cmd).trim_start();
-            (
-                (command.split_ascii_whitespace().next() == Some("python3"))
-                    .then(|| key(command.as_bytes())),
-                python.is_some(),
-            )
-        } else if let Operation::TestRun(signature, environment) = operation {
-            (Some(key(&signature)), environment == TestEnvironment::Nix)
-        } else {
-            (None, false)
-        };
-        Some(Attempt {
-            session: key(&[]),
-            target,
-            time: chrono::DateTime::<chrono::Utc>::from(std::time::SystemTime::now()).timestamp(),
-            wrapped,
-        })
-    }
-}
 #[derive(Default)]
 struct FollowUps {
     pending: std::collections::HashMap<u64, Attempt>,
@@ -220,7 +133,7 @@ impl Policy {
             .transpose()?
             .flatten();
         let document: Value = if let Some(bytes) = &before {
-            hook::validate(bytes)?;
+            rule_engine::validate(bytes)?;
             serde_json::from_slice(bytes).map_err(|_| "Invalid rules.json")?
         } else {
             json!({"rules":[]})
@@ -313,7 +226,7 @@ impl Policy {
         let directory =
             gentrail_core::scan::open_home(parent).map_err(|_| "Cannot access audit directory")?;
         let mut files = Vec::new();
-        for name in [hook::AUDIT_OLD, hook::AUDIT] {
+        for name in [rule_engine::AUDIT_OLD, rule_engine::AUDIT] {
             let options = &mut gentrail_core::hook_files::private_options();
             let file = match directory.open_with(name, options.read(true)) {
                 Ok(file) => file,
@@ -321,10 +234,10 @@ impl Policy {
                 _ => return Err("Cannot open hook audit".into()),
             };
             let metadata = file.metadata().map_err(|_| "Cannot inspect audit")?;
-            if !metadata.is_file() || metadata.len() > hook::AUDIT_MAX {
+            if !metadata.is_file() || metadata.len() > rule_engine::AUDIT_MAX {
                 return Err("Hook audit unavailable".into());
             }
-            files.push(BufReader::new(file.take(hook::AUDIT_MAX)));
+            files.push(BufReader::new(file.take(rule_engine::AUDIT_MAX)));
         }
         if files.is_empty() {
             return Ok("No hook events recorded yet.".into());
@@ -404,7 +317,7 @@ impl Policy {
         }
         let bytes =
             serde_json::to_vec_pretty(&self.document).map_err(|_| "Cannot encode policy")?;
-        hook::validate(&bytes)?;
+        rule_engine::validate(&bytes)?;
         let file = gentrail_core::hook_files::Target::open(&self.path, true, true)?
             .ok_or("Cannot open rule file")?;
         let after = Some(bytes);
@@ -432,7 +345,7 @@ impl Policy {
 #[allow(clippy::unwrap_used)]
 mod properties {
     use super::*;
-    use crate::hook::Outcome;
+    use crate::hook::{self, Outcome};
     use hegel::{TestCase, generators as gs};
     use std::fs;
 
@@ -755,8 +668,8 @@ mod properties {
                 );
                 assert_eq!(policy.audit().unwrap(), expected);
                 // The full file before the current one counts too.
-                let log = path.with_file_name(hook::AUDIT);
-                let old = path.with_file_name(hook::AUDIT_OLD);
+                let log = path.with_file_name(rule_engine::AUDIT);
+                let old = path.with_file_name(rule_engine::AUDIT_OLD);
                 fs::rename(&log, &old).unwrap();
                 assert_eq!(policy.audit().unwrap(), expected);
                 fs::rename(&old, &log).unwrap();

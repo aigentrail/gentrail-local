@@ -193,7 +193,7 @@ impl TextCheck {
     }
     pub fn run(self, home: &Path, input: &mut impl std::io::Read) -> Result<String, String> {
         let result = (|| {
-            let bytes = crate::hook::read_bounded(input)?;
+            let bytes = crate::rule_engine::read_bounded(input)?;
             let text = std::str::from_utf8(&bytes).map_err(|_| "invalid text")?;
             let findings = pii::detect(text)?;
             let output = if matches!(self.action, Action::Redact) {

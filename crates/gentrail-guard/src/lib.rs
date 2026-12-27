@@ -16,6 +16,7 @@ pub mod mcp;
 mod network;
 pub mod protection;
 pub mod replay;
+mod rule_engine;
 pub mod session_guard;
 pub mod status_line;
 pub mod test_rule;

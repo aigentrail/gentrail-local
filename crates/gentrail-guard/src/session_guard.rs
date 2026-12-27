@@ -538,7 +538,7 @@ fn edit_rules<R>(
     };
     let mut document: Value = match before.as_deref() {
         Some(bytes) => {
-            crate::hook::validate(bytes)?;
+            crate::rule_engine::validate(bytes)?;
             serde_json::from_slice(bytes).map_err(|_| "invalid rules.json")?
         }
         None => json!({"rules": []}),
@@ -554,7 +554,7 @@ fn edit_rules<R>(
         let mut encoded =
             serde_json::to_vec_pretty(&document).map_err(|_| "cannot encode rules")?;
         encoded.push(b'\n');
-        crate::hook::validate(&encoded)?;
+        crate::rule_engine::validate(&encoded)?;
         target.replace(&before, &Some(encoded))?;
     }
     Ok((path, result, total_rules))
@@ -662,7 +662,7 @@ pub fn list_rules(home: &Path, scope: &Scope) -> Result<(PathBuf, Vec<RuleSummar
     let Some(bytes) = target.read()? else {
         return Ok((path, Vec::new()));
     };
-    let errors = crate::hook::unreadable(&bytes)?;
+    let errors = crate::rule_engine::unreadable(&bytes)?;
     let document: Value = serde_json::from_slice(&bytes).map_err(|_| "invalid rules.json")?;
     let rules = document["rules"]
         .as_array()

@@ -1,6 +1,5 @@
 //! Tool-argument filtering and PII/secret redaction for transcript and OTLP emitters.
 
-use crate::decision::{self, Language};
 use serde_json::{Value, json};
 use std::sync::OnceLock;
 
@@ -144,19 +143,7 @@ pub fn sanitize_tool_args(client: &str, args: &Value) -> Value {
     })
 }
 
-/// Like `sanitize_tool_args`, for a policy decision only. A dangerous operation
-/// that the shortened command would hide is named at its end.
-pub fn sanitize_decision_args(client: &str, args: &Value) -> Value {
-    sanitize_args(client, args, |key, command, limit| {
-        let language = match key.to_ascii_lowercase().as_str() {
-            "query" | "sql" | "statement" => Language::Sql,
-            _ => Language::Shell,
-        };
-        decision::shorten(language, command, limit)
-    })
-}
-
-fn sanitize_args(
+pub(crate) fn sanitize_args(
     client: &str,
     args: &Value,
     shorten_command: impl Fn(&str, &str, usize) -> String,
