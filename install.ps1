@@ -17,8 +17,8 @@ try {
     # PowerShell 7 on modern platforms negotiates TLS 1.2+ by default.
 }
 
-$PinnedVersion = "v0.8.15"
-$PinnedDigest = "ce78461d9cc8fa137be0b230ba674bc88f708437f2fb887f22c2b4b02c58b381"
+$PinnedVersion = "v0.8.16"
+$PinnedDigest = "c57d6aa12b4e5abd159d700f7bbf256dbc3d01f140aa0f4e038cfafa9f0dbfee"
 $RepoBase = "https://github.com/aigentrail/gentrail-local/releases/download"
 $LatestApi = "https://api.github.com/repos/aigentrail/gentrail-local/releases/latest"
 
