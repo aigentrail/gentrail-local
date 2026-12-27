@@ -100,9 +100,24 @@ jobs:
           save-if: ${{ github.event_name != 'pull_request' && github.ref == 'refs/heads/main' }}
       - name: Test
         # Saved test credentials must not land in the runner's keychain.
+        # Full cross-platform property and parity suites run in Linux Bazel;
+        # macOS exercises library/CLI unit tests plus OS, keychain, symlink,
+        # installer, hook, and TUI process boundaries.
         env:
           GENTRAIL_CREDSTORE: file
-        run: cargo test --locked --all-targets
+        run: |
+          cargo test --locked --workspace --lib --bins
+          cargo test --locked -p gentrail-local \
+            --test cli \
+            --test fix \
+            --test hook_cli \
+            --test harness_hooks \
+            --test onboarding_e2e \
+            --test pinned_install \
+            --test tui_cli \
+            --test connect \
+            --test scopes_modes \
+            --test backup
       - name: CLI smoke check
         shell: bash
         run: |

@@ -1042,7 +1042,7 @@ impl Sequence {
                             self.matches.push(Pattern::NixTestRecovery);
                         }
                     }
-                    _ => {}
+                    (TestEnvironment::Direct, false) | (TestEnvironment::Nix, true) => {}
                 }
                 Operation::Test
             }
@@ -1112,7 +1112,17 @@ impl Sequence {
                 Operation::Shell if previous.attempts >= 3 => {
                     self.matches.push(Pattern::RetryRecovery)
                 }
-                _ => {}
+                Operation::Test
+                | Operation::TestRun(_, _)
+                | Operation::Shell
+                | Operation::Read
+                | Operation::Search
+                | Operation::Edit
+                | Operation::Format
+                | Operation::Generate
+                | Operation::FormatTest
+                | Operation::GenerateTest
+                | Operation::Other => {}
             }
         }
         self.workflow = match (&self.workflow, operation) {

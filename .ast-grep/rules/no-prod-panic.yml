@@ -7,6 +7,7 @@ message: >-
 files:
   - src/**/*.rs
   - crates/*/src/**/*.rs
+  - tools/*/src/**/*.rs
 ignores:
   - src/**/*_tests.rs
   - crates/*/src/**/*_tests.rs

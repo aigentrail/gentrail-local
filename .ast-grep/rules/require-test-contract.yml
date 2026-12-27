@@ -7,6 +7,7 @@ message: >-
 files:
   - src/**/*.rs
   - crates/*/src/**/*.rs
+  - tools/*/src/**/*.rs
 rule:
   kind: attribute_item
   has:
