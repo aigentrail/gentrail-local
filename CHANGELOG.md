@@ -8,6 +8,8 @@ and this project adheres to
 
 ## [Unreleased]
 
+## [0.8.16] - 2026-12-27
+
 ### Added
 
 - A scan now names work that an agent did again in the same session: the same
@@ -18,6 +20,11 @@ and this project adheres to
   your computer, and nothing new is uploaded. The next scan reads your sessions
   again. Not every agent records enough for each of them. See
   [Work that was done again](docs/guide.md#work-that-was-done-again).
+
+### Changed
+
+- The downloads for macOS and Windows are built with a new toolchain. Installing
+  and updating work as before.
 
 ## [0.8.15] - 2026-12-26
 
