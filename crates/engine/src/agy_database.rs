@@ -7,7 +7,6 @@
 
 use crate::agy::AgyImportAccumulator;
 use crate::agy_proto_stream::{decode_gen_metadata_stream, decode_step_stream};
-use crate::copies::Copied;
 use crate::records::RecordState;
 use crate::report::Report;
 use rusqlite::config::DbConfig;
@@ -452,9 +451,9 @@ pub(crate) fn scan_path(
     report: &mut Report,
     history: &mut Option<Vec<crate::events::Event>>,
     detector: Option<crate::records::ScanDetector>,
-    copied: &Copied,
+    is_copy: &dyn Fn(u64) -> bool,
 ) -> Result<(), String> {
-    scan_path_incremental(path, report, history, detector, None, copied).map(|_| ())
+    scan_path_incremental(path, report, history, detector, None, is_copy).map(|_| ())
 }
 
 /// Calls `visit` with the place of each step and with what identifies it, until it
@@ -509,7 +508,7 @@ pub(crate) fn scan_path_incremental(
     history: &mut Option<Vec<crate::events::Event>>,
     detector: Option<crate::records::ScanDetector>,
     resume: Option<SqliteResume>,
-    copied: &Copied,
+    is_copy: &dyn Fn(u64) -> bool,
 ) -> Result<SqliteScanOutcome, String> {
     let opened = open_database(path)?;
     scan_connection(
@@ -519,7 +518,7 @@ pub(crate) fn scan_path_incremental(
         history,
         detector,
         resume,
-        copied,
+        is_copy,
     )
 }
 
@@ -530,7 +529,7 @@ fn scan_connection(
     history: &mut Option<Vec<crate::events::Event>>,
     detector: Option<crate::records::ScanDetector>,
     resume: Option<SqliteResume>,
-    copied: &Copied,
+    is_copy: &dyn Fn(u64) -> bool,
 ) -> Result<SqliteScanOutcome, String> {
     if !has_regular_table(connection, watchdog, "steps")? {
         report.coverage.unsupported_files += 1;
@@ -619,7 +618,7 @@ fn scan_connection(
         }
         previous = Some(index);
         prefix_count += 1;
-        state.is_copy = copied.contains(index as u64);
+        state.is_copy = is_copy(index as u64);
         let kind = row
             .get_ref(2)
             .ok()
@@ -884,7 +883,7 @@ fn hook_trajectory_id(home: &Path, conversation: &str) -> Option<String> {
     }
     let home = home.canonicalize().ok()?;
     let mut found = None;
-    for root in crate::scan::roots(crate::report::Source::Agy) {
+    for root in crate::transcript_files::roots(crate::report::Source::Agy) {
         let Ok(folder) = home.join(root).canonicalize() else {
             continue;
         };

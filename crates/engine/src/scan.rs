@@ -9,8 +9,8 @@ use crate::pii::RECORD_BYTES_MAX;
 use crate::report::{Counts, Coverage, Projects, Report, Source};
 use crate::scope::Scope;
 use crate::transcript_files::{
-    ANALYSIS_VERSION, Budget, DEPTH_MAX, READ_FAILED, TranscriptFormat, excluded_entry,
-    fingerprint, open_transcript, transcript_format,
+    ANALYSIS_VERSION, Budget, DEPTH_MAX, READ_FAILED, ROOTS, TranscriptFormat, excluded_entry,
+    fingerprint, open_transcript, roots, transcript_format,
 };
 use cap_fs_ext::DirExt;
 use cap_std::fs::Dir;
@@ -130,52 +130,6 @@ pub fn discover(home: &Path) -> Vec<Source> {
                 .any(|(parts, s)| s == source && open_root(&dir, parts).is_ok())
         })
         .collect()
-}
-
-const ROOTS: &[(&[&str], Source)] = &[
-    (&[".claude", "projects"], Source::Claude),
-    (&[".config", "claude", "projects"], Source::Claude),
-    (
-        &["Library", "Application Support", "Claude", "projects"],
-        Source::Claude,
-    ),
-    (&[".codex", "sessions"], Source::Codex),
-    (&[".codex", "archived_sessions"], Source::Codex),
-    (&[".config", "codex", "sessions"], Source::Codex),
-    (&[".config", "codex", "archived_sessions"], Source::Codex),
-    (
-        &["Library", "Application Support", "codex", "sessions"],
-        Source::Codex,
-    ),
-    (&[".pi", "agent", "sessions"], Source::Pi),
-    (&[".config", "pi", "sessions"], Source::Pi),
-    (
-        &["Library", "Application Support", "pi", "sessions"],
-        Source::Pi,
-    ),
-    (&[".omp", "agent", "sessions"], Source::Omp),
-    (&[".config", "omp", "sessions"], Source::Omp),
-    (
-        &["Library", "Application Support", "omp", "sessions"],
-        Source::Omp,
-    ),
-    (
-        &[".gemini", "antigravity-cli", "conversations"],
-        Source::Agy,
-    ),
-    (&[".gemini", "antigravity", "conversations"], Source::Agy),
-    (
-        &[".gemini", "antigravity-ide", "conversations"],
-        Source::Agy,
-    ),
-];
-
-/// The session folders of an agent, below the home directory.
-pub(crate) fn roots(source: Source) -> impl Iterator<Item = std::path::PathBuf> {
-    ROOTS
-        .iter()
-        .filter(move |(_, agent)| *agent == source)
-        .map(|(components, _)| components.iter().collect())
 }
 
 fn open_root(home: &Dir, components: &[&str]) -> io::Result<Dir> {
@@ -580,7 +534,7 @@ impl SessionFile<'_> {
                     &mut selected,
                     &mut None,
                     None,
-                    self.copied,
+                    &|step| self.copied.contains(step),
                 )?;
             }
         }
@@ -795,7 +749,7 @@ fn process_pending_transcript(
                 &mut events,
                 None,
                 sqlite_resume,
-                &item.copied,
+                &|step| item.copied.contains(step),
             ) {
                 Ok(outcome) => {
                     resumed = outcome.resumed;
@@ -1143,7 +1097,7 @@ fn scan_directory(
                         target,
                         &mut events,
                         detector,
-                        &copied,
+                        &|step| copied.contains(step),
                     )
                     .is_err()
                     {

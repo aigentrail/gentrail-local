@@ -12,6 +12,52 @@ pub(crate) const ANALYSIS_VERSION: &str = "analysis-v45";
 pub(crate) const DEPTH_MAX: u32 = 32;
 pub(crate) const READ_FAILED: &str = "local scan transcript read failed";
 
+pub(crate) const ROOTS: &[(&[&str], Source)] = &[
+    (&[".claude", "projects"], Source::Claude),
+    (&[".config", "claude", "projects"], Source::Claude),
+    (
+        &["Library", "Application Support", "Claude", "projects"],
+        Source::Claude,
+    ),
+    (&[".codex", "sessions"], Source::Codex),
+    (&[".codex", "archived_sessions"], Source::Codex),
+    (&[".config", "codex", "sessions"], Source::Codex),
+    (&[".config", "codex", "archived_sessions"], Source::Codex),
+    (
+        &["Library", "Application Support", "codex", "sessions"],
+        Source::Codex,
+    ),
+    (&[".pi", "agent", "sessions"], Source::Pi),
+    (&[".config", "pi", "sessions"], Source::Pi),
+    (
+        &["Library", "Application Support", "pi", "sessions"],
+        Source::Pi,
+    ),
+    (&[".omp", "agent", "sessions"], Source::Omp),
+    (&[".config", "omp", "sessions"], Source::Omp),
+    (
+        &["Library", "Application Support", "omp", "sessions"],
+        Source::Omp,
+    ),
+    (
+        &[".gemini", "antigravity-cli", "conversations"],
+        Source::Agy,
+    ),
+    (&[".gemini", "antigravity", "conversations"], Source::Agy),
+    (
+        &[".gemini", "antigravity-ide", "conversations"],
+        Source::Agy,
+    ),
+];
+
+/// The session folders of an agent, below the home directory.
+pub(crate) fn roots(source: Source) -> impl Iterator<Item = std::path::PathBuf> {
+    ROOTS
+        .iter()
+        .filter(move |(_, agent)| *agent == source)
+        .map(|(components, _)| components.iter().collect())
+}
+
 #[derive(Default)]
 pub(crate) struct Budget {
     pub(crate) prior_files: u32,
