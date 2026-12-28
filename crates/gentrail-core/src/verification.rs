@@ -687,6 +687,8 @@ pub(crate) fn omp_parent(path: &Path) -> Option<&str> {
     path.ancestors()
         .skip(1)
         .filter_map(|folder| folder.file_name()?.to_str())
+        // Folders above the history can have any name.
+        .take_while(|name| *name != "sessions")
         .filter(|name| is_omp_session(name))
         .last()
 }
@@ -781,6 +783,19 @@ impl Timeline {
             self.identity,
             Identity::Sidechain { .. } | Identity::Subagent { .. }
         )
+    }
+
+    /// The start of the next part of the same file. A subagent stays one, because
+    /// only the first record or the place of the file says so.
+    pub(crate) fn next_part(&self) -> Self {
+        let identity = match self.identity {
+            Identity::Subagent { .. } => self.identity,
+            _ => Identity::Unknown,
+        };
+        Self {
+            identity,
+            ..Self::default()
+        }
     }
 
     /// The file has records of its own, so a subagent in it has another context.

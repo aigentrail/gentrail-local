@@ -245,6 +245,7 @@ fn only_requests_from_a_person_are_tasks() -> Result<(), Box<dyn std::error::Err
         )
     };
     let spawned = json!({"subagent":{"thread_spawn":{"parent_thread_id":"p"}}});
+    let huge = || json!({"type":"custom","timestamp":at,"data":"x".repeat(17 << 20)});
     for (name, agent, files, tasks, repeated) in [
         ("one request", "omp", vec![request()], 1, 0),
         (
@@ -274,6 +275,37 @@ fn only_requests_from_a_person_are_tasks() -> Result<(), Box<dyn std::error::Err
             0,
         ),
         (
+            "a person writes to a helper",
+            "omp",
+            vec![
+                request(),
+                (
+                    format!("{folder}/One.jsonl"),
+                    vec![
+                        header(json!({})),
+                        omp("do it", json!({"attribution":"agent"})),
+                        omp("No, try again", json!({"attribution":"user"})),
+                        omp("No, try again", json!({"attribution":"user"})),
+                    ],
+                ),
+            ],
+            3,
+            1,
+        ),
+        (
+            "a helper with a record that is too large",
+            "omp",
+            vec![
+                request(),
+                (
+                    format!("{folder}/One.jsonl"),
+                    [vec![header(json!({})), huge()], helper()].concat(),
+                ),
+            ],
+            1,
+            0,
+        ),
+        (
             "a fork that a person writes in",
             "omp",
             vec![(
@@ -297,23 +329,39 @@ fn only_requests_from_a_person_are_tasks() -> Result<(), Box<dyn std::error::Err
                 ),
                 (
                     ".codex/sessions/b.jsonl".to_owned(),
-                    vec![codex(spawned), codex_said(), codex_said()],
+                    vec![
+                        codex(spawned),
+                        codex_said(),
+                        huge(),
+                        codex_said(),
+                        codex_said(),
+                    ],
+                ),
+                (
+                    ".codex/sessions/c.jsonl".to_owned(),
+                    vec![
+                        codex(json!({"subagent":"review"})),
+                        codex_said(),
+                        codex_said(),
+                    ],
                 ),
             ],
             2,
             1,
         ),
     ] {
-        let home = tempfile::tempdir()?;
+        let root = tempfile::tempdir()?;
+        // A folder above the history can look like a session of omp.
+        let home = root.path().join("2026-01-10T00-00-00_backup");
         for (path, lines) in files {
-            let path = home.path().join(path);
+            let path = home.join(path);
             fs::create_dir_all(path.parent().unwrap())?;
             let lines: String = lines.iter().map(|line| format!("{line}\n")).collect();
             fs::write(path, lines)?;
         }
         let output = Command::new(support::gentrail_bin())
             .args(["scan", "--json", "--home"])
-            .arg(home.path())
+            .arg(&home)
             .args(["--as-of", "2026-02-01T00:00:00Z"])
             .output()?;
         let report: Value = serde_json::from_slice(&output.stdout)?;

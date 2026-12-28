@@ -1835,7 +1835,7 @@ fn scan_file_records_impl(
                 let detector = state.detector.take();
                 state.mark_unreadable();
                 state.finish(report);
-                state = crate::records::RecordState::default();
+                state = state.after_unreadable();
                 state.history = events;
                 state.detector = detector;
                 skipping_record = true;

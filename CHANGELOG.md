@@ -13,8 +13,9 @@ and this project adheres to
 - `gentrail scan` counted every message that omp, Codex or Antigravity sent to a
   subagent as a task, so one request with four such messages counted as five
   tasks. These messages, and those that omp writes itself, are no longer counted
-  as tasks, corrections or repeated prompts. Workspaces also no longer start a
-  new task for a message that omp writes itself.
+  as tasks, corrections or repeated prompts. A message that you write to an omp
+  subagent yourself still counts. Workspaces also no longer start a new task for
+  a message that omp writes itself.
 
 ## [0.8.16] - 2026-12-27
 

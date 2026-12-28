@@ -349,6 +349,10 @@ struct Message<'a> {
 }
 
 impl Message<'_> {
+    fn names_person(&self) -> bool {
+        self.attribution.is_some_and(|who| who.get() == "\"user\"")
+    }
+
     /// Whether a message with the user role is not from a person.
     fn is_from_agent(&self) -> bool {
         self.attribution.is_some_and(|who| who.get() == "\"agent\"")
@@ -655,6 +659,20 @@ impl RecordState {
         if let Some(session) = crate::verification::omp_parent(path) {
             self.checks.mark_subagent(Some(session));
         }
+    }
+
+    /// The state for the records after one that was too large to read.
+    pub(crate) fn after_unreadable(&self) -> Self {
+        Self {
+            checks: self.checks.next_part(),
+            ..Self::default()
+        }
+    }
+
+    /// Whether a person wrote a message with the user role. In the file of a
+    /// subagent, only omp says so, when a person writes to the subagent directly.
+    fn is_from_person(&self, message: &Message) -> bool {
+        !message.is_from_agent() && (!self.checks.is_subagent() || message.names_person())
     }
 
     pub fn finish(&self, report: &mut Report) {
@@ -1137,14 +1155,15 @@ impl RecordState {
                     return;
                 };
                 self.checks.identify_main(text(payload.id).as_deref());
-                let spawned = raw_value(payload.source).and_then(|source| {
-                    source["subagent"]["thread_spawn"]["parent_thread_id"]
-                        .as_str()
-                        .map(str::to_owned)
-                });
-                let parent = payload.parent_thread_id.as_deref();
-                if let Some(parent) = parent.or(spawned.as_deref()) {
-                    self.checks.mark_subagent(Some(parent));
+                let origin = raw_value(payload.source).unwrap_or_default();
+                let spawned = origin["subagent"]["thread_spawn"]["parent_thread_id"].as_str();
+                let parent = payload.parent_thread_id.as_deref().or(spawned);
+                // Older versions don't name the session above a review or a summary.
+                if parent.is_some()
+                    || origin.as_str() == Some("subagent")
+                    || origin.get("subagent").is_some()
+                {
+                    self.checks.mark_subagent(parent);
                 }
             }
             Source::Pi | Source::Omp
@@ -1442,7 +1461,7 @@ impl RecordState {
                 ) {
                     self.frustration.abort(timestamp, &mut counts.frustration);
                 } else {
-                    self.observe_prompt(&text, true, timestamp, counts);
+                    self.observe_prompt(&text, !self.checks.is_subagent(), timestamp, counts);
                 }
             }
             Source::Pi | Source::Omp if entry.kind.as_deref() == Some("message") => {
@@ -1450,7 +1469,7 @@ impl RecordState {
                     match message.role.as_deref() {
                         Some("user") => self.observe_prompt(
                             &content.map_or(Cow::Borrowed(""), Content::text),
-                            !message.is_from_agent(),
+                            self.is_from_person(message),
                             timestamp,
                             counts,
                         ),
@@ -1466,7 +1485,7 @@ impl RecordState {
                     match payload.kind.as_deref() {
                         Some("user_message") => self.observe_prompt(
                             payload.message.as_deref().unwrap_or_default(),
-                            true,
+                            !self.checks.is_subagent(),
                             timestamp,
                             counts,
                         ),
@@ -1511,7 +1530,7 @@ impl RecordState {
             self.repeats.new_request();
         }
         // Only a person repeats a prompt or corrects an agent.
-        if !person || self.checks.is_subagent() {
+        if !person {
             return;
         }
         if let Some(sig) = normalize_prompt_signature(text) {
@@ -1546,7 +1565,7 @@ impl RecordState {
                 if !text.is_empty() {
                     if crate::frustration::is_internal_advisor_message(&text) {
                         counts.internal_advisor_messages += 1;
-                    } else if !self.checks.is_subagent() && !message.is_from_agent() {
+                    } else if self.is_from_person(&message) {
                         counts.tasks += 1;
                     }
                 }
