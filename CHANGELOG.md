@@ -26,6 +26,18 @@ and this project adheres to
   as tasks, corrections or repeated prompts. A message that you write to an omp
   subagent yourself still counts. Workspaces also no longer start a new task for
   a message that omp writes itself.
+- `gentrail scan` counted work again when an agent copied it into a new session
+  file, as omp, pi, Codex and Claude Code do for a fork. Tasks, tool calls,
+  model calls, tokens, costs, repeated prompts, findings and the other totals
+  now count each copied record once. What you ask in the fork still counts.
+  Gentrail compares the IDs of the records, never their text. The next scan
+  reads your sessions again. Workspaces still count the token use of the copies
+  again.
+- A Codex fork of a session with a subagent's header counted none of your
+  requests in it. The first header in the file now decides whose session it is.
+- A request that starts with `/skill:<name>` in omp was not counted as a task,
+  and neither was one from a guest of a shared session or from a side question.
+  Each now counts as one task, in the scan and in workspaces.
 
 ## [0.8.16] - 2026-12-27
 

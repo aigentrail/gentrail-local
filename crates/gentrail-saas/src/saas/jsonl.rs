@@ -646,6 +646,9 @@ impl<'a> JsonlSessionCollector<'a> {
                 self.turn = Some(format!("prompt:{record_idx}"));
             }
         }
+        if self.agent == Agent::Omp && rec.is_sent_request() {
+            self.turn = Some(format!("prompt:{record_idx}"));
+        }
         let at_ns = rec.timestamp_ns(self.fallback_ns);
         let selected = self.window.contains(&at_ns);
         self.session.contains_future |= at_ns > *self.window.end();

@@ -107,6 +107,15 @@ pub struct RecordState {
     pub(crate) base_history_len: usize,
     #[serde(skip)]
     pub(crate) modified_history_indices: Vec<usize>,
+    /// Set for a record that another session file already has.
+    #[serde(skip)]
+    pub(crate) is_copy: bool,
+    /// The copied calls whose result is still to come.
+    #[serde(default)]
+    copied_calls: std::collections::BTreeSet<u64>,
+    /// Codex: set after the header that names the session of the file.
+    #[serde(default)]
+    named: bool,
     source: Option<Source>,
     timestamp: Option<DateTime<Utc>>,
     history_risk_adjustment: i64,
@@ -154,6 +163,12 @@ pub struct RecordState {
 
 /// Records of the same response are close together, even with parallel subagents.
 const RESPONSES_MAX: usize = 32;
+
+fn call_key(id: &str) -> u64 {
+    let digest = Sha256::digest(id.as_bytes());
+    u64::from_le_bytes(std::array::from_fn(|index| digest[index]))
+}
+
 /// The model name on messages that Claude Code writes itself, without a request.
 const SYNTHETIC_MODEL: &str = "<synthetic>";
 
@@ -448,6 +463,11 @@ pub(crate) struct Entry<'a> {
     // result or a queued message holds beside its text.
     #[serde(borrow)]
     subtype: Option<&'a RawValue>,
+    // omp: who sent a message that has its own kind, and its text.
+    #[serde(borrow)]
+    attribution: Option<&'a RawValue>,
+    #[serde(borrow)]
+    content: Option<&'a RawValue>,
     #[serde(rename = "isCompactSummary", borrow)]
     is_compact_summary: Option<&'a RawValue>,
     #[serde(borrow)]
@@ -494,6 +514,35 @@ impl<'a> Entry<'a> {
             Source::Pi | Source::Omp if self.kind.as_deref() == Some("session") => self.cwd.clone(),
             Source::Codex | Source::Pi | Source::Omp | Source::Agy => None,
         })
+    }
+
+    /// The request that a person sent to omp in another way than as a message: with
+    /// `/skill:<name>`, as a guest of a shared session, or from a side question. omp
+    /// writes no user message for these.
+    fn sent_request(&self, source: Source) -> Option<String> {
+        if source != Source::Omp
+            || self.kind.as_deref() != Some("custom_message")
+            || self.attribution?.get() != "\"user\""
+        {
+            return None;
+        }
+        let skill = match self.custom_type?.get() {
+            "\"skill-prompt\"" => true,
+            "\"collab-prompt\"" | "\"btw-inject\"" => false,
+            _ => return None,
+        };
+        // The text of a skill is mostly the skill, not what the person typed.
+        if skill && let Some(details) = raw_value(self.details) {
+            let part = |name: &str| details[name].as_str().filter(|text| !text.is_empty());
+            if let Some(prompt) = part("prompt") {
+                return Some(prompt.to_owned());
+            }
+            if let Some(name) = part("name") {
+                let arguments = part("args").unwrap_or_default();
+                return Some(format!("/skill:{name} {arguments}").trim_end().to_owned());
+            }
+        }
+        Some(self.content.map(Content::parse)?.text().into_owned())
     }
 
     /// Whether the texts before this record left the context of the model.
@@ -665,6 +714,7 @@ impl RecordState {
     pub(crate) fn after_unreadable(&self) -> Self {
         Self {
             checks: self.checks.next_part(),
+            named: self.named,
             ..Self::default()
         }
     }
@@ -825,13 +875,23 @@ impl RecordState {
             return Ok(());
         };
         self.timestamp = Some(timestamp);
-        self.identify(&entry, source);
-        let in_window = timestamp >= report.window_start && timestamp < report.window_end_exclusive;
-        // Running totals need the records before the window as their baseline.
-        if source == Source::Codex {
-            self.observe_rollout(raw, &entry, in_window);
+        // A fork of Codex copies the headers of the sessions above it after its own.
+        let foreign = source == Source::Codex
+            && entry.kind.as_deref() == Some("session_meta")
+            && std::mem::replace(&mut self.named, true);
+        if !foreign && !self.is_copy {
+            self.identify(&entry, source);
         }
-        if !in_window {
+        let in_window = timestamp >= report.window_start && timestamp < report.window_end_exclusive;
+        let counts_here = in_window && !self.is_copy;
+        // Running totals need the records that don't count here as their baseline.
+        if source == Source::Codex {
+            self.observe_rollout(raw, &entry, counts_here);
+        }
+        if self.is_copy {
+            self.follow_copied_calls(&entry);
+        }
+        if !counts_here {
             self.frustration = Default::default();
             self.sequence.break_chain();
             return Ok(());
@@ -869,7 +929,8 @@ impl RecordState {
                 .parent_tool_call_id
                 .as_deref()
                 .is_some_and(|s| !s.trim().is_empty())
-            || (entry.kind.as_deref() == Some("session_meta")
+            || (!foreign
+                && entry.kind.as_deref() == Some("session_meta")
                 && entry.payload.as_ref().is_some_and(|p| {
                     p.parent_thread_id
                         .as_deref()
@@ -901,7 +962,12 @@ impl RecordState {
             } else if source == Source::Omp && entry.kind.as_deref() == Some("custom") {
                 self.observe_approval(&entry);
             } else if source == Source::Omp && entry.kind.as_deref() == Some("custom_message") {
-                self.observe_jobs(&entry);
+                if let Some(text) = entry.sent_request(source) {
+                    counts.tasks += 1;
+                    self.observe_prompt(&text, true, timestamp, counts);
+                } else {
+                    self.observe_jobs(&entry);
+                }
             }
             return Ok(());
         }
@@ -1011,6 +1077,43 @@ impl RecordState {
             _ => {}
         }
         Ok(())
+    }
+
+    /// Remembers the copied calls without a result. The fork can still get one, and
+    /// the file of the original counts the call.
+    fn follow_copied_calls(&mut self, entry: &Entry) {
+        let mut step = |id: Option<&str>, asks: bool| {
+            let Some(id) = id.map(call_key) else {
+                return;
+            };
+            if !asks {
+                self.copied_calls.remove(&id);
+            } else if self.copied_calls.len() < PENDING_MAX {
+                self.copied_calls.insert(id);
+            }
+        };
+        if let Some(message) = &entry.message {
+            step(message.tool_call_id.as_deref(), false);
+            if let Some(Content::Blocks(blocks)) = message.content.map(Content::parse) {
+                for block in blocks.iter().flatten() {
+                    match block.kind.as_deref() {
+                        Some("tool_use" | "toolCall") => step(block.id.as_deref(), true),
+                        Some("tool_result") => step(block.tool_use_id.as_deref(), false),
+                        _ => {}
+                    }
+                }
+            }
+        } else if let Some(payload) = &entry.payload {
+            match payload.kind.as_deref() {
+                Some("function_call" | "custom_tool_call" | "local_shell_call") => {
+                    step(payload.call_id.as_deref(), true);
+                }
+                Some("function_call_output" | "custom_tool_call_output") => {
+                    step(payload.call_id.as_deref(), false);
+                }
+                _ => {}
+            }
+        }
     }
 
     /// Adds the usage of a Claude, pi or omp record.
@@ -1219,7 +1322,7 @@ impl RecordState {
                     entry.id,
                     entry.parent_id,
                     message && role == Some("assistant"),
-                    message && role == Some("user"),
+                    (message && role == Some("user")) || entry.sent_request(source).is_some(),
                 )
             }
             Source::Codex | Source::Agy => return,
@@ -1817,6 +1920,10 @@ impl RecordState {
         counts: &mut Counts,
         coverage: &mut Coverage,
     ) -> Result<(), String> {
+        // The original has the call. Only the text of the result is new.
+        if !self.copied_calls.is_empty() && self.copied_calls.remove(&call_key(id)) {
+            return self.count_output(text, counts);
+        }
         // Attribute the result to the original call, not the result's date.
         if let Some(failed) = failed
             && let Some(call) = self

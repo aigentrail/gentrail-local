@@ -16,6 +16,7 @@ pub mod codex_rollout;
 pub mod comparison;
 #[doc(hidden)]
 pub mod compressed;
+mod copies;
 pub mod diagnostics;
 pub mod dst;
 pub mod error_classifier;

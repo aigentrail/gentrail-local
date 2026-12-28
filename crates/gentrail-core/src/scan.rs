@@ -3,6 +3,7 @@
 mod tests;
 
 use crate::analysis::{Analysis, Observations};
+use crate::copies::{Copied, Copies};
 pub use crate::hook_files::open_home;
 use crate::pii::RECORD_BYTES_MAX;
 use crate::report::{Counts, Coverage, Projects, Report, Source};
@@ -13,12 +14,13 @@ use chrono::{DateTime, Datelike, Duration, Timelike, Utc};
 use std::ffi::OsString;
 use std::io::{self, BufRead, BufReader, Read, Seek, SeekFrom};
 use std::path::Path;
+use std::sync::Arc;
 use std::time::SystemTime;
 
-const ANALYSIS_VERSION: &str = "analysis-v39";
+const ANALYSIS_VERSION: &str = "analysis-v40";
 const PREFIX_HASH_WINDOW: usize = 4096;
 const LINE_READER_CAPACITY: usize = 64 * 1024;
-const DEPTH_MAX: u32 = 32;
+pub(crate) const DEPTH_MAX: u32 = 32;
 
 /// A fixed end remains reproducible. Live rescans advance the exclusive window.
 pub fn window_end(end: Option<DateTime<Utc>>) -> Result<DateTime<Utc>, String> {
@@ -228,6 +230,7 @@ fn scan_impl(
         observations: matches!(mode, ScanMode::Analyze(..)).then(Observations::default),
         relative: std::path::PathBuf::new(),
         outside_window: 0,
+        copies: Copies::default(),
     };
     let (selection, allowed_sources) = match mode {
         ScanMode::ReadOnly => (None, None),
@@ -288,6 +291,20 @@ fn scan_impl(
         let mut roots = 0;
         cache.outside_window = 0;
         budget.prior_files = total.files;
+        let paths: Vec<std::path::PathBuf> = ROOTS
+            .iter()
+            .filter(|(_, agent)| *agent == source)
+            .map(|(components, _)| components.iter().collect())
+            .collect();
+        cache.copies = Copies::find(
+            &home,
+            &paths,
+            source,
+            scope,
+            &(report.window_start..end),
+            cache.history.as_ref(),
+            &budget,
+        )?;
         for &(components, _) in ROOTS.iter().filter(|(_, s)| *s == source) {
             budget.check()?;
             match open_root(&home, components) {
@@ -419,7 +436,7 @@ fn scan_impl(
 }
 
 #[derive(Default)]
-struct Budget {
+pub(crate) struct Budget {
     prior_files: u32,
     cancelled: Option<std::sync::Arc<std::sync::atomic::AtomicBool>>,
     entries: u32,
@@ -427,7 +444,7 @@ struct Budget {
 }
 
 impl Budget {
-    fn check(&self) -> Result<(), String> {
+    pub(crate) fn check(&self) -> Result<(), String> {
         if self
             .cancelled
             .as_ref()
@@ -446,6 +463,8 @@ struct ScanCache {
     relative: std::path::PathBuf,
     observations: Option<Observations>,
     outside_window: u32,
+    /// Records that another session file already has.
+    copies: Copies,
 }
 
 impl ScanCache {
@@ -497,6 +516,7 @@ struct PendingTranscript {
     fingerprint: String,
     cache_key: String,
     resume: Option<PendingResume>,
+    copied: Arc<Copied>,
 }
 
 /// The part of a session file that this scan reads.
@@ -505,6 +525,7 @@ struct SessionFile<'a> {
     format: TranscriptFormat,
     transcript: &'a mut cap_std::fs::File,
     len: u64,
+    copied: &'a Copied,
 }
 
 impl PendingTranscript {
@@ -514,6 +535,7 @@ impl PendingTranscript {
             format: self.format,
             transcript: &mut self.transcript,
             len: self.opened_len,
+            copied: &self.copied,
         }
     }
 }
@@ -556,6 +578,7 @@ impl SessionFile<'_> {
                     &mut 0,
                     scope,
                     None,
+                    self.copied,
                 )?;
             }
             TranscriptFormat::Sqlite => {
@@ -703,6 +726,7 @@ fn process_pending_transcript(
                     &mut events,
                     None,
                     jsonl_resume,
+                    &item.copied,
                 );
                 let outcome = match scanned {
                     Err(error) if item.format.is_damaged(&error) => {
@@ -733,6 +757,7 @@ fn process_pending_transcript(
                             tail_hash,
                         },
                         attribution_selected: true,
+                        copied: item.copied.name(item.opened_len),
                         core_counts: crate::history::CoreCounts::from_counts(source_counts(
                             &file_report,
                             source,
@@ -750,6 +775,7 @@ fn process_pending_transcript(
                     &mut bytes,
                     scope,
                     None,
+                    &item.copied,
                 );
                 match scanned {
                     Err(error) if item.format.is_damaged(&error) => {
@@ -791,6 +817,7 @@ fn process_pending_transcript(
                                 last_row_hash: tail.last_row_hash,
                             },
                             attribution_selected: true,
+                            copied: String::new(),
                             core_counts: crate::history::CoreCounts::from_counts(&file_report.agy),
                             pre_finish_coverage: tail.pre_finish_coverage,
                             state: tail.state,
@@ -934,6 +961,13 @@ fn scan_directory(
             // Reuse a whole-file classification across windows. If any outputs
             // were outside consent, only the identical window can reuse it.
             let mut cache_key = fingerprint.clone();
+            // The original or a fork can appear later, which moves the shared records
+            // from one file to the other.
+            let copied = cache.copies.of(&session);
+            let copies = copied.name(u64::MAX);
+            if !copies.is_empty() {
+                cache_key.push_str(&format!(":copies:{copies}"));
+            }
             let mut window_key = None;
             if cache.presidio.is_some() {
                 cache_key.push_str(":presidio");
@@ -953,6 +987,7 @@ fn scan_directory(
                             format,
                             transcript: &mut transcript,
                             len: opened.len(),
+                            copied: &copied,
                         }
                         .merge_totals(
                             report,
@@ -978,6 +1013,7 @@ fn scan_directory(
                         format,
                         transcript: &mut transcript,
                         len: opened.len(),
+                        copied: &copied,
                     }
                     .merge_totals(
                         report,
@@ -1033,6 +1069,7 @@ fn scan_directory(
                         identity,
                         opened.len(),
                         &mut transcript,
+                        &copied,
                     )
                 });
                 pending.push(PendingTranscript {
@@ -1047,6 +1084,7 @@ fn scan_directory(
                     fingerprint,
                     cache_key,
                     resume,
+                    copied,
                 });
                 continue;
             }
@@ -1078,6 +1116,7 @@ fn scan_directory(
                             scope,
                             &mut events,
                             detector,
+                            &copied,
                         )
                     } else {
                         scan_file(
@@ -1088,6 +1127,7 @@ fn scan_directory(
                             &mut budget.bytes,
                             scope,
                             detector,
+                            &copied,
                         )
                     };
                     match scanned {
@@ -1170,6 +1210,7 @@ fn scan_directory(
                             format,
                             transcript: &mut transcript,
                             len: opened.len(),
+                            copied: &copied,
                         }
                         .merge_totals(
                             report,
@@ -1197,6 +1238,7 @@ fn scan_directory(
                             format,
                             transcript: &mut transcript,
                             len: opened.len(),
+                            copied: &copied,
                         }
                         .merge_totals(
                             report,
@@ -1238,6 +1280,7 @@ fn scan_directory(
                     format,
                     transcript: &mut transcript,
                     len: opened.len(),
+                    copied: &copied,
                 }
                 .merge_totals(
                     report,
@@ -1422,7 +1465,7 @@ fn scan_directory(
     Ok(())
 }
 
-fn fingerprint(
+pub(crate) fn fingerprint(
     directory: &Dir,
     name: &OsString,
     metadata: &cap_std::fs::Metadata,
@@ -1463,7 +1506,7 @@ fn fingerprint(
 }
 
 #[derive(Clone, Copy)]
-enum TranscriptFormat {
+pub(crate) enum TranscriptFormat {
     JsonLines,
     Compressed,
     Sqlite,
@@ -1473,7 +1516,11 @@ const READ_FAILED: &str = "local scan transcript read failed";
 
 impl TranscriptFormat {
     /// The first `len` bytes of the file, as the agent wrote them.
-    fn reader<'a>(self, file: &'a mut cap_std::fs::File, len: u64) -> Box<dyn Read + 'a> {
+    pub(crate) fn reader<'a>(
+        self,
+        file: &'a mut cap_std::fs::File,
+        len: u64,
+    ) -> Box<dyn Read + 'a> {
         let file = file.take(len);
         match self {
             Self::Compressed => Box::new(crate::compressed::Decoder::new(BufReader::new(file))),
@@ -1486,7 +1533,7 @@ impl TranscriptFormat {
     }
 }
 
-fn transcript_format(name: &OsString, source: Source) -> Option<TranscriptFormat> {
+pub(crate) fn transcript_format(name: &OsString, source: Source) -> Option<TranscriptFormat> {
     let compressed = name.to_str().and_then(crate::compressed::plain_name);
     if source == Source::Codex && compressed.is_some() {
         return Some(TranscriptFormat::Compressed);
@@ -1498,7 +1545,7 @@ fn transcript_format(name: &OsString, source: Source) -> Option<TranscriptFormat
     }
 }
 
-fn excluded_entry(name: &OsString) -> bool {
+pub(crate) fn excluded_entry(name: &OsString) -> bool {
     let lowercase = name.to_string_lossy().to_ascii_lowercase();
     lowercase == ".env"
         || lowercase.starts_with(".env.")
@@ -1522,7 +1569,7 @@ fn excluded_entry(name: &OsString) -> bool {
         )
 }
 
-fn open_transcript(directory: &Dir, name: &OsString) -> io::Result<cap_std::fs::File> {
+pub(crate) fn open_transcript(directory: &Dir, name: &OsString) -> io::Result<cap_std::fs::File> {
     let mut options = crate::hook_files::private_options();
     options.read(true);
     directory.open_with(name, &options)
@@ -1567,6 +1614,7 @@ fn prepare_resume(
     identity: Option<(u64, u64)>,
     opened_len: u64,
     transcript: &mut cap_std::fs::File,
+    copied: &Copied,
 ) -> Option<PendingResume> {
     let (dev, ino) = identity?;
     let cursor = history.load_tail_cursor(key, ANALYSIS_VERSION)?;
@@ -1586,7 +1634,12 @@ fn prepare_resume(
                 tail_hash,
             },
         ) => {
-            if dev != cdev || ino != cino || offset == 0 || opened_len <= offset {
+            if dev != cdev
+                || ino != cino
+                || offset == 0
+                || opened_len <= offset
+                || cursor.copied != copied.name(offset)
+            {
                 return None;
             }
             let verified =
@@ -1664,6 +1717,7 @@ struct JsonLinesScanOutcome {
     modified_history_indices: Vec<usize>,
 }
 
+#[allow(clippy::too_many_arguments)]
 fn scan_file(
     reader: &mut impl Read,
     source: Source,
@@ -1672,6 +1726,7 @@ fn scan_file(
     total_bytes: &mut u64,
     scope: &Scope,
     detector: Option<crate::records::ScanDetector>,
+    copied: &Copied,
 ) -> Result<(), String> {
     // A bounded file cannot prove that all attribution metadata stayed in scope.
     // Commit its counts only for user-wide scans, or after complete admission.
@@ -1685,6 +1740,7 @@ fn scan_file(
         scope,
         &mut None,
         detector,
+        copied,
     )?;
     if !matches!(scope, Scope::User) && file_report.coverage.bounded != report.coverage.bounded {
         let skipped_before = report
@@ -1710,6 +1766,7 @@ fn scan_file_records(
     scope: &Scope,
     history: &mut Option<Vec<crate::history::Event>>,
     detector: Option<crate::records::ScanDetector>,
+    copied: &Copied,
 ) -> Result<(), String> {
     scan_file_records_impl(
         reader,
@@ -1721,6 +1778,7 @@ fn scan_file_records(
         history,
         detector,
         None,
+        copied,
     )
     .map(|_| ())
 }
@@ -1736,7 +1794,13 @@ fn scan_file_records_impl(
     history: &mut Option<Vec<crate::history::Event>>,
     detector: Option<crate::records::ScanDetector>,
     resume: Option<JsonLinesResume>,
+    copied: &Copied,
 ) -> Result<JsonLinesScanOutcome, String> {
+    // Where the next byte and the current record are in the file.
+    let mut position = resume
+        .as_ref()
+        .map_or(0, |resume| resume.cursor.kind.offset());
+    let mut start = position;
     let (mut attribution, mut state) = if let Some(resume) = resume {
         report.coverage = resume.cursor.pre_finish_coverage;
         let counts = source_counts_mut(report, source);
@@ -1780,6 +1844,7 @@ fn scan_file_records_impl(
             Err(_) => return Err(READ_FAILED.into()),
         };
         if available.is_empty() {
+            state.is_copy = copied.contains(start);
             if !record.is_empty()
                 && !process_jsonl_record(
                     &mut attribution,
@@ -1818,6 +1883,11 @@ fn scan_file_records_impl(
             let step = content.len() + usize::from(newline);
             consumed += step;
             *total_bytes += step as u64;
+            state.is_copy = copied.contains(start);
+            position += step as u64;
+            if newline {
+                start = position;
+            }
             if step > 0 {
                 last_byte = Some(if newline {
                     b'\n'

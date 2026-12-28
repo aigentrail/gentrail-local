@@ -1,0 +1,494 @@
+//! A fork copies records of an earlier session into a new file. The scan counts each
+//! record once, also when the original or the fork appears between two scans.
+use gentrail_local::report::{Counts, Report};
+use gentrail_local::{scan, scope::Scope};
+use serde_json::{Value, json};
+use std::fs;
+use std::path::Path;
+
+type TestResult = Result<(), Box<dyn std::error::Error>>;
+const END: &str = "2026-02-01T00:00:00Z";
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum Agent {
+    Claude,
+    ClaudeSdk,
+    Codex,
+    Pi,
+    Omp,
+}
+use Agent::*;
+const AGENTS: [Agent; 5] = [Claude, ClaudeSdk, Codex, Pi, Omp];
+
+fn uuid(session: &str, number: usize) -> String {
+    let session = session.bytes().fold(7_u64, |sum, byte| {
+        sum.wrapping_mul(31).wrapping_add(byte.into())
+    });
+    format!("{:08x}-0000-4000-8000-{number:012x}", session & 0xffff_ffff)
+}
+
+fn at(second: usize) -> String {
+    format!(
+        "2026-01-10T{:02}:{:02}:{:02}Z",
+        second / 3600,
+        second / 60 % 60,
+        second % 60
+    )
+}
+
+impl Agent {
+    fn path(self, session: &str) -> String {
+        match self {
+            Claude | ClaudeSdk => format!(".claude/projects/-work-demo/{session}.jsonl"),
+            Codex => format!(".codex/sessions/2026/01/10/rollout-{session}.jsonl"),
+            Pi => format!(".pi/agent/sessions/-work-demo/{session}.jsonl"),
+            Omp => format!(".omp/agent/sessions/-work-demo/{session}.jsonl"),
+        }
+    }
+
+    fn header(self, session: &str, second: usize, parent: Option<&str>) -> Vec<Value> {
+        match self {
+            Claude | ClaudeSdk => Vec::new(),
+            Codex => {
+                let mut payload =
+                    json!({"id": uuid(session, 0), "source": "cli", "cwd": "/work/demo"});
+                if let Some(parent) = parent {
+                    payload["forked_from_id"] = json!(uuid(parent, 0));
+                }
+                vec![json!({"timestamp": at(second), "type": "session_meta", "payload": payload})]
+            }
+            Pi | Omp => {
+                let mut header = json!({"type": "session", "id": session, "timestamp": at(second),
+                    "cwd": "/work/demo"});
+                if let Some(parent) = parent {
+                    header["parentSession"] = json!(parent);
+                    if self == Omp {
+                        header["forkTrigger"] = json!("fork");
+                    }
+                }
+                vec![header]
+            }
+        }
+    }
+
+    /// One request with one failed call and one answer. `done` counts the requests
+    /// of the session up to this one, which Codex needs for its running totals.
+    fn turn(self, session: &str, second: usize, text: &str, done: u64) -> Vec<Value> {
+        let call = format!("call-{session}-{second}");
+        let input = json!({"command": "rm -rf build"});
+        match self {
+            Claude | ClaudeSdk => {
+                let record = |step: usize, kind: &str, message: Value| {
+                    json!({"type": kind, "sessionId": session, "cwd": "/work/demo",
+                        "uuid": uuid(session, second + step), "timestamp": at(second + step),
+                        "message": message})
+                };
+                vec![
+                    record(0, "user", json!({"role": "user", "content": text})),
+                    record(
+                        1,
+                        "assistant",
+                        json!({"id": format!("m-{session}-{second}"),
+                        "role": "assistant", "model": "claude-sonnet-4-5",
+                        "usage": {"input_tokens": 1000, "output_tokens": 100},
+                        "content": [{"type": "tool_use", "id": call, "name": "Bash", "input": input}]}),
+                    ),
+                    record(
+                        2,
+                        "user",
+                        json!({"role": "user", "content": [{"type": "tool_result",
+                        "tool_use_id": call, "is_error": true, "content": "failed"}]}),
+                    ),
+                ]
+            }
+            Codex => {
+                let record = |step: usize, kind: &str, payload: Value| json!({"timestamp": at(second + step), "type": kind, "payload": payload});
+                let turn = uuid(session, second);
+                vec![
+                    record(
+                        0,
+                        "event_msg",
+                        json!({"type": "task_started", "turn_id": turn}),
+                    ),
+                    record(
+                        0,
+                        "turn_context",
+                        json!({"turn_id": turn, "model": "gpt-5.5",
+                        "cwd": "/work/demo"}),
+                    ),
+                    record(
+                        0,
+                        "event_msg",
+                        json!({"type": "user_message", "message": text}),
+                    ),
+                    record(
+                        1,
+                        "response_item",
+                        json!({"type": "function_call", "call_id": call,
+                        "name": "shell", "arguments": input.to_string()}),
+                    ),
+                    record(
+                        2,
+                        "response_item",
+                        json!({"type": "function_call_output",
+                        "call_id": call, "output": "Process exited with code 1\nfailed"}),
+                    ),
+                    record(
+                        2,
+                        "event_msg",
+                        json!({"type": "token_count", "info": {
+                        "total_token_usage": {"input_tokens": 1000 * done,
+                            "output_tokens": 100 * done, "total_tokens": 1100 * done},
+                        "last_token_usage": {"input_tokens": 1000, "output_tokens": 100,
+                            "total_tokens": 1100}}}),
+                    ),
+                    record(
+                        2,
+                        "event_msg",
+                        json!({"type": "task_complete", "turn_id": turn}),
+                    ),
+                ]
+            }
+            Pi | Omp => {
+                let record = |step: usize, message: Value| {
+                    json!({"type": "message", "id": format!("{session}{}", second + step),
+                        "timestamp": at(second + step), "message": message})
+                };
+                vec![
+                    record(
+                        0,
+                        json!({"role": "user", "content": [{"type": "text", "text": text}]}),
+                    ),
+                    record(
+                        1,
+                        json!({"role": "assistant", "model": "claude-sonnet-4-5",
+                        "stopReason": "toolUse", "usage": {"input": 1000, "output": 100},
+                        "content": [{"type": "toolCall", "id": call, "name": "bash",
+                            "arguments": input}]}),
+                    ),
+                    record(
+                        2,
+                        json!({"role": "toolResult", "toolCallId": call, "isError": true,
+                        "content": [{"type": "text", "text": "failed"}]}),
+                    ),
+                ]
+            }
+        }
+    }
+
+    /// The records as the agent writes them into the fork.
+    fn copy(self, records: &[Value], session: &str, second: usize) -> Vec<Value> {
+        let copied = records.iter().enumerate().map(|(index, record)| {
+            let mut record = record.clone();
+            match self {
+                Claude => record["sessionId"] = json!(session),
+                ClaudeSdk => {
+                    record["sessionId"] = json!(session);
+                    let origin = record["uuid"].take();
+                    record["uuid"] = json!(uuid(session, 100_000 + index));
+                    record["forkedFrom"] = json!({"messageUuid": origin});
+                    if index + 1 == records.len() {
+                        record["timestamp"] = json!(at(second));
+                    }
+                }
+                Codex => record["timestamp"] = json!(at(second)),
+                Pi | Omp => {}
+            }
+            record
+        });
+        copied.collect()
+    }
+
+    fn counts(self, report: &Report) -> &Counts {
+        match self {
+            Claude | ClaudeSdk => &report.claude,
+            Codex => &report.codex,
+            Pi => &report.pi,
+            Omp => &report.omp,
+        }
+    }
+}
+
+struct Home(tempfile::TempDir);
+
+impl Home {
+    fn new() -> std::io::Result<Self> {
+        Ok(Self(tempfile::tempdir()?))
+    }
+
+    fn write(&self, path: &str, records: &[Value]) -> std::io::Result<()> {
+        let path = self.0.path().join(path);
+        fs::create_dir_all(path.parent().unwrap_or(Path::new("")))?;
+        let lines: String = records.iter().map(|record| format!("{record}\n")).collect();
+        fs::write(path, lines)
+    }
+
+    /// Scans with the local store and without, which must give the same report.
+    fn scan(&self, name: &str) -> Result<Report, Box<dyn std::error::Error>> {
+        let end = END.parse()?;
+        let fresh = scan::scan(self.0.path(), end)?;
+        let cached = scan::scan_cached(self.0.path(), end, &Scope::User)?;
+        assert_eq!(cached.claude, fresh.claude, "{name}");
+        assert_eq!(cached.codex, fresh.codex, "{name}");
+        assert_eq!(cached.pi, fresh.pi, "{name}");
+        assert_eq!(cached.omp, fresh.omp, "{name}");
+        assert_eq!(cached.projects, fresh.projects, "{name}");
+        assert_eq!(cached.coverage, fresh.coverage, "{name}");
+        // The view with recommendations reads the store in another way.
+        let analyzed = scan::analyze(self.0.path(), end, &Scope::User)?.report;
+        assert_eq!(analyzed.projects, fresh.projects, "{name}");
+        assert_eq!(analyzed.coverage, fresh.coverage, "{name}");
+        Ok(fresh)
+    }
+}
+
+/// Every total of `requests` requests in `sessions` files with work of their own.
+fn check(agent: Agent, report: &Report, requests: u64, sessions: u32, name: &str) {
+    let counts = agent.counts(report);
+    let projects = || report.projects.values();
+    let found = [
+        counts.tasks,
+        counts.tool_calls,
+        counts.failed_tool_calls,
+        counts.potentially_risky_actions,
+        projects().map(|project| project.tool_calls).sum(),
+        projects().map(|project| project.input_tokens).sum::<u64>() / 1000,
+        projects().map(|project| project.output_tokens).sum::<u64>() / 100,
+    ];
+    assert_eq!(found, [requests; 7], "{agent:?}: {name}");
+    let found: u32 = projects().map(|project| project.sessions).sum();
+    assert_eq!(found, sessions, "{agent:?}: {name}");
+    assert_eq!(
+        report.coverage.unmatched_tool_results, 0,
+        "{agent:?}: {name}"
+    );
+    assert_eq!(
+        report.coverage.unresolved_tool_calls, 0,
+        "{agent:?}: {name}"
+    );
+}
+
+// Regression: A fork counted the work of its original again.
+#[test]
+fn copied_records_count_once() -> TestResult {
+    for agent in AGENTS {
+        let home = Home::new()?;
+        let [first, second, third] = ["a", "b", "c"].map(|session| agent.path(session));
+        let mut original = agent.header("a", 0, None);
+        original.extend(agent.turn("a", 10, "fix it", 1));
+        original.extend(agent.turn("a", 20, "fix it", 2));
+        let start = |session: &str, parent: &str, second: usize, copied: &[Value]| {
+            let mut fork = agent.header(session, second, Some(parent));
+            fork.extend(agent.copy(copied, session, second));
+            fork
+        };
+        // Only Codex copies the header of the original too.
+        let copied = &original[usize::from(matches!(agent, Pi | Omp))..];
+
+        home.write(&second, &start("b", "a", 100, copied))?;
+        check(agent, &home.scan("a fork alone")?, 2, 1, "a fork alone");
+
+        home.write(&first, &original)?;
+        let report = home.scan("the original appears")?;
+        check(agent, &report, 2, 1, "the original appears");
+
+        // The person asks in both, once with the same words as before.
+        let mut fork = start("b", "a", 100, copied);
+        fork.extend(agent.turn("b", 110, "fix it", 3));
+        home.write(&second, &fork)?;
+        original.extend(agent.turn("a", 120, "fix it", 3));
+        home.write(&first, &original)?;
+        let report = home.scan("both go on")?;
+        check(agent, &report, 4, 2, "both go on");
+
+        let again = &fork[usize::from(matches!(agent, Pi | Omp))..];
+        let mut last = start("c", "b", 200, again);
+        last.extend(agent.turn("c", 210, "then this", 4));
+        home.write(&third, &last)?;
+        let report = home.scan("a fork of the fork")?;
+        check(agent, &report, 5, 3, "a fork of the fork");
+
+        fs::remove_file(home.0.path().join(&first))?;
+        // The SDK of Claude Code names only the file right above a copy.
+        let report = home.scan("the original is gone")?;
+        check(agent, &report, 4, 2, "the original is gone");
+    }
+    Ok(())
+}
+
+#[test]
+fn a_codex_fork_of_a_session_before_the_window_counts_its_copies_once() -> TestResult {
+    let home = Home::new()?;
+    let mut original = Codex.header("a", 0, None);
+    original.extend(Codex.turn("a", 10, "fix it", 1));
+    let old: Vec<_> = original
+        .iter()
+        .map(|record| {
+            let mut record = record.clone();
+            record["timestamp"] = json!("2025-11-01T00:00:00Z");
+            record
+        })
+        .collect();
+    home.write(&Codex.path("a"), &old)?;
+    let mut fork = Codex.header("b", 100, Some("a"));
+    fork.extend(Codex.copy(&original, "b", 100));
+    fork.extend(Codex.turn("b", 110, "go on", 2));
+    home.write(&Codex.path("b"), &fork)?;
+    check(Codex, &home.scan("old original")?, 2, 1, "old original");
+    Ok(())
+}
+
+// Regression: The header of a subagent that a fork copied hid the person's requests.
+#[test]
+fn the_first_codex_header_names_the_session() -> TestResult {
+    let home = Home::new()?;
+    let mut records = Codex.header("b", 0, Some("a"));
+    records.push(
+        json!({"timestamp": at(0), "type": "session_meta", "payload": {
+        "id": uuid("a", 0), "cwd": "/work/other",
+        "source": {"subagent": {"thread_spawn": {"parent_thread_id": uuid("z", 0)}}}}}),
+    );
+    records.extend(Codex.turn("b", 10, "go", 1));
+    home.write(&Codex.path("b"), &records)?;
+    let report = home.scan("copied header")?;
+    check(Codex, &report, 1, 1, "copied header");
+    assert_eq!(report.projects["demo"].sub_agents, 0);
+    Ok(())
+}
+
+#[test]
+fn a_call_that_was_open_at_the_fork_counts_once() -> TestResult {
+    for ends in [["a", "b"], ["b", "a"]] {
+        let home = Home::new()?;
+        let turn = Omp.turn("a", 10, "go", 1);
+        for (session, parent) in [("a", None), ("b", Some("a"))] {
+            let mut records = Omp.header(session, if parent.is_some() { 100 } else { 0 }, parent);
+            records.extend(turn[..2].to_vec());
+            // omp ends the open calls of a fork with results of its own.
+            let mut result = turn[2].clone();
+            result["id"] = json!(format!("result-{session}"));
+            records.push(result);
+            home.write(&Omp.path(ends[usize::from(parent.is_some())]), &records)?;
+        }
+        let report = home.scan("open call")?;
+        assert_eq!(report.omp.tool_calls, 1);
+        assert_eq!(report.omp.failed_tool_calls, 1);
+        assert_eq!(report.coverage.unmatched_tool_results, 0);
+    }
+    Ok(())
+}
+
+#[test]
+fn records_with_the_same_id_or_text_in_other_sessions_are_no_copies() -> TestResult {
+    let home = Home::new()?;
+    for (session, second) in [("a", 0), ("b", 1000)] {
+        // omp makes short IDs that are only unique in one session.
+        let mut records = Omp.header(session, second, None);
+        for (index, mut record) in Omp
+            .turn("same", second + 1, "fix it", 1)
+            .into_iter()
+            .enumerate()
+        {
+            record["id"] = json!(format!("id-{index}"));
+            records.push(record);
+        }
+        home.write(&Omp.path(session), &records)?;
+    }
+    check(Omp, &home.scan("same IDs")?, 2, 2, "same IDs");
+
+    // Without an ID nothing shows that a record is a copy.
+    let home = Home::new()?;
+    for session in ["a", "b"] {
+        let mut records = Pi.header(session, 0, None);
+        for mut record in Pi.turn("same", 1, "fix it", 1) {
+            record.as_object_mut().ok_or("record")?.remove("id");
+            records.push(record);
+        }
+        home.write(&Pi.path(session), &records)?;
+    }
+    check(Pi, &home.scan("no IDs")?, 2, 2, "no IDs");
+    Ok(())
+}
+
+// A project scan can't count a copy in a session of another project.
+#[test]
+fn a_fork_in_another_project_keeps_its_copies_in_a_project_scan() -> TestResult {
+    let home = Home::new()?;
+    let turn = Omp.turn("a", 10, "go", 1);
+    let mut fork = Omp.header("b", 100, Some("a"));
+    fork[0]["cwd"] = json!("/work/fork");
+    fork.extend(turn.clone());
+    home.write(&Omp.path("b"), &fork)?;
+    let mut original = Omp.header("a", 0, None);
+    original.extend(turn);
+    home.write(&Omp.path("a"), &original)?;
+    let end = END.parse()?;
+    for directory in ["/work/demo", "/work/fork"] {
+        let scope = Scope::Dir(directory.into());
+        let fresh = scan::scan_scoped(home.0.path(), end, &scope)?;
+        assert_eq!(fresh.omp.tasks, 1, "{directory}");
+        let cached = scan::scan_cached(home.0.path(), end, &scope)?;
+        assert_eq!(cached.omp, fresh.omp, "{directory}");
+    }
+    assert_eq!(home.scan("both projects")?.omp.tasks, 1);
+    Ok(())
+}
+
+#[test]
+fn copies_are_found_across_the_window_edge_and_large_records() -> TestResult {
+    for agent in [Claude, Pi, Omp] {
+        let home = Home::new()?;
+        let mut early = agent.turn("a", 10, "before the window", 1);
+        for record in &mut early {
+            record["timestamp"] = json!("2025-12-20T00:00:00Z");
+        }
+        let mut shared = early;
+        shared.extend(agent.turn("a", 20, "go", 2));
+        let mut original = agent.header("a", 0, None);
+        original.extend(shared.clone());
+        let mut fork = agent.header("b", 100, Some("a"));
+        fork.extend(agent.copy(&shared, "b", 100));
+        fork.extend(agent.turn("b", 110, "go on", 3));
+        home.write(&agent.path("a"), &original)?;
+        home.write(&agent.path("b"), &fork)?;
+        check(agent, &home.scan("window edge")?, 2, 2, "window edge");
+    }
+
+    let home = Home::new()?;
+    let mut shared = Omp.turn("a", 10, "go", 1);
+    shared.push(json!({"type": "custom", "id": "large", "timestamp": at(15),
+        "data": "x".repeat(17 << 20)}));
+    shared.extend(Omp.turn("a", 20, "go", 2));
+    for (session, parent) in [("a", None), ("b", Some("a"))] {
+        let mut records = Omp.header(session, 0, parent);
+        records.extend(shared.clone());
+        home.write(&Omp.path(session), &records)?;
+    }
+    let report = home.scan("large record")?;
+    assert_eq!((report.omp.tasks, report.omp.tool_calls), (2, 2));
+    Ok(())
+}
+
+#[test]
+fn a_compressed_codex_original_keeps_its_records() -> TestResult {
+    let home = Home::new()?;
+    let mut original = Codex.header("a", 0, None);
+    original.extend(Codex.turn("a", 10, "go", 1));
+    let mut fork = Codex.header("b", 100, Some("a"));
+    fork.extend(Codex.copy(&original, "b", 100));
+    fork.extend(Codex.turn("b", 110, "go on", 2));
+    home.write(&Codex.path("a"), &original)?;
+    home.write(&Codex.path("b"), &fork)?;
+    check(Codex, &home.scan("plain")?, 2, 2, "plain");
+    let path = home.0.path().join(Codex.path("a"));
+    let packed = ruzstd::encoding::compress_to_vec(
+        &fs::read(&path)?[..],
+        ruzstd::encoding::CompressionLevel::Fastest,
+    );
+    fs::write(path.with_extension("jsonl.zst"), packed)?;
+    // Both files exist while Codex compresses a session.
+    check(Codex, &home.scan("both")?, 2, 2, "both");
+    fs::remove_file(path)?;
+    check(Codex, &home.scan("compressed")?, 2, 2, "compressed");
+    Ok(())
+}

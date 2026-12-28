@@ -6939,6 +6939,21 @@ fn one_request_from_a_person_is_one_home_task() {
             (1, 0),
         ),
         (
+            "a skill that a person starts in omp is a request",
+            Agent::Omp,
+            {
+                let mut lines = omp(json!({"type": "session", "id": "s"}));
+                for (at, who) in ["user", "agent"].into_iter().enumerate() {
+                    let answer = json!({"type": "message", "id": format!("more-{at}"), "message": lines[2]["message"]});
+                    lines.push(json!({"type": "custom_message", "id": format!("skill-{at}"), "customType": "skill-prompt",
+                        "content": "The text of the skill", "display": true, "attribution": who, "details": {"name": "deploy"}}));
+                    lines.push(answer);
+                }
+                lines
+            },
+            (2, 0),
+        ),
+        (
             "two requests stay two tasks",
             Agent::Claude,
             vec![

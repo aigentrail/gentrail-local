@@ -177,6 +177,9 @@ pub(super) struct FastLine<'a> {
     /// Only on omp's `custom` records, and raw for the same reason.
     #[serde(rename = "customType", default, borrow)]
     pub custom_type: Option<&'a RawValue>,
+    /// Who sent an omp message that has its own kind. Raw for the same reason.
+    #[serde(default, borrow)]
+    pub attribution: Option<&'a RawValue>,
     #[serde(default, borrow)]
     pub data: Option<&'a RawValue>,
     #[serde(
@@ -251,6 +254,20 @@ impl<'a> FastLine<'a> {
             _ => self.session_id.as_deref(),
         }
         .filter(|s| !s.is_empty())
+    }
+
+    /// Whether a person sent this omp record in another way than as a message: with
+    /// `/skill:<name>`, as a guest of a shared session, or from a side question. omp
+    /// writes no user message for these. The local scan counts the same records.
+    pub fn is_sent_request(&self) -> bool {
+        self.kind.as_deref() == Some("custom_message")
+            && self.attribution.is_some_and(|who| who.get() == r#""user""#)
+            && self.custom_type.is_some_and(|kind| {
+                matches!(
+                    kind.get(),
+                    r#""skill-prompt""# | r#""collab-prompt""# | r#""btw-inject""#
+                )
+            })
     }
 
     pub fn model_of<'r>(&'r self, message: &'r FastMessage<'_>) -> &'r str {
