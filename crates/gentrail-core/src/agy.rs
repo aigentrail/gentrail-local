@@ -14,6 +14,7 @@ use crate::agy_proto_stream::{
 use crate::pii::RECORD_BYTES_MAX;
 use crate::records::{CallPhase, RecordState};
 use crate::report::{Counts, Report};
+use crate::risk::SentKinds;
 use proto::{Body, Step};
 use std::io::Read as _;
 
@@ -541,6 +542,9 @@ pub struct AgyImportToolCall {
     /// Already sanitized (or `{}` when `--strip-args` / dry-run) so large
     /// unsanitized tool contents are never retained in memory across a session.
     pub args: Value,
+    /// Kinds of risky commands in the whole arguments. `None` if nothing
+    /// checked them.
+    pub risks: Option<SentKinds>,
     /// `None` until a step reports a terminal result. Planned, running and
     /// rejected calls must not look like successful executions.
     pub failed: Option<bool>,
@@ -627,6 +631,20 @@ fn sanitize_stream_tool_args<S: BlobSource + ?Sized>(
     }
     crate::pii::sanitize_tool_args_from_reader(
         client_name,
+        BlobSliceReader::new(source, call.arguments_range),
+    )
+}
+
+fn stream_tool_risks<S: BlobSource + ?Sized>(
+    source: &S,
+    call: &StreamToolCall,
+    parse_args: bool,
+) -> Option<SentKinds> {
+    if !parse_args || call.arguments_range.is_empty() || call.has_invalid_json {
+        return None;
+    }
+    SentKinds::from_reader(
+        &call.name,
         BlobSliceReader::new(source, call.arguments_range),
     )
 }
@@ -726,6 +744,7 @@ impl AgyImportAccumulator {
                             call_id: call.id.clone(),
                             tool_name: call.name.clone(),
                             args,
+                            risks: stream_tool_risks(source, call, self.parse_args),
                             failed: None,
                             characters: None,
                             at_ns,
@@ -760,6 +779,7 @@ impl AgyImportAccumulator {
                     call_id: call.id.clone(),
                     tool_name: call.name.clone(),
                     args,
+                    risks: stream_tool_risks(source, call, self.parse_args),
                     failed: outcome,
                     characters,
                     at_ns,

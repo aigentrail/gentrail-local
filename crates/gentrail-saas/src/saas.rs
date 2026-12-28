@@ -1157,6 +1157,7 @@ fn build_tool_observation_spans(
     call_id: &str,
     tool_name: &str,
     sanitized_args: &Value,
+    risk_kinds: Option<String>,
     result: ToolResult,
     at_ns: u64,
     subagent: &SubagentMeta,
@@ -1205,6 +1206,8 @@ fn build_tool_observation_spans(
     // Leave an unknown size out, because zero would claim an empty result.
     let characters = result.characters.and_then(|size| i64::try_from(size).ok());
     tool_attrs.extend(characters.map(|size| kv_int("gentrail.tool.result.characters", size)));
+    // Without a check there is no answer, and "none" would claim one.
+    tool_attrs.extend(risk_kinds.map(|kinds| kv_str("gentrail.tool.risk_kinds", kinds)));
     tool_attrs.extend(extra_attrs);
 
     let status = Some(Status {
