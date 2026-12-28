@@ -621,6 +621,7 @@ impl<'a> JsonlSessionCollector<'a> {
             && (self.file_is_subagent || !rec_subagent)
             && let Some(msg) = rec.message.as_ref()
             && msg.role.as_deref() == Some("user")
+            && (self.file_is_subagent || !msg.is_from_agent())
         {
             let has_prompt = match msg.raw_content_kind() {
                 fast_jsonl::RawContentKind::Text => true,

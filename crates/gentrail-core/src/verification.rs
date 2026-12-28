@@ -681,6 +681,16 @@ fn is_omp_session(name: &str) -> bool {
         && name.contains('_')
 }
 
+/// The session that a file of an omp subagent belongs to. A subagent can have
+/// subagents, so the outermost folder counts.
+pub(crate) fn omp_parent(path: &Path) -> Option<&str> {
+    path.ancestors()
+        .skip(1)
+        .filter_map(|folder| folder.file_name()?.to_str())
+        .filter(|name| is_omp_session(name))
+        .last()
+}
+
 fn id_key(id: &str) -> [u8; 16] {
     let mut key = [0; 16];
     key.copy_from_slice(&Sha256::digest(id.as_bytes())[..16]);
@@ -753,14 +763,7 @@ impl Timeline {
         if !needs_place {
             return;
         }
-        // A subagent can have subagents, so the outermost folder counts.
-        let above = path
-            .ancestors()
-            .skip(1)
-            .filter_map(|folder| folder.file_name()?.to_str())
-            .filter(|name| is_omp_session(name))
-            .last();
-        if let Some(session) = above {
+        if let Some(session) = omp_parent(path) {
             self.mark_subagent(Some(session));
         } else if !self.is_subagent()
             && let Some((session, _)) = path

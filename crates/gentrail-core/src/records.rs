@@ -341,6 +341,19 @@ struct Message<'a> {
     details: Option<&'a RawValue>,
     #[serde(rename = "stopReason", borrow)]
     stop_reason: Option<Cow<'a, str>>,
+    /// omp says who started a message, and whether it wrote the message itself.
+    #[serde(borrow)]
+    attribution: Option<&'a RawValue>,
+    #[serde(borrow)]
+    synthetic: Option<&'a RawValue>,
+}
+
+impl Message<'_> {
+    /// Whether a message with the user role is not from a person.
+    fn is_from_agent(&self) -> bool {
+        self.attribution.is_some_and(|who| who.get() == "\"agent\"")
+            || self.synthetic.is_some_and(|value| value.get() == "true")
+    }
 }
 
 #[derive(Default, Deserialize)]
@@ -628,6 +641,20 @@ impl RecordState {
 
     pub(crate) fn mark_subagent(&mut self) {
         self.saw_sidechain = true;
+    }
+
+    /// Antigravity marks a subagent before its first record. For the other agents
+    /// this flag is also set by a fork, which a person can write in.
+    pub(crate) fn is_agy_subagent(&self) -> bool {
+        self.saw_sidechain
+    }
+
+    /// omp doesn't name the session of a subagent in its file, so take it from the
+    /// folder before the first record. An agent sends the prompts in such a file.
+    pub(crate) fn place(&mut self, path: &std::path::Path) {
+        if let Some(session) = crate::verification::omp_parent(path) {
+            self.checks.mark_subagent(Some(session));
+        }
     }
 
     pub fn finish(&self, report: &mut Report) {
@@ -926,7 +953,7 @@ impl RecordState {
         if entry.kind.as_deref() == Some("event_msg")
             && payload.kind.as_deref() == Some("user_message")
         {
-            counts.tasks += 1;
+            counts.tasks += u64::from(!self.checks.is_subagent());
             return Ok(());
         }
         if entry.kind.as_deref() != Some("response_item") {
@@ -1415,7 +1442,7 @@ impl RecordState {
                 ) {
                     self.frustration.abort(timestamp, &mut counts.frustration);
                 } else {
-                    self.observe_prompt(&text, timestamp, counts);
+                    self.observe_prompt(&text, true, timestamp, counts);
                 }
             }
             Source::Pi | Source::Omp if entry.kind.as_deref() == Some("message") => {
@@ -1423,6 +1450,7 @@ impl RecordState {
                     match message.role.as_deref() {
                         Some("user") => self.observe_prompt(
                             &content.map_or(Cow::Borrowed(""), Content::text),
+                            !message.is_from_agent(),
                             timestamp,
                             counts,
                         ),
@@ -1438,6 +1466,7 @@ impl RecordState {
                     match payload.kind.as_deref() {
                         Some("user_message") => self.observe_prompt(
                             payload.message.as_deref().unwrap_or_default(),
+                            true,
                             timestamp,
                             counts,
                         ),
@@ -1458,10 +1487,16 @@ impl RecordState {
         timestamp: DateTime<Utc>,
         counts: &mut Counts,
     ) {
-        self.observe_prompt(text, timestamp, counts);
+        self.observe_prompt(text, true, timestamp, counts);
     }
 
-    fn observe_prompt(&mut self, text: &str, timestamp: DateTime<Utc>, counts: &mut Counts) {
+    fn observe_prompt(
+        &mut self,
+        text: &str,
+        person: bool,
+        timestamp: DateTime<Utc>,
+        counts: &mut Counts,
+    ) {
         if !text.trim().is_empty() {
             self.sequence.new_request();
             self.turn_calls = 0;
@@ -1474,6 +1509,10 @@ impl RecordState {
         }
         if !text.trim().is_empty() && !crate::repeats::is_notice(text) {
             self.repeats.new_request();
+        }
+        // Only a person repeats a prompt or corrects an agent.
+        if !person || self.checks.is_subagent() {
+            return;
         }
         if let Some(sig) = normalize_prompt_signature(text) {
             let sig_hash: [u8; 32] = Sha256::digest(sig.as_bytes()).into();
@@ -1507,7 +1546,7 @@ impl RecordState {
                 if !text.is_empty() {
                     if crate::frustration::is_internal_advisor_message(&text) {
                         counts.internal_advisor_messages += 1;
-                    } else {
+                    } else if !self.checks.is_subagent() && !message.is_from_agent() {
                         counts.tasks += 1;
                     }
                 }
