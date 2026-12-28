@@ -266,6 +266,21 @@ impl SentKinds {
     /// read, because then nothing checked them. The text of a file, which can be
     /// long, is skipped.
     pub fn from_reader(tool: &str, reader: impl std::io::Read) -> Option<Self> {
+        let mut de = serde_json::Deserializer::from_reader(std::io::BufReader::new(reader));
+        Self::from_de(tool, &mut de)
+    }
+
+    /// Zero-`BufReader` specialization of [`Self::from_reader`] for in-memory JSON slices.
+    pub fn from_slice(tool: &str, bytes: &[u8]) -> Option<Self> {
+        let mut de = serde_json::Deserializer::from_slice(bytes);
+        Self::from_de(tool, &mut de)
+    }
+
+    fn from_de<'de, R: serde_json::de::Read<'de>>(
+        tool: &str,
+        de: &mut serde_json::Deserializer<R>,
+    ) -> Option<Self> {
+        use serde::Deserialize as _;
         /// The fields that `risky_text` reads for a tool that is no shell.
         #[derive(serde::Deserialize)]
         struct Fields {
@@ -276,13 +291,13 @@ impl SentKinds {
             #[serde(default)]
             chars: Value,
         }
-        let reader = std::io::BufReader::new(reader);
         let input = if is_shell(tool) {
-            serde_json::from_reader(reader)
-                .ok()
-                .filter(|input: &Value| !input.is_null())?
+            let input = Value::deserialize(&mut *de).ok()?;
+            de.end().ok()?;
+            (!input.is_null()).then_some(input)?
         } else {
-            let fields: Fields = serde_json::from_reader(reader).ok()?;
+            let fields = Fields::deserialize(&mut *de).ok()?;
+            de.end().ok()?;
             serde_json::json!({"command": fields.command, "cmd": fields.cmd, "chars": fields.chars})
         };
         Some(Self::of(tool, &input))

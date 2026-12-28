@@ -997,7 +997,7 @@ impl HistoryImportReport {
 
 pub(crate) use gentrail_pii::{
     cached_regex, sanitize_arg_string, sanitize_decision_args, sanitize_tool_args,
-    sanitize_tool_args_from_reader,
+    sanitize_tool_args_from_slice,
 };
 
 fn parse_timestamp_ns(val: &Value, msg: Option<&Value>, fallback_ns: u64) -> u64 {
@@ -3012,8 +3012,12 @@ mod cursor_invariant_tests {
         });
         let expected = sanitize_tool_args(client, &raw);
         let bytes = serde_json::to_vec(&raw).unwrap();
-        let actual = sanitize_tool_args_from_reader(client, bytes.as_slice());
+        let actual = gentrail_pii::sanitize_tool_args_from_reader(client, bytes.as_slice());
         assert_eq!(actual, expected);
+        assert_eq!(
+            sanitize_tool_args_from_slice(client, bytes.as_slice()),
+            expected
+        );
     }
 
     // Integration: Stream-sanitize a 20 MiB CodeContent tool payload without failing or retaining content.
@@ -3023,7 +3027,7 @@ mod cursor_invariant_tests {
         let json_str = format!(
             r#"{{"CodeContent":"{huge}","TargetFile":"/home/alice/repo/src/main.rs","Overwrite":true}}"#
         );
-        let sanitized = sanitize_tool_args_from_reader("agy", json_str.as_bytes());
+        let sanitized = gentrail_pii::sanitize_tool_args_from_reader("agy", json_str.as_bytes());
         assert_eq!(sanitized["TargetFile"], "~/…");
         assert_eq!(sanitized["Overwrite"], true);
         assert!(sanitized.get("CodeContent").is_none());

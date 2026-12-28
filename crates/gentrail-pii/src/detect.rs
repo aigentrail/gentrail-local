@@ -169,33 +169,39 @@ pub fn detect(text: &str) -> Result<Vec<Finding>, String> {
 }
 
 fn detect_text(original: &str) -> Result<Vec<Finding>, String> {
-    // Fast path for benign ASCII inputs (most live hook calls): skip
-    // normalization, placeholder/email/numeric regex compilation, and Gitleaks
-    // rule loading when no detector can possibly match.
-    if original.is_ascii() {
+    // Fast path for benign ASCII inputs (most live hook calls and clean logs):
+    // compute the ASCII prefilter signals once and skip normalization, regexes,
+    // and cold Gitleaks loading when no detector can possibly match.
+    let ascii_scan = if original.is_ascii() {
         let raw = original.as_bytes();
         let has_bracket = memchr::memchr(b'[', raw).is_some();
         let has_at = memchr::memchr(b'@', raw).is_some();
+        let digit_count = raw.iter().filter(|b| b.is_ascii_digit()).count();
+        let has_iban = digit_count >= 2 && has_iban_prefix(raw);
         if !has_bracket
             && !has_at
-            && !has_numeric_candidate(raw)
-            && !crate::secrets::has_keyword_hit(raw)
+            && digit_count < 8
+            && !has_iban
+            && !crate::secrets::has_fast_keyword_hit(raw)
         {
             return Ok(Vec::new());
         }
-    }
-    let normalized = NormalizedText::new(original)?;
-    let text = normalized.text.as_ref();
-    let bytes = text.as_bytes();
+        Some((has_bracket, has_at, digit_count, has_iban))
+    } else {
+        None
+    };
+    let mut normalized = NormalizedText::new(original, ascii_scan.map(|s| s.0))?;
     let mut findings = Vec::new();
-    if memchr::memchr(b'[', bytes).is_some() {
-        for placeholder in PLACEHOLDER.find_iter(text) {
-            normalized.push_finding(&mut findings, Kind::Placeholder, placeholder.range())?;
-        }
+    for range in normalized.placeholders() {
+        normalized.push_finding(&mut findings, Kind::Placeholder, range.clone())?;
     }
     crate::secrets::detect(&normalized, &mut findings)?;
-    if memchr::memchr(b'@', bytes).is_some() {
-        for email in EMAIL.find_iter(text) {
+    let has_at = ascii_scan.map_or_else(
+        || memchr::memchr(b'@', normalized.text.as_bytes()).is_some(),
+        |s| s.1,
+    );
+    if has_at {
+        for email in EMAIL.find_iter(normalized.text.as_ref()) {
             let domain = email
                 .as_str()
                 .rsplit('.')
@@ -236,14 +242,25 @@ fn detect_text(original: &str) -> Result<Vec<Finding>, String> {
             }
         }
     }
-    let digit_count = bytes.iter().filter(|b| b.is_ascii_digit()).count();
-    if digit_count < 8 && !has_iban_prefix(bytes) {
+    let (digit_count, has_iban) = match ascii_scan {
+        Some((_, _, digits, iban)) => (digits, iban),
+        None => {
+            let bytes = normalized.text.as_bytes();
+            let digits = bytes.iter().filter(|b| b.is_ascii_digit()).count();
+            (digits, digits >= 2 && has_iban_prefix(bytes))
+        }
+    };
+    if digit_count < 8 && !has_iban {
         return Ok(merge_findings(findings));
     }
-    crate::numbers::detect(&normalized, &mut findings)?;
-    if digit_count < 13 {
+    if digit_count >= 8 {
+        normalized.compute_numeric_spans();
+    }
+    crate::numbers::detect(&normalized, has_iban, &mut findings)?;
+    if digit_count < 13 || normalized.numeric_spans().is_empty() {
         return Ok(merge_findings(findings));
     }
+    let text = normalized.text.as_ref();
     for run in normalized.numeric_matches(&DIGIT_RUN) {
         // Groups are borrowed slices. At most 19 digits are inspected per start.
         let groups: Vec<(usize, &str)> = text[run.clone()]
@@ -256,14 +273,16 @@ fn detect_text(original: &str) -> Result<Vec<Finding>, String> {
             .collect();
         let mut first = 0;
         while first < groups.len() {
-            let mut digits = Vec::with_capacity(19);
+            let mut digits = [0u8; 19];
+            let mut digits_len = 0usize;
             let mut last_match = None;
             for (index, (_, group)) in groups.iter().enumerate().skip(first) {
-                if digits.len() + group.len() > 19 {
+                if digits_len + group.len() > digits.len() {
                     break;
                 }
-                digits.extend_from_slice(group.as_bytes());
-                if digits.len() >= 13 && valid_card(&digits) {
+                digits[digits_len..digits_len + group.len()].copy_from_slice(group.as_bytes());
+                digits_len += group.len();
+                if digits_len >= 13 && valid_card(&digits[..digits_len]) {
                     last_match = Some(index);
                 }
             }
@@ -337,17 +356,32 @@ pub fn has_combined_signal(text: &str) -> bool {
 }
 
 pub fn redact(text: &str) -> Result<String, String> {
-    let mut output = text.to_owned();
+    redact_cow(std::borrow::Cow::Borrowed(text))
+}
+
+pub(crate) fn redact_cow(text: std::borrow::Cow<'_, str>) -> Result<String, String> {
+    let findings = detect(&text)?;
+    if findings.iter().all(|f| f.kind == Kind::Placeholder) {
+        return Ok(text.into_owned());
+    }
+    let mut output = redact_findings(&text, &findings);
     // Shortening a value may bring a context word into another token's window.
     // Match Go's four-pass budget, but fail rather than return a non-fixpoint.
-    for _ in 0..4 {
-        let next = redact_findings(&output, &detect(&output)?);
+    for _ in 1..4 {
+        let findings = detect(&output)?;
+        if findings.iter().all(|f| f.kind == Kind::Placeholder) {
+            return Ok(output);
+        }
+        let next = redact_findings(&output, &findings);
         if next == output {
             return Ok(output);
         }
         output = next;
     }
-    if redact_findings(&output, &detect(&output)?) != output {
+    let findings = detect(&output)?;
+    if !findings.iter().all(|f| f.kind == Kind::Placeholder)
+        && redact_findings(&output, &findings) != output
+    {
         return Err("local PII redaction did not stabilize within its limit".into());
     }
     Ok(output)
@@ -379,19 +413,6 @@ pub fn redact_findings(text: &str, findings: &[Finding]) -> String {
     }
     output.push_str(&text[cursor..]);
     output
-}
-
-fn has_numeric_candidate(bytes: &[u8]) -> bool {
-    let mut digits = 0usize;
-    for &b in bytes {
-        if b.is_ascii_digit() {
-            digits += 1;
-            if digits >= 8 {
-                return true;
-            }
-        }
-    }
-    digits >= 2 && has_iban_prefix(bytes)
 }
 
 fn has_iban_prefix(bytes: &[u8]) -> bool {

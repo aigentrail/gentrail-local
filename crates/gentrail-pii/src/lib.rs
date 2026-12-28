@@ -16,5 +16,5 @@ pub use detect::{
 };
 pub use sanitize::{
     CODEX_ARG_KEYS, cached_regex, sanitize_arg_string, sanitize_tool_args,
-    sanitize_tool_args_from_reader,
+    sanitize_tool_args_from_reader, sanitize_tool_args_from_slice,
 };

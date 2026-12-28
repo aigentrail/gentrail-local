@@ -130,6 +130,16 @@ pub(crate) fn has_keyword_hit(bytes: &[u8]) -> bool {
     false
 }
 
+/// Fast keyword prefilter: uses SIMD Aho-Corasick once the rule table is warm,
+/// and the zero-allocation bigram prefilter on cold startup (e.g. live hooks).
+pub(crate) fn has_fast_keyword_hit(bytes: &[u8]) -> bool {
+    if let Some(detector) = DETECTOR.get() {
+        detector.keywords.is_match(bytes)
+    } else {
+        has_keyword_hit(bytes)
+    }
+}
+
 pub(crate) fn detect(
     normalized: &NormalizedText<'_>,
     findings: &mut Vec<Finding>,
@@ -144,73 +154,83 @@ pub(crate) fn detect(
             detector()
         }
     };
-    let mut active = vec![false; detector.data.rules.len()];
+    const BITSET_WORDS: usize = 4;
+    debug_assert!(detector.data.rules.len() <= BITSET_WORDS * 64);
+    let mut active = [0u64; BITSET_WORDS];
+    let mut any = false;
     for hit in detector.keywords.find_overlapping_iter(text) {
-        active[detector.owners[hit.pattern().as_usize()]] = true;
+        let rule_idx = detector.owners[hit.pattern().as_usize()];
+        active[rule_idx >> 6] |= 1u64 << (rule_idx & 63);
+        any = true;
     }
-    for (rule, enabled) in detector.data.rules.iter().zip(active) {
-        if !enabled {
-            continue;
-        }
-        let mut line = 0..0;
-        for captures in rule.regex.regex().captures_iter(text.as_bytes()) {
-            let Some(full) = captures.get(0) else {
-                continue;
-            };
-            let secret = if rule.secret_group == 0 {
-                captures
-                    .iter()
-                    .skip(1)
-                    .flatten()
-                    .find(|m| !m.is_empty())
-                    .unwrap_or(full)
-            } else {
-                let Some(group) = captures.get(rule.secret_group) else {
+    if !any {
+        return Ok(());
+    }
+    for (word_idx, mut bits) in active.into_iter().enumerate() {
+        while bits != 0 {
+            let bit = bits.trailing_zeros() as usize;
+            bits &= bits - 1;
+            let rule = &detector.data.rules[(word_idx << 6) | bit];
+            let mut line = 0..0;
+            for captures in rule.regex.regex().captures_iter(text.as_bytes()) {
+                let Some(full) = captures.get(0) else {
                     continue;
                 };
-                group
-            };
-            if secret.is_empty()
-                || (rule.entropy > 0.0 && entropy(secret.as_bytes()) <= rule.entropy)
-            {
-                continue;
-            }
-            let lower = secret.as_bytes().to_ascii_lowercase();
-            let allowed = std::iter::once(&detector.data.global_allowlist)
-                .chain(&rule.allowlists)
-                .any(|list| {
-                    let target = match list.regex_target {
-                        Target::Secret => secret.as_bytes(),
-                        Target::Match => full.as_bytes(),
-                        Target::Line => {
-                            if full.end() > line.end {
-                                let bytes = text.as_bytes();
-                                let start = memchr::memrchr(b'\n', &bytes[..full.start()])
-                                    .map_or(0, |i| i + 1);
-                                let end = memchr::memchr(b'\n', &bytes[full.end()..])
-                                    .map_or(bytes.len(), |i| full.end() + i);
-                                line = start..end;
-                            }
-                            &text.as_bytes()[line.clone()]
-                        }
-                    };
-                    list.regexes
+                let secret = if rule.secret_group == 0 {
+                    captures
                         .iter()
-                        .any(|pattern| pattern.regex().is_match(target))
-                        || list
-                            .stopwords
-                            .iter()
-                            .any(|word| memchr::memmem::find(&lower, word.as_bytes()).is_some())
-                });
-            if !allowed {
-                let kind = if rule.id == "aws-access-token" {
-                    Kind::AwsKey
+                        .skip(1)
+                        .flatten()
+                        .find(|m| !m.is_empty())
+                        .unwrap_or(full)
                 } else {
-                    Kind::Secret
+                    let Some(group) = captures.get(rule.secret_group) else {
+                        continue;
+                    };
+                    group
                 };
-                let span =
-                    text.floor_char_boundary(secret.start())..text.ceil_char_boundary(secret.end());
-                normalized.push_finding(findings, kind, span)?;
+                if secret.is_empty()
+                    || (rule.entropy > 0.0 && entropy(secret.as_bytes()) <= rule.entropy)
+                {
+                    continue;
+                }
+                let lower = secret.as_bytes().to_ascii_lowercase();
+                let allowed = std::iter::once(&detector.data.global_allowlist)
+                    .chain(&rule.allowlists)
+                    .any(|list| {
+                        let target = match list.regex_target {
+                            Target::Secret => secret.as_bytes(),
+                            Target::Match => full.as_bytes(),
+                            Target::Line => {
+                                if full.end() > line.end {
+                                    let bytes = text.as_bytes();
+                                    let start = memchr::memrchr(b'\n', &bytes[..full.start()])
+                                        .map_or(0, |i| i + 1);
+                                    let end = memchr::memchr(b'\n', &bytes[full.end()..])
+                                        .map_or(bytes.len(), |i| full.end() + i);
+                                    line = start..end;
+                                }
+                                &text.as_bytes()[line.clone()]
+                            }
+                        };
+                        list.regexes
+                            .iter()
+                            .any(|pattern| pattern.regex().is_match(target))
+                            || list
+                                .stopwords
+                                .iter()
+                                .any(|word| memchr::memmem::find(&lower, word.as_bytes()).is_some())
+                    });
+                if !allowed {
+                    let kind = if rule.id == "aws-access-token" {
+                        Kind::AwsKey
+                    } else {
+                        Kind::Secret
+                    };
+                    let span = text.floor_char_boundary(secret.start())
+                        ..text.ceil_char_boundary(secret.end());
+                    normalized.push_finding(findings, kind, span)?;
+                }
             }
         }
     }

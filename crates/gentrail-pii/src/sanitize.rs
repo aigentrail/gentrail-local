@@ -80,39 +80,67 @@ pub fn sanitize_arg_string(raw: &str, max_chars: usize) -> String {
 
 /// Replaces long quoted text, paths in the home directory and private data.
 pub(crate) fn mask_arg_string(raw: &str) -> String {
-    let mut value = raw.to_owned();
-    if let Some(re) = cached_regex(
-        &HEREDOC_RE,
-        r#"(?s)<<-?\s*['"]?(?:EOF|EOT|END|HEREDOC|PY|SQL|JSON|MD|TXT)['"]?([^\n]*)\n.*?\n\s*(?:EOF|EOT|END|HEREDOC|PY|SQL|JSON|MD|TXT)\b"#,
-    ) {
-        value = re.replace_all(&value, "<<…${1}").into_owned();
+    let mut value = std::borrow::Cow::Borrowed(raw);
+    if memchr::memmem::find(value.as_bytes(), b"<<").is_some()
+        && let Some(re) = cached_regex(
+            &HEREDOC_RE,
+            r#"(?s)<<-?\s*['"]?(?:EOF|EOT|END|HEREDOC|PY|SQL|JSON|MD|TXT)['"]?([^\n]*)\n.*?\n\s*(?:EOF|EOT|END|HEREDOC|PY|SQL|JSON|MD|TXT)\b"#,
+        )
+        && let std::borrow::Cow::Owned(replaced) = re.replace_all(&value, "<<…${1}")
+    {
+        value = std::borrow::Cow::Owned(replaced);
     }
-    if let Some(re) = cached_regex(&LONG_DOUBLE_RE, r#""[^"]{40,}""#) {
-        value = re.replace_all(&value, "\"…\"").into_owned();
+    if value.len() >= 42
+        && memchr::memchr(b'"', value.as_bytes()).is_some()
+        && let Some(re) = cached_regex(&LONG_DOUBLE_RE, r#""[^"]{40,}""#)
+        && let std::borrow::Cow::Owned(replaced) = re.replace_all(&value, "\"…\"")
+    {
+        value = std::borrow::Cow::Owned(replaced);
     }
-    if let Some(re) = cached_regex(&LONG_SINGLE_RE, r"'[^']{40,}'") {
-        value = re.replace_all(&value, "'…'").into_owned();
+    if value.len() >= 42
+        && memchr::memchr(b'\'', value.as_bytes()).is_some()
+        && let Some(re) = cached_regex(&LONG_SINGLE_RE, r"'[^']{40,}'")
+        && let std::borrow::Cow::Owned(replaced) = re.replace_all(&value, "'…'")
+    {
+        value = std::borrow::Cow::Owned(replaced);
     }
-    if let Some(re) = cached_regex(
-        &HOME_PATH_RE,
-        r#"(?:/Users|/home)/[^/\s"']+((?:/[^\s"']*)*)"#,
-    ) {
-        value = re.replace_all(&value, "~/…").into_owned();
+    if memchr::memchr(b'/', value.as_bytes()).is_some()
+        && (memchr::memmem::find(value.as_bytes(), b"/Users/").is_some()
+            || memchr::memmem::find(value.as_bytes(), b"/home/").is_some())
+        && let Some(re) = cached_regex(
+            &HOME_PATH_RE,
+            r#"(?:/Users|/home)/[^/\s"']+((?:/[^\s"']*)*)"#,
+        )
+        && let std::borrow::Cow::Owned(replaced) = re.replace_all(&value, "~/…")
+    {
+        value = std::borrow::Cow::Owned(replaced);
     }
-    if let Some(re) = cached_regex(&TILDE_PATH_RE, r#"~(/[^\s"']*)+"#) {
-        value = re.replace_all(&value, "~/…").into_owned();
+    if memchr::memmem::find(value.as_bytes(), b"~/").is_some()
+        && let Some(re) = cached_regex(&TILDE_PATH_RE, r#"~(/[^\s"']*)+"#)
+        && let std::borrow::Cow::Owned(replaced) = re.replace_all(&value, "~/…")
+    {
+        value = std::borrow::Cow::Owned(replaced);
     }
-    crate::redact(&value).unwrap_or_else(|_| "[redacted]".into())
+    crate::detect::redact_cow(value).unwrap_or_else(|_| "[redacted]".into())
 }
 
 fn arg_key_policy(client: &str, key: &str) -> Option<(bool, usize)> {
     if key.len() > 128 || (client == "codex" && !CODEX_ARG_KEYS.contains(&key)) {
         return None;
     }
-    let lower = key.to_ascii_lowercase();
-    let compact: String = lower.chars().filter(char::is_ascii_alphanumeric).collect();
-    if compact.is_empty()
-        || DROPPED_ARG_KEYS.contains(&compact.as_str())
+    let mut compact_buf = [0u8; 128];
+    let mut compact_len = 0usize;
+    for &b in key.as_bytes() {
+        if b.is_ascii_alphanumeric() {
+            compact_buf[compact_len] = b.to_ascii_lowercase();
+            compact_len += 1;
+        }
+    }
+    if compact_len == 0 {
+        return None;
+    }
+    let compact = std::str::from_utf8(&compact_buf[..compact_len]).unwrap_or("");
+    if DROPPED_ARG_KEYS.contains(&compact)
         || [
             "password",
             "passwd",
@@ -129,10 +157,12 @@ fn arg_key_policy(client: &str, key: &str) -> Option<(bool, usize)> {
     {
         return None;
     }
-    let is_cmd = matches!(
-        lower.as_str(),
-        "command" | "cmd" | "script" | "query" | "sql" | "statement"
-    );
+    let is_cmd = key.eq_ignore_ascii_case("command")
+        || key.eq_ignore_ascii_case("cmd")
+        || key.eq_ignore_ascii_case("script")
+        || key.eq_ignore_ascii_case("query")
+        || key.eq_ignore_ascii_case("sql")
+        || key.eq_ignore_ascii_case("statement");
     let limit = if is_cmd { 400 } else { 160 };
     Some((is_cmd, limit))
 }
@@ -187,6 +217,21 @@ pub(crate) fn sanitize_args(
 /// from an `io::Read` source, skipping dropped content keys (`CodeContent`,
 /// `content`, `patch`, etc.) via `IgnoredAny` without allocating them.
 pub fn sanitize_tool_args_from_reader(client: &str, reader: impl std::io::Read) -> Value {
+    let mut de = serde_json::Deserializer::from_reader(std::io::BufReader::new(reader));
+    sanitize_tool_args_with_de(client, &mut de)
+}
+
+/// Zero-`BufReader` specialization of [`sanitize_tool_args_from_reader`] for
+/// in-memory JSON slices (such as `RawValue` tool arguments in JSONL records).
+pub fn sanitize_tool_args_from_slice(client: &str, bytes: &[u8]) -> Value {
+    let mut de = serde_json::Deserializer::from_slice(bytes);
+    sanitize_tool_args_with_de(client, &mut de)
+}
+
+fn sanitize_tool_args_with_de<'de, R: serde_json::de::Read<'de>>(
+    client: &str,
+    de: &mut serde_json::Deserializer<R>,
+) -> Value {
     use serde::de::{DeserializeSeed, Deserializer, IgnoredAny, MapAccess, SeqAccess, Visitor};
 
     struct CmdArrayVisitor;
@@ -399,7 +444,6 @@ pub fn sanitize_tool_args_from_reader(client: &str, reader: impl std::io::Read) 
         }
     }
 
-    let mut de = serde_json::Deserializer::from_reader(std::io::BufReader::new(reader));
     match de.deserialize_any(RootVisitor { client }) {
         Ok(val) => {
             if de.end().is_ok() {

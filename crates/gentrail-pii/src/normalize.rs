@@ -15,9 +15,11 @@ pub(crate) struct NormalizedText<'a> {
 }
 
 impl<'a> NormalizedText<'a> {
-    pub fn new(original: &'a str) -> Result<Self, String> {
-        let (text, origin_of_byte) = if original.is_ascii() {
-            (Cow::Borrowed(original), None)
+    pub fn new(original: &'a str, ascii_has_bracket: Option<bool>) -> Result<Self, String> {
+        let (text, origin_of_byte, has_bracket) = if original.is_ascii() {
+            let has_bracket = ascii_has_bracket
+                .unwrap_or_else(|| memchr::memchr(b'[', original.as_bytes()).is_some());
+            (Cow::Borrowed(original), None, has_bracket)
         } else {
             let mut text = String::with_capacity(original.len());
             let mut origins = Vec::with_capacity(original.len() + 1);
@@ -42,24 +44,40 @@ impl<'a> NormalizedText<'a> {
             }
             origins.push(original.len() as u32);
             debug_assert_eq!(origins.len(), text.len() + 1);
-            (Cow::Owned(text), Some(origins))
+            let has_bracket = memchr::memchr(b'[', text.as_bytes()).is_some();
+            (Cow::Owned(text), Some(origins), has_bracket)
         };
-        let placeholders: Vec<_> = PLACEHOLDER
-            .find_iter(&text)
-            .take(FINDINGS_MAX as usize + 1)
-            .map(|token| token.range())
-            .collect();
+        let placeholders: Vec<_> = if has_bracket {
+            PLACEHOLDER
+                .find_iter(&text)
+                .take(FINDINGS_MAX as usize + 1)
+                .map(|token| token.range())
+                .collect()
+        } else {
+            Vec::new()
+        };
         if placeholders.len() > FINDINGS_MAX as usize {
             return Err("local PII analysis limit exceeded".into());
         }
-        let numeric_spans = numeric_spans(&text);
         Ok(Self {
             text,
             original,
             origin_of_byte,
             placeholders,
-            numeric_spans,
+            numeric_spans: Vec::new(),
         })
+    }
+
+    pub fn placeholders(&self) -> &[Range<usize>] {
+        &self.placeholders
+    }
+
+    pub fn numeric_spans(&self) -> &[Range<usize>] {
+        &self.numeric_spans
+    }
+
+    pub fn compute_numeric_spans(&mut self) {
+        self.numeric_spans = numeric_spans(&self.text);
     }
 
     pub fn push_finding(

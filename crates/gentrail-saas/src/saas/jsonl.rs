@@ -8,7 +8,7 @@ use super::{
     clean_session_ref, coverage, fast_jsonl, file_fingerprint, fingerprint_matches, hex_id,
     live_usage,
     otlp_proto::{self, KeyValue, Span},
-    parse_timestamp_ns, path_key, rollout, sanitize_tool_args, sanitize_tool_args_from_reader,
+    parse_timestamp_ns, path_key, rollout, sanitize_tool_args, sanitize_tool_args_from_slice,
     side_counts, timestamp_value_ns, tool_failed, usage_span_id_bytes,
 };
 use gentrail_core::{
@@ -769,8 +769,8 @@ impl<'a> JsonlSessionCollector<'a> {
                         Some(raw) if parse_args => {
                             let raw = raw.get().as_bytes();
                             (
-                                sanitize_tool_args_from_reader(client_name, raw),
-                                SentKinds::from_reader(name, raw).map(|kinds| kinds.to_string()),
+                                sanitize_tool_args_from_slice(client_name, raw),
+                                SentKinds::from_slice(name, raw).map(|kinds| kinds.to_string()),
                             )
                         }
                         _ => (json!({}), None),
@@ -1275,7 +1275,7 @@ fn sanitize_custom_tool_input(client_name: &str, parse_args: bool, input: Option
     match input {
         Some(Value::String(encoded)) if parse_args => {
             // Some writers store arguments as encoded JSON.
-            sanitize_tool_args_from_reader(client_name, encoded.as_bytes())
+            sanitize_tool_args_from_slice(client_name, encoded.as_bytes())
         }
         Some(other) if parse_args => sanitize_tool_args(client_name, other),
         _ => json!({}),
