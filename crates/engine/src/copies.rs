@@ -307,7 +307,7 @@ impl Copies {
     /// Finds the copies below `roots`. The scan reports what it can't read, so this
     /// passes over it.
     pub(crate) fn find(
-        home: &Dir,
+        (home, home_path): (&Dir, &Path),
         roots: &[PathBuf],
         source: Source,
         scope: &Scope,
@@ -315,8 +315,8 @@ impl Copies {
         history: Option<&History>,
         budget: &Budget,
     ) -> Result<Self, String> {
-        // Antigravity names no copies.
-        if source == Source::Agy {
+        // Antigravity's conversations name no project, so the scan of one has none.
+        if source == Source::Agy && !matches!(scope, Scope::User) {
             return Ok(Self::default());
         }
         let mut files = Vec::new();
@@ -340,7 +340,12 @@ impl Copies {
             .collect();
         let heads = in_parallel(&unknown, |index| {
             budget.check()?;
-            Ok(read_head(home, &files[index], source, scope).ok())
+            Ok(match files[index].format {
+                TranscriptFormat::Sqlite => read_steps(home_path, &files[index], true)
+                    .ok()
+                    .map(|(head, _)| head),
+                _ => read_head(home, &files[index], source, scope).ok(),
+            })
         })?;
         for (index, head) in unknown.into_iter().zip(heads) {
             // Look again in the next scan if the file couldn't be read.
@@ -360,9 +365,15 @@ impl Copies {
         let mut copies = Self::default();
         for family in families(&files) {
             budget.check()?;
-            for (index, copied) in
-                compare(home, &mut files, &family, source, scope, window, budget)?
-            {
+            for (index, copied) in compare(
+                (home, home_path),
+                &mut files,
+                &family,
+                source,
+                scope,
+                window,
+                budget,
+            )? {
                 if !copied.0.is_empty() {
                     copies
                         .0
@@ -413,14 +424,21 @@ fn list(
             continue;
         };
         if metadata.is_dir() {
+            // The scan reads only the immediate children for Antigravity.
             if depth < DEPTH_MAX
+                && source != Source::Agy
                 && let Ok(child) = directory.open_dir_nofollow(&name)
             {
                 list(&child, &path.join(&name), depth + 1, source, files, budget)?;
             }
         } else if metadata.is_file()
             && let Some(format) = transcript_format(&name, source)
-            && let Ok(fingerprint) = fingerprint(directory, &name, &metadata, false)
+            && let Ok(fingerprint) = fingerprint(
+                directory,
+                &name,
+                &metadata,
+                matches!(format, TranscriptFormat::Sqlite),
+            )
         {
             let plain = name.to_str().and_then(crate::compressed::plain_name);
             // Both exist for a moment while Codex compresses a session.
@@ -598,6 +616,78 @@ fn read_head(home: &Dir, file: &File, source: Source, scope: &Scope) -> io::Resu
     Ok(head)
 }
 
+/// How many steps with a call link the conversations of Antigravity.
+const CALL_LINKS_MAX: usize = 64;
+
+/// Reads a conversation of Antigravity, or with `head_only` its start. A copy keeps
+/// the IDs of the calls and the times of the steps, to the nanosecond.
+fn read_steps(home_path: &Path, file: &File, head_only: bool) -> Result<(Head, Contents), String> {
+    let mut head = Head {
+        inside: true,
+        ..Head::default()
+    };
+    let mut contents = Contents::default();
+    let mut calls = HashMap::<u64, (u64, bool)>::new();
+    let mut steps = 0;
+    let subagent = crate::agy_database::each_step(&home_path.join(&file.path), |place, step| {
+        let time = step.at.timestamp_millis();
+        let (first, last) = contents.span.unwrap_or((time, time));
+        contents.span = Some((first.min(time), last.max(time)));
+        head.start = head.start.or(Some(time));
+        let mut name = vec![step.kind.to_string(), step.at.to_rfc3339()];
+        name.extend(step.calls.iter().map(|(call, _)| call.to_string()));
+        // Whole seconds are too coarse to tell steps without a call apart.
+        let exact = step.at.timestamp_subsec_nanos() != 0;
+        if step.calls.is_empty() && !exact {
+            name.push(place.to_string());
+        }
+        let name: Vec<&str> = name.iter().map(String::as_str).collect();
+        let key = hash(&name);
+        if exact || !step.calls.is_empty() {
+            steps += 1;
+            head.links.push(key);
+        }
+        let mut response = None;
+        for (call, asks) in step.calls {
+            if asks {
+                let response = *response.get_or_insert(call);
+                calls.entry(call).or_insert((response, true));
+            } else {
+                let (asked, open) = calls.entry(call).or_insert((call, true));
+                *open = false;
+                response = Some(*asked);
+            }
+        }
+        contents.records.push(Record {
+            place: place..place + 1,
+            keys: [Some(key), None],
+            counts: true,
+            subagent: false,
+            response,
+            open_calls: 0,
+        });
+        !(head_only && steps >= CALL_LINKS_MAX)
+    })?;
+    for record in &mut contents.records {
+        record.subagent = subagent;
+    }
+    contents.count_open(&calls);
+    Ok((head, contents))
+}
+
+impl Contents {
+    fn count_open(&mut self, calls: &HashMap<u64, (u64, bool)>) {
+        let mut open = HashMap::<u64, usize>::new();
+        for (response, _) in calls.values().filter(|(_, open)| *open) {
+            *open.entry(*response).or_default() += 1;
+        }
+        for record in &mut self.records {
+            let response = record.response.and_then(|response| open.get(&response));
+            record.open_calls = response.copied().unwrap_or_default();
+        }
+    }
+}
+
 /// Reads the records of a file the way the scan does. One that the scan won't
 /// report must not own a record, or its work would count nowhere.
 fn read_contents(home: &Dir, file: &File, source: Source, scope: &Scope) -> io::Result<Contents> {
@@ -677,14 +767,7 @@ fn read_contents(home: &Dir, file: &File, source: Source, scope: &Scope) -> io::
     if left_out {
         contents.records.clear();
     }
-    let mut open = HashMap::<u64, usize>::new();
-    for (response, _) in calls.values().filter(|(_, open)| *open) {
-        *open.entry(*response).or_default() += 1;
-    }
-    for record in &mut contents.records {
-        let response = record.response.and_then(|response| open.get(&response));
-        record.open_calls = response.copied().unwrap_or_default();
-    }
+    contents.count_open(&calls);
     Ok(contents)
 }
 
@@ -727,7 +810,7 @@ fn families(files: &[File]) -> Vec<Vec<usize>> {
 /// Finds the copies in one family, or takes them from the last scan if no file
 /// changed since.
 fn compare(
-    home: &Dir,
+    (home, home_path): (&Dir, &Path),
     files: &mut [File],
     family: &[usize],
     source: Source,
@@ -744,7 +827,10 @@ fn compare(
     // Nothing else shows that a file can't be opened any more.
     let opens: Vec<_> = family
         .iter()
-        .map(|index| each_line(home, &files[*index], |_, _| false).is_ok())
+        .map(|index| match files[*index].format {
+            TranscriptFormat::Sqlite => read_steps(home_path, &files[*index], true).is_ok(),
+            _ => each_line(home, &files[*index], |_, _| false).is_ok(),
+        })
         .collect();
     let name = |files: &[File]| {
         let mut digest = Sha256::new();
@@ -772,7 +858,12 @@ fn compare(
     }
     let contents = in_parallel(family, |index| {
         budget.check()?;
-        Ok(read_contents(home, &files[index], source, scope).unwrap_or_default())
+        Ok(match files[index].format {
+            TranscriptFormat::Sqlite => read_steps(home_path, &files[index], false)
+                .map(|(_, contents)| contents)
+                .unwrap_or_default(),
+            _ => read_contents(home, &files[index], source, scope).unwrap_or_default(),
+        })
     })?;
     let mut order: Vec<usize> = (0..family.len())
         .filter(|place| counts(contents[*place].span))

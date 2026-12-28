@@ -7,6 +7,7 @@
 
 use crate::agy::AgyImportAccumulator;
 use crate::agy_proto_stream::{decode_gen_metadata_stream, decode_step_stream};
+use crate::copies::Copied;
 use crate::records::RecordState;
 use crate::report::Report;
 use rusqlite::config::DbConfig;
@@ -451,8 +452,53 @@ pub(crate) fn scan_path(
     report: &mut Report,
     history: &mut Option<Vec<crate::events::Event>>,
     detector: Option<crate::records::ScanDetector>,
+    copied: &Copied,
 ) -> Result<(), String> {
-    scan_path_incremental(path, report, history, detector, None).map(|_| ())
+    scan_path_incremental(path, report, history, detector, None, copied).map(|_| ())
+}
+
+/// Calls `visit` with the place of each step and with what identifies it, until it
+/// returns false. Returns whether the conversation belongs to a subagent.
+pub(crate) fn each_step(
+    path: &Path,
+    mut visit: impl FnMut(u64, crate::agy::StepIdentity) -> bool,
+) -> Result<bool, String> {
+    let OpenedDatabase {
+        connection,
+        watchdog,
+        ..
+    } = &open_database(path)?;
+    let subagent = has_parent_references(connection, watchdog);
+    watchdog.store(0, Ordering::Relaxed);
+    let mut query = connection
+        .prepare("SELECT rowid, idx FROM steps WHERE typeof(step_payload)='blob' ORDER BY idx")
+        .map_err(|_| "cannot query conversation database")?;
+    let mut rows = query
+        .query([])
+        .map_err(|_| "cannot query conversation database")?;
+    loop {
+        watchdog.store(0, Ordering::Relaxed);
+        let row = rows
+            .next()
+            .map_err(|_| "cannot read conversation database row")?;
+        let Some(row) = row else {
+            return Ok(subagent);
+        };
+        let rowid: i64 = row.get(0).map_err(|_| "invalid conversation step rowid")?;
+        let index: i64 = row.get(1).map_err(|_| "invalid conversation step index")?;
+        let Ok(place) = u64::try_from(index) else {
+            return Err("invalid conversation step order".into());
+        };
+        let step = connection
+            .blob_open(MAIN_DB, "steps", "step_payload", rowid, true)
+            .ok()
+            .and_then(|blob| decode_step_stream(&blob, true).ok());
+        if let Some(step) = step.as_ref().and_then(crate::agy::StepIdentity::of)
+            && !visit(place, step)
+        {
+            return Ok(subagent);
+        }
+    }
 }
 
 /// Stream rows from an on-disk SQLite conversation database, resuming from
@@ -463,6 +509,7 @@ pub(crate) fn scan_path_incremental(
     history: &mut Option<Vec<crate::events::Event>>,
     detector: Option<crate::records::ScanDetector>,
     resume: Option<SqliteResume>,
+    copied: &Copied,
 ) -> Result<SqliteScanOutcome, String> {
     let opened = open_database(path)?;
     scan_connection(
@@ -472,6 +519,7 @@ pub(crate) fn scan_path_incremental(
         history,
         detector,
         resume,
+        copied,
     )
 }
 
@@ -482,6 +530,7 @@ fn scan_connection(
     history: &mut Option<Vec<crate::events::Event>>,
     detector: Option<crate::records::ScanDetector>,
     resume: Option<SqliteResume>,
+    copied: &Copied,
 ) -> Result<SqliteScanOutcome, String> {
     if !has_regular_table(connection, watchdog, "steps")? {
         report.coverage.unsupported_files += 1;
@@ -570,6 +619,7 @@ fn scan_connection(
         }
         previous = Some(index);
         prefix_count += 1;
+        state.is_copy = copied.contains(index as u64);
         let kind = row
             .get_ref(2)
             .ok()

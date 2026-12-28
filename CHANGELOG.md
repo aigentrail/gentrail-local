@@ -77,6 +77,10 @@ and this project adheres to
 - `gentrail scan` left out an Antigravity conversation with a rollback journal.
   The scan and the import now read it as it was before the open transaction, in
   a private copy, and change none of Antigravity's files.
+- `gentrail scan` counted the work of an Antigravity fork again, and that of a
+  conversation that is in the folders of two apps. A step with the same calls
+  and the same time now counts once. A result that is written twice no longer
+  adds a call.
 - `gentrail scan` now reads the conversations of the Antigravity IDE in
   `~/.gemini/antigravity-ide`. They aren't uploaded: `gentrail history-import`
   and `gentrail saas sync` don't read this folder.

@@ -21,6 +21,8 @@ use crate::usage::{Response, Tokens};
 use crate::verification::{Act, At, Moves, Timeline, edit_of};
 
 const PENDING_MAX: usize = 4096;
+/// A step is only written again shortly after it.
+const ENDED_MAX: usize = 1024;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub enum CallPhase {
@@ -140,6 +142,9 @@ pub struct RecordState {
     /// again when it runs.
     #[serde(default)]
     left_out_requests: u64,
+    /// Antigravity: the last calls that ended, and whether they failed.
+    #[serde(default)]
+    ended_calls: std::collections::VecDeque<(u64, bool)>,
     previous: [u8; 32],
     failures: u32,
     turn_calls: u32,
@@ -266,7 +271,7 @@ fn id_time(raw: Option<&RawValue>) -> Option<i64> {
 /// Records of the same response are close together, even with parallel subagents.
 const RESPONSES_MAX: usize = 32;
 
-fn call_key(id: &str) -> u64 {
+pub(crate) fn call_key(id: &str) -> u64 {
     let digest = Sha256::digest(id.as_bytes());
     u64::from_le_bytes(std::array::from_fn(|index| digest[index]))
 }
@@ -1314,13 +1319,64 @@ impl RecordState {
     /// Remembers the copied calls without a result. The fork can still get one, and
     /// the file of the original counts the call.
     fn follow_copied_calls(&mut self, entry: &Entry) {
-        entry.each_call(|id, asks| {
-            if !asks {
-                self.copied_calls.remove(&id);
-            } else if self.copied_calls.len() < PENDING_MAX {
-                self.copied_calls.insert(id);
+        entry.each_call(|id, asks| self.follow_copied_call(id, asks));
+    }
+
+    pub(crate) fn follow_copied_call(&mut self, id: u64, asks: bool) {
+        if !asks {
+            self.copied_calls.remove(&id);
+        } else if self.copied_calls.len() < PENDING_MAX {
+            self.copied_calls.insert(id);
+        }
+    }
+
+    /// Whether the original counts this call. Forgets it with its result.
+    pub(crate) fn has_copied_call(&mut self, id: &str, ends: bool) -> bool {
+        let key = call_key(id);
+        if ends {
+            self.copied_calls.remove(&key)
+        } else {
+            self.copied_calls.contains(&key)
+        }
+    }
+
+    pub(crate) fn end_call(&mut self, id: &str, failed: bool) {
+        if self.ended_calls.len() == ENDED_MAX {
+            self.ended_calls.pop_front();
+        }
+        self.ended_calls.push_back((call_key(id), failed));
+    }
+
+    /// Whether the call ended before. A failure that comes later still counts once,
+    /// as it does in an import.
+    pub(crate) fn has_ended(
+        &mut self,
+        id: &str,
+        name: &str,
+        failed: bool,
+        counts: &mut Counts,
+    ) -> bool {
+        let key = call_key(id);
+        let Some((_, was)) = self.ended_calls.iter_mut().find(|(ended, _)| *ended == key) else {
+            return false;
+        };
+        if failed && !std::mem::replace(was, true) {
+            counts.failed_tool_calls += 1;
+            self.session_metrics.failed_tool_calls =
+                self.session_metrics.failed_tool_calls.saturating_add(1);
+            let name: String = name.trim().chars().take(32).collect();
+            let name = sanitize_tool_name(&name, ToolClass::from_name(&name));
+            if let Some(stats) = counts.tool_stats.get_mut(&name) {
+                stats.failures += 1;
             }
-        });
+        }
+        true
+    }
+
+    /// What comes next doesn't follow from what was counted before.
+    pub(crate) fn break_run(&mut self) {
+        self.frustration = Default::default();
+        self.sequence.break_chain();
     }
 
     /// Adds the usage of a Claude, pi or omp record.

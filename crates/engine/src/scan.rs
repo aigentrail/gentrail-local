@@ -307,7 +307,7 @@ fn scan_impl(
         budget.prior_files = total.files;
         let paths: Vec<std::path::PathBuf> = roots(source).collect();
         cache.copies = Copies::find(
-            &home,
+            (&home, &canonical_home),
             &paths,
             source,
             scope,
@@ -575,7 +575,13 @@ impl SessionFile<'_> {
                 )?;
             }
             TranscriptFormat::Sqlite => {
-                crate::agy_database::scan_path(self.path, &mut selected, &mut None, None)?;
+                crate::agy_database::scan_path(
+                    self.path,
+                    &mut selected,
+                    &mut None,
+                    None,
+                    self.copied,
+                )?;
             }
         }
         source_counts_mut(report, source).merge_enrichments(source_counts(&selected, source));
@@ -789,6 +795,7 @@ fn process_pending_transcript(
                 &mut events,
                 None,
                 sqlite_resume,
+                &item.copied,
             ) {
                 Ok(outcome) => {
                     resumed = outcome.resumed;
@@ -810,7 +817,7 @@ fn process_pending_transcript(
                                 last_row_hash: tail.last_row_hash,
                             },
                             attribution_selected: true,
-                            copied: String::new(),
+                            copied: item.copied.name(tail.last_idx as u64 + 1),
                             core_counts: crate::history::CoreCounts::from_counts(&file_report.agy),
                             pre_finish_coverage: tail.pre_finish_coverage,
                             state: tail.state,
@@ -1131,8 +1138,14 @@ fn scan_directory(
                     };
                     target.coverage.files += u32::from(has_wal);
                     let disk_path = dir_path.join(&name);
-                    if crate::agy_database::scan_path(&disk_path, target, &mut events, detector)
-                        .is_err()
+                    if crate::agy_database::scan_path(
+                        &disk_path,
+                        target,
+                        &mut events,
+                        detector,
+                        &copied,
+                    )
+                    .is_err()
                     {
                         report.coverage.bound().skipped_files += 1;
                         continue;
@@ -1533,7 +1546,11 @@ fn prepare_resume(
                 last_row_hash,
             },
         ) => {
-            if dev != cdev || ino != cino || last_idx < 0 {
+            if dev != cdev
+                || ino != cino
+                || last_idx < 0
+                || cursor.copied != copied.name(last_idx as u64 + 1)
+            {
                 return None;
             }
             let prior_enrichments = history.load_enrichments(key)?.counts;

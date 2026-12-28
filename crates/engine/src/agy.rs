@@ -234,6 +234,13 @@ fn record_stream_inner<S: BlobSource + ?Sized>(
         return Ok(());
     };
     state.set_timestamp(timestamp);
+    if state.is_copy {
+        for (call, asks) in stream_calls(&step) {
+            state.follow_copied_call(call, asks);
+        }
+        state.break_run();
+        return Ok(());
+    }
     if timestamp < report.window_start || timestamp >= report.window_end_exclusive {
         return Ok(());
     }
@@ -291,6 +298,9 @@ fn record_stream_inner<S: BlobSource + ?Sized>(
             }
             count_stream_range(source, text_range, state, counts)?;
             for call in &body.tool_calls {
+                if state.has_ended(&call.id, &call.name, false, counts) {
+                    continue;
+                }
                 let invalid = &mut report.coverage.invalid_records;
                 record_stream_call(source, call, state, counts, invalid, CallPhase::Requested)?;
             }
@@ -301,19 +311,36 @@ fn record_stream_inner<S: BlobSource + ?Sized>(
                 _ => None,
             };
             let call = metadata_call.or(nested_call);
+            let (rejected, bad) = match &body {
+                StreamBody::RunCommand(body) => (
+                    body.user_rejected,
+                    body.timed_out || body.exit_code.is_some_and(|code| code != 0),
+                ),
+                StreamBody::McpTool(body) => (body.user_rejected, false),
+                _ => (false, false),
+            };
+            let outcome = match step.status {
+                3 | 7 if !rejected => Some(bad || step.status == 7),
+                _ => None,
+            };
+            // The same step again.
+            if let Some(call) = call
+                && state.has_ended(&call.id, &call.name, outcome == Some(true), counts)
+            {
+                return Ok(());
+            }
             let mut counted = false;
-            if let Some(call) = call {
+            // If the original has the call, only its result is new.
+            if let Some(call) = call
+                && !state.has_copied_call(&call.id, ends_call(step.status))
+            {
                 let invalid = &mut report.coverage.invalid_records;
                 counted =
                     record_stream_call(source, call, state, counts, invalid, CallPhase::Executed)?;
             }
-            let mut failed = step.status == 7;
-            let mut rejected = false;
             let mut failure_range = ByteRange::EMPTY;
             let supported = match (kind, &body) {
                 (21, StreamBody::RunCommand(body)) => {
-                    rejected = body.user_rejected;
-                    failed |= body.exit_code.is_some_and(|code| code != 0) || body.timed_out;
                     let combined = stream_command_output(body.combined_output.as_ref())
                         .or_else(|| stream_command_output(body.combined_output_snapshot.as_ref()));
                     if let Some(range) = combined {
@@ -356,7 +383,6 @@ fn record_stream_inner<S: BlobSource + ?Sized>(
                     true
                 }
                 (38, StreamBody::McpTool(body)) => {
-                    rejected = body.user_rejected;
                     if let Some(range) = body.result_string {
                         count_stream_range(source, range, state, counts)?;
                         true
@@ -378,11 +404,9 @@ fn record_stream_inner<S: BlobSource + ?Sized>(
                 report.coverage.unsupported_records += 1;
             }
             if let Some(call) = call.filter(|_| counted) {
-                let outcome = match step.status {
-                    3 | 7 if !rejected => Some(failed),
-                    3..=7 | 12 => None,
-                    _ => return Ok(()),
-                };
+                if !ends_call(step.status) {
+                    return Ok(());
+                }
                 let failure_output = if outcome == Some(true) && !failure_range.is_empty() {
                     // Error signatures pick the first non-noise line (<= 240 chars).
                     read_range_prefix_utf8(source, failure_range, 64 * 1024).unwrap_or_default()
@@ -398,10 +422,60 @@ fn record_stream_inner<S: BlobSource + ?Sized>(
                     counts,
                     &mut report.coverage,
                 );
+                state.end_call(&call.id, outcome == Some(true));
             }
         }
     }
     Ok(())
+}
+
+/// Whether a step with this status is the last one of its call.
+fn ends_call(status: i32) -> bool {
+    matches!(status, 3..=7 | 12)
+}
+
+/// The keys of the calls in a step, and whether the step only asks for them.
+fn stream_calls(step: &StreamStep) -> Vec<(u64, bool)> {
+    let metadata = step.metadata.as_ref();
+    let executed = || {
+        let nested = match &step.body {
+            StreamBody::McpTool(body) => body.tool_call.as_ref(),
+            _ => None,
+        };
+        metadata
+            .and_then(|m| m.modified_tool_call.as_ref().or(m.tool_call.as_ref()))
+            .or(nested)
+    };
+    let (calls, asks): (Vec<&StreamToolCall>, bool) = match &step.body {
+        StreamBody::PlannerResponse(body) if step.kind == 15 => {
+            (body.tool_calls.iter().collect(), true)
+        }
+        _ => (executed().into_iter().collect(), !ends_call(step.status)),
+    };
+    calls
+        .into_iter()
+        .filter(|call| !call.id.is_empty())
+        .map(|call| (crate::records::call_key(&call.id), asks))
+        .collect()
+}
+
+/// What tells whether two conversations have the same step.
+pub(crate) struct StepIdentity {
+    pub(crate) kind: i32,
+    pub(crate) at: DateTime<Utc>,
+    pub(crate) calls: Vec<(u64, bool)>,
+}
+
+impl StepIdentity {
+    /// `None` for a step without a time, which the scan leaves out.
+    pub(crate) fn of(step: &StreamStep) -> Option<Self> {
+        let created = step.metadata.as_ref()?.created_at.as_ref()?;
+        Some(Self {
+            kind: step.kind,
+            at: stream_timestamp(created)?,
+            calls: stream_calls(step),
+        })
+    }
 }
 
 fn stream_body_characters<S: BlobSource + ?Sized>(source: &S, body: &StreamBody) -> Option<u64> {
