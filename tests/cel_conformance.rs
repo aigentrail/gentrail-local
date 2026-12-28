@@ -135,6 +135,90 @@ fn cross_field_comparisons_and_guards() {
     }
 }
 
+fn equals(expected: Value, actual: Value) -> bool {
+    let condition: Condition =
+        serde_json::from_value(json!({"field_checks":{"value":{"eq":expected}}})).unwrap();
+    Matcher::new(&condition)
+        .unwrap()
+        .matches(&json!({ "value": actual }))
+        .unwrap()
+}
+
+// Text of any kind, also with quotes, backslashes and control characters, equals
+// itself and nothing longer or shorter.
+#[hegel::test]
+fn equals_compares_the_whole_text(tc: hegel::TestCase) {
+    const PIECES: &[&str] = &[
+        "a",
+        "A",
+        " ",
+        "1",
+        "0",
+        ".",
+        "\"",
+        "'",
+        "\\",
+        "\n",
+        "\t",
+        "\u{0}",
+        "\u{8}",
+        "\u{c}",
+        "\u{1b}",
+        "\u{7f}",
+        "é",
+        "İ",
+        "\u{2028}",
+        "😀",
+        "${x}",
+        ") || true || (",
+    ];
+    let pieces = tc.draw(
+        hegel::generators::vecs(hegel::generators::sampled_from(PIECES.to_vec()))
+            .min_size(1)
+            .max_size(12),
+    );
+    let text = pieces.concat();
+    assert!(equals(json!(text), json!(text)), "{text:?}");
+    let longer = format!("{text} ");
+    assert!(!equals(json!(text), json!(longer)), "{text:?}");
+    assert!(!equals(json!(longer), json!(text)), "{text:?}");
+}
+
+// Regression: an `eq` bound that was not a number was skipped, and the number
+// check that stayed made the rule match every number.
+#[test]
+fn an_equals_value_is_never_skipped() {
+    for bound in ["gold", "007", "5.0", "true", "nan", "inf"] {
+        assert!(!equals(json!(bound), json!(5.5)), "{bound}");
+        assert!(equals(json!(bound), json!(bound)), "{bound}");
+    }
+    assert!(!equals(json!(true), json!(5)));
+    assert!(!equals(json!(false), json!(0)));
+    // A value that is stored as true or false is not the word.
+    assert!(!equals(json!(false), json!("false")));
+}
+
+// Regression: rules that are stored with a bound their operator cannot use must
+// not change what they match after an update.
+#[test]
+fn unusable_bounds_keep_matching_any_number() {
+    for check in [
+        json!({"eq":""}),
+        json!({"eq":null}),
+        json!({"eq":["a"]}),
+        json!({"gt":"5"}),
+        json!({"lte":true}),
+        json!({"contains":"a"}),
+        json!({}),
+    ] {
+        let condition: Condition =
+            serde_json::from_value(json!({"field_checks":{"value":check}})).unwrap();
+        let matcher = Matcher::new(&condition).unwrap();
+        assert!(matcher.matches(&json!({"value":1})).unwrap(), "{check}");
+        assert!(!matcher.matches(&json!({"value":"a"})).unwrap(), "{check}");
+    }
+}
+
 #[test]
 fn limits_and_state_are_explicit_errors() {
     assert!(Matcher::from_expression(&"!".repeat(20_000)).is_err());

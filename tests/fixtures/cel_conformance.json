@@ -686,5 +686,237 @@
             "cmd": "read only"
         },
         "expect": false
+    },
+    {
+        "name": "equals text matches the whole value",
+        "condition": {
+            "field_checks": {
+                "command": {
+                    "eq": "make clean"
+                }
+            }
+        },
+        "action": {
+            "command": "make clean"
+        },
+        "expect": true
+    },
+    {
+        "name": "equals text is not a substring",
+        "condition": {
+            "field_checks": {
+                "command": {
+                    "eq": "make clean"
+                }
+            }
+        },
+        "action": {
+            "command": "make clean all"
+        },
+        "expect": false
+    },
+    {
+        "name": "equals text counts case",
+        "condition": {
+            "field_checks": {
+                "command": {
+                    "eq": "make clean"
+                }
+            }
+        },
+        "action": {
+            "command": "Make Clean"
+        },
+        "expect": false
+    },
+    {
+        "name": "equals text counts spaces",
+        "condition": {
+            "field_checks": {
+                "command": {
+                    "eq": "make clean"
+                }
+            }
+        },
+        "action": {
+            "command": "make  clean"
+        },
+        "expect": false
+    },
+    {
+        "name": "equals text does not match a number",
+        "condition": {
+            "field_checks": {
+                "count": {
+                    "eq": "many"
+                }
+            }
+        },
+        "action": {
+            "count": 3
+        },
+        "expect": false
+    },
+    {
+        "name": "equals text does not match a list",
+        "condition": {
+            "field_checks": {
+                "tags": {
+                    "eq": "blue"
+                }
+            }
+        },
+        "action": {
+            "tags": [
+                "blue"
+            ]
+        },
+        "expect": false
+    },
+    {
+        "name": "equals number written as text matches the number",
+        "condition": {
+            "field_checks": {
+                "count": {
+                    "eq": "12"
+                }
+            }
+        },
+        "action": {
+            "count": 12
+        },
+        "expect": true
+    },
+    {
+        "name": "equals number matches the same number as text",
+        "condition": {
+            "field_checks": {
+                "count": {
+                    "eq": 12
+                }
+            }
+        },
+        "action": {
+            "count": "12"
+        },
+        "expect": true
+    },
+    {
+        "name": "equals keeps the leading zeros of text",
+        "condition": {
+            "field_checks": {
+                "code": {
+                    "eq": "042"
+                }
+            }
+        },
+        "action": {
+            "code": "42"
+        },
+        "expect": false
+    },
+    {
+        "name": "equals true matches true",
+        "condition": {
+            "field_checks": {
+                "flag": {
+                    "eq": true
+                }
+            }
+        },
+        "action": {
+            "flag": true
+        },
+        "expect": true
+    },
+    {
+        "name": "equals true does not match one",
+        "condition": {
+            "field_checks": {
+                "flag": {
+                    "eq": true
+                }
+            }
+        },
+        "action": {
+            "flag": 1
+        },
+        "expect": false
+    },
+    {
+        "name": "equals true written as text matches true",
+        "condition": {
+            "field_checks": {
+                "flag": {
+                    "eq": "true"
+                }
+            }
+        },
+        "action": {
+            "flag": true
+        },
+        "expect": true
+    },
+    {
+        "name": "equals between fields with the same text",
+        "condition": {
+            "field_checks": {
+                "source": {
+                    "eq": {
+                        "field": "target"
+                    }
+                }
+            }
+        },
+        "action": {
+            "source": "main",
+            "target": "main"
+        },
+        "expect": true
+    },
+    {
+        "name": "equals between fields with different case",
+        "condition": {
+            "field_checks": {
+                "source": {
+                    "eq": {
+                        "field": "target"
+                    }
+                }
+            }
+        },
+        "action": {
+            "source": "main",
+            "target": "Main"
+        },
+        "expect": false
+    },
+    {
+        "name": "equals number written with digit separators",
+        "condition": {
+            "field_checks": {
+                "count": {
+                    "eq": "2_500"
+                }
+            }
+        },
+        "action": {
+            "count": 2500
+        },
+        "expect": true
+    },
+    {
+        "name": "equals a misplaced separator stays text",
+        "condition": {
+            "field_checks": {
+                "count": {
+                    "eq": "2500_"
+                }
+            }
+        },
+        "action": {
+            "count": 2500
+        },
+        "expect": false
     }
 ]
