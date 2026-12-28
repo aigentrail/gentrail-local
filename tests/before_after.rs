@@ -2,8 +2,8 @@
 #![allow(clippy::unwrap_used)]
 
 use chrono::{DateTime, Duration, Utc};
-use gentrail_core::comparison::{Comparison, Reason, State, Trend};
-use gentrail_core::{findings::Problem, problem_changes, recommendation_state};
+use engine::comparison::{Comparison, Reason, State, Trend};
+use engine::{findings::Problem, problem_changes, recommendation_state};
 use gentrail_local::{analysis::Analysis, history::History, scan, scope::Scope};
 use serde_json::{Value, json};
 use std::{fs, io::Write, path::Path};

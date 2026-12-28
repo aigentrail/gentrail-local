@@ -5,8 +5,8 @@
 mod support;
 
 use chrono::{DateTime, Utc};
-use gentrail_core::verification::{Reason, Summary};
-use gentrail_core::{scan, scope::Scope};
+use engine::verification::{Reason, Summary};
+use engine::{scan, scope::Scope};
 use rusqlite::Connection;
 use serde_json::{Value, json};
 use std::{fs, io::Write, path::Path, process::Command};

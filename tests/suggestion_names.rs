@@ -2,7 +2,7 @@
 //! The older suggestions say what they are about, and the names stay local.
 mod support;
 
-use gentrail_core::{llm_scan, recommendation_state};
+use engine::{llm_scan, recommendation_state};
 use gentrail_local::{
     analysis::Analysis,
     fix,
@@ -317,7 +317,7 @@ fn hostile_names_stay_on_the_screen_of_this_computer() {
         clean(item.proposed_change(), "proposed change");
         clean(&fix::recommendation_prompt(item), "fix prompt");
         // What would be written to an instruction file or a skill.
-        let preview = gentrail_core::artifact::preview(home.path(), &Scope::User, item);
+        let preview = engine::artifact::preview(home.path(), &Scope::User, item);
         if let Ok(preview) = preview {
             clean(&preview.content, "artifact");
         }

@@ -421,6 +421,30 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "0e9c71c2167ca323c882b99918929403426e2373ea17242ff5653e0d5e1058be"
 
 [[package]]
+name = "engine"
+version = "0.8.16"
+dependencies = [
+ "cap-fs-ext",
+ "cap-std",
+ "chrono",
+ "hegeltest",
+ "insta",
+ "libc",
+ "memchr",
+ "pii",
+ "predicate",
+ "prost",
+ "regex",
+ "rusqlite",
+ "ruzstd",
+ "serde",
+ "serde_json",
+ "sha2",
+ "tempfile",
+ "ureq",
+]
+
+[[package]]
 name = "equivalent"
 version = "1.0.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -545,68 +569,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "gentrail-cel"
-version = "0.8.16"
-dependencies = [
- "cel",
- "regex",
- "regex-syntax",
- "serde",
- "serde_json",
-]
-
-[[package]]
-name = "gentrail-core"
-version = "0.8.16"
-dependencies = [
- "cap-fs-ext",
- "cap-std",
- "chrono",
- "gentrail-cel",
- "gentrail-pii",
- "hegeltest",
- "insta",
- "libc",
- "memchr",
- "prost",
- "regex",
- "rusqlite",
- "ruzstd",
- "serde",
- "serde_json",
- "sha2",
- "tempfile",
- "ureq",
-]
-
-[[package]]
-name = "gentrail-guard"
-version = "0.8.16"
-dependencies = [
- "cap-fs-ext",
- "cap-std",
- "chrono",
- "flate2",
- "gentrail-cel",
- "gentrail-core",
- "gentrail-pii",
- "gentrail-saas",
- "hegeltest",
- "insta",
- "libc",
- "regex",
- "rusqlite",
- "rustix 1.1.6",
- "semver",
- "serde",
- "serde_json",
- "sha2",
- "tar",
- "tempfile",
- "ureq",
-]
-
-[[package]]
 name = "gentrail-local"
 version = "0.8.16"
 dependencies = [
@@ -614,91 +576,28 @@ dependencies = [
  "cap-std",
  "chrono",
  "crossterm",
+ "engine",
  "flate2",
- "gentrail-cel",
- "gentrail-core",
- "gentrail-guard",
- "gentrail-pii",
- "gentrail-saas",
- "gentrail-tui",
  "getrandom 0.4.4",
+ "guard",
  "hegeltest",
  "insta",
  "libc",
+ "pii",
+ "predicate",
  "prost",
  "regex",
  "rusqlite",
  "rustix 1.1.6",
  "ruzstd",
+ "saas",
  "serde",
  "serde_json",
  "sha2",
  "tar",
  "tempfile",
+ "tui",
  "ureq",
-]
-
-[[package]]
-name = "gentrail-pii"
-version = "0.8.16"
-dependencies = [
- "aho-corasick",
- "hegeltest",
- "memchr",
- "regex",
- "serde",
- "serde_json",
- "unicode-normalization",
-]
-
-[[package]]
-name = "gentrail-policy-ratchet"
-version = "0.8.16"
-dependencies = [
- "serde",
- "serde_json",
-]
-
-[[package]]
-name = "gentrail-saas"
-version = "0.8.16"
-dependencies = [
- "aws-lc-rs",
- "chrono",
- "flate2",
- "gentrail-core",
- "gentrail-pii",
- "getrandom 0.4.4",
- "hegeltest",
- "insta",
- "libc",
- "memchr",
- "prost",
- "regex",
- "serde",
- "serde_json",
- "sha2",
- "tempfile",
- "ureq",
-]
-
-[[package]]
-name = "gentrail-tui"
-version = "0.8.16"
-dependencies = [
- "chrono",
- "crossterm",
- "gentrail-core",
- "gentrail-guard",
- "gentrail-saas",
- "hegeltest",
- "insta",
- "pulldown-cmark",
- "ratatui",
- "rusqlite",
- "serde",
- "serde_json",
- "tempfile",
 ]
 
 [[package]]
@@ -721,6 +620,33 @@ dependencies = [
  "cfg-if",
  "libc",
  "r-efi",
+]
+
+[[package]]
+name = "guard"
+version = "0.8.16"
+dependencies = [
+ "cap-fs-ext",
+ "cap-std",
+ "chrono",
+ "engine",
+ "flate2",
+ "hegeltest",
+ "insta",
+ "libc",
+ "pii",
+ "predicate",
+ "regex",
+ "rusqlite",
+ "rustix 1.1.6",
+ "saas",
+ "semver",
+ "serde",
+ "serde_json",
+ "sha2",
+ "tar",
+ "tempfile",
+ "ureq",
 ]
 
 [[package]]
@@ -1127,6 +1053,19 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "9b4f627cb1b25917193a259e49bdad08f671f8d9708acfd5fe0a8c1455d87220"
 
 [[package]]
+name = "pii"
+version = "0.8.16"
+dependencies = [
+ "aho-corasick",
+ "hegeltest",
+ "memchr",
+ "regex",
+ "serde",
+ "serde_json",
+ "unicode-normalization",
+]
+
+[[package]]
 name = "pin-project-lite"
 version = "0.2.19"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -1137,6 +1076,17 @@ name = "pkg-config"
 version = "0.3.34"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "f6b464fbc74e149a392436b17d523f769e057cb6877f6a5c4618bc6f11800548"
+
+[[package]]
+name = "predicate"
+version = "0.8.16"
+dependencies = [
+ "cel",
+ "regex",
+ "regex-syntax",
+ "serde",
+ "serde_json",
+]
 
 [[package]]
 name = "proc-macro-crate"
@@ -1413,6 +1363,29 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "9774ba4a74de5f7b1c1451ed6cd5285a32eddb5cccb8cc655a4e50009e06477f"
 
 [[package]]
+name = "saas"
+version = "0.8.16"
+dependencies = [
+ "aws-lc-rs",
+ "chrono",
+ "engine",
+ "flate2",
+ "getrandom 0.4.4",
+ "hegeltest",
+ "insta",
+ "libc",
+ "memchr",
+ "pii",
+ "prost",
+ "regex",
+ "serde",
+ "serde_json",
+ "sha2",
+ "tempfile",
+ "ureq",
+]
+
+[[package]]
 name = "scopeguard"
 version = "1.2.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -1541,6 +1514,14 @@ name = "slab"
 version = "0.4.12"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "0c790de23124f9ab44544d7ac05d60440adc586479ce501c1d6d7da3cd8c9cf5"
+
+[[package]]
+name = "slop"
+version = "0.8.16"
+dependencies = [
+ "serde",
+ "serde_json",
+]
 
 [[package]]
 name = "smallvec"
@@ -1709,6 +1690,25 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "0bb28d6e049a9766c3bd91a8326e6179f5b132dec87906bb97018ef7a2f3431a"
 dependencies = [
  "winnow",
+]
+
+[[package]]
+name = "tui"
+version = "0.8.16"
+dependencies = [
+ "chrono",
+ "crossterm",
+ "engine",
+ "guard",
+ "hegeltest",
+ "insta",
+ "pulldown-cmark",
+ "ratatui",
+ "rusqlite",
+ "saas",
+ "serde",
+ "serde_json",
+ "tempfile",
 ]
 
 [[package]]

@@ -1,0 +1,66 @@
+load("@crates//engine:data.bzl", "aliases", "all_crate_deps")
+load("@rules_rs//rs:rust_library.bzl", "rust_library")
+load("@rules_rs//rs:rust_test.bzl", "rust_test")
+load("@rules_rust//cargo:defs.bzl", "cargo_build_script")
+load("//bazel:build_stamp.bzl", "gentrail_build_stamp")
+
+VERSION = module_version()
+
+gentrail_build_stamp(
+    name = "build_stamp",
+)
+
+cargo_build_script(
+    name = "build_script",
+    srcs = ["build.rs"],
+    build_script_env = {
+        "GENTRAIL_BUILD_FILE": "gentrail_build.txt",
+    },
+    data = [":build_stamp"],
+    edition = "2024",
+    version = VERSION,
+)
+
+filegroup(
+    name = "collector_sources",
+    srcs = [
+        "src/agy.rs",
+        "src/agy_database.rs",
+        "src/agy_proto_stream.rs",
+        "src/codex_rollout.rs",
+        "src/harness.rs",
+        "src/records.rs",
+        "src/result_size.rs",
+        "src/sqlite_snapshot.rs",
+    ],
+    visibility = ["//crates/saas:__pkg__"],
+)
+
+rust_library(
+    name = "engine",
+    srcs = glob(["src/*.rs"]),
+    aliases = aliases(),
+    compile_data = ["src/model_prices.tsv"],
+    crate_name = "engine",
+    crate_root = "src/lib.rs",
+    edition = "2024",
+    rustc_flags = ["-Funsafe-code"],
+    version = VERSION,
+    visibility = ["//visibility:public"],
+    deps = all_crate_deps(normal = True) + [":build_script"],
+)
+
+rust_test(
+    name = "engine_test",
+    aliases = aliases(),
+    compile_data = ["//:test_fixtures"],
+    crate = ":engine",
+    data = ["//:test_fixtures"],
+    env = {
+        "INSTA_WORKSPACE_ROOT": ".",
+    },
+    rustc_env = {
+        "CARGO_MANIFEST_DIR": "crates/engine",
+    },
+    deps = all_crate_deps(normal_dev = True),
+)

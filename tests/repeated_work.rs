@@ -3,7 +3,7 @@
 mod support;
 
 use chrono::{DateTime, Duration, Utc};
-use gentrail_core::{comparison::State, findings::Problem, problem_changes};
+use engine::{comparison::State, findings::Problem, problem_changes};
 use gentrail_local::{analysis, fix, hook, saas, scan, scope};
 use saas::{Connection, ImportOptions, WhenUnreachable, import_history_with_options, suggestions};
 use scope::Scope;
@@ -1564,7 +1564,7 @@ fn names_never_reach_a_prompt() {
     without.ranking.changes.clear();
     let prompts = |analysis: &analysis::Analysis| {
         [
-            gentrail_core::llm_scan::build_evidence_packet(analysis, home.path()),
+            engine::llm_scan::build_evidence_packet(analysis, home.path()),
             fix::workflow_prompt(analysis, USER),
             fix::prompt(&analysis.report, USER),
         ]

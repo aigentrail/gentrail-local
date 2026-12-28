@@ -50,8 +50,8 @@ The ast-grep rules in `.ast-grep/` check the annotation, not the strength of the
 guarantee. Review the reason along with the code. CLI integration tests in
 `tests/` are outside this rule. Rule finding ceilings are ratcheted downward in
 `.ast-grep/sloppy-ceiling.tsv` by `tools/slop` (`nix develop . -c check-policy`,
-and `cargo run --locked -p gentrail-policy-ratchet --bin slop -- update` after a
-reviewed debt reduction or rule addition).
+and `cargo run --locked -p slop --bin slop -- update` after a reviewed debt
+reduction or rule addition).
 
 Clippy rejects `unwrap()` and `expect()` by default. Handle operational failures
 explicitly. For a static invariant, use a narrow

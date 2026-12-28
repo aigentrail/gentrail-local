@@ -1,0 +1,65 @@
+load("@crates//saas:data.bzl", "aliases", "all_crate_deps")
+load("@rules_rs//rs:rust_library.bzl", "rust_library")
+load("@rules_rs//rs:rust_test.bzl", "rust_test")
+load("@rules_rust//cargo:defs.bzl", "cargo_build_script")
+
+VERSION = module_version()
+
+cargo_build_script(
+    name = "build_script",
+    srcs = ["build.rs"],
+    build_script_env = {
+        "GENTRAIL_ENGINE_ROOT": "../_main/crates/engine",
+        "GENTRAIL_PII_ROOT": "../_main/crates/pii",
+    },
+    data = [
+        "//crates/engine:collector_sources",
+        "//crates/pii:collector_sources",
+        "src/saas.rs",
+        "src/saas/admission.rs",
+        "src/saas/attribution.rs",
+        "src/saas/call_outcomes.rs",
+        "src/saas/connection.rs",
+        "src/saas/conversations.rs",
+        "src/saas/coverage.rs",
+        "src/saas/fast_jsonl.rs",
+        "src/saas/jsonl.rs",
+        "src/saas/live.rs",
+        "src/saas/live_usage.rs",
+        "src/saas/multi.rs",
+        "src/saas/otlp_proto.rs",
+        "src/saas/receipts.rs",
+        "src/saas/retry.rs",
+        "src/saas/side_counts.rs",
+        "src/saas/spans.rs",
+        "src/saas/upload.rs",
+    ],
+    edition = "2024",
+    version = VERSION,
+)
+
+rust_library(
+    name = "saas",
+    srcs = glob(["src/**/*.rs"]),
+    aliases = aliases(),
+    crate_name = "saas",
+    crate_root = "src/lib.rs",
+    edition = "2024",
+    rustc_flags = ["-Funsafe-code"],
+    version = VERSION,
+    visibility = ["//visibility:public"],
+    deps = all_crate_deps(normal = True) + [":build_script"],
+)
+
+rust_test(
+    name = "saas_test",
+    aliases = aliases(),
+    crate = ":saas",
+    env = {
+        "INSTA_WORKSPACE_ROOT": ".",
+    },
+    rustc_env = {
+        "CARGO_MANIFEST_DIR": "crates/saas",
+    },
+    deps = all_crate_deps(normal_dev = True),
+)

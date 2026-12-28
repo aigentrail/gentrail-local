@@ -1,5 +1,5 @@
 [package]
-name = "gentrail-policy-ratchet"
+name = "slop"
 version.workspace = true
 edition.workspace = true
 license.workspace = true

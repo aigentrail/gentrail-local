@@ -1,7 +1,7 @@
 #![allow(clippy::unwrap_used)]
 mod support;
 
-use gentrail_core::recommendation_state;
+use engine::recommendation_state;
 use gentrail_local::{analysis::State, scan, scope::Scope};
 use hegel::{TestCase, generators as gs};
 use serde_json::json;

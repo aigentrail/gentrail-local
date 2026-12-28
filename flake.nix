@@ -201,11 +201,11 @@
                   nixfmt --check flake.nix package.nix
                   git ls-files -z '*.md' | xargs -0 mdformat --check --wrap 80 --number
                   ast-grep test -c .ast-grep/sgconfig.yml --skip-snapshot-tests
-                  cargo test --locked -p gentrail-policy-ratchet
+                  cargo test --locked -p slop
                   if [ -n "''${POLICY_BASE:-}" ]; then
-                    cargo run --locked -p gentrail-policy-ratchet --bin slop -- check --base "$POLICY_BASE"
+                    cargo run --locked -p slop --bin slop -- check --base "$POLICY_BASE"
                   else
-                    cargo run --locked -p gentrail-policy-ratchet --bin slop -- check
+                    cargo run --locked -p slop --bin slop -- check
                   fi
                 '';
               }

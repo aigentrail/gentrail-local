@@ -1,8 +1,8 @@
 #![allow(clippy::unwrap_used)]
 mod support;
 
-use gentrail_core::factory::{FactoryConfig, score_analysis};
-use gentrail_core::{llm_scan, problem_changes, recommendation_state};
+use engine::factory::{FactoryConfig, score_analysis};
+use engine::{llm_scan, problem_changes, recommendation_state};
 use gentrail_local::{
     analysis::{Analysis, Recommendation, State},
     fix,

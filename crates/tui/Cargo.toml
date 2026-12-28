@@ -1,0 +1,27 @@
+[package]
+name = "tui"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+publish.workspace = true
+
+[dependencies]
+chrono.workspace = true
+crossterm.workspace = true
+engine.workspace = true
+guard.workspace = true
+pulldown-cmark.workspace = true
+ratatui.workspace = true
+rusqlite.workspace = true
+saas.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+tempfile.workspace = true
+
+[dev-dependencies]
+hegeltest.workspace = true
+insta.workspace = true
+
+[lints]
+workspace = true
