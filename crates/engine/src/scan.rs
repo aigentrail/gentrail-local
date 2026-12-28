@@ -164,6 +164,10 @@ const ROOTS: &[(&[&str], Source)] = &[
         Source::Agy,
     ),
     (&[".gemini", "antigravity", "conversations"], Source::Agy),
+    (
+        &[".gemini", "antigravity-ide", "conversations"],
+        Source::Agy,
+    ),
 ];
 
 /// The session folders of an agent, below the home directory.
@@ -334,7 +338,10 @@ fn scan_impl(
                 }
                 Err(error) if error.kind() == io::ErrorKind::NotFound => {
                     // XDG Codex roots are aliases, not additional required sources.
-                    if !components.starts_with(&[".config", "codex"]) {
+                    // Most people don't have the IDE of Antigravity.
+                    if !components.starts_with(&[".config", "codex"])
+                        && !components.starts_with(&[".gemini", "antigravity-ide"])
+                    {
                         report.coverage.missing_roots += 1;
                     }
                 }
@@ -377,6 +384,7 @@ fn scan_impl(
                     unknown: c.unknown_tool_outcomes,
                     unmatched: c.unmatched_tool_results,
                     unresolved: c.unresolved_tool_calls,
+                    left_out_calls: c.left_out_calls,
                     limited: c.bounded.is_some(),
                 },
             );
@@ -834,6 +842,21 @@ fn process_pending_transcript(
     })
 }
 
+/// Whether a database has a write-ahead log. An error if the scan can't use it.
+fn has_wal(directory: &Dir, name: &OsString) -> io::Result<bool> {
+    let mut wal_name = name.clone();
+    wal_name.push("-wal");
+    match directory.symlink_metadata(&wal_name) {
+        Ok(metadata) if metadata.is_file() => {
+            open_transcript(directory, &wal_name)?;
+            Ok(true)
+        }
+        Ok(_) => Err(io::ErrorKind::InvalidInput.into()),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(false),
+        Err(error) => Err(error),
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 fn scan_directory(
     directory: &Dir,
@@ -937,12 +960,15 @@ fn scan_directory(
                 .relative
                 .join(plain.map_or(name.as_os_str(), |plain| plain.as_ref()));
             let key = crate::history::History::session_key(&session, scope);
-            let fingerprint = fingerprint(
+            let Ok(fingerprint) = fingerprint(
                 directory,
                 &name,
                 &opened,
                 matches!(format, TranscriptFormat::Sqlite),
-            )?;
+            ) else {
+                report.coverage.bound().skipped_files += 1;
+                continue;
+            };
             // Reuse a whole-file classification across windows. If any outputs
             // were outside consent, only the identical window can reuse it.
             let mut cache_key = fingerprint.clone();
@@ -1012,36 +1038,11 @@ fn scan_directory(
             }
             if cache.presidio.is_none() {
                 let has_wal = if matches!(format, TranscriptFormat::Sqlite) {
-                    let mut journal_name = name.clone();
-                    journal_name.push("-journal");
-                    match directory.symlink_metadata(&journal_name) {
-                        Ok(_) => {
-                            report.coverage.unsupported_files += 1;
-                            continue;
-                        }
-                        Err(error) if error.kind() == io::ErrorKind::NotFound => {}
-                        Err(_) => return Err("cannot inspect conversation journal".into()),
-                    }
-                    let mut wal_name = name.clone();
-                    wal_name.push("-wal");
-                    match directory.symlink_metadata(&wal_name) {
-                        Ok(metadata) => {
-                            if !metadata.is_file() || metadata.file_type().is_symlink() {
-                                return Err("conversation journal must be a regular file".into());
-                            }
-                            let file = open_transcript(directory, &wal_name)
-                                .map_err(|_| "cannot open conversation journal")?;
-                            let opened = file
-                                .metadata()
-                                .map_err(|_| "cannot inspect conversation journal")?;
-                            if !opened.is_file() {
-                                return Err("invalid conversation journal file".into());
-                            }
-                            true
-                        }
-                        Err(error) if error.kind() == io::ErrorKind::NotFound => false,
-                        Err(_) => return Err("cannot inspect conversation journal".into()),
-                    }
+                    let Ok(has_wal) = has_wal(directory, &name) else {
+                        report.coverage.bound().skipped_files += 1;
+                        continue;
+                    };
+                    has_wal
                 } else {
                     false
                 };
@@ -1124,36 +1125,11 @@ fn scan_directory(
                     }
                 }
                 TranscriptFormat::Sqlite => {
-                    let mut journal_name = name.clone();
-                    journal_name.push("-journal");
-                    match directory.symlink_metadata(&journal_name) {
-                        Ok(_) => {
-                            report.coverage.unsupported_files += 1;
-                            continue;
-                        }
-                        Err(error) if error.kind() == io::ErrorKind::NotFound => {}
-                        Err(_) => return Err("cannot inspect conversation journal".into()),
-                    }
-                    let mut wal_name = name.clone();
-                    wal_name.push("-wal");
-                    match directory.symlink_metadata(&wal_name) {
-                        Ok(metadata) => {
-                            if !metadata.is_file() || metadata.file_type().is_symlink() {
-                                return Err("conversation journal must be a regular file".into());
-                            }
-                            let file = open_transcript(directory, &wal_name)
-                                .map_err(|_| "cannot open conversation journal")?;
-                            let opened_wal = file
-                                .metadata()
-                                .map_err(|_| "cannot inspect conversation journal")?;
-                            if !opened_wal.is_file() {
-                                return Err("invalid conversation journal file".into());
-                            }
-                            target.coverage.files += 1;
-                        }
-                        Err(error) if error.kind() == io::ErrorKind::NotFound => {}
-                        Err(_) => return Err("cannot inspect conversation journal".into()),
-                    }
+                    let Ok(has_wal) = has_wal(directory, &name) else {
+                        report.coverage.bound().skipped_files += 1;
+                        continue;
+                    };
+                    target.coverage.files += u32::from(has_wal);
                     let disk_path = dir_path.join(&name);
                     if crate::agy_database::scan_path(&disk_path, target, &mut events, detector)
                         .is_err()
@@ -1168,13 +1144,13 @@ fn scan_directory(
                 let after = transcript
                     .metadata()
                     .map_err(|_| "cannot inspect scanned transcript")?;
-                if fingerprint
-                    != self::fingerprint(
-                        directory,
-                        &name,
-                        &after,
-                        matches!(format, TranscriptFormat::Sqlite),
-                    )?
+                if self::fingerprint(
+                    directory,
+                    &name,
+                    &after,
+                    matches!(format, TranscriptFormat::Sqlite),
+                )
+                .map_or(true, |after| after != fingerprint)
                 {
                     // Live agents append while we scan. Use only the initial JSONL
                     // prefix for this report and never cache a moving target.
@@ -1352,13 +1328,13 @@ fn scan_directory(
                     .transcript
                     .metadata()
                     .map_err(|_| "cannot inspect scanned transcript")?;
-                if item.fingerprint
-                    != self::fingerprint(
-                        directory,
-                        &item.name,
-                        &after,
-                        matches!(item.format, TranscriptFormat::Sqlite),
-                    )?
+                if self::fingerprint(
+                    directory,
+                    &item.name,
+                    &after,
+                    matches!(item.format, TranscriptFormat::Sqlite),
+                )
+                .map_or(true, |after| after != item.fingerprint)
                 {
                     if matches!(item.format, TranscriptFormat::JsonLines)
                         && after.len() > item.opened_len

@@ -8,7 +8,7 @@ use std::io::{self, BufReader, Read};
 use std::path::Path;
 use std::time::SystemTime;
 
-pub(crate) const ANALYSIS_VERSION: &str = "analysis-v44";
+pub(crate) const ANALYSIS_VERSION: &str = "analysis-v45";
 pub(crate) const DEPTH_MAX: u32 = 32;
 pub(crate) const READ_FAILED: &str = "local scan transcript read failed";
 

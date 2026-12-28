@@ -179,30 +179,25 @@ fn count_stream_range<S: BlobSource + ?Sized>(
     state.count_output_reader(&mut reader, presidio_preview.as_deref(), counts)
 }
 
+/// Counts a call. Returns whether the totals have it. A call with arguments that
+/// can't be read counts, and `invalid` too.
 fn record_stream_call<S: BlobSource + ?Sized>(
     source: &S,
     call: &StreamToolCall,
     state: &mut RecordState,
     counts: &mut Counts,
+    invalid: &mut u64,
     phase: CallPhase,
-) -> Result<(), String> {
-    if call.id.is_empty() || call.name.is_empty() {
-        return Err("Antigravity tool call lacks identity".into());
-    }
-    if call.has_invalid_json {
-        return Err("invalid Antigravity tool arguments".into());
-    }
-    let input = if call.arguments_range.is_empty() {
+) -> Result<bool, String> {
+    let mut readable = !call.has_invalid_json;
+    let input = if call.arguments_range.is_empty() || !readable {
         None
     } else if call.arguments_range.len() <= RECORD_BYTES_MAX as u64 {
-        let bytes = read_range_exact_bytes(source, call.arguments_range)
-            .map_err(|_| "invalid Antigravity tool arguments".to_owned())?;
-        let text = std::str::from_utf8(&bytes)
-            .map_err(|_| "invalid Antigravity tool arguments".to_owned())?;
-        Some(
-            serde_json::from_str::<Value>(text)
-                .map_err(|_| "invalid Antigravity tool arguments".to_owned())?,
-        )
+        let input = read_range_exact_bytes(source, call.arguments_range)
+            .ok()
+            .and_then(|bytes| serde_json::from_slice::<Value>(&bytes).ok());
+        readable = input.is_some();
+        input
     } else {
         // Stream-parse massive tool argument JSON (> 16 MiB) skipping content keys.
         Some(crate::pii::sanitize_tool_args_from_reader(
@@ -210,6 +205,13 @@ fn record_stream_call<S: BlobSource + ?Sized>(
             BlobSliceReader::new(source, call.arguments_range),
         ))
     };
+    if !readable {
+        *invalid += 1;
+        // The arguments of the proposal say more than none.
+        if state.is_open(&call.id) {
+            return Ok(true);
+        }
+    }
     state.call(&call.id, &call.name, input.as_ref(), phase, counts)
 }
 
@@ -289,7 +291,8 @@ fn record_stream_inner<S: BlobSource + ?Sized>(
             }
             count_stream_range(source, text_range, state, counts)?;
             for call in &body.tool_calls {
-                record_stream_call(source, call, state, counts, CallPhase::Requested)?;
+                let invalid = &mut report.coverage.invalid_records;
+                record_stream_call(source, call, state, counts, invalid, CallPhase::Requested)?;
             }
         }
         (kind, body) => {
@@ -298,8 +301,11 @@ fn record_stream_inner<S: BlobSource + ?Sized>(
                 _ => None,
             };
             let call = metadata_call.or(nested_call);
+            let mut counted = false;
             if let Some(call) = call {
-                record_stream_call(source, call, state, counts, CallPhase::Executed)?;
+                let invalid = &mut report.coverage.invalid_records;
+                counted =
+                    record_stream_call(source, call, state, counts, invalid, CallPhase::Executed)?;
             }
             let mut failed = step.status == 7;
             let mut rejected = false;
@@ -371,7 +377,7 @@ fn record_stream_inner<S: BlobSource + ?Sized>(
             if !supported || call.is_none() {
                 report.coverage.unsupported_records += 1;
             }
-            if let Some(call) = call {
+            if let Some(call) = call.filter(|_| counted) {
                 let outcome = match step.status {
                     3 | 7 if !rejected => Some(failed),
                     3..=7 | 12 => None,

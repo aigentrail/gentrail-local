@@ -15,12 +15,12 @@ use rusqlite::{Connection, MAIN_DB, OpenFlags};
 use sha2::{Digest, Sha256};
 use std::ffi::OsString;
 use std::fs::{self, File};
-use std::io::{self, Read as _};
+use std::io::{self, Read as _, Seek as _, SeekFrom};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU32, Ordering};
 use std::time::Duration;
-use tempfile::NamedTempFile;
+use tempfile::{NamedTempFile, TempDir};
 
 /// Per-row SQLite VM opcode watchdog (`10_000 * 1000 = 10M` ops without
 /// yielding a row stops corrupt cyclic B-trees without capping session length).
@@ -33,8 +33,14 @@ const HOOK_WAIT: Duration = Duration::from_millis(150);
 
 struct OpenedDatabase {
     connection: Connection,
-    _snapshot: Option<NamedTempFile>,
+    _snapshot: Option<Snapshot>,
     watchdog: Arc<AtomicU32>,
+}
+
+/// A private copy, which goes away with the connection.
+enum Snapshot {
+    File(#[allow(dead_code)] NamedTempFile),
+    Folder(#[allow(dead_code)] TempDir),
 }
 
 fn sibling_path(path: &Path, suffix: &str) -> PathBuf {
@@ -168,19 +174,91 @@ fn has_open_journal(path: &Path) -> Result<bool, String> {
     Ok(read > 0 && first[0] != 0)
 }
 
+/// The size, the time and the place of a file, to see whether it changed.
+fn file_state(file: &File) -> Result<(u64, std::time::SystemTime, u64), String> {
+    let meta = file
+        .metadata()
+        .map_err(|_| "cannot inspect conversation database")?;
+    let modified = meta
+        .modified()
+        .map_err(|_| "cannot inspect conversation database")?;
+    #[cfg(unix)]
+    let inode = std::os::unix::fs::MetadataExt::ino(&meta);
+    #[cfg(not(unix))]
+    let inode = 0;
+    Ok((meta.len(), modified, inode))
+}
+
+/// Opens a database as it was before a transaction that is open or was cut off.
+/// SQLite has to write to undo one, so it gets a private copy. The files of the
+/// agent are only read.
+fn open_rolled_back(path: &Path) -> Result<OpenedDatabase, String> {
+    const CHANGED: &str = "conversation database changed while it was copied";
+    /// The end of a journal that names a file which SQLite could delete.
+    const JOURNAL_MAGIC: [u8; 8] = [0xd9, 0xd5, 0x05, 0xf9, 0x20, 0xa1, 0x63, 0xd7];
+    let journal_path = sibling_path(path, "-journal");
+    let mut database = open_regular_file(path)?;
+    let mut journal = open_regular_file(&journal_path)?;
+    let before = (file_state(&database)?, file_state(&journal)?);
+    let mut end = [0_u8; 8];
+    if journal
+        .seek(SeekFrom::End(-8))
+        .and_then(|_| journal.read_exact(&mut end))
+        .and_then(|()| journal.rewind())
+        .is_err()
+        || end == JOURNAL_MAGIC
+    {
+        return Err("conversation rollback journal unsupported".into());
+    }
+    let folder = tempfile::tempdir().map_err(|_| "cannot create conversation snapshot")?;
+    let copy = folder.path().join("conversation.db");
+    for (from, to) in [
+        (&mut database, copy.clone()),
+        (&mut journal, sibling_path(&copy, "-journal")),
+    ] {
+        let mut to = File::create_new(to).map_err(|_| "cannot create conversation snapshot")?;
+        io::copy(from, &mut to).map_err(|_| "cannot write conversation snapshot")?;
+    }
+    // The agent can go on writing meanwhile, or start again with new files.
+    let again = (
+        file_state(&open_regular_file(path)?)?,
+        file_state(&open_regular_file(&journal_path).map_err(|_| CHANGED)?)?,
+    );
+    if again != before || (file_state(&database)?, file_state(&journal)?) != before {
+        return Err(CHANGED.into());
+    }
+    {
+        let mut writer = Connection::open_with_flags(
+            &copy,
+            OpenFlags::SQLITE_OPEN_READ_WRITE | OpenFlags::SQLITE_OPEN_NO_MUTEX,
+        )
+        .map_err(|_| "cannot open conversation snapshot")?;
+        configure_connection(&mut writer)?;
+        // The first read undoes the transaction.
+        writer
+            .query_row("SELECT count(*) FROM sqlite_schema", [], |row| {
+                row.get::<_, i64>(0)
+            })
+            .map_err(|_| "invalid conversation database")?;
+    }
+    if has_open_journal(&copy)? {
+        return Err("cannot undo an open conversation transaction".into());
+    }
+    let (connection, watchdog) = open_immutable_file(&copy)?;
+    Ok(OpenedDatabase {
+        connection,
+        _snapshot: Some(Snapshot::Folder(folder)),
+        watchdog,
+    })
+}
+
 /// Open a SQLite conversation database with O(1) RAM regardless of file size.
 fn open_database(path: &Path) -> Result<OpenedDatabase, String> {
     let db_meta = fs::symlink_metadata(path).map_err(|_| "cannot inspect conversation database")?;
     if !db_meta.is_file() || db_meta.file_type().is_symlink() {
         return Err("conversation database must be a regular file".into());
     }
-    let journal_path = sibling_path(path, "-journal");
-    match fs::symlink_metadata(&journal_path) {
-        Ok(_) => return Err("conversation rollback journal unsupported".into()),
-        Err(err) if err.kind() == io::ErrorKind::NotFound => {}
-        Err(_) => return Err("cannot inspect conversation journal".into()),
-    }
-
+    let has_journal = has_open_journal(path)?;
     let wal_path = sibling_path(path, "-wal");
     let has_wal = match fs::symlink_metadata(&wal_path) {
         Ok(meta) => {
@@ -204,6 +282,13 @@ fn open_database(path: &Path) -> Result<OpenedDatabase, String> {
         Err(err) if err.kind() == io::ErrorKind::NotFound => false,
         Err(_) => return Err("cannot inspect conversation shared-memory index".into()),
     };
+
+    if has_journal {
+        if has_wal {
+            return Err("conversation has two journals".into());
+        }
+        return open_rolled_back(path);
+    }
 
     // Tier 1: No non-empty WAL -> open directly on disk with immutable=1.
     if !has_wal {
@@ -232,7 +317,7 @@ fn open_database(path: &Path) -> Result<OpenedDatabase, String> {
     let (connection, watchdog) = open_immutable_file(snapshot.path())?;
     Ok(OpenedDatabase {
         connection,
-        _snapshot: Some(snapshot),
+        _snapshot: Some(Snapshot::File(snapshot)),
         watchdog,
     })
 }

@@ -133,6 +133,13 @@ pub struct RecordState {
     history_risk_adjustment: i64,
     #[serde(with = "pending_map")]
     pending: HashMap<[u8; 32], PendingCall>,
+    /// Calls without an ID or a name, and those beyond `PENDING_MAX`.
+    #[serde(default)]
+    left_out_calls: u64,
+    /// How many of them were only requested. Antigravity can record the same call
+    /// again when it runs.
+    #[serde(default)]
+    left_out_requests: u64,
     previous: [u8; 32],
     failures: u32,
     turn_calls: u32,
@@ -946,6 +953,7 @@ impl RecordState {
 
     pub fn finish(&self, report: &mut Report) {
         report.coverage.unresolved_tool_calls += self.unresolved_calls();
+        report.coverage.left_out_calls += self.left_out_calls;
         report.diagnostics.merge(self.diagnostics.clone());
         let mut metrics = self.session_metrics.clone();
         for response in &self.responses {
@@ -992,6 +1000,11 @@ impl RecordState {
             project.merge(&metrics);
             project.checks.push(checks);
         }
+    }
+
+    pub(crate) fn is_open(&self, id: &str) -> bool {
+        self.pending
+            .contains_key(&<[u8; 32]>::from(Sha256::digest(id.as_bytes())))
     }
 
     pub(crate) fn unresolved_calls(&self) -> u64 {
@@ -1918,6 +1931,18 @@ impl RecordState {
         Ok(())
     }
 
+    fn leave_out_call(&mut self, phase: CallPhase) {
+        if phase == CallPhase::Requested {
+            self.left_out_requests += 1;
+        } else if self.left_out_requests > 0 {
+            self.left_out_requests -= 1;
+            return;
+        }
+        self.left_out_calls += 1;
+    }
+
+    /// Counts a call. Returns false if it can't be told apart from others. Then only
+    /// the coverage has it.
     pub fn call(
         &mut self,
         id: &str,
@@ -1925,16 +1950,18 @@ impl RecordState {
         input: Option<&Value>,
         phase: CallPhase,
         counts: &mut Counts,
-    ) -> Result<(), String> {
+    ) -> Result<bool, String> {
         if id.is_empty() || name.is_empty() {
-            return Err("missing tool identity".into());
+            self.leave_out_call(phase);
+            return Ok(false);
         }
         let key: [u8; 32] = Sha256::digest(id.as_bytes()).into();
         if phase == CallPhase::Requested && self.pending.contains_key(&key) {
-            return Ok(());
+            return Ok(true);
         }
         if !self.pending.contains_key(&key) && self.pending.len() >= PENDING_MAX {
-            return Err("too many unresolved tool calls".into());
+            self.leave_out_call(phase);
+            return Ok(false);
         }
         let (normalized, raw_serialized) = normalize_and_raw_input(input)?;
         let mut fingerprint = Sha256::new();
@@ -2064,7 +2091,7 @@ impl RecordState {
             },
         );
         debug_assert!(self.pending.len() <= PENDING_MAX);
-        Ok(())
+        Ok(true)
     }
 
     fn subject(&self, pattern: Pattern, call: &PendingCall) -> Subject {
@@ -2656,9 +2683,9 @@ mod tests {
         assert!(state.timestamp.is_none());
     }
 
-    // Regression: Capacity must reject new calls but still accept duplicate IDs.
+    // Regression: Capacity must leave out new calls but still accept duplicate IDs.
     #[test]
-    fn record_and_pending_call_limits_reject_overflow() {
+    fn record_and_pending_call_limits_leave_out_overflow() {
         let mut state = RecordState::default();
         let mut report = report();
         assert!(
@@ -2682,25 +2709,22 @@ mod tests {
                 .unwrap();
         }
         assert_eq!(state.unresolved_calls(), PENDING_MAX as u64);
-        assert!(
+        let mut call = |id: &str, phase| {
             state
-                .call(
-                    "overflow",
-                    "shell",
-                    None,
-                    CallPhase::Requested,
-                    &mut report.claude
-                )
-                .is_err()
-        );
-        state
-            .call("0", "shell", None, CallPhase::Requested, &mut report.claude)
-            .unwrap();
-        assert!(
-            state
-                .call("", "shell", None, CallPhase::Requested, &mut report.claude)
-                .is_err()
-        );
+                .call(id, "shell", None, phase, &mut report.claude)
+                .unwrap()
+        };
+        assert!(!call("overflow", CallPhase::Requested));
+        assert!(call("0", CallPhase::Requested));
+        assert!(!call("", CallPhase::Requested));
+        // The calls that were left out above, and one that nobody requested.
+        for _ in 0..3 {
+            assert!(!call("", CallPhase::Executed));
+        }
+        assert_eq!(report.claude.tool_calls, PENDING_MAX as u64);
+        state.finish(&mut report);
+        assert_eq!(report.coverage.left_out_calls, 3);
+        assert!(report.coverage.has_read_gaps());
     }
 
     #[hegel::test]

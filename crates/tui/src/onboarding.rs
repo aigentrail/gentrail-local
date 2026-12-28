@@ -185,6 +185,7 @@ fn latest_source_mtime(home: &std::path::Path, source: Source) -> Option<std::ti
         Source::Agy => &[
             ".gemini/antigravity-cli/brain",
             ".gemini/antigravity/conversations",
+            ".gemini/antigravity-ide/conversations",
         ],
     };
     roots

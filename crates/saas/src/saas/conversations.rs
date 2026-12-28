@@ -129,9 +129,13 @@ fn wal_path(path: &Path) -> Option<PathBuf> {
     ) {
         return None;
     }
+    Some(with_suffix(path, "-wal"))
+}
+
+fn with_suffix(path: &Path, suffix: &str) -> PathBuf {
     let mut os = OsString::from(path.as_os_str());
-    os.push("-wal");
-    Some(PathBuf::from(os))
+    os.push(suffix);
+    PathBuf::from(os)
 }
 
 /// A live database keeps recent rows in its write-ahead log, so a change to
@@ -158,6 +162,16 @@ fn fingerprint(path: &Path) -> Option<FileFingerprint> {
     {
         hasher.update(b":wal:");
         hasher.update(hash_file_head_tail(wp, wal_len)?.as_bytes());
+    }
+    // A commit can leave the database as it is and only remove its journal.
+    let journal = with_suffix(path, "-journal");
+    if let Some(len) = fs::metadata(&journal)
+        .ok()
+        .map(|m| m.len())
+        .filter(|l| *l > 0)
+    {
+        hasher.update(b":journal:");
+        hasher.update(hash_file_head_tail(&journal, len)?.as_bytes());
     }
     let digest = hasher.finalize();
     let mut content_hash = String::with_capacity(16);

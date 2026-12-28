@@ -3927,6 +3927,44 @@ fn a_live_antigravity_call_fails_if_the_agent_says_so() {
 }
 
 #[test]
+fn an_import_reads_a_conversation_again_after_an_open_transaction() {
+    let server = MockServer::start("agy-journal", "allow");
+    let temp = tempfile::tempdir().unwrap();
+    let home = temp.path();
+    connect(&server, home, Agent::Agy, "agy-journal");
+    let folder = home.join(".gemini/antigravity/conversations");
+    fs::create_dir_all(&folder).unwrap();
+    let work = temp.path().join("work.db");
+    let db = rusqlite::Connection::open(&work).unwrap();
+    db.execute_batch(include_str!("fixtures/agy.sql")).unwrap();
+    db.execute_batch(
+        "CREATE TABLE later AS SELECT * FROM steps WHERE idx>2; DELETE FROM steps WHERE idx>2;
+         PRAGMA cache_size=2; BEGIN; INSERT INTO steps SELECT * FROM later;
+         CREATE TABLE filler AS SELECT zeroblob(90000);",
+    )
+    .unwrap();
+    fs::copy(
+        temp.path().join("work.db-journal"),
+        folder.join("a.db-journal"),
+    )
+    .unwrap();
+    db.execute_batch("COMMIT").unwrap();
+    drop(db);
+    // As if the computer stopped after the last write and before the commit.
+    fs::copy(&work, folder.join("a.db")).unwrap();
+    let options = ImportOptions {
+        window_days: None,
+        ..ImportOptions::default()
+    };
+    let import = || import_history_with_options(home, Agent::Agy, &options, None).unwrap();
+    assert_eq!(import().tool_calls_found, 1);
+    assert_eq!(import().sessions_skipped_resumed, 1);
+    // The commit only removes the journal.
+    fs::remove_file(folder.join("a.db-journal")).unwrap();
+    assert_eq!(import().tool_calls_found, 3);
+}
+
+#[test]
 fn a_live_call_of_a_codex_subagent_has_the_ids_of_its_import() {
     let server = MockServer::start("codex-live", "allow");
     let temp = tempfile::tempdir().unwrap();

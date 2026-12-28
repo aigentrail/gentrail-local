@@ -1,5 +1,5 @@
 ---
-source: src/tui_tests.rs
+source: crates/tui/src/tests.rs
 expression: "report.plain_text(&Scope::Repo(\"/synthetic/repo\".into()))"
 ---
 Recommendations · last 30 days
@@ -33,5 +33,6 @@ Total                                   3                 5             7       
 Coverage: 8 files · 1 missing roots · 2 unreadable · 3 unsupported files
 Records: 4 invalid · 6 unsupported · 5 undated
 Outcomes: 7 unmatched · 8 unknown · 9 unresolved
+Left out: 10 tool calls without an ID or a name, or with too many open
 Limits: 2 oversized records · 1 skipped files · traversal limited: true
 Antigravity has no repo/dir attribution.

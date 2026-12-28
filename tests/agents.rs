@@ -127,9 +127,14 @@ fn agy_unknown_schema_and_unsafe_journal_are_not_silently_counted()
         root.join("session.sqlite3-journal"),
         b"possibly-hot-journal",
     )?;
+    // SQLite ignores a journal without its header.
     let (report, _) = scan(home.path(), "2026-05-31T00:00:00Z")?;
-    assert_eq!(report["coverage"]["unsupported_files"], 1);
-    assert_eq!(report["agy"]["tool_calls"], 0);
+    assert_eq!(report["coverage"]["unsupported_files"], 0);
+    assert_eq!(report["agy"]["tool_calls"], 3);
+    assert_eq!(
+        fs::read(root.join("session.sqlite3-journal"))?,
+        b"possibly-hot-journal"
+    );
     fs::remove_file(root.join("session.sqlite3-journal"))?;
     #[cfg(unix)]
     {
@@ -143,8 +148,11 @@ fn agy_unknown_schema_and_unsafe_journal_are_not_silently_counted()
             .arg(home.path())
             .args(["--as-of", "2026-05-31T00:00:00Z"])
             .output()?;
-        assert_eq!(output.status.code(), Some(2));
-        assert!(output.stdout.is_empty());
+        assert!(output.status.success());
+        let report: Value = serde_json::from_slice(&output.stdout)?;
+        assert_eq!(report["coverage"]["bounded"]["skipped_files"], 1);
+        assert_eq!(report["agy"]["tool_calls"], 0);
+        assert!(!String::from_utf8(output.stdout)?.contains("credentials.json"));
         assert!(!String::from_utf8(output.stderr)?.contains("credentials.json"));
     }
     Ok(())
@@ -202,5 +210,132 @@ fn agy_jsonl_and_native_sqlite_wal_agree() -> Result<(), Box<dyn std::error::Err
     let (closed, _) = scan(home.path(), "2026-05-31T00:00:00Z")?;
     assert_eq!(closed["agy"], expected);
     assert_eq!(closed["coverage"]["files"], 1);
+    Ok(())
+}
+
+#[test]
+fn a_call_without_an_id_leaves_out_only_itself() -> Result<(), Box<dyn std::error::Error>> {
+    let time = "2026-05-01T00:00:00Z";
+    let agy = |id: &str, arguments: &str| {
+        json!({"type": "MCP_TOOL", "status": "DONE", "mcpTool": {"resultString": "ok"},
+            "metadata": {"createdAt": time, "toolCall":
+                {"id": id, "name": "tool", "argumentsJson": arguments}}})
+    };
+    let claude = |id: Option<&str>| {
+        json!({"type": "assistant", "timestamp": time, "message": {"content":
+            [{"type": "tool_use", "id": id, "name": "Read", "input": {}}]}})
+    };
+    let codex = |id: Option<&str>| {
+        json!({"type": "response_item", "timestamp": time, "payload":
+            {"type": "function_call", "name": "shell", "call_id": id, "arguments": "{}"}})
+    };
+    let pi = |id: Option<&str>| {
+        json!({"type": "message", "timestamp": time, "message": {"role": "assistant", "content":
+            [{"type": "toolCall", "id": id, "name": "bash", "arguments": {}}]}})
+    };
+    let files = [
+        (
+            "agy",
+            ".gemini/antigravity-cli/conversations/a.jsonl",
+            // Arguments that are cut off don't hide the call.
+            vec![agy("1", "{}"), agy("", "{}"), agy("2", "{\"a\":")],
+            1,
+        ),
+        (
+            "claude",
+            ".claude/projects/p/a.jsonl",
+            vec![claude(Some("1")), claude(None), claude(Some("2"))],
+            0,
+        ),
+        (
+            "codex",
+            ".codex/sessions/a.jsonl",
+            vec![codex(Some("1")), codex(None), codex(Some("2"))],
+            0,
+        ),
+        (
+            "pi",
+            ".pi/agent/sessions/p/a.jsonl",
+            vec![pi(Some("1")), pi(None), pi(Some("2"))],
+            0,
+        ),
+        (
+            "omp",
+            ".omp/agent/sessions/p/a.jsonl",
+            vec![pi(Some("1")), pi(None), pi(Some("2"))],
+            0,
+        ),
+    ];
+    let home = TempDir::new()?;
+    for (_, path, lines, _) in &files {
+        let lines: String = lines.iter().map(|line| format!("{line}\n")).collect();
+        install(home.path(), path, lines.as_bytes())?;
+    }
+    let (report, _) = scan(home.path(), "2026-05-31T00:00:00Z")?;
+    for (agent, _, _, invalid) in &files {
+        assert_eq!(report[agent]["tool_calls"], 2, "{agent}");
+        let coverage = &report["coverage"]["by_agent"][agent];
+        assert_eq!(coverage["left_out_calls"], 1, "{agent}");
+        assert_eq!(coverage["invalid_records"], *invalid, "{agent}");
+    }
+    assert_eq!(report["coverage"]["left_out_calls"], 5);
+    let output = Command::new(support::gentrail_bin())
+        .args([
+            "scan",
+            "--text",
+            "--as-of",
+            "2026-05-31T00:00:00Z",
+            "--home",
+        ])
+        .arg(home.path())
+        .output()?;
+    let text = String::from_utf8(output.stdout)?;
+    assert!(text.contains("Left out: 5 tool calls"), "{text}");
+    Ok(())
+}
+
+#[test]
+fn an_open_transaction_is_undone_in_a_copy() -> Result<(), Box<dyn std::error::Error>> {
+    let work = TempDir::new()?;
+    let database = work.path().join("session.db");
+    let connection = rusqlite::Connection::open(&database)?;
+    connection.execute_batch(include_str!("fixtures/agy.sql"))?;
+    // A small cache makes SQLite write to the database before the commit.
+    connection.execute_batch(
+        "PRAGMA cache_size=2; BEGIN; UPDATE steps SET step_payload=zeroblob(20000);
+         INSERT INTO steps SELECT idx+100, zeroblob(20000) FROM steps;",
+    )?;
+    let home = TempDir::new()?;
+    // Also the folder of the IDE, which few people have.
+    let root = home.path().join(".gemini/antigravity-ide/conversations");
+    fs::create_dir_all(&root)?;
+    for name in ["session.db", "session.db-journal"] {
+        fs::copy(work.path().join(name), root.join(name))?;
+    }
+    drop(connection);
+    let files = || -> std::io::Result<Vec<(std::ffi::OsString, Vec<u8>)>> {
+        let mut files = Vec::new();
+        for entry in fs::read_dir(&root)? {
+            let entry = entry?;
+            files.push((entry.file_name(), fs::read(entry.path())?));
+        }
+        files.sort();
+        Ok(files)
+    };
+    let before = files()?;
+    assert_eq!(before.len(), 2);
+    let (report, _) = scan(home.path(), "2026-05-31T00:00:00Z")?;
+    assert_eq!(report["agy"]["tool_calls"], 3);
+    assert_eq!(report["coverage"]["invalid_records"], 0);
+    assert_eq!(report["coverage"]["files"], 1);
+    assert!(files()? == before, "the scan changed a file of the agent");
+
+    // The end of a journal can name a file that SQLite then deletes.
+    let mut journal = before[1].1.clone();
+    journal.extend([0xd9, 0xd5, 0x05, 0xf9, 0x20, 0xa1, 0x63, 0xd7]);
+    fs::write(root.join("session.db-journal"), journal)?;
+    let (report, _) = scan(home.path(), "2026-05-31T00:00:00Z")?;
+    assert_eq!(report["agy"]["tool_calls"], 0);
+    assert_eq!(report["coverage"]["bounded"]["skipped_files"], 1);
     Ok(())
 }

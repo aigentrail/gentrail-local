@@ -50,9 +50,10 @@ scanning again.
 **Calls and results are different counts.** Calls count requests. An unknown
 outcome is a result without a recognized status, not a success. It can also be
 unmatched if there’s no corresponding pending call. An unresolved call has no
-matching result. Coverage checks include whole files, while activity counts use
-the scan window. Don’t add these categories together or divide unknown outcomes
-by calls.
+matching result. A call that was left out has no ID or name in the log, so its
+result can't be found and no count includes it. Coverage checks include whole
+files, while activity counts use the scan window. Don’t add these categories
+together or divide unknown outcomes by calls.
 
 **Spend is an estimate.** Gentrail reads token counts from the agent logs. It
 uses the cost that the agent recorded, or else the list price of the model.
@@ -129,8 +130,9 @@ together.
 
 Failed tool calls are not failed tasks. Risk and PII flags are potential
 matches, not proof of a violation or complete detection. Antigravity support
-covers a subset of records and is available only in user-wide scans. Check
-coverage before drawing conclusions.
+covers a subset of records and is available only in user-wide scans. The scan
+also reads the conversations of the Antigravity IDE, which an import leaves out.
+Check coverage before drawing conclusions.
 
 ## AI reviewers
 

@@ -69,6 +69,17 @@ and this project adheres to
 - The live report of a tool call that a Codex subagent made now names the
   subagent's own session, as `gentrail history-import` does. Workspaces counted
   such a call twice if both sent it.
+- One tool call without an ID or a name stopped `gentrail scan`, or left out the
+  whole conversation of Antigravity. The scan now leaves out only this call and
+  says how many there are, as `left_out_calls` under `coverage` in the JSON
+  report. An Antigravity call with arguments that can't be read counts, and a
+  damaged file beside a conversation leaves out only this conversation.
+- `gentrail scan` left out an Antigravity conversation with a rollback journal.
+  The scan and the import now read it as it was before the open transaction, in
+  a private copy, and change none of Antigravity's files.
+- `gentrail scan` now reads the conversations of the Antigravity IDE in
+  `~/.gemini/antigravity-ide`. They aren't uploaded: `gentrail history-import`
+  and `gentrail saas sync` don't read this folder.
 
 ## [0.8.16] - 2026-12-27
 
