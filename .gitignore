@@ -71,4 +71,5 @@
 !/tools/slop/src/cycles.rs
 !/tools/slop/src/main.rs
 !/tools/smoke-onboarding.sh
+!/tools/smoke-upgrade-hooks.sh
 !/tools/sync-model-prices.sh

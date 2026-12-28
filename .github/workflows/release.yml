@@ -262,7 +262,8 @@ jobs:
           pattern: ${{ env.ARTIFACT }}.tar.gz
           path: dist
       - *unpack
-      - name: Inspect native architecture, deployment target and signing
+      - &inspect
+        name: Inspect native architecture, deployment target and signing
         env:
           ARCH: ${{ matrix.arch }}
           MINIMUM: ${{ matrix.minimum }}
@@ -314,6 +315,39 @@ jobs:
           echo "$prefix/bin" >> "$GITHUB_PATH"
       - *smoke
       - *upload
+
+  # Report only. GitHub often has no Apple silicon runner for hours, so `publish`
+  # must not need this job. A job without any step had no runner. A job with a
+  # failed step found a fault in the archive.
+  macos-arm64:
+    needs: [version, build]
+    if: needs.version.outputs.version != ''
+    strategy:
+      matrix:
+        include:
+          - os: macos-latest
+            arch: arm64
+            minimum: '11.0'
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 20
+    env:
+      ARTIFACT: gentrail-darwin-${{ matrix.arch }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: unverified-darwin-${{ matrix.arch }}
+          pattern: ${{ env.ARTIFACT }}.tar.gz
+          path: dist
+      - *unpack
+      - *inspect
+      - name: Install tmux for the onboarding test
+        run: brew install tmux
+      - name: Install, upgrade and check the hooks of every agent
+        run: tools/smoke-upgrade-hooks.sh ./gentrail
+      - *smoke
 
   windows:
     needs: [version, build]
@@ -522,7 +556,8 @@ jobs:
     timeout-minutes: 10
     permissions: {}
     steps:
-      - name: Install the published release on macOS
+      - &install-published
+        name: Install the published release on macOS
         env:
           REVISION: ${{ needs.distribute.outputs.revision }}
         run: |
@@ -532,6 +567,15 @@ jobs:
           test "$("$GENTRAIL_BIN_DIR/gentrail-local" --version)" = "gentrail ${GITHUB_REF_NAME#v}"
           test "$("$GENTRAIL_BIN_DIR/gentrail" --version)" = "gentrail ${GITHUB_REF_NAME#v}"
           test "$(printf 'demo@example.com' | "$GENTRAIL_BIN_DIR/gentrail" redact -)" = '[EMAIL]'
+
+  # Report only, like macos-arm64. The release is already public here.
+  verify-installer-arm64:
+    needs: distribute
+    runs-on: macos-latest
+    timeout-minutes: 10
+    permissions: {}
+    steps:
+      - *install-published
 
   verify-installer-windows:
     needs: distribute
