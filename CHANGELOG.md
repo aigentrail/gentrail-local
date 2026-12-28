@@ -35,6 +35,10 @@ and this project adheres to
   again.
 - A Codex fork of a session with a subagent's header counted none of your
   requests in it. The first header in the file now decides whose session it is.
+- `gentrail scan --scope repo` and `--scope dir` stopped with an error when a
+  Codex or Claude Code fork in the project had copied records from another
+  directory. The fork now belongs to the project by its own directory, and its
+  records from elsewhere are left out.
 - A request that starts with `/skill:<name>` in omp was not counted as a task,
   and neither was one from a guest of a shared session or from a side question.
   Each now counts as one task, in the scan and in workspaces.

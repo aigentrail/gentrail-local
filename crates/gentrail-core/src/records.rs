@@ -116,6 +116,16 @@ pub struct RecordState {
     /// Codex: set after the header that names the session of the file.
     #[serde(default)]
     named: bool,
+    /// The rest is only set in a scan of one project. Codex: the session of the
+    /// file, by its first header.
+    #[serde(default)]
+    first_session: Option<u64>,
+    /// Whether the file has records of another session.
+    #[serde(default)]
+    is_fork: bool,
+    /// Whether the last directory in a fork is outside of the project.
+    #[serde(default)]
+    is_away: bool,
     source: Option<Source>,
     timestamp: Option<DateTime<Utc>>,
     history_risk_adjustment: i64,
@@ -159,6 +169,14 @@ pub struct RecordState {
     responses: std::collections::VecDeque<Response>,
     /// Keys of the latest calls whose outcome was counted.
     outcomes: std::collections::VecDeque<u64>,
+}
+
+/// What the directory of a record means for a scan of one project.
+pub(crate) enum Place {
+    /// It says whether the file belongs to the project.
+    Decides(Option<bool>),
+    /// The record belongs to work elsewhere, which a fork brought along.
+    Away,
 }
 
 /// Records of the same response are close together, even with parallel subagents.
@@ -405,6 +423,9 @@ struct Payload<'a> {
     // Raw: another kind of payload can give `id` any shape.
     #[serde(borrow)]
     id: Option<&'a RawValue>,
+    // Only in the header of a Codex session.
+    #[serde(borrow)]
+    forked_from_id: Option<&'a RawValue>,
     #[serde(borrow)]
     cwd: Option<&'a RawValue>,
 }
@@ -472,6 +493,9 @@ pub(crate) struct Entry<'a> {
     is_compact_summary: Option<&'a RawValue>,
     #[serde(borrow)]
     uuid: Option<&'a RawValue>,
+    // Which record Claude Code's SDK copied into a fork.
+    #[serde(rename = "forkedFrom", borrow)]
+    forked_from: Option<&'a RawValue>,
     // The record before this one. `null` stands for the start.
     #[serde(rename = "parentUuid", borrow, deserialize_with = "present_raw")]
     parent_uuid: Option<&'a RawValue>,
@@ -514,6 +538,11 @@ impl<'a> Entry<'a> {
             Source::Pi | Source::Omp if self.kind.as_deref() == Some("session") => self.cwd.clone(),
             Source::Codex | Source::Pi | Source::Omp | Source::Agy => None,
         })
+    }
+
+    /// Whether an agent says that it copied this record from another session.
+    pub(crate) fn names_origin(&self) -> bool {
+        raw_value(self.forked_from).is_some_and(|origin| !origin.is_null())
     }
 
     /// The request that a person sent to omp in another way than as a message: with
@@ -690,6 +719,55 @@ impl RecordState {
         let time = self.last_ts.map_or(0, |time| time.timestamp_millis());
         self.checks.unseen((time, self.calls_ordered));
         self.repeats.forget_texts();
+    }
+
+    /// Decides for a scan of one project what the directory of a record says.
+    /// `included` is whether it is in the project, `None` for a record without one.
+    ///
+    /// A fork brings directories of the sessions it was copied from. They say
+    /// nothing about the fork, only where the records up to the next directory
+    /// belong. What is outside is left out like a copy.
+    pub(crate) fn place_in_scope(
+        &mut self,
+        entry: &Entry,
+        source: Source,
+        included: Result<Option<bool>, String>,
+    ) -> Result<Place, String> {
+        match source {
+            Source::Codex if entry.kind.as_deref() == Some("session_meta") => {
+                let payload = entry.payload.as_ref();
+                let id = payload.and_then(|payload| payload.id);
+                let id = call_key(id.map_or("", RawValue::get));
+                let Some(first) = self.first_session else {
+                    self.first_session = Some(id);
+                    let from = payload.and_then(|payload| payload.forked_from_id);
+                    self.is_fork = raw_value(from).is_some_and(|from| !from.is_null());
+                    // The session's own header, which decides about the file.
+                    return included.map(Place::Decides);
+                };
+                self.is_fork |= id != first;
+            }
+            Source::Claude => self.is_fork |= entry.names_origin(),
+            _ => {}
+        }
+        if !self.is_fork {
+            return included.map(Place::Decides);
+        }
+        // Nobody can fix the directory of a copy, so an unclear one is outside too.
+        let included = included.unwrap_or(Some(false));
+        if let Some(inside) = included {
+            self.is_away = !inside;
+        }
+        Ok(if self.is_away {
+            Place::Away
+        } else {
+            Place::Decides(included)
+        })
+    }
+
+    /// Whether the last directory in the file was one outside of the project.
+    pub(crate) fn is_away(&self) -> bool {
+        self.is_away
     }
 
     pub(crate) fn mark_subagent(&mut self) {

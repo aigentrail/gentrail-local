@@ -434,6 +434,77 @@ fn a_fork_in_another_project_keeps_its_copies_in_a_project_scan() -> TestResult 
     Ok(())
 }
 
+// Regression: The copied records of a session in another directory stopped the scan.
+#[test]
+fn copies_from_another_directory_dont_decide_the_scope() -> TestResult {
+    let end = END.parse()?;
+    let move_to = |directory: &str, records: Vec<Value>| -> Result<Vec<Value>, serde_json::Error> {
+        let text = serde_json::to_string(&records)?;
+        serde_json::from_str(&text.replace("/work/demo", directory))
+    };
+    for agent in [Codex, ClaudeSdk] {
+        let home = Home::new()?;
+        // Counts the requests in one directory, with the local store and without.
+        let scan = |directory: &str, requests: u64, name: &str| -> TestResult {
+            let scope = Scope::Dir(directory.into());
+            let fresh = scan::scan_scoped(home.0.path(), end, &scope)?;
+            let cached = scan::scan_cached(home.0.path(), end, &scope)?;
+            assert_eq!(cached.projects, fresh.projects, "{agent:?}: {name}");
+            assert_eq!(cached.coverage, fresh.coverage, "{agent:?}: {name}");
+            assert_eq!(cached.codex, fresh.codex, "{agent:?}: {name}");
+            assert_eq!(cached.claude, fresh.claude, "{agent:?}: {name}");
+            check(agent, &fresh, requests, u32::from(requests > 0), name);
+            Ok(())
+        };
+        let mut original = agent.header("a", 0, None);
+        original.extend(agent.turn("a", 10, "go", 1));
+        original.extend(agent.turn("a", 20, "go", 2));
+        let original = move_to("/work/other", original)?;
+        let mut fork = agent.header("b", 100, Some("a"));
+        fork.extend(agent.copy(&original, "b", 100));
+        home.write(&agent.path("b"), &fork)?;
+        scan("/work/demo", 0, "nothing new in the fork")?;
+        fork.extend(agent.turn("b", 110, "go on", 3));
+        home.write(&agent.path("b"), &fork)?;
+        scan("/work/demo", 1, "the fork alone")?;
+        home.write(&agent.path("a"), &original)?;
+        scan("/work/demo", 1, "the fork")?;
+        fs::remove_file(home.0.path().join(agent.path("b")))?;
+        scan("/work/other", 2, "the original")?;
+
+        // A fork that goes on elsewhere keeps that work to itself.
+        fork.extend(move_to("/work/other", agent.turn("b", 120, "there", 4))?);
+        home.write(&agent.path("b"), &fork)?;
+        scan("/work/demo", 1, "the fork moved")?;
+        fork.extend(agent.turn("b", 130, "back", 5));
+        home.write(&agent.path("b"), &fork)?;
+        scan("/work/demo", 2, "the fork came back")?;
+
+        // The same move in a session that is no fork still stops the scan.
+        let mut moved = agent.header("c", 200, None);
+        moved.extend(agent.turn("c", 210, "here", 1));
+        moved.extend(move_to("/work/other", agent.turn("c", 220, "there", 2))?);
+        home.write(&agent.path("c"), &moved)?;
+        let scope = Scope::Dir("/work/demo".into());
+        assert!(scan::scan_scoped(home.0.path(), end, &scope).is_err());
+        assert!(scan::scan_cached(home.0.path(), end, &scope).is_err());
+    }
+
+    // The first header decides, also if the copies come from the project itself.
+    let home = Home::new()?;
+    let mut fork = move_to("/work/other", Codex.header("b", 100, None))?;
+    fork.extend(Codex.header("a", 100, None));
+    fork.extend(Codex.turn("a", 10, "go", 1));
+    home.write(&Codex.path("b"), &fork)?;
+    let report = scan::scan_scoped(home.0.path(), end, &Scope::Dir("/work/demo".into()))?;
+    assert_eq!(report.codex.tasks, 0);
+    assert_eq!(report.coverage.outside_scope_files, 1);
+    // A fork is also known by the second header alone.
+    let report = scan::scan_scoped(home.0.path(), end, &Scope::Dir("/work/other".into()))?;
+    assert_eq!(report.codex.tasks, 0);
+    Ok(())
+}
+
 #[test]
 fn copies_are_found_across_the_window_edge_and_large_records() -> TestResult {
     for agent in [Claude, Pi, Omp] {

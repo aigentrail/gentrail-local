@@ -17,7 +17,7 @@ use std::path::Path;
 use std::sync::Arc;
 use std::time::SystemTime;
 
-const ANALYSIS_VERSION: &str = "analysis-v40";
+const ANALYSIS_VERSION: &str = "analysis-v41";
 const PREFIX_HASH_WINDOW: usize = 4096;
 const LINE_READER_CAPACITY: usize = 64 * 1024;
 pub(crate) const DEPTH_MAX: u32 = 32;
@@ -1857,8 +1857,14 @@ fn scan_file_records_impl(
             {
                 return Ok(outside(state, report));
             }
-            if matches!(attribution, Attribution::Awaiting { skipped: 1.. }) {
-                report.coverage.unsupported_files += 1;
+            match attribution {
+                Attribution::Awaiting { .. } if state.is_away() => {
+                    report.coverage.outside_scope_files += 1;
+                }
+                Attribution::Awaiting { skipped: 1.. } => {
+                    report.coverage.unsupported_files += 1;
+                }
+                _ => {}
             }
             *history = state.history.take();
             let modified_history_indices = std::mem::take(&mut state.modified_history_indices);
@@ -1999,6 +2005,7 @@ fn process_jsonl_record(
     state: &mut crate::records::RecordState,
     report: &mut Report,
 ) -> Result<bool, String> {
+    use crate::records::{ParsedLine, Place};
     if raw.iter().all(u8::is_ascii_whitespace) {
         return Ok(true);
     }
@@ -2020,16 +2027,25 @@ fn process_jsonl_record(
     let admission = if matches!(scope, Scope::User) {
         Admission::Read
     } else {
-        let included = match &parsed {
-            crate::records::ParsedLine::Entry(entry) => {
-                let directory = entry.scope_directory(source)?;
-                scope.admits_directory(directory.as_deref())?
+        let place = match &parsed {
+            ParsedLine::Entry(entry) => {
+                let included = entry
+                    .scope_directory(source)
+                    .and_then(|directory| scope.admits_directory(directory.as_deref()));
+                state.place_in_scope(entry, source, included)?
             }
-            crate::records::ParsedLine::Null | crate::records::ParsedLine::Invalid => {
-                scope.includes_session(record, source)?
+            ParsedLine::Null | ParsedLine::Invalid => {
+                Place::Decides(scope.includes_session(record, source)?)
             }
         };
-        attribution.apply(included, &mut report.coverage)?
+        match place {
+            Place::Decides(included) => attribution.apply(included, &mut report.coverage)?,
+            Place::Away => {
+                // Running totals still need it as their baseline.
+                state.is_copy = true;
+                Admission::Read
+            }
+        }
     };
     match admission {
         Admission::Read => {

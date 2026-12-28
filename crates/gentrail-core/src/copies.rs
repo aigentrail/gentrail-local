@@ -507,7 +507,9 @@ fn read_head(home: &Dir, file: &File, source: Source, scope: &Scope) -> io::Resu
         {
             inside = scope
                 .admits_directory(directory.as_deref())
-                .unwrap_or(Some(false));
+                .unwrap_or(Some(false))
+                // A copy from elsewhere says nothing about the fork.
+                .filter(|inside| *inside || !entry.names_origin());
         }
         if let Ok(line) = serde_json::from_slice::<Line>(raw) {
             if head.start.is_none() {
