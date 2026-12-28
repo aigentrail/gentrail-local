@@ -15,7 +15,7 @@ use std::io::{self, BufRead, BufReader, Read, Seek, SeekFrom};
 use std::path::Path;
 use std::time::SystemTime;
 
-const ANALYSIS_VERSION: &str = "analysis-v38";
+const ANALYSIS_VERSION: &str = "analysis-v39";
 const PREFIX_HASH_WINDOW: usize = 4096;
 const LINE_READER_CAPACITY: usize = 64 * 1024;
 const DEPTH_MAX: u32 = 32;
@@ -548,7 +548,15 @@ impl SessionFile<'_> {
                     .seek(SeekFrom::Start(0))
                     .map_err(|_| READ_FAILED)?;
                 let mut reader = self.format.reader(self.transcript, self.len);
-                scan_file(&mut reader, source, &mut selected, &mut 0, scope, None)?;
+                scan_file(
+                    &mut reader,
+                    source,
+                    self.path,
+                    &mut selected,
+                    &mut 0,
+                    scope,
+                    None,
+                )?;
             }
             TranscriptFormat::Sqlite => {
                 crate::agy_database::scan_path(self.path, &mut selected, &mut None, None)?;
@@ -688,6 +696,7 @@ fn process_pending_transcript(
                 let scanned = scan_file_records_impl(
                     &mut item.format.reader(&mut item.transcript, read_len),
                     source,
+                    &item.disk_path,
                     &mut file_report,
                     &mut bytes,
                     scope,
@@ -736,6 +745,7 @@ fn process_pending_transcript(
                 let scanned = scan_file(
                     &mut item.format.reader(&mut item.transcript, u64::MAX),
                     source,
+                    &item.disk_path,
                     &mut file_report,
                     &mut bytes,
                     scope,
@@ -1062,6 +1072,7 @@ fn scan_directory(
                         scan_file_records(
                             &mut format.reader(&mut transcript, opened.len()),
                             source,
+                            &dir_path.join(&name),
                             target,
                             &mut budget.bytes,
                             scope,
@@ -1072,6 +1083,7 @@ fn scan_directory(
                         scan_file(
                             &mut format.reader(&mut transcript, u64::MAX),
                             source,
+                            &dir_path.join(&name),
                             target,
                             &mut budget.bytes,
                             scope,
@@ -1655,6 +1667,7 @@ struct JsonLinesScanOutcome {
 fn scan_file(
     reader: &mut impl Read,
     source: Source,
+    path: &Path,
     report: &mut Report,
     total_bytes: &mut u64,
     scope: &Scope,
@@ -1666,6 +1679,7 @@ fn scan_file(
     scan_file_records(
         reader,
         source,
+        path,
         &mut file_report,
         total_bytes,
         scope,
@@ -1686,9 +1700,11 @@ fn scan_file(
     Ok(())
 }
 
+#[allow(clippy::too_many_arguments)]
 fn scan_file_records(
     reader: &mut impl Read,
     source: Source,
+    path: &Path,
     report: &mut Report,
     total_bytes: &mut u64,
     scope: &Scope,
@@ -1698,6 +1714,7 @@ fn scan_file_records(
     scan_file_records_impl(
         reader,
         source,
+        path,
         report,
         total_bytes,
         scope,
@@ -1712,6 +1729,7 @@ fn scan_file_records(
 fn scan_file_records_impl(
     reader: &mut impl Read,
     source: Source,
+    path: &Path,
     report: &mut Report,
     total_bytes: &mut u64,
     scope: &Scope,
@@ -1737,6 +1755,9 @@ fn scan_file_records_impl(
             Attribution::Awaiting { skipped: 0 }
         };
         let mut state = crate::records::RecordState::default();
+        if source == Source::Omp {
+            state.place(path);
+        }
         state.history = history.take();
         state.detector = detector;
         (attribution, state)
@@ -1814,7 +1835,7 @@ fn scan_file_records_impl(
                 let detector = state.detector.take();
                 state.mark_unreadable();
                 state.finish(report);
-                state = crate::records::RecordState::default();
+                state = state.after_unreadable();
                 state.history = events;
                 state.detector = detector;
                 skipping_record = true;

@@ -209,3 +209,167 @@ fn native_unknown_outcomes_and_success_break_failure_streaks()
     assert_eq!(report.coverage.unknown_tool_outcomes, 1);
     Ok(())
 }
+
+// Regression: Every message to a helper counted as a task, and could count as a repeated prompt.
+#[allow(clippy::unwrap_used)]
+#[test]
+fn only_requests_from_a_person_are_tasks() -> Result<(), Box<dyn std::error::Error>> {
+    let at = "2026-01-10T00:00:00Z";
+    let omp = |text: &str, extra: Value| {
+        let mut message = json!({"role":"user","content":[{"type":"text","text":text}]});
+        message
+            .as_object_mut()
+            .unwrap()
+            .extend(extra.as_object().unwrap().clone());
+        json!({"type":"message","timestamp":at,"message":message})
+    };
+    let codex = |source: Value| json!({"type":"session_meta","timestamp":at,"payload":{"id":"c","source":source}});
+    let codex_said = || json!({"type":"event_msg","timestamp":at,"payload":{"type":"user_message","message":"No, try again"}});
+    let folder = ".omp/agent/sessions/demo/2026-01-10T00-00-00-000Z_main";
+    let header = |extra: Value| {
+        let mut header = json!({"type":"session","id":"s","timestamp":at});
+        header
+            .as_object_mut()
+            .unwrap()
+            .extend(extra.as_object().unwrap().clone());
+        header
+    };
+    let helper = || {
+        let again = || omp("No, try again", json!({}));
+        vec![header(json!({})), again(), again()]
+    };
+    let request = || {
+        (
+            format!("{folder}.jsonl"),
+            vec![header(json!({})), omp("go", json!({"attribution":"user"}))],
+        )
+    };
+    let spawned = json!({"subagent":{"thread_spawn":{"parent_thread_id":"p"}}});
+    let huge = || json!({"type":"custom","timestamp":at,"data":"x".repeat(17 << 20)});
+    for (name, agent, files, tasks, repeated) in [
+        ("one request", "omp", vec![request()], 1, 0),
+        (
+            "four messages to two helpers",
+            "omp",
+            vec![
+                request(),
+                (format!("{folder}/One.jsonl"), helper()),
+                (format!("{folder}/Two.jsonl"), helper()),
+            ],
+            1,
+            0,
+        ),
+        (
+            "messages that omp writes",
+            "omp",
+            vec![(
+                format!("{folder}.jsonl"),
+                vec![
+                    header(json!({})),
+                    omp("go", json!({})),
+                    omp("No, try again", json!({"attribution":"agent"})),
+                    omp("No, try again", json!({"synthetic":true})),
+                ],
+            )],
+            1,
+            0,
+        ),
+        (
+            "a person writes to a helper",
+            "omp",
+            vec![
+                request(),
+                (
+                    format!("{folder}/One.jsonl"),
+                    vec![
+                        header(json!({})),
+                        omp("do it", json!({"attribution":"agent"})),
+                        omp("No, try again", json!({"attribution":"user"})),
+                        omp("No, try again", json!({"attribution":"user"})),
+                    ],
+                ),
+            ],
+            3,
+            1,
+        ),
+        (
+            "a helper with a record that is too large",
+            "omp",
+            vec![
+                request(),
+                (
+                    format!("{folder}/One.jsonl"),
+                    [vec![header(json!({})), huge()], helper()].concat(),
+                ),
+            ],
+            1,
+            0,
+        ),
+        (
+            "a fork that a person writes in",
+            "omp",
+            vec![(
+                format!("{folder}.jsonl"),
+                vec![
+                    header(json!({"parentSession":"other"})),
+                    omp("No, try again", json!({})),
+                    omp("No, try again", json!({})),
+                ],
+            )],
+            2,
+            1,
+        ),
+        (
+            "a helper of Codex",
+            "codex",
+            vec![
+                (
+                    ".codex/sessions/a.jsonl".to_owned(),
+                    vec![codex(json!("cli")), codex_said(), codex_said()],
+                ),
+                (
+                    ".codex/sessions/b.jsonl".to_owned(),
+                    vec![
+                        codex(spawned),
+                        codex_said(),
+                        huge(),
+                        codex_said(),
+                        codex_said(),
+                    ],
+                ),
+                (
+                    ".codex/sessions/c.jsonl".to_owned(),
+                    vec![
+                        codex(json!({"subagent":"review"})),
+                        codex_said(),
+                        codex_said(),
+                    ],
+                ),
+            ],
+            2,
+            1,
+        ),
+    ] {
+        let root = tempfile::tempdir()?;
+        // A folder above the history can look like a session of omp.
+        let home = root.path().join("2026-01-10T00-00-00_backup");
+        for (path, lines) in files {
+            let path = home.join(path);
+            fs::create_dir_all(path.parent().unwrap())?;
+            let lines: String = lines.iter().map(|line| format!("{line}\n")).collect();
+            fs::write(path, lines)?;
+        }
+        let output = Command::new(support::gentrail_bin())
+            .args(["scan", "--json", "--home"])
+            .arg(&home)
+            .args(["--as-of", "2026-02-01T00:00:00Z"])
+            .output()?;
+        let report: Value = serde_json::from_slice(&output.stdout)?;
+        let found = (
+            report[agent]["tasks"].as_u64(),
+            report[agent]["frustration"]["repeated_prompts"].as_u64(),
+        );
+        assert_eq!(found, (Some(tasks), Some(repeated)), "{name}");
+    }
+    Ok(())
+}
