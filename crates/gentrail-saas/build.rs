@@ -23,6 +23,7 @@ const COLLECTOR_FILES: &[&str] = &[
     "src/saas/admission.rs",
     "src/saas/attribution.rs",
     "src/saas/call_outcomes.rs",
+    "src/saas/connection.rs",
     "src/saas/conversations.rs",
     "src/saas/coverage.rs",
     "src/saas/fast_jsonl.rs",
@@ -32,7 +33,9 @@ const COLLECTOR_FILES: &[&str] = &[
     "src/saas/multi.rs",
     "src/saas/otlp_proto.rs",
     "src/saas/receipts.rs",
+    "src/saas/retry.rs",
     "src/saas/side_counts.rs",
+    "src/saas/spans.rs",
     "src/saas/upload.rs",
 ];
 
