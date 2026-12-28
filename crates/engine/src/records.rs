@@ -138,10 +138,13 @@ pub struct RecordState {
     /// Calls without an ID or a name, and those beyond `PENDING_MAX`.
     #[serde(default)]
     left_out_calls: u64,
-    /// How many of them were only requested. Antigravity can record the same call
-    /// again when it runs.
+    /// How many of those without an ID were only requested. Antigravity can record
+    /// the same call again when it runs.
     #[serde(default)]
     left_out_requests: u64,
+    /// The requested calls beyond `PENDING_MAX`. They can still count when they run.
+    #[serde(default)]
+    crowded_out: std::collections::BTreeSet<u64>,
     /// Antigravity: the last calls that ended, and whether they failed.
     #[serde(default)]
     ended_calls: std::collections::VecDeque<(u64, bool)>,
@@ -811,14 +814,16 @@ impl RecordState {
     }
 
     /// Stream-scan an arbitrarily large output payload for PII in fixed windows
-    /// without allocating the full text in RAM.
+    /// without allocating the full text in RAM. Returns false if it isn't UTF-8.
     pub(crate) fn count_output_reader(
         &mut self,
         reader: &mut impl std::io::Read,
         presidio_preview: Option<&str>,
         counts: &mut Counts,
-    ) -> Result<(), String> {
-        let mut matched = crate::pii::match_reader(reader)?;
+    ) -> Result<bool, String> {
+        let Some(mut matched) = crate::pii::match_reader(reader)? else {
+            return Ok(false);
+        };
         if matched == Match::None
             && let Some(detector) = &self.detector
             && let Some(text) = presidio_preview
@@ -831,7 +836,7 @@ impl RecordState {
                 detector
                     .partial
                     .store(true, std::sync::atomic::Ordering::Relaxed);
-                return Ok(());
+                return Ok(true);
             }
             matched = Match::of(
                 &detector
@@ -841,7 +846,7 @@ impl RecordState {
             );
         }
         self.count_match(matched, counts);
-        Ok(())
+        Ok(true)
     }
 
     /// A record that we can't read can hold an edit.
@@ -958,7 +963,7 @@ impl RecordState {
 
     pub fn finish(&self, report: &mut Report) {
         report.coverage.unresolved_tool_calls += self.unresolved_calls();
-        report.coverage.left_out_calls += self.left_out_calls;
+        report.coverage.left_out_calls += self.left_out_calls + self.crowded_out.len() as u64;
         report.diagnostics.merge(self.diagnostics.clone());
         let mut metrics = self.session_metrics.clone();
         for response in &self.responses {
@@ -1340,11 +1345,11 @@ impl RecordState {
         }
     }
 
-    pub(crate) fn end_call(&mut self, id: &str, failed: bool) {
+    pub(crate) fn end_call(&mut self, id: u64, failed: bool) {
         if self.ended_calls.len() == ENDED_MAX {
             self.ended_calls.pop_front();
         }
-        self.ended_calls.push_back((call_key(id), failed));
+        self.ended_calls.push_back((id, failed));
     }
 
     /// Whether the call ended before. A failure that comes later still counts once,
@@ -2015,9 +2020,17 @@ impl RecordState {
         if phase == CallPhase::Requested && self.pending.contains_key(&key) {
             return Ok(true);
         }
-        if !self.pending.contains_key(&key) && self.pending.len() >= PENDING_MAX {
-            self.leave_out_call(phase);
-            return Ok(false);
+        if !self.pending.contains_key(&key) {
+            let short = call_key(id);
+            if self.pending.len() < PENDING_MAX {
+                self.crowded_out.remove(&short);
+            } else if phase == CallPhase::Requested && self.crowded_out.len() < PENDING_MAX {
+                self.crowded_out.insert(short);
+                return Ok(false);
+            } else {
+                self.left_out_calls += u64::from(!self.crowded_out.contains(&short));
+                return Ok(false);
+            }
         }
         let (normalized, raw_serialized) = normalize_and_raw_input(input)?;
         let mut fingerprint = Sha256::new();
@@ -2771,15 +2784,16 @@ mod tests {
                 .unwrap()
         };
         assert!(!call("overflow", CallPhase::Requested));
+        assert!(!call("overflow", CallPhase::Executed));
         assert!(call("0", CallPhase::Requested));
         assert!(!call("", CallPhase::Requested));
-        // The calls that were left out above, and one that nobody requested.
+        // The call that was left out above, and two that nobody requested.
         for _ in 0..3 {
             assert!(!call("", CallPhase::Executed));
         }
         assert_eq!(report.claude.tool_calls, PENDING_MAX as u64);
         state.finish(&mut report);
-        assert_eq!(report.coverage.left_out_calls, 3);
+        assert_eq!(report.coverage.left_out_calls, 4);
         assert!(report.coverage.has_read_gaps());
     }
 

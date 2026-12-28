@@ -782,10 +782,11 @@ fn process_pending_transcript(
                     }
                 }
                 Err(_) => {
-                    if item.has_wal {
-                        file_report.coverage.files += 1;
-                    }
-                    file_report.coverage.bound().skipped_files += 1;
+                    // Nothing of a file that is left out may count.
+                    let has_wal = item.has_wal;
+                    let mut payload = ScannedPayload::damaged(item, template, cached, bytes);
+                    payload.file_report.coverage.files += u32::from(has_wal);
+                    return Ok(payload);
                 }
             }
         }

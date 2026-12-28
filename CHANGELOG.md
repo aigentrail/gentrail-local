@@ -74,6 +74,11 @@ and this project adheres to
   says how many there are, as `left_out_calls` under `coverage` in the JSON
   report. An Antigravity call with arguments that can't be read counts, and a
   damaged file beside a conversation leaves out only this conversation.
+- `gentrail scan` left out an Antigravity conversation if one text in it wasn't
+  valid UTF-8. A conversation that the scan does leave out no longer adds some
+  of its calls to the totals.
+- An enforcing Antigravity hook skipped the check of the workspace if the ID of
+  the conversation or call above wasn't a text. It now ignores such an ID.
 - `gentrail scan` left out an Antigravity conversation with a rollback journal.
   The scan and the import now read it as it was before the open transaction, in
   a private copy, and change none of Antigravity's files.

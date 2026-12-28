@@ -50,10 +50,10 @@ scanning again.
 **Calls and results are different counts.** Calls count requests. An unknown
 outcome is a result without a recognized status, not a success. It can also be
 unmatched if there’s no corresponding pending call. An unresolved call has no
-matching result. A call that was left out has no ID or name in the log, so its
-result can't be found and no count includes it. Coverage checks include whole
-files, while activity counts use the scan window. Don’t add these categories
-together or divide unknown outcomes by calls.
+matching result. A call is left out if it has no ID or name in the log, or if
+4,096 other calls are open. Its result can't be found, and no count includes it.
+Coverage checks include whole files, while activity counts use the scan window.
+Don’t add these categories together or divide unknown outcomes by calls.
 
 **Spend is an estimate.** Gentrail reads token counts from the agent logs. It
 uses the cost that the agent recorded, or else the list price of the model.

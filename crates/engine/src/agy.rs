@@ -169,6 +169,7 @@ fn count_stream_range<S: BlobSource + ?Sized>(
     range: ByteRange,
     state: &mut RecordState,
     counts: &mut Counts,
+    invalid: &mut u64,
 ) -> Result<(), String> {
     let presidio_preview = if state.detector.is_some() && !range.is_empty() {
         read_range_prefix_utf8(source, range, crate::pii::TEXT_BYTES_MAX).ok()
@@ -176,7 +177,9 @@ fn count_stream_range<S: BlobSource + ?Sized>(
         None
     };
     let mut reader = BlobSliceReader::new(source, range);
-    state.count_output_reader(&mut reader, presidio_preview.as_deref(), counts)
+    let readable = state.count_output_reader(&mut reader, presidio_preview.as_deref(), counts)?;
+    *invalid += u64::from(!readable);
+    Ok(())
 }
 
 /// Counts a call. Returns whether the totals have it. A call with arguments that
@@ -237,6 +240,9 @@ fn record_stream_inner<S: BlobSource + ?Sized>(
     if state.is_copy {
         for (call, asks) in stream_calls(&step) {
             state.follow_copied_call(call, asks);
+            if !asks {
+                state.end_call(call, stream_outcome(&step) == Some(true));
+            }
         }
         state.break_run();
         return Ok(());
@@ -251,7 +257,9 @@ fn record_stream_inner<S: BlobSource + ?Sized>(
             .as_ref()
             .or(metadata.tool_call.as_ref())
     });
+    let outcome = stream_outcome(&step);
     let counts = &mut report.agy;
+    let invalid = &mut report.coverage.invalid_records;
     match (step.kind, step.body) {
         // The main agent writes the input of a subagent.
         (14, StreamBody::UserInput(body)) if !state.is_agy_subagent() => {
@@ -296,12 +304,11 @@ fn record_stream_inner<S: BlobSource + ?Sized>(
             if text_range.is_empty() && body.has_steps {
                 report.coverage.unsupported_records += 1;
             }
-            count_stream_range(source, text_range, state, counts)?;
+            count_stream_range(source, text_range, state, counts, invalid)?;
             for call in &body.tool_calls {
                 if state.has_ended(&call.id, &call.name, false, counts) {
                     continue;
                 }
-                let invalid = &mut report.coverage.invalid_records;
                 record_stream_call(source, call, state, counts, invalid, CallPhase::Requested)?;
             }
         }
@@ -311,18 +318,6 @@ fn record_stream_inner<S: BlobSource + ?Sized>(
                 _ => None,
             };
             let call = metadata_call.or(nested_call);
-            let (rejected, bad) = match &body {
-                StreamBody::RunCommand(body) => (
-                    body.user_rejected,
-                    body.timed_out || body.exit_code.is_some_and(|code| code != 0),
-                ),
-                StreamBody::McpTool(body) => (body.user_rejected, false),
-                _ => (false, false),
-            };
-            let outcome = match step.status {
-                3 | 7 if !rejected => Some(bad || step.status == 7),
-                _ => None,
-            };
             // The same step again.
             if let Some(call) = call
                 && state.has_ended(&call.id, &call.name, outcome == Some(true), counts)
@@ -331,12 +326,15 @@ fn record_stream_inner<S: BlobSource + ?Sized>(
             }
             let mut counted = false;
             // If the original has the call, only its result is new.
-            if let Some(call) = call
-                && !state.has_copied_call(&call.id, ends_call(step.status))
-            {
-                let invalid = &mut report.coverage.invalid_records;
-                counted =
-                    record_stream_call(source, call, state, counts, invalid, CallPhase::Executed)?;
+            if let Some(call) = call {
+                let ends = ends_call(step.status);
+                if !state.has_copied_call(&call.id, ends) {
+                    let phase = CallPhase::Executed;
+                    counted = record_stream_call(source, call, state, counts, invalid, phase)?;
+                } else if ends {
+                    let key = crate::records::call_key(&call.id);
+                    state.end_call(key, outcome == Some(true));
+                }
             }
             let mut failure_range = ByteRange::EMPTY;
             let supported = match (kind, &body) {
@@ -345,7 +343,7 @@ fn record_stream_inner<S: BlobSource + ?Sized>(
                         .or_else(|| stream_command_output(body.combined_output_snapshot.as_ref()));
                     if let Some(range) = combined {
                         failure_range = range;
-                        count_stream_range(source, range, state, counts)?;
+                        count_stream_range(source, range, state, counts, invalid)?;
                     } else {
                         let stdout = stream_command_output(body.stdout_output.as_ref())
                             .unwrap_or(body.stdout);
@@ -374,17 +372,15 @@ fn record_stream_inner<S: BlobSource + ?Sized>(
                         let mut chained = BlobSliceReader::new(source, stdout)
                             .chain(b"\n".as_slice())
                             .chain(BlobSliceReader::new(source, stderr));
-                        state.count_output_reader(
-                            &mut chained,
-                            presidio_preview.as_deref(),
-                            counts,
-                        )?;
+                        let preview = presidio_preview.as_deref();
+                        let readable = state.count_output_reader(&mut chained, preview, counts)?;
+                        *invalid += u64::from(!readable);
                     }
                     true
                 }
                 (38, StreamBody::McpTool(body)) => {
                     if let Some(range) = body.result_string {
-                        count_stream_range(source, range, state, counts)?;
+                        count_stream_range(source, range, state, counts, invalid)?;
                         true
                     } else {
                         false
@@ -392,7 +388,7 @@ fn record_stream_inner<S: BlobSource + ?Sized>(
                 }
                 (132, StreamBody::Generic(body)) => {
                     if let Some(range) = body.result.filter(|r| !r.is_empty()) {
-                        count_stream_range(source, range, state, counts)?;
+                        count_stream_range(source, range, state, counts, invalid)?;
                         true
                     } else {
                         false
@@ -422,11 +418,28 @@ fn record_stream_inner<S: BlobSource + ?Sized>(
                     counts,
                     &mut report.coverage,
                 );
-                state.end_call(&call.id, outcome == Some(true));
+                let key = crate::records::call_key(&call.id);
+                state.end_call(key, outcome == Some(true));
             }
         }
     }
     Ok(())
+}
+
+/// Whether the call of a step failed. `None` if it didn't end or never ran.
+fn stream_outcome(step: &StreamStep) -> Option<bool> {
+    let (rejected, bad) = match &step.body {
+        StreamBody::RunCommand(body) => (
+            body.user_rejected,
+            body.timed_out || body.exit_code.is_some_and(|code| code != 0),
+        ),
+        StreamBody::McpTool(body) => (body.user_rejected, false),
+        _ => (false, false),
+    };
+    match step.status {
+        3 | 7 if !rejected => Some(bad || step.status == 7),
+        _ => None,
+    }
 }
 
 /// Whether a step with this status is the last one of its call.

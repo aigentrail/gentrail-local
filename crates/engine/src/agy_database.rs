@@ -457,7 +457,9 @@ pub(crate) fn scan_path(
 }
 
 /// Calls `visit` with the place of each step and with what identifies it, until it
-/// returns false. Returns whether the conversation belongs to a subagent.
+/// returns false. Returns whether the conversation belongs to a subagent. Fails for
+/// every order of steps that `scan_connection` rejects: a conversation that isn't
+/// counted must not own a step, or a copy would leave it out and nothing counts it.
 pub(crate) fn each_step(
     path: &Path,
     mut visit: impl FnMut(u64, crate::agy::StepIdentity) -> bool,
@@ -467,14 +469,18 @@ pub(crate) fn each_step(
         watchdog,
         ..
     } = &open_database(path)?;
+    if !has_regular_table(connection, watchdog, "steps")? {
+        return Err("no conversation steps".into());
+    }
     let subagent = has_parent_references(connection, watchdog);
     watchdog.store(0, Ordering::Relaxed);
     let mut query = connection
-        .prepare("SELECT rowid, idx FROM steps WHERE typeof(step_payload)='blob' ORDER BY idx")
+        .prepare("SELECT rowid, idx FROM steps ORDER BY idx")
         .map_err(|_| "cannot query conversation database")?;
     let mut rows = query
         .query([])
         .map_err(|_| "cannot query conversation database")?;
+    let mut previous = None;
     loop {
         watchdog.store(0, Ordering::Relaxed);
         let row = rows
@@ -488,6 +494,9 @@ pub(crate) fn each_step(
         let Ok(place) = u64::try_from(index) else {
             return Err("invalid conversation step order".into());
         };
+        if previous.replace(place) >= Some(place) {
+            return Err("invalid conversation step order".into());
+        }
         let step = connection
             .blob_open(MAIN_DB, "steps", "step_payload", rowid, true)
             .ok()

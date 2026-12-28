@@ -171,6 +171,57 @@ fn a_call_that_was_open_at_the_fork_counts_once_in_antigravity() -> TestResult {
 }
 
 #[test]
+fn a_conversation_that_is_not_counted_owns_no_step() -> TestResult {
+    let home = tempfile::tempdir()?;
+    let steps = [turn(0, "a"), turn(10, "b")].concat();
+    write(home.path(), CLI, "one", &steps)?;
+    write(home.path(), CLI, "two", &[steps, turn(20, "c")].concat())?;
+    assert_eq!(totals(home.path())?, [3, 3, 0]);
+    // Two steps in the same place.
+    let path = home
+        .path()
+        .join(".gemini")
+        .join(CLI)
+        .join("conversations/one.db");
+    rusqlite::Connection::open(path)?.execute_batch(
+        "CREATE TABLE copy AS SELECT * FROM steps;
+         INSERT INTO copy SELECT * FROM steps WHERE idx = 5;
+         DROP TABLE steps;
+         ALTER TABLE copy RENAME TO steps;",
+    )?;
+    assert_eq!(totals(home.path())?, [3, 3, 0]);
+    Ok(())
+}
+
+#[test]
+fn a_text_that_is_not_utf_8_leaves_out_no_call() -> TestResult {
+    let home = tempfile::tempdir()?;
+    let result = bytes(140, &bytes(2, &bytes(1, b"caf\xc3")));
+    let bad = step(132, FAILED, 12, &bytes(4, &call("b")), &result);
+    let steps = [turn(0, "a"), vec![ask(10), plan(11, "b"), bad]].concat();
+    write(home.path(), CLI, "one", &steps)?;
+    write(home.path(), CLI, "two", &[steps, turn(20, "c")].concat())?;
+    assert_eq!(totals(home.path())?, [3, 3, 1]);
+    assert_eq!(report(home.path())?.coverage.invalid_records, 1);
+    Ok(())
+}
+
+#[test]
+fn a_copied_result_that_is_written_again_adds_no_call() -> TestResult {
+    let home = tempfile::tempdir()?;
+    let steps = [turn(0, "a"), turn(10, "b")].concat();
+    write(home.path(), CLI, "one", &steps)?;
+    write(
+        home.path(),
+        CLI,
+        "two",
+        &[steps, vec![run(90, "b", DONE)]].concat(),
+    )?;
+    assert_eq!(totals(home.path())?, [2, 2, 0]);
+    Ok(())
+}
+
+#[test]
 fn a_result_that_is_written_again_adds_no_call() -> TestResult {
     let home = tempfile::tempdir()?;
     let mut steps = [turn(0, "a"), turn(10, "b")].concat();
