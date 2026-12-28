@@ -66,6 +66,9 @@ and this project adheres to
   allowed doesn't change. If the conversation can't be read at once, the report
   names the session as before. Reports that were sent before this version keep
   their old ID, so importing the same calls can count them twice.
+- The live report of a tool call that a Codex subagent made now names the
+  subagent's own session, as `gentrail history-import` does. Workspaces counted
+  such a call twice if both sent it.
 
 ## [0.8.16] - 2026-12-27
 

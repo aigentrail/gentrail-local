@@ -4,6 +4,7 @@ mod support;
 use flate2::read::GzDecoder;
 use gentrail_local::{
     fix::Agent,
+    hook::run_for_agent,
     saas::{
         Connection, DecideRequest, Decision, ImportOptions, OtlpWireFormat, WhenUnreachable,
         decide, discover_local_session_counts, import_custom_history_in_scope,
@@ -3031,7 +3032,6 @@ fn a_call_allowed_without_its_later_step_is_reported_as_unchecked() {
 #[cfg(unix)]
 #[test]
 fn a_decision_names_a_dangerous_command_that_shortening_hides() {
-    use gentrail_local::hook::run_for_agent;
     let server = MockServer::start("synthetic-hidden", "allow");
     let tmp = tempfile::tempdir().unwrap();
     connect(&server, tmp.path(), Agent::Omp, "synthetic-hidden");
@@ -3101,7 +3101,6 @@ fn check_input(payload: &Value) -> Value {
 #[cfg(unix)]
 #[test]
 fn only_correlate_non_blocking_checks_with_native_session_and_call_ids() {
-    use gentrail_local::hook::run_for_agent;
     for mode in ["allow", "warn", "block", "ask"] {
         let server = MockServer::start("synthetic-link", mode);
         let tmp = tempfile::tempdir().unwrap();
@@ -3684,7 +3683,6 @@ fn an_antigravity_import_leaves_out_the_size_of_a_cut_off_output() {
 
 #[test]
 fn live_results_have_a_size_only_when_the_event_shows_what_the_model_got() {
-    use gentrail_local::hook::run_for_agent;
     let server = MockServer::start("live-sizes", "allow");
     let temp = tempfile::tempdir().unwrap();
     let home = temp.path();
@@ -3928,6 +3926,63 @@ fn a_live_antigravity_call_fails_if_the_agent_says_so() {
     assert_eq!(result("PRIVATE\nCommand exited with code 2."), [false; 3]);
 }
 
+#[test]
+fn a_live_call_of_a_codex_subagent_has_the_ids_of_its_import() {
+    let server = MockServer::start("codex-live", "allow");
+    let temp = tempfile::tempdir().unwrap();
+    let home = temp.path();
+    connect(&server, home, Agent::Codex, "codex-live");
+    let folder = home.join(".codex/sessions/2026/12/28");
+    fs::create_dir_all(&folder).unwrap();
+    let spawn = json!({"subagent": {"thread_spawn": {"parent_thread_id": "main", "depth": 1}}});
+    for (session, source) in [("main", json!("cli")), ("helper", spawn)] {
+        let line = |kind: &str, payload: Value| {
+            json!({"timestamp": "2026-12-28T10:00:00Z", "type": kind, "payload": payload})
+                .to_string()
+        };
+        let call = json!({"type": "function_call", "name": "shell", "arguments": "{}",
+            "call_id": format!("call-{session}")});
+        let output = json!({"type": "function_call_output", "output": "ok",
+            "call_id": format!("call-{session}")});
+        let lines = [
+            line("session_meta", json!({"id": session, "source": source})),
+            line("response_item", call),
+            line("response_item", output),
+        ];
+        fs::write(
+            folder.join(format!("rollout-{session}.jsonl")),
+            lines.join("\n") + "\n",
+        )
+        .unwrap();
+    }
+    let hook = |event: &str, mode: Mode, call: &str, agent_id: Value| {
+        let event = json!({"hook_event_name": event, "session_id": "main", "tool_name": "shell",
+            "agent_id": agent_id, "tool_use_id": call, "tool_input": {}, "tool_response": "ok"});
+        run_for_agent(
+            &Scope::User,
+            Some(home),
+            mode,
+            Some(Agent::Codex),
+            &mut event.to_string().as_bytes(),
+        );
+    };
+    hook("PostToolUse", Mode::Observe, "call-main", Value::Null);
+    hook("PostToolUse", Mode::Observe, "call-helper", json!("helper"));
+    let live = observation_names(&observed_tools(&server));
+    import_history_with_options(home, Agent::Codex, &whole_history(), None).unwrap();
+    assert_eq!(live.len(), 2);
+    assert_eq!(live, observation_names(&observed_tools(&server)));
+
+    // The check before a call names the call that the import has.
+    hook("PreToolUse", Mode::Enforce, "call-helper", json!("helper"));
+    let target = check_input(&server.take_otlp()[0])["observation_trace_id"].clone();
+    assert!(live.iter().any(|(trace, ..)| target == trace.as_str()));
+    // An ID that isn't one changes nothing.
+    hook("PostToolUse", Mode::Observe, "call-main", json!(7));
+    let odd = observation_names(&observed_tools(&server));
+    assert!(odd.len() == 1 && odd.is_subset(&live));
+}
+
 fn observed_tools(server: &MockServer) -> Vec<Value> {
     let mut spans = Vec::new();
     for batch in server.take_otlp() {
@@ -4100,7 +4155,6 @@ fn codex_output_objects_and_encoded_results_distinguish_failure_success_and_unkn
 #[cfg(unix)]
 #[test]
 fn live_and_historical_arguments_share_the_same_privacy_boundary() {
-    use gentrail_local::hook::run_for_agent;
     for agent in [Agent::Omp, Agent::Codex] {
         let server = MockServer::start("synthetic-redaction", "allow");
         let tmp = tempfile::tempdir().unwrap();

@@ -46,6 +46,9 @@ pub struct Event<'a> {
         alias = "isSidechain"
     )]
     is_subagent: bool,
+    /// The subagent that made the call.
+    #[serde(default)]
+    agent_id: Value,
     #[serde(borrow)]
     tool_input: Option<&'a RawValue>,
     #[serde(default)]
@@ -114,7 +117,14 @@ impl Event<'_> {
                     known(above).or(parent),
                 )
             }
-            _ => return None,
+            // A hook of a Codex subagent names the session above it, and `agent_id` is
+            // the subagent's own session, which has a file of its own. Claude Code has
+            // `agent_id` too, but keeps the session above in the subagent's records.
+            Agent::Codex => {
+                let own = native_id(self.agent_id.as_str()).filter(|own| *own != session)?;
+                (own.to_owned(), Some(session.to_owned()))
+            }
+            Agent::Claude | Agent::Pi | Agent::Omp => return None,
         };
         Some(HistoryIds {
             parent: parent.filter(|parent| *parent != writer),
