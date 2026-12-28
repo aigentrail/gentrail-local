@@ -244,7 +244,8 @@ fn record_stream_inner<S: BlobSource + ?Sized>(
     });
     let counts = &mut report.agy;
     match (step.kind, step.body) {
-        (14, StreamBody::UserInput(body)) => {
+        // The main agent writes the input of a subagent.
+        (14, StreamBody::UserInput(body)) if !state.is_agy_subagent() => {
             if !body.query.is_empty()
                 || !body.user_response.is_empty()
                 || !body.text_items.is_empty()

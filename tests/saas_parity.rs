@@ -6921,6 +6921,24 @@ fn one_request_from_a_person_is_one_home_task() {
             (1, 1),
         ),
         (
+            "a message that omp writes stays in the request",
+            Agent::Omp,
+            {
+                let mut lines = omp(json!({"type": "session", "id": "s"}));
+                let mut more = omp(json!({}));
+                for (at, line) in more.drain(1..).enumerate() {
+                    let mut line = line;
+                    line["id"] = json!(format!("more-{at}"));
+                    if at == 0 {
+                        line["message"]["attribution"] = json!("agent");
+                    }
+                    lines.push(line);
+                }
+                lines
+            },
+            (1, 0),
+        ),
+        (
             "two requests stay two tasks",
             Agent::Claude,
             vec![

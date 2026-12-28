@@ -92,6 +92,7 @@ fn project_attribution_never_replays_a_preamble(tc: hegel::TestCase) {
         scan_file(
             &mut Cursor::new(data.as_bytes()),
             Source::Codex,
+            Path::new(""),
             &mut report,
             &mut 0,
             &scope,
@@ -235,6 +236,7 @@ fn line_framing_and_record_budget() -> Result<(), Box<dyn std::error::Error>> {
         scan_file(
             &mut Cursor::new(bytes),
             Source::Claude,
+            Path::new(""),
             &mut report,
             &mut 0,
             &Scope::User,
@@ -252,6 +254,7 @@ fn line_framing_and_record_budget() -> Result<(), Box<dyn std::error::Error>> {
             scan_file(
                 &mut Cursor::new(bytes),
                 Source::Claude,
+                Path::new(""),
                 &mut report,
                 &mut 0,
                 &Scope::User,
@@ -306,6 +309,7 @@ fn oversized_records_resume_at_line_boundaries_without_bridging_calls()
                 size,
             },
             Source::Claude,
+            Path::new(""),
             &mut report,
             &mut 0,
             &Scope::User,
@@ -351,6 +355,7 @@ fn bounded_scope_files_are_excluded_atomically() -> Result<(), Box<dyn std::erro
         scan_file(
             &mut Cursor::new(&bytes),
             Source::Claude,
+            Path::new(""),
             &mut report,
             &mut total_bytes,
             &scope,

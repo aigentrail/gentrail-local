@@ -351,6 +351,11 @@ pub(super) struct FastMessage<'a> {
         deserialize_with = "de_opt_str"
     )]
     pub stop_reason: Option<Cow<'a, str>>,
+    /// omp says who started a message, and whether it wrote the message itself.
+    #[serde(default, borrow, deserialize_with = "de_opt_str")]
+    pub attribution: Option<Cow<'a, str>>,
+    #[serde(default, deserialize_with = "de_lossy_bool")]
+    pub synthetic: bool,
     #[serde(default, borrow)]
     pub content: Option<&'a RawValue>,
 }
@@ -362,6 +367,11 @@ pub(super) enum RawContentKind {
 }
 
 impl<'a> FastMessage<'a> {
+    /// Whether a message with the user role is not from a person.
+    pub fn is_from_agent(&self) -> bool {
+        self.synthetic || self.attribution.as_deref() == Some("agent")
+    }
+
     pub fn result_call_id(&self) -> Option<&str> {
         self.tool_call_id_camel
             .as_deref()

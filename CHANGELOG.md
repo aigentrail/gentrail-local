@@ -18,6 +18,15 @@ and this project adheres to
   `--strip-args` leaves the names out too. To add them to calls that were
   uploaded before, run `gentrail history-import --agent all --no-resume`.
 
+### Fixed
+
+- `gentrail scan` counted every message that omp, Codex or Antigravity sent to a
+  subagent as a task, so one request with four such messages counted as five
+  tasks. These messages, and those that omp writes itself, are no longer counted
+  as tasks, corrections or repeated prompts. A message that you write to an omp
+  subagent yourself still counts. Workspaces also no longer start a new task for
+  a message that omp writes itself.
+
 ## [0.8.16] - 2026-12-27
 
 ### Added
