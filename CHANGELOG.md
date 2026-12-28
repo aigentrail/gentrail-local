@@ -40,11 +40,14 @@ and this project adheres to
 - `gentrail scan --scope repo` and `--scope dir` stopped with an error when a
   Codex or Claude Code fork in the project had copied records from another
   directory. The fork now belongs to the project by its own directory, and its
-  records from elsewhere are left out.
+  records from elsewhere are left out. If Gentrail can't tell whether a record
+  is a copy from elsewhere or your work in the fork, the coverage shows it.
 - The list price of a Claude Haiku 5.5 call with more than 100,000 prompt tokens
   was too low, because the scan used the price for short prompts. Such calls now
   cost what they cost in workspaces. The same goes for the cost that omp's
-  uploaded reports give for requests beside the conversation.
+  uploaded reports give for requests beside the conversation. A custom agent
+  doesn't say how many calls a count is for, so it keeps the price for short
+  prompts.
 - A request that starts with `/skill:<name>` in omp was not counted as a task,
   and neither was one from a guest of a shared session or from a side question.
   Each now counts as one task, in the scan and in workspaces.

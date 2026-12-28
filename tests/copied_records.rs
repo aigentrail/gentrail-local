@@ -713,3 +713,112 @@ fn a_compressed_codex_original_keeps_its_records() -> TestResult {
     check(Codex, &home.scan("compressed")?, 2, 2, "compressed");
     Ok(())
 }
+
+// Regression: Work of a fork counted nowhere if no directory came before it.
+#[test]
+fn the_header_of_a_codex_fork_decides_after_the_last_copy() -> TestResult {
+    let end = END.parse()?;
+    let scope = Scope::Dir("/work/demo".into());
+    // IDs of Codex start with their time in milliseconds.
+    let timed = |millisecond: i64, number: usize| {
+        let time = format!("{:012x}", 1_768_003_200_000 + millisecond);
+        format!("{}-{}-7000-8000-{number:012x}", &time[..8], &time[8..])
+    };
+    let fork_with = |ids: Option<i64>, delay_ms: i64, turn_context: Option<usize>| -> TestResult {
+        let home = Home::new()?;
+        let mut original = Codex.header("a", 0, None);
+        original.extend(Codex.turn("a", 10, "go", 1));
+        for record in &mut original {
+            if !record["payload"]["cwd"].is_null() {
+                record["payload"]["cwd"] = json!("/work/other");
+            }
+            if ids.is_some() && !record["payload"]["turn_id"].is_null() {
+                record["payload"]["turn_id"] = json!(timed(10_000, 1));
+            }
+        }
+        let mut fork = Codex.header("b", 100, Some("a"));
+        fork.extend(Codex.copy(&original, "b", 100));
+        let mut own = Codex.turn("b", 100, "go on", 2);
+        let context = own.remove(1);
+        if let Some(place) = turn_context {
+            own.insert(place, context);
+        }
+        for record in &mut own {
+            let time = chrono::DateTime::parse_from_rfc3339(&at(100))?;
+            let time = time + chrono::Duration::milliseconds(delay_ms);
+            record["timestamp"] = json!(time.to_rfc3339());
+            if let Some(after) = ids.filter(|_| !record["payload"]["turn_id"].is_null()) {
+                record["payload"]["turn_id"] = json!(timed(100_000 + after, 2));
+            }
+        }
+        if ids.is_some() {
+            fork[0]["payload"]["id"] = json!(timed(100_000, 0));
+        }
+        let unclear = ids.is_none() && delay_ms < 5_000;
+        let left_out = own.len() as u64;
+        fork.extend(own);
+        home.write(&Codex.path("b"), &fork)?;
+        let name = format!("{ids:?} {delay_ms} {turn_context:?}");
+        let fresh = scan::scan_scoped(home.0.path(), end, &scope)?;
+        let cached = scan::scan_cached(home.0.path(), end, &scope)?;
+        assert_eq!(cached.codex, fresh.codex, "{name}");
+        assert_eq!(cached.projects, fresh.projects, "{name}");
+        assert_eq!(cached.coverage, fresh.coverage, "{name}");
+        let left_out = if unclear { left_out } else { 0 };
+        assert_eq!(fresh.coverage.unattributed_records, left_out, "{name}");
+        check(
+            Codex,
+            &fresh,
+            u64::from(!unclear),
+            u32::from(!unclear),
+            &name,
+        );
+        Ok(())
+    };
+    // After the request, or not at all.
+    for turn_context in [Some(2), None] {
+        // By the time of the records, and by the ID of a turn right after the fork.
+        fork_with(None, 10_000, turn_context)?;
+        fork_with(Some(20), 20, turn_context)?;
+    }
+    // Nothing shows whose records these are.
+    fork_with(None, 3_000, None)
+}
+
+// Regression: The outcome was lost if only the file of a subagent had it.
+#[test]
+fn a_call_counts_in_the_file_that_has_its_result() -> TestResult {
+    let mut turn = Claude.turn("a", 10, "go", 1);
+    // Claude Code writes one answer as several records, each with all its tokens.
+    let mut text = turn[1].clone();
+    text["uuid"] = json!(uuid("a", 50));
+    text["message"]["content"] = json!([{"type": "text", "text": "I start."}]);
+    turn.insert(1, text);
+    let home = Home::new()?;
+    let mut worker = turn.clone();
+    for record in &mut worker {
+        record["isSidechain"] = json!(true);
+    }
+    let path = ".claude/projects/-work-demo/a/subagents/agent-1.jsonl";
+    home.write(path, &worker)?;
+    let mut fork = turn[..3].to_vec();
+    fork.extend(Claude.turn("b", 100, "go on", 2));
+    home.write(&Claude.path("b"), &fork)?;
+    check(Claude, &home.scan("result")?, 2, 2, "result");
+    Ok(())
+}
+
+// Regression: Files were not compared if their first ID came late.
+#[test]
+fn claude_copies_are_found_after_a_large_start() -> TestResult {
+    let home = Home::new()?;
+    let mut original =
+        vec![json!({"type": "file-history-snapshot", "snapshot": "x".repeat(1_500_000)})];
+    original.extend(Claude.turn("a", 10, "go", 1));
+    let mut fork = original.clone();
+    fork.extend(Claude.turn("b", 100, "go on", 2));
+    home.write(&Claude.path("a"), &original)?;
+    home.write(&Claude.path("b"), &fork)?;
+    check(Claude, &home.scan("large start")?, 2, 2, "large start");
+    Ok(())
+}

@@ -126,6 +126,8 @@ pub struct RecordState {
     /// Whether the last directory in a fork is outside of the project.
     #[serde(default)]
     is_away: bool,
+    #[serde(default)]
+    fork: Fork,
     source: Option<Source>,
     timestamp: Option<DateTime<Utc>>,
     history_risk_adjustment: i64,
@@ -177,6 +179,66 @@ pub(crate) enum Place {
     Decides(Option<bool>),
     /// The record belongs to work elsewhere, which a fork brought along.
     Away,
+    /// The same, but it could also be the first work in the fork.
+    Unclear,
+}
+
+/// Codex writes the copies all at once when it makes a fork. A record this much
+/// later is the fork's own.
+const FORK_MS_MAX: i64 = 5_000;
+/// Most forks take less time than this, so nothing is unclear before.
+const FORK_MS_USUAL: i64 = 1_000;
+
+/// What tells the copies in a Codex fork from its own records.
+#[derive(Default, Clone, Serialize, Deserialize)]
+struct Fork {
+    /// When the header was written.
+    written: Option<i64>,
+    /// When the session began, by its ID.
+    began: Option<i64>,
+    /// Whether the open turn began in a session before.
+    copied_turn: bool,
+    /// Set after the last copy.
+    is_past_copies: bool,
+}
+
+impl Fork {
+    /// Reads the next record after the header. Returns whether it is a copy, or
+    /// `None` if nothing shows it.
+    fn is_copy(&mut self, entry: &Entry) -> Option<bool> {
+        if self.is_past_copies {
+            return Some(false);
+        }
+        let payload = entry.payload.as_ref();
+        let turn = payload.and_then(|payload| id_time(payload.turn_id));
+        let own_turn = turn.zip(self.began).map(|(turn, began)| turn >= began);
+        if let Some(own) = own_turn {
+            self.copied_turn = !own;
+        }
+        let copied_turn = self.copied_turn;
+        let kind = payload.and_then(|payload| payload.kind.as_deref());
+        if matches!(
+            kind,
+            Some("task_complete" | "turn_complete" | "turn_aborted")
+        ) {
+            self.copied_turn = false;
+        }
+        if copied_turn {
+            return Some(true);
+        }
+        let after = entry.timestamp?.timestamp_millis() - self.written?;
+        self.is_past_copies = own_turn == Some(true) || after > FORK_MS_MAX;
+        (self.is_past_copies || after <= FORK_MS_USUAL).then_some(!self.is_past_copies)
+    }
+}
+
+/// The time in an ID of Codex, a UUID of version 7.
+fn id_time(raw: Option<&RawValue>) -> Option<i64> {
+    let id = crate::copies::plain(raw).filter(|id| crate::copies::is_uuid(id))?;
+    if id.as_bytes()[14] != b'7' {
+        return None;
+    }
+    i64::from_str_radix(&format!("{}{}", &id[..8], &id[9..13]), 16).ok()
 }
 
 /// Records of the same response are close together, even with parallel subagents.
@@ -427,6 +489,8 @@ struct Payload<'a> {
     #[serde(borrow)]
     forked_from_id: Option<&'a RawValue>,
     #[serde(borrow)]
+    turn_id: Option<&'a RawValue>,
+    #[serde(borrow)]
     cwd: Option<&'a RawValue>,
 }
 
@@ -543,6 +607,45 @@ impl<'a> Entry<'a> {
     /// Whether an agent says that it copied this record from another session.
     pub(crate) fn names_origin(&self) -> bool {
         raw_value(self.forked_from).is_some_and(|origin| !origin.is_null())
+    }
+
+    /// Names each call in the record with true, and each call that it has a result
+    /// for with false.
+    pub(crate) fn each_call(&self, mut step: impl FnMut(u64, bool)) {
+        let mut step = |id: Option<&str>, asks: bool| {
+            if let Some(id) = id {
+                step(call_key(id), asks);
+            }
+        };
+        if let Some(message) = &self.message {
+            step(message.tool_call_id.as_deref(), false);
+            if let Some(Content::Blocks(blocks)) = message.content.map(Content::parse) {
+                for block in blocks.iter().flatten() {
+                    match block.kind.as_deref() {
+                        Some("tool_use" | "toolCall") => step(block.id.as_deref(), true),
+                        Some("tool_result") => step(block.tool_use_id.as_deref(), false),
+                        _ => {}
+                    }
+                }
+            }
+        } else if let Some(payload) = &self.payload {
+            match payload.kind.as_deref() {
+                Some("function_call" | "custom_tool_call" | "local_shell_call") => {
+                    step(payload.call_id.as_deref(), true);
+                }
+                Some("function_call_output" | "custom_tool_call_output") => {
+                    step(payload.call_id.as_deref(), false);
+                }
+                _ => {}
+            }
+        }
+    }
+
+    /// The answer of the model that the record is a part of. Claude Code writes one
+    /// answer as several records.
+    pub(crate) fn response(&self) -> Option<u64> {
+        let id = self.message.as_ref()?.id?;
+        Some(call_key(id.get()))
     }
 
     /// The request that a person sent to omp in another way than as a message: with
@@ -738,7 +841,8 @@ impl RecordState {
     ///
     /// A fork brings directories of the sessions it was copied from. They say
     /// nothing about the fork, only where the records up to the next directory
-    /// belong. What is outside is left out like a copy.
+    /// belong. What is outside is left out like a copy. After the last copy, the
+    /// fork's own header counts again until there is a new directory.
     pub(crate) fn place_in_scope(
         &mut self,
         entry: &Entry,
@@ -754,6 +858,8 @@ impl RecordState {
                     self.first_session = Some(id);
                     let from = payload.and_then(|payload| payload.forked_from_id);
                     self.is_fork = raw_value(from).is_some_and(|from| !from.is_null());
+                    self.fork.written = entry.timestamp.map(|time| time.timestamp_millis());
+                    self.fork.began = id_time(payload.and_then(|payload| payload.id));
                     // The session's own header, which decides about the file.
                     return included.map(Place::Decides);
                 };
@@ -767,13 +873,21 @@ impl RecordState {
         }
         // Nobody can fix the directory of a copy, so an unclear one is outside too.
         let included = included.unwrap_or(Some(false));
+        let was_past = self.fork.is_past_copies;
+        let copy = if source == Source::Codex {
+            self.fork.is_copy(entry)
+        } else {
+            Some(true)
+        };
         if let Some(inside) = included {
             self.is_away = !inside;
+        } else if copy == Some(false) && !was_past {
+            self.is_away = false;
         }
-        Ok(if self.is_away {
-            Place::Away
-        } else {
-            Place::Decides(included)
+        Ok(match (self.is_away, copy) {
+            (false, _) => Place::Decides(included),
+            (true, None) if included.is_none() => Place::Unclear,
+            (true, _) => Place::Away,
         })
     }
 
@@ -1172,38 +1286,13 @@ impl RecordState {
     /// Remembers the copied calls without a result. The fork can still get one, and
     /// the file of the original counts the call.
     fn follow_copied_calls(&mut self, entry: &Entry) {
-        let mut step = |id: Option<&str>, asks: bool| {
-            let Some(id) = id.map(call_key) else {
-                return;
-            };
+        entry.each_call(|id, asks| {
             if !asks {
                 self.copied_calls.remove(&id);
             } else if self.copied_calls.len() < PENDING_MAX {
                 self.copied_calls.insert(id);
             }
-        };
-        if let Some(message) = &entry.message {
-            step(message.tool_call_id.as_deref(), false);
-            if let Some(Content::Blocks(blocks)) = message.content.map(Content::parse) {
-                for block in blocks.iter().flatten() {
-                    match block.kind.as_deref() {
-                        Some("tool_use" | "toolCall") => step(block.id.as_deref(), true),
-                        Some("tool_result") => step(block.tool_use_id.as_deref(), false),
-                        _ => {}
-                    }
-                }
-            }
-        } else if let Some(payload) = &entry.payload {
-            match payload.kind.as_deref() {
-                Some("function_call" | "custom_tool_call" | "local_shell_call") => {
-                    step(payload.call_id.as_deref(), true);
-                }
-                Some("function_call_output" | "custom_tool_call_output") => {
-                    step(payload.call_id.as_deref(), false);
-                }
-                _ => {}
-            }
-        }
+        });
     }
 
     /// Adds the usage of a Claude, pi or omp record.

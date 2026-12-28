@@ -49,7 +49,8 @@ const LINKS_MAX: usize = 4;
 /// start with the compaction, or right after it.
 const LINKS_AFTER_COMPACTION: usize = 2;
 const COMPACTION: &str = "compact_boundary";
-/// Files without IDs aren't read further than this to look for one.
+/// Files without IDs aren't read further than this to look for one. Claude Code's
+/// are read to the end anyway, for their compactions.
 const HEAD_BYTES_MAX: u64 = 1024 * 1024;
 /// Leaves room below the limit of the local store for one value.
 const RANGES_MAX: usize = 16 * 1024;
@@ -146,14 +147,14 @@ impl Line<'_> {
 }
 
 /// The text of a JSON string without escapes, which no ID has.
-fn plain(raw: Option<&RawValue>) -> Option<&str> {
+pub(crate) fn plain(raw: Option<&RawValue>) -> Option<&str> {
     raw?.get()
         .strip_prefix('"')?
         .strip_suffix('"')
         .filter(|id| !id.is_empty() && !id.contains('\\'))
 }
 
-fn is_uuid(id: &str) -> bool {
+pub(crate) fn is_uuid(id: &str) -> bool {
     id.len() == 36
         && id.bytes().enumerate().all(|(at, byte)| match at {
             8 | 13 | 18 | 23 => byte == b'-',
@@ -295,6 +296,10 @@ struct Record {
     /// Whether it stands for the work of a subagent there. A request in it counts
     /// as no task.
     subagent: bool,
+    /// The answer of the model that it is a part of, or that it has a result for.
+    response: Option<u64>,
+    /// How many calls of that answer have no result in this file.
+    open_calls: usize,
 }
 
 /// The records of one file, with its first and last time.
@@ -599,8 +604,9 @@ fn read_head(home: &Dir, file: &File, source: Source, scope: &Scope) -> io::Resu
             }
         }
         let linked = keys >= LINKS_MAX && (messages >= LINKS_MAX || source == Source::Codex);
-        at_start = !(linked && inside.is_some()) && place.end < HEAD_BYTES_MAX;
-        at_start || source == Source::Claude
+        let to_the_end = source == Source::Claude;
+        at_start = !(linked && inside.is_some()) && (to_the_end || place.end < HEAD_BYTES_MAX);
+        at_start || to_the_end
     })?;
     head.inside = inside == Some(true);
     Ok(head)
@@ -618,6 +624,8 @@ fn read_contents(home: &Dir, file: &File, source: Source, scope: &Scope) -> io::
     }
     let mut selected = !project;
     let mut left_out = false;
+    // The answer that each call is a part of, and whether the call has no result yet.
+    let mut calls = HashMap::<u64, (u64, bool)>::new();
     each_line(home, file, |place, raw| {
         let content = raw.strip_suffix(b"\n").unwrap_or(raw);
         if content.len() >= crate::pii::RECORD_BYTES_MAX {
@@ -637,7 +645,7 @@ fn read_contents(home: &Dir, file: &File, source: Source, scope: &Scope) -> io::
             match state.place_in_scope(entry, source, included) {
                 Ok(Place::Decides(Some(true))) => selected = true,
                 Ok(Place::Decides(None)) => {}
-                Ok(Place::Away) => away = true,
+                Ok(Place::Away | Place::Unclear) => away = true,
                 Ok(Place::Decides(Some(false))) | Err(_) => {
                     left_out = true;
                     return false;
@@ -654,11 +662,27 @@ fn read_contents(home: &Dir, file: &File, source: Source, scope: &Scope) -> io::
             }
             let keys = reader.keys(&line, source);
             if keys != [None, None] {
+                let counts = selected && !away && entry.is_some() && line.timestamp.is_some();
+                let mut response = None;
+                if let Some(entry) = entry.as_ref().filter(|_| counts) {
+                    response = entry.response();
+                    entry.each_call(|call, asks| {
+                        if asks {
+                            let response = *response.get_or_insert(call);
+                            calls.insert(call, (response, true));
+                        } else if let Some((asked, open)) = calls.get_mut(&call) {
+                            *open = false;
+                            response = Some(*asked);
+                        }
+                    });
+                }
                 contents.records.push(Record {
                     place,
                     keys,
-                    counts: selected && !away && entry.is_some() && line.timestamp.is_some(),
+                    counts,
                     subagent,
+                    response,
+                    open_calls: 0,
                 });
             }
         }
@@ -666,6 +690,14 @@ fn read_contents(home: &Dir, file: &File, source: Source, scope: &Scope) -> io::
     })?;
     if left_out {
         contents.records.clear();
+    }
+    let mut open = HashMap::<u64, usize>::new();
+    for (response, _) in calls.values().filter(|(_, open)| *open) {
+        *open.entry(*response).or_default() += 1;
+    }
+    for record in &mut contents.records {
+        let response = record.response.and_then(|response| open.get(&response));
+        record.open_calls = response.copied().unwrap_or_default();
     }
     Ok(contents)
 }
@@ -785,16 +817,18 @@ fn compare(
         }
         Some(key)
     };
-    let mut owners = HashMap::<u64, (bool, usize)>::new();
+    let mut owners = HashMap::<u64, ((usize, bool), usize)>::new();
     for place in &order {
         for record in contents[*place].records.iter().filter(|r| r.counts) {
             let Some(key) = first(&record.keys) else {
                 continue;
             };
-            let owner = owners.entry(key).or_insert((record.subagent, *place));
+            // A call and its result count in one file, or the outcome would be lost.
             // Only a file that a person wrote in counts their request.
-            if owner.0 && !record.subagent {
-                *owner = (false, *place);
+            let rank = (record.open_calls, record.subagent);
+            let owner = owners.entry(key).or_insert((rank, *place));
+            if rank < owner.0 {
+                *owner = (rank, *place);
             }
         }
     }

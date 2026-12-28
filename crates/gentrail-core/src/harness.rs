@@ -420,6 +420,8 @@ impl HarnessSpec {
                     let response = Response {
                         model: last_model.clone(),
                         tokens,
+                        // No field says that a record is one call.
+                        several_calls: true,
                         ..Response::default()
                     };
                     response.add_to(&mut metrics);
@@ -924,6 +926,11 @@ mod tests {
                 "\n"
             ),
         )?;
+        // This can be the total of many calls, so its long prompt has no higher price.
+        fs::write(
+            sess_dir.join("totals.jsonl"),
+            r#"{"meta":{"cwd":"/work/totals","model":"claude-haiku-5-5"},"usage":{"input":200000}}"#,
+        )?;
         let end = crate::scan::window_end(None)?;
         let analysis = crate::scan::Selection::new(
             crate::scope::Scope::User,
@@ -947,6 +954,8 @@ mod tests {
         assert!(proj.models.contains("claude-haiku-4-5"));
         // 300 in and 75 out at $3 and $15, 400 in and 60 out at $1 and $5 per 1M.
         assert_eq!(proj.estimated_cost_micros, 2_725);
+        let totals = &analysis.report.projects["totals"];
+        assert_eq!(totals.estimated_cost_micros, 20_000);
 
         let schema = HarnessRegistry::schema_document();
         assert_eq!(

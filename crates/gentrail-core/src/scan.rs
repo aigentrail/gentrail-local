@@ -17,7 +17,7 @@ use std::path::Path;
 use std::sync::Arc;
 use std::time::SystemTime;
 
-const ANALYSIS_VERSION: &str = "analysis-v43";
+const ANALYSIS_VERSION: &str = "analysis-v44";
 const PREFIX_HASH_WINDOW: usize = 4096;
 const LINE_READER_CAPACITY: usize = 64 * 1024;
 pub(crate) const DEPTH_MAX: u32 = 32;
@@ -2040,7 +2040,8 @@ fn process_jsonl_record(
         };
         match place {
             Place::Decides(included) => attribution.apply(included, &mut report.coverage)?,
-            Place::Away => {
+            Place::Away | Place::Unclear => {
+                report.coverage.unattributed_records += u64::from(matches!(place, Place::Unclear));
                 // Running totals still need it as their baseline.
                 state.is_copy = true;
                 Admission::Read
