@@ -1098,19 +1098,21 @@ Gentrail runs offline by default. These actions have separate opt-in boundaries:
   provider. Inline discussion uses the native CLI with restricted permissions
   instead.
 - **Workspace sync.** A connected hook can send identifiers, tool names,
-  shortened and masked arguments, policy checks, outcomes and the number of
-  characters of each tool's output, but not the output. For omp and pi it also
-  sends the model name, token counts and time of each response, and how many
-  model calls failed. For omp it also sends how many
+  shortened and masked arguments, the kinds of risky commands in them, policy
+  checks, outcomes and the number of characters of each tool's output, but not
+  the output. The kinds are fixed names such as `git_push`. Gentrail finds them
+  on your computer in the whole command. For omp and pi it also sends the model
+  name, token counts and time of each response, and how many model calls failed.
+  For omp it also sends how many
   [extra requests and approvals](#extra-requests-and-approvals-of-omp) there
   were and what the requests cost, which only you can see. History imports may
   include these for every agent. Command text and paths can still contain
   sensitive data. Use `--strip-args` on `history-import` or `saas sync` to omit
-  arguments. Hosted setup installs hooks. History upload during setup requires
-  `--import yes`. Use `--import no` to skip the history scan. Omitting the flag
-  previews history locally. For Codex and Claude Code it also sends how much of
-  your plan limits is used, which only you can see. `gentrail plan-limits off`
-  [stops that](#plan-limits).
+  arguments and the kinds of risky commands. Hosted setup installs hooks.
+  History upload during setup requires `--import yes`. Use `--import no` to skip
+  the history scan. Omitting the flag previews history locally. For Codex and
+  Claude Code it also sends how much of your plan limits is used, which only you
+  can see. `gentrail plan-limits off` [stops that](#plan-limits).
 - **Summary upload:** `gentrail connect` saves and previews aggregate JSON
   locally. Upload requires an explicit HTTPS endpoint and confirmation, or
   `--yes`. `gentrail connect --dry-run --output summary.json` writes a preview

@@ -8,6 +8,16 @@ and this project adheres to
 
 ## [Unreleased]
 
+### Changed
+
+- A report to a workspace now says which kinds of risky commands a tool call
+  has, such as a forced deletion or a Git push. The CLI looks for them in the
+  whole command on your computer and sends only fixed names. An upload shortens
+  long commands and leaves out the scripts of Codex, so the workspace missed
+  some of them. The command itself is shortened and masked as before.
+  `--strip-args` leaves the names out too. To add them to calls that were
+  uploaded before, run `gentrail history-import --agent all --no-resume`.
+
 ## [0.8.16] - 2026-12-27
 
 ### Added

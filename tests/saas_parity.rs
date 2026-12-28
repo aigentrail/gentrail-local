@@ -3214,7 +3214,8 @@ fn installed_omp_extension_correlates_real_results_and_keeps_distinct_calls_sepa
         const contents = {"native-session-c1":[text, image, text], second:"PRIVATE_RESULT", none:undefined, image:[image], empty:[]};
         for (const toolCallId of ["native-session-c1","second", undefined, "none", "image", "empty"]) {
           await handlers.tool_result({toolName:"bash", toolCallId, isError: toolCallId === "second",
-             input:{command:"echo ok"}, content:contents[toolCallId]},ctx);
+             input:{command: toolCallId === "empty" ? "echo ok && ".repeat(60) + "git push" : "echo ok"},
+             content:contents[toolCallId]},ctx);
         }
     "#;
     let out = isolated_command("node", &home)
@@ -3263,6 +3264,9 @@ fn installed_omp_extension_correlates_real_results_and_keeps_distinct_calls_sepa
         .map(|(id, size)| (id.to_owned(), size))
         .into()
     );
+    let kinds = risk_kinds(&otlp_spans(&posts));
+    assert_eq!(kinds["empty"].as_deref(), Some("git_push"));
+    assert_eq!(kinds["second"].as_deref(), Some("none"));
     posts.truncate(7);
     let serialized = serde_json::to_string(&posts).unwrap();
     assert!(!serialized.contains("PRIVATE_"));
@@ -3439,6 +3443,132 @@ fn imports_send_the_size_of_a_result_but_never_its_text() {
         // A call without a result isn't one with an empty result.
         expected.insert("open".to_owned(), None);
         assert_eq!(result_sizes(&spans), expected, "{}", agent.name());
+    }
+}
+
+/// The kinds of risky commands sent for each call, by call ID.
+fn risk_kinds(spans: &[Value]) -> BTreeMap<String, Option<String>> {
+    let tools = spans.iter().filter(|span| span["parentSpanId"].is_string());
+    tools
+        .map(|span| {
+            let list = span["attributes"].as_array().unwrap();
+            let kinds = list
+                .iter()
+                .find(|a| a["key"] == "gentrail.tool.risk_kinds")
+                .map(|a| a["value"]["stringValue"].as_str().unwrap().to_owned());
+            let id = attribute(span, "gen_ai.tool.call.id");
+            (id.as_str().unwrap().to_owned(), kinds)
+        })
+        .collect()
+}
+
+// The upload shortens a command and leaves out the scripts of Codex, so the
+// workspace can't see every risky command in it.
+#[test]
+fn imports_name_the_kinds_of_risky_commands_that_the_upload_leaves_out() {
+    let at = "2026-05-01T00:00:01Z";
+    let commands = [
+        (
+            "long",
+            format!("{}git push origin main", "echo step && ".repeat(50)),
+            "git_push",
+        ),
+        (
+            "quoted",
+            "bash -c \"cd PRIVATE_FOLDER && ./prepare --all && rm -rf build\"".to_owned(),
+            "destructive_shell",
+        ),
+        (
+            "document",
+            "psql demo <<'SQL'\nDROP TABLE private_table;\nSQL".to_owned(),
+            "destructive_sql",
+        ),
+        ("safe", "ls".to_owned(), "none"),
+    ];
+    for agent in [
+        Agent::Claude,
+        Agent::Codex,
+        Agent::Pi,
+        Agent::Omp,
+        Agent::Agy,
+    ] {
+        let mut expected: BTreeMap<_, _> = commands
+            .iter()
+            .map(|(id, _, kinds)| ((*id).to_owned(), Some((*kinds).to_owned())))
+            .collect();
+        let codex =
+            |payload: Value| json!({"type":"response_item","timestamp":at,"payload":payload});
+        let mut lines = match agent {
+            Agent::Codex => {
+                vec![json!({"type":"session_meta","timestamp":at,"payload":{"id":"risks"}})]
+            }
+            Agent::Agy => Vec::new(),
+            _ => vec![json!({"type":"session","id":"risks","timestamp":at})],
+        };
+        for (id, command, _) in &commands {
+            lines.push(match agent {
+                Agent::Claude => json!({"type":"assistant","sessionId":"risks","timestamp":at,"message":{
+                    "role":"assistant","content":[{"type":"tool_use","id":id,"name":"Bash","input":{"command":command}}]}}),
+                Agent::Codex => codex(json!({"type":"function_call","call_id":id,"name":"exec_command",
+                    "arguments":json!({"cmd":command}).to_string()})),
+                Agent::Agy => json!({"type":"RUN_COMMAND","status":"DONE","runCommand":{"exitCode":0},"metadata":{
+                    "createdAt":at,"toolCall":{"id":id,"name":"run_command",
+                    "argumentsJson":json!({"CommandLine":command}).to_string()}}}),
+                _ => json!({"type":"message","timestamp":at,"message":{"role":"assistant",
+                    "content":[{"type":"toolCall","id":id,"name":"bash","arguments":{"command":command}}]}}),
+            });
+        }
+        if agent == Agent::Codex {
+            let script = "await tools.exec_command({cmd:\"PRIVATE=1 git reset --hard\"});";
+            lines.push(codex(
+                json!({"type":"custom_tool_call","call_id":"script","name":"exec","input":script}),
+            ));
+            lines.push(codex(json!({"type":"local_shell_call","call_id":"local",
+                "action":{"type":"exec","command":["chmod","777","run.sh"]}})));
+            lines.push(codex(
+                json!({"type":"function_call","call_id":"broken","name":"exec_command"}),
+            ));
+            for (id, kinds) in [
+                ("script", Some("git_force")),
+                ("local", Some("permissions")),
+                ("broken", None),
+            ] {
+                expected.insert(id.to_owned(), kinds.map(str::to_owned));
+            }
+        }
+        let folder = match agent {
+            Agent::Claude => ".claude/projects/-demo-",
+            Agent::Codex => ".codex/sessions/2026/05/01",
+            Agent::Pi => ".pi/agent/sessions/-demo-",
+            Agent::Agy => ".gemini/antigravity/conversations",
+            _ => ".omp/agent/sessions/-demo-",
+        };
+        let lines: String = lines.iter().map(|line| format!("{line}\n")).collect();
+        for strip_args in [false, true] {
+            let server = MockServer::start("risk-kinds", "allow");
+            let temp = tempfile::tempdir().unwrap();
+            connect(&server, temp.path(), agent, "risk-kinds");
+            let file = temp.path().join(folder).join("rollout-risks.jsonl");
+            fs::create_dir_all(file.parent().unwrap()).unwrap();
+            fs::write(&file, &lines).unwrap();
+            let options = ImportOptions {
+                strip_args,
+                ..whole_history()
+            };
+            import_history_with_options(temp.path(), agent, &options, None).unwrap();
+            let spans = observed_tools(&server);
+            let sent = json!(spans).to_string();
+            assert!(!sent.contains("PRIVATE") && !sent.contains("private_table"));
+            if strip_args {
+                expected.values_mut().for_each(|kinds| *kinds = None);
+            }
+            assert_eq!(
+                risk_kinds(&spans),
+                expected,
+                "{} {strip_args}",
+                agent.name()
+            );
+        }
     }
 }
 

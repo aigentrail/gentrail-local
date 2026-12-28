@@ -1,5 +1,6 @@
 //! Convert native Codex rollout events into the same tool/usage records as
 //! message-based harnesses. Never forward prompts, tool output or patch text.
+use crate::risk::SentKinds;
 use crate::source::{LimitWindow, PlanLimit};
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
@@ -83,6 +84,9 @@ pub(crate) fn plan_limit(payload: &Value, recorded_at: DateTime<Utc>) -> Option<
     (!outdated && !empty).then_some(limit)
 }
 
+/// The field of a call for the names in `SentKinds`.
+pub const RISK_KINDS: &str = "gentrailRiskKinds";
+
 fn args(payload: &Value) -> Value {
     let args = payload.get("arguments").or_else(|| payload.get("action"));
     let parsed;
@@ -160,12 +164,18 @@ impl Rollout {
                 if selected =>
             {
                 let name = p["name"].as_str().filter(|n| !n.is_empty()).unwrap_or(op);
-                let input = if include_args { args(p) } else { json!({}) };
-                Some(json!({
-                    "role": "assistant",
-                    "content": [{"type": "toolCall", "name": name,
-                                 "id": p["call_id"], "arguments": input}]
-                }))
+                let mut call = json!({"type": "toolCall", "name": name,
+                                      "id": p["call_id"], "arguments": {}});
+                if include_args {
+                    call["arguments"] = args(p);
+                    // The script of a custom tool stays here. Only the names of
+                    // the kinds of risky commands in it are sent.
+                    let raw = ["input", "arguments", "action"]
+                        .iter()
+                        .find_map(|key| p.get(key).filter(|value| !value.is_null()));
+                    call[RISK_KINDS] = raw.map(|raw| SentKinds::of(name, raw).to_string()).into();
+                }
+                Some(json!({"role": "assistant", "content": [call]}))
             }
             ("response_item", "function_call_output" | "custom_tool_call_output") if selected => {
                 // Native tools may use an MCP result object or serialize that

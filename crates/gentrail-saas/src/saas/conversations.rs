@@ -407,6 +407,7 @@ pub(super) fn collect(
                                 &call.call_id,
                                 &call.tool_name,
                                 &call.args,
+                                call.risks.as_ref().map(ToString::to_string),
                                 call.failed.map_or_else(ToolResult::default, |failed| {
                                     ToolResult::new(failed, call.characters)
                                 }),

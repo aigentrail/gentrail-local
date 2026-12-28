@@ -67,17 +67,31 @@ static SHELL: LazyLock<Shell> = LazyLock::new(|| {
 
 /// The kinds of risky commands in a tool call, each once.
 pub fn detect(tool: &str, input: Option<&Value>) -> Vec<RiskPattern> {
-    let Some(input) = input else {
-        return Vec::new();
-    };
+    let text = input.and_then(|input| risky_text(tool, input));
+    text.map(|text| {
+        let found = RISKS.matches(&text);
+        RiskPattern::ALL
+            .into_iter()
+            .filter(|risk| found.matched(*risk as usize))
+            .collect()
+    })
+    .unwrap_or_default()
+}
+
+fn is_shell(tool: &str) -> bool {
+    let lower = tool.to_ascii_lowercase();
+    ["bash", "shell", "exec", "terminal", "command"]
+        .iter()
+        .any(|word| lower.contains(word))
+}
+
+/// What a tool call runs, or `None` if no pattern can match it.
+fn risky_text(tool: &str, input: &Value) -> Option<String> {
     let decoded = input
         .as_str()
         .and_then(|text| serde_json::from_str::<Value>(text).ok());
     let input = decoded.as_ref().unwrap_or(input);
-    let lower = tool.to_ascii_lowercase();
-    let shell = ["bash", "shell", "exec", "terminal", "command"]
-        .iter()
-        .any(|word| lower.contains(word));
+    let shell = is_shell(tool);
     let mut text = String::new();
     match input {
         // A script that starts commands. Its quotes aren't those of a shell.
@@ -99,16 +113,12 @@ pub fn detect(tool: &str, input: Option<&Value>) -> Vec<RiskPattern> {
     text = text.replace("\\\n", " ");
     // Most commands end here.
     if !RISKS.is_match(&text) {
-        return Vec::new();
+        return None;
     }
     if !input.is_string() {
         text = without_mentions(&without_documents(&SHELL.patch.replace_all(&text, "")));
     }
-    let found = RISKS.matches(&text);
-    RiskPattern::ALL
-        .into_iter()
-        .filter(|risk| found.matched(*risk as usize))
-        .collect()
+    Some(text)
 }
 
 /// Leaves out the fields that explain a command to a person.
@@ -176,9 +186,108 @@ fn without_mentions(text: &str) -> String {
     kept
 }
 
+/// The kinds of risky commands that a report to a workspace names. Only these
+/// fixed names are sent, never the command. Home has the same names. It has two
+/// kinds each for deletions and Git, because its rules block only some of them.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SentKinds(Vec<&'static str>);
+
+/// The commands that the rules of a workspace can block.
+struct Blocked {
+    removal: Regex,
+    git: Regex,
+}
+
+#[expect(clippy::expect_used, reason = "static regexes")]
+static BLOCKED: LazyLock<Blocked> = LazyLock::new(|| {
+    let regex = |pattern: &str| Regex::new(pattern).expect("static risk pattern");
+    Blocked {
+        removal: regex(concat!(
+            r"(?i-u)\brm\s+(?:-[a-z]*r[a-z]*f|-[a-z]*f[a-z]*r|-r\s+-f|-f\s+-r",
+            r"|--recursive\s+--force|--force\s+--recursive)",
+        )),
+        git: regex(concat!(
+            r"(?i-u)\bgit\s+(?:push\b(?u:[^\n;&|]*)\s(?:--force(?:\s|$)|-f(?:\s|$)|\+(?u:\S))",
+            r"|reset\s+--hard\b)",
+        )),
+    }
+});
+
+impl SentKinds {
+    pub fn of(tool: &str, input: &Value) -> Self {
+        let Some(text) = risky_text(tool, input) else {
+            return Self(Vec::new());
+        };
+        let matches = |risk: RiskPattern, text: &str| RISKS.matches(text).matched(risk as usize);
+        let mut kinds = Vec::new();
+        for (blocked, risk, name, other) in [
+            (
+                &BLOCKED.removal,
+                RiskPattern::FileRemoval,
+                "destructive_shell",
+                "other_deletion",
+            ),
+            (
+                &BLOCKED.git,
+                RiskPattern::GitHistory,
+                "git_force",
+                "other_git_force",
+            ),
+        ] {
+            kinds.extend(blocked.is_match(&text).then_some(name));
+            kinds.extend(matches(risk, &blocked.replace_all(&text, " ")).then_some(other));
+        }
+        for (risk, name) in [
+            (RiskPattern::DestructiveSql, "destructive_sql"),
+            (RiskPattern::GitPush, "git_push"),
+            (RiskPattern::RemoteShell, "pipe_to_shell"),
+            (RiskPattern::CloudChange, "cloud_change"),
+            (RiskPattern::Permissions, "permissions"),
+            (RiskPattern::DiskWrite, "disk_write"),
+        ] {
+            kinds.extend(matches(risk, &text).then_some(name));
+        }
+        Self(kinds)
+    }
+
+    /// Reads the arguments of a call from their JSON. `None` if they can't be
+    /// read, because then nothing checked them. The text of a file, which can be
+    /// long, is skipped.
+    pub fn from_reader(tool: &str, reader: impl std::io::Read) -> Option<Self> {
+        /// The fields that `risky_text` reads for a tool that is no shell.
+        #[derive(serde::Deserialize)]
+        struct Fields {
+            #[serde(default)]
+            command: Value,
+            #[serde(default)]
+            cmd: Value,
+            #[serde(default)]
+            chars: Value,
+        }
+        let reader = std::io::BufReader::new(reader);
+        let input = if is_shell(tool) {
+            serde_json::from_reader(reader).ok()?
+        } else {
+            let fields: Fields = serde_json::from_reader(reader).ok()?;
+            serde_json::json!({"command": fields.command, "cmd": fields.cmd, "chars": fields.chars})
+        };
+        Some(Self::of(tool, &input))
+    }
+}
+
+/// The names with spaces between them. No kind is an answer too.
+impl std::fmt::Display for SentKinds {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        if self.0.is_empty() {
+            return f.write_str("none");
+        }
+        f.write_str(&self.0.join(" "))
+    }
+}
+
 #[cfg(test)]
 mod tests {
-    use super::detect;
+    use super::{SentKinds, detect};
     use serde_json::{Value, json};
     use std::collections::BTreeMap;
 
@@ -187,6 +296,7 @@ mod tests {
         commands: BTreeMap<String, String>,
         misses: Vec<String>,
         calls: Vec<Call>,
+        sent: BTreeMap<String, String>,
     }
 
     #[derive(serde::Deserialize)]
@@ -239,6 +349,40 @@ mod tests {
                 assert_eq!(kinds(&call.tool, &text), call.kinds, "{text}");
             }
         }
+    }
+
+    // Integration: A workspace counts the same kinds that a scan shows.
+    #[test]
+    fn sent_kinds_agree_with_the_scan() {
+        let cases = cases();
+        for (command, expected) in &cases.sent {
+            let sent = SentKinds::of("Bash", &json!({"command": command})).to_string();
+            assert_eq!(&sent, expected, "{command}");
+        }
+        let calls = cases
+            .calls
+            .iter()
+            .map(|call| (call.tool.as_str(), call.input.clone()));
+        let commands = cases.commands.keys().chain(&cases.misses);
+        for (tool, input) in calls.chain(commands.map(|c| ("Bash", json!({"command": c})))) {
+            let sent = SentKinds::of(tool, &input);
+            let mut kinds: Vec<_> = (sent.0.iter())
+                .map(|kind| match *kind {
+                    "destructive_shell" | "other_deletion" => "file_removal",
+                    "git_force" | "other_git_force" => "git_history",
+                    "pipe_to_shell" => "remote_shell",
+                    kind => kind,
+                })
+                .collect();
+            kinds.sort_unstable();
+            kinds.dedup();
+            assert_eq!(kinds.join(" "), self::kinds(tool, &input), "{tool} {input}");
+            if input.is_object() {
+                let read = SentKinds::from_reader(tool, input.to_string().as_bytes());
+                assert_eq!(read, Some(sent), "{tool} {input}");
+            }
+        }
+        assert_eq!(SentKinds::from_reader("Bash", &b"{\"command\":"[..]), None);
     }
 
     // Regression: The local history has rows with the five categories of earlier versions.

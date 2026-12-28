@@ -12,7 +12,8 @@ use super::{
     side_counts, timestamp_value_ns, tool_failed, usage_span_id_bytes,
 };
 use gentrail_core::{
-    agent::Agent, compressed, report::Source, result_size::result_characters, scope::Scope,
+    agent::Agent, compressed, report::Source, result_size::result_characters, risk::SentKinds,
+    scope::Scope,
 };
 use serde::Deserialize;
 use serde_json::{Value, json, value::RawValue};
@@ -30,6 +31,8 @@ struct ParsedToolCall {
     call_id: String,
     tool_name: String,
     args: Value,
+    /// Names of the kinds of risky commands, `None` if nothing checked them.
+    risk_kinds: Option<String>,
     at_ns: u64,
     subagent: SubagentMeta,
 }
@@ -237,15 +240,17 @@ impl ParsedSession {
         tool_name: &str,
         at_ns: u64,
         subagent: SubagentMeta,
-        build_args: impl FnOnce() -> Value,
+        build_args: impl FnOnce() -> (Value, Option<String>),
     ) {
         if !self.seen_tools.insert(call_id.clone()) {
             return;
         }
+        let (args, risk_kinds) = build_args();
         self.tool_calls.push(ParsedToolCall {
             call_id,
             tool_name: tool_name.to_owned(),
-            args: build_args(),
+            args,
+            risk_kinds,
             at_ns,
             subagent,
         });
@@ -284,6 +289,7 @@ impl ParsedSession {
                     &tc.call_id,
                     &tc.tool_name,
                     &tc.args,
+                    tc.risk_kinds,
                     result,
                     tc.at_ns,
                     &tc.subagent,
@@ -757,9 +763,13 @@ impl<'a> JsonlSessionCollector<'a> {
                 self.session
                     .record_tool_call_with(cid, name, at_ns, tool_subagent, || match raw_args {
                         Some(raw) if parse_args => {
-                            sanitize_tool_args_from_reader(client_name, raw.get().as_bytes())
+                            let raw = raw.get().as_bytes();
+                            (
+                                sanitize_tool_args_from_reader(client_name, raw),
+                                SentKinds::from_reader(name, raw).map(|kinds| kinds.to_string()),
+                            )
                         }
-                        _ => json!({}),
+                        _ => (json!({}), None),
                     });
             } else if kind == "tool_result"
                 && let Some(cid) = block.tool_use_id.as_deref()
@@ -834,7 +844,7 @@ impl<'a> JsonlSessionCollector<'a> {
             return LineDecision::Continue;
         }
         if let Some(msg) = native.as_ref().or_else(|| val.get("message")) {
-            self.observe_codex_message(&val, msg, record_idx, at_ns, &subagent);
+            self.observe_codex_message(&val, msg, native.is_some(), record_idx, at_ns, &subagent);
         }
         LineDecision::Continue
     }
@@ -843,6 +853,7 @@ impl<'a> JsonlSessionCollector<'a> {
         &mut self,
         val: &Value,
         msg: &Value,
+        native: bool,
         record_idx: usize,
         at_ns: u64,
         subagent: &SubagentMeta,
@@ -858,7 +869,7 @@ impl<'a> JsonlSessionCollector<'a> {
             self.session.record_result(cid, result);
         }
         if let Some(blocks) = msg.get("content").and_then(Value::as_array) {
-            self.observe_codex_blocks(blocks, record_idx, at_ns, subagent);
+            self.observe_codex_blocks(blocks, native, record_idx, at_ns, subagent);
         }
         let Some(usage) = msg.get("usage") else {
             return;
@@ -883,6 +894,7 @@ impl<'a> JsonlSessionCollector<'a> {
     fn observe_codex_blocks(
         &mut self,
         blocks: &[Value],
+        native: bool,
         record_idx: usize,
         at_ns: u64,
         subagent: &SubagentMeta,
@@ -909,14 +921,19 @@ impl<'a> JsonlSessionCollector<'a> {
                 self.session
                     .record_tool_call_with(cid, name, at_ns, tool_subagent, || {
                         if !parse_args {
-                            return json!({});
+                            return (json!({}), None);
                         }
-                        let raw_args = block
-                            .get("arguments")
-                            .or_else(|| block.get("input"))
-                            .cloned()
-                            .unwrap_or_else(|| json!({}));
-                        sanitize_tool_args(client_name, &raw_args)
+                        let raw_args = block.get("arguments").or_else(|| block.get("input"));
+                        let risks = if native {
+                            block[rollout::RISK_KINDS].as_str().map(str::to_owned)
+                        } else {
+                            raw_args.map(|args| SentKinds::of(name, args).to_string())
+                        };
+                        let args = raw_args.map_or_else(
+                            || json!({}),
+                            |args| sanitize_tool_args(client_name, args),
+                        );
+                        (args, risks)
                     });
             } else if kind == "tool_result"
                 && let Some(cid) = block.get("tool_use_id").and_then(Value::as_str)
@@ -1197,7 +1214,11 @@ pub(super) fn process_custom_jsonl_file(
                 }
                 let tool_input = record.tool_input;
                 session.record_tool_call_with(call_id, tool_name, at_ns, subagent.clone(), || {
-                    sanitize_custom_tool_input(ctx.client_name, parse_args, tool_input)
+                    let risks = tool_input
+                        .filter(|_| parse_args)
+                        .map(|input| SentKinds::of(tool_name, input).to_string());
+                    let args = sanitize_custom_tool_input(ctx.client_name, parse_args, tool_input);
+                    (args, risks)
                 });
             }
             // A result record names the call it completes.

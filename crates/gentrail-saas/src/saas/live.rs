@@ -5,7 +5,7 @@ use super::{
     build_tool_observation_spans, decide_prepared, hex_id, http_with_timeout,
     sanitize_decision_args, sanitize_tool_args, tool_observation_trace_id, unreachable_response,
 };
-use gentrail_core::result_size::result_characters;
+use gentrail_core::{result_size::result_characters, risk::SentKinds};
 use serde::Deserialize;
 use serde_json::{Value, json, value::RawValue};
 use std::path::Path;
@@ -186,6 +186,8 @@ impl Event<'_> {
             &self
                 .args()
                 .map_or_else(|| json!({}), |args| sanitize_tool_args(&conn.client, &args)),
+            self.args()
+                .map(|args| SentKinds::of(&self.tool_name, &args).to_string()),
             super::ToolResult::new(is_error, characters),
             now_ns(),
             &subagent,
