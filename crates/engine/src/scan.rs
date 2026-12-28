@@ -166,6 +166,14 @@ const ROOTS: &[(&[&str], Source)] = &[
     (&[".gemini", "antigravity", "conversations"], Source::Agy),
 ];
 
+/// The session folders of an agent, below the home directory.
+pub(crate) fn roots(source: Source) -> impl Iterator<Item = std::path::PathBuf> {
+    ROOTS
+        .iter()
+        .filter(move |(_, agent)| *agent == source)
+        .map(|(components, _)| components.iter().collect())
+}
+
 fn open_root(home: &Dir, components: &[&str]) -> io::Result<Dir> {
     components
         .iter()
@@ -290,14 +298,10 @@ fn scan_impl(
             }
             continue;
         }
-        let mut roots = 0;
+        let mut roots_found = 0;
         cache.outside_window = 0;
         budget.prior_files = total.files;
-        let paths: Vec<std::path::PathBuf> = ROOTS
-            .iter()
-            .filter(|(_, agent)| *agent == source)
-            .map(|(components, _)| components.iter().collect())
-            .collect();
+        let paths: Vec<std::path::PathBuf> = roots(source).collect();
         cache.copies = Copies::find(
             &home,
             &paths,
@@ -311,7 +315,7 @@ fn scan_impl(
             budget.check()?;
             match open_root(&home, components) {
                 Ok(root) => {
-                    roots += 1;
+                    roots_found += 1;
                     if let ScanMode::Analyze(_, _, reading) = mode {
                         reading(source);
                     }
@@ -356,7 +360,7 @@ fn scan_impl(
             total.by_source.insert(
                 source,
                 crate::report::SourceCoverage {
-                    roots,
+                    roots: roots_found,
                     files: c.files,
                     unsupported: c.unsupported_files,
                     outside_scope: c.outside_scope_files,

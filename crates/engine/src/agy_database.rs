@@ -15,15 +15,21 @@ use rusqlite::{Connection, MAIN_DB, OpenFlags};
 use sha2::{Digest, Sha256};
 use std::ffi::OsString;
 use std::fs::{self, File};
-use std::io;
+use std::io::{self, Read as _};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU32, Ordering};
+use std::time::Duration;
 use tempfile::NamedTempFile;
 
 /// Per-row SQLite VM opcode watchdog (`10_000 * 1000 = 10M` ops without
 /// yielding a row stops corrupt cyclic B-trees without capping session length).
 const WATCHDOG_TICKS_PER_ROW_MAX: u32 = 10_000;
+/// How long a scan or an import waits for a lock.
+const BUSY_WAIT: Duration = Duration::from_secs(1);
+/// How long a hook waits for one, and for all of its lookups together.
+const HOOK_BUSY_WAIT: Duration = Duration::from_millis(50);
+const HOOK_WAIT: Duration = Duration::from_millis(150);
 
 struct OpenedDatabase {
     connection: Connection,
@@ -126,14 +132,14 @@ fn open_immutable_file(path: &Path) -> Result<(Connection, Arc<AtomicU32>), Stri
     Ok((connection, watchdog))
 }
 
-fn try_open_live_wal(path: &Path) -> Option<(Connection, Arc<AtomicU32>)> {
+fn try_open_live_wal(path: &Path, busy: Duration) -> Option<(Connection, Arc<AtomicU32>)> {
     let mut connection = Connection::open_with_flags(
         path,
         OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX,
     )
     .ok()?;
     let watchdog = configure_connection(&mut connection).ok()?;
-    connection.execute_batch("PRAGMA busy_timeout=1000;").ok()?;
+    connection.busy_timeout(busy).ok()?;
     // Acquire a consistent MVCC WAL read snapshot across all tables.
     watchdog.store(0, Ordering::Relaxed);
     connection.execute_batch("BEGIN;").ok()?;
@@ -143,6 +149,23 @@ fn try_open_live_wal(path: &Path) -> Option<(Connection, Arc<AtomicU32>)> {
         })
         .ok()?;
     Some((connection, watchdog))
+}
+
+/// Whether the rollback journal says that a transaction is open or was cut off.
+/// Like SQLite, ignores a journal that is empty or starts with a zero, which some
+/// journal modes keep after each transaction.
+fn has_open_journal(path: &Path) -> Result<bool, String> {
+    let journal = sibling_path(path, "-journal");
+    match fs::symlink_metadata(&journal) {
+        Ok(_) => {}
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(false),
+        Err(_) => return Err("cannot inspect conversation journal".into()),
+    }
+    let mut first = [0_u8; 1];
+    let read = open_regular_file(&journal)?
+        .read(&mut first)
+        .map_err(|_| "cannot inspect conversation journal")?;
+    Ok(read > 0 && first[0] != 0)
 }
 
 /// Open a SQLite conversation database with O(1) RAM regardless of file size.
@@ -193,7 +216,7 @@ fn open_database(path: &Path) -> Result<OpenedDatabase, String> {
     }
 
     // Tier 2: Active WAL with existing -shm -> zero-copy native SQLite MVCC read.
-    if has_shm && let Some((connection, watchdog)) = try_open_live_wal(path) {
+    if has_shm && let Some((connection, watchdog)) = try_open_live_wal(path, BUSY_WAIT) {
         return Ok(OpenedDatabase {
             connection,
             _snapshot: None,
@@ -692,6 +715,82 @@ pub fn read_trajectory_id_for_db(path: &Path) -> Option<String> {
     read_trajectory_ids(&opened.connection, &opened.watchdog, fallback)
         .ok()
         .map(|(session_id, _)| session_id)
+}
+
+/// The session IDs that an import gives these conversations, for a hook. A hook
+/// names a conversation by the name of its file, and an import by the trajectory
+/// ID in it. Returns `None` for a conversation whose file is missing, locked, in
+/// recovery or slow to read. Never copies a file, and never waits for longer than
+/// `HOOK_WAIT`.
+pub fn trajectory_ids_for_hook(
+    home: &Path,
+    conversations: [Option<&str>; 2],
+) -> [Option<String>; 2] {
+    let home = home.to_owned();
+    let names = conversations.map(|name| name.map(str::to_owned));
+    let (send, receive) = std::sync::mpsc::sync_channel(1);
+    // A disk can stall for longer than any limit of SQLite, so don't wait for the
+    // thread. It ends with the hook.
+    let started = std::thread::Builder::new().spawn(move || {
+        let ids = names.map(|name| hook_trajectory_id(&home, &name?));
+        let _ = send.send(ids);
+    });
+    started
+        .ok()
+        .and_then(|_| receive.recv_timeout(HOOK_WAIT).ok())
+        .unwrap_or_default()
+}
+
+fn hook_trajectory_id(home: &Path, conversation: &str) -> Option<String> {
+    // It becomes the name of a file.
+    let is_name = |byte: u8| byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_');
+    if conversation.is_empty() || conversation.len() > 128 || !conversation.bytes().all(is_name) {
+        return None;
+    }
+    let home = home.canonicalize().ok()?;
+    let mut found = None;
+    for root in crate::scan::roots(crate::report::Source::Agy) {
+        let Ok(folder) = home.join(root).canonicalize() else {
+            continue;
+        };
+        if !folder.starts_with(&home) {
+            continue;
+        }
+        for extension in ["db", "sqlite", "sqlite3"] {
+            let path = folder.join(format!("{conversation}.{extension}"));
+            if !fs::symlink_metadata(&path).is_ok_and(|meta| meta.is_file()) {
+                continue;
+            }
+            let (connection, watchdog) = open_for_hook(&path)?;
+            let (id, _) =
+                read_trajectory_ids(&connection, &watchdog, conversation.to_owned()).ok()?;
+            // Copies in two folders can only name the session if they agree.
+            if found.as_ref().is_some_and(|found| *found != id) {
+                return None;
+            }
+            found = Some(id);
+        }
+    }
+    found
+}
+
+/// Opens a database that the agent can be writing, without a lock that it would
+/// have to wait for.
+fn open_for_hook(path: &Path) -> Option<(Connection, Arc<AtomicU32>)> {
+    let size = |suffix: &str| match fs::symlink_metadata(sibling_path(path, suffix)) {
+        Ok(meta) => meta.is_file().then_some(meta.len()),
+        Err(error) => (error.kind() == io::ErrorKind::NotFound).then_some(0),
+    };
+    if has_open_journal(path).ok()? {
+        return None;
+    }
+    if size("-wal")? == 0 {
+        return open_immutable_file(path).ok();
+    }
+    if size("-shm")? == 0 {
+        return None;
+    }
+    try_open_live_wal(path, HOOK_BUSY_WAIT)
 }
 
 fn read_trajectory_ids(

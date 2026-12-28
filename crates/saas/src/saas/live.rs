@@ -5,7 +5,10 @@ use super::{
     build_tool_observation_spans, decide_prepared, fresh_id, hex_id, sanitize_decision_args,
     sanitize_tool_args, send_live_spans, tool_observation_trace_id, unreachable_response,
 };
-use engine::{result_size::result_characters, risk::SentKinds};
+use engine::{
+    agent::Agent, agy_database::trajectory_ids_for_hook, result_size::result_characters,
+    risk::SentKinds,
+};
 use serde::Deserialize;
 use serde_json::{Value, json, value::RawValue};
 use std::path::Path;
@@ -47,6 +50,10 @@ pub struct Event<'a> {
     tool_input: Option<&'a RawValue>,
     #[serde(default)]
     tool_response: Value,
+    /// The adapter for Antigravity sets it, which reports a failure apart from the
+    /// result.
+    #[serde(default)]
+    tool_failed: bool,
     /// Counted by the pi and omp extension, which never passes the result on.
     result_characters: Option<u64>,
 }
@@ -62,8 +69,19 @@ fn now_ns() -> u64 {
         .as_nanos() as u64
 }
 
+/// The IDs that an import gives the same call.
+struct HistoryIds {
+    /// The session whose file has the call.
+    writer: String,
+    /// The session that the writer is a helper of.
+    parent: Option<String>,
+}
+
 pub struct Check<'a> {
+    /// The session as the agent names it.
     pub session: String,
+    /// The session to report the check in.
+    reported_session: String,
     observation_trace_id: Option<String>,
     request: DecideRequest,
     prepared: &'a [u8],
@@ -72,6 +90,36 @@ pub struct Check<'a> {
 impl Event<'_> {
     fn args(&self) -> Option<Value> {
         serde_json::from_str(self.tool_input?.get()).ok()
+    }
+
+    fn parent(&self) -> Option<String> {
+        self.parent_session_id
+            .as_deref()
+            .and_then(super::clean_session_ref)
+    }
+
+    /// The IDs of a call that its agent names in another way in a hook than in its
+    /// history. Without them the workspace would count the call twice. They only
+    /// name what is reported, and never take part in a decision.
+    fn history_ids(&self, home: &Path, agent: Agent) -> Option<HistoryIds> {
+        let session = native_id(self.session_id.as_deref())?;
+        let parent = self.parent().filter(|parent| parent != session);
+        let (writer, parent) = match agent {
+            Agent::Agy => {
+                let [writer, above] =
+                    trajectory_ids_for_hook(home, [Some(session), parent.as_deref()]);
+                let known = |id: Option<String>| id.filter(|id| native_id(Some(id)).is_some());
+                (
+                    known(writer).unwrap_or_else(|| session.to_owned()),
+                    known(above).or(parent),
+                )
+            }
+            _ => return None,
+        };
+        Some(HistoryIds {
+            parent: parent.filter(|parent| *parent != writer),
+            writer,
+        })
     }
 
     /// The workspace's controls on this call. Returns what to tell the agent if
@@ -133,6 +181,7 @@ impl Event<'_> {
             request_id,
         };
         Some(Check {
+            reported_session: session.clone(),
             session,
             observation_trace_id,
             request,
@@ -140,7 +189,24 @@ impl Event<'_> {
         })
     }
 
-    pub fn report_result(&self, conn: &Connection) {
+    /// Names the call in the report of a check as its history does. Call this after
+    /// the decision, because it can read a file.
+    pub fn name_for_history(
+        &self,
+        check: &mut Check<'_>,
+        home: &Path,
+        agent: Agent,
+        conn: &Connection,
+    ) {
+        let Some(ids) = self.history_ids(home, agent) else {
+            return;
+        };
+        check.observation_trace_id = native_id(self.tool_use_id.as_deref())
+            .map(|call| tool_observation_trace_id(&conn.agent_id, &conn.client, &ids.writer, call));
+        check.reported_session = ids.parent.unwrap_or(ids.writer);
+    }
+
+    pub fn report_result(&self, home: &Path, agent: Agent, conn: &Connection) {
         let (Some(session), Some(call)) = (
             native_id(self.session_id.as_deref()),
             native_id(self.tool_use_id.as_deref()),
@@ -151,13 +217,15 @@ impl Event<'_> {
         if self.tool_name.trim().is_empty() || self.tool_name.len() > 256 {
             return;
         }
-        let is_error =
-            self.hook_event_name == "PostToolUseFailure" || super::tool_failed(&self.tool_response);
-        let parent_session = self
-            .parent_session_id
-            .as_deref()
-            .and_then(super::clean_session_ref)
-            .filter(|p| p != session);
+        let is_error = self.hook_event_name == "PostToolUseFailure"
+            || self.tool_failed
+            || super::tool_failed(&self.tool_response);
+        let ids = self.history_ids(home, agent).unwrap_or_else(|| HistoryIds {
+            writer: session.to_owned(),
+            parent: self.parent().filter(|parent| parent != session),
+        });
+        let session = ids.writer.as_str();
+        let parent_session = ids.parent;
         let parent_call = native_id(self.parent_tool_call_id.as_deref()).map(str::to_owned);
         let subagent = SubagentMeta {
             is_subagent: self.is_subagent || parent_session.is_some() || parent_call.is_some(),
@@ -200,7 +268,7 @@ impl Check<'_> {
         report_check(
             conn,
             &self.request,
-            &self.session,
+            &self.reported_session,
             decision,
             rule,
             outcome,

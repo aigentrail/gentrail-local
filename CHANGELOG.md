@@ -58,6 +58,14 @@ and this project adheres to
 - A request that starts with `/skill:<name>` in omp was not counted as a task,
   and neither was one from a guest of a shared session or from a side question.
   Each now counts as one task, in the scan and in workspaces.
+- Workspaces counted a tool call of Antigravity twice if its live report and
+  `gentrail history-import` both sent it, because they named the session in
+  different ways. The live report now uses the ID that the history has. It names
+  the session that a subagent belongs to, and says that a call failed if
+  Antigravity gives an error or a command's exit code isn't 0. Which calls are
+  allowed doesn't change. If the conversation can't be read at once, the report
+  names the session as before. Reports that were sent before this version keep
+  their old ID, so importing the same calls can count them twice.
 
 ## [0.8.16] - 2026-12-27
 
