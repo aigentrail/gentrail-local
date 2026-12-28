@@ -1235,6 +1235,7 @@ impl RecordState {
                     purpose: Some(crate::usage::supporting_purpose(
                         raw_value(entry.purpose).as_ref().and_then(Value::as_str),
                     )),
+                    several_calls: false,
                 });
             }
             return;
@@ -1271,6 +1272,7 @@ impl RecordState {
             recorded_micros: usage.map_or(0, Usage::recorded_micros),
             routine: only_routine_tools(content),
             purpose: None,
+            several_calls: false,
         });
     }
 
@@ -1311,6 +1313,8 @@ impl RecordState {
             self.respond(Response {
                 model: model_name(message["model"].as_str()),
                 tokens,
+                // Only the difference of two totals is left then.
+                several_calls: !record["payload"]["info"]["last_token_usage"].is_object(),
                 ..Response::default()
             });
         }
@@ -1603,7 +1607,8 @@ impl RecordState {
         if let Some(model) = &response.model
             && self.session_metrics.models.len() < 8
         {
-            self.session_metrics.models.insert(model.clone());
+            let name = crate::model_prices::untagged(model);
+            self.session_metrics.models.insert(name.to_owned());
         }
         let same = self
             .responses

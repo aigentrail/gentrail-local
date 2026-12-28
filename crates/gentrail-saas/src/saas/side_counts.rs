@@ -142,7 +142,7 @@ impl SideCounts {
             .and_then(|raw| serde_json::from_str::<String>(raw.get()).ok());
         let purpose = supporting_purpose(purpose.as_deref());
         let recorded = usage.cost.map_or(0, |usd| (usd * 1e6).round() as u64);
-        let price = model_prices::lookup(record.model.as_deref().unwrap_or_default());
+        let price = model_prices::lookup_call(record.model.as_deref().unwrap_or_default(), &tokens);
         self.requests.push(SideRequest {
             request: id,
             purpose: PURPOSES

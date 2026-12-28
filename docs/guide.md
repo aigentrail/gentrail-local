@@ -56,9 +56,10 @@ by calls.
 
 **Spend is an estimate.** Gentrail reads token counts from the agent logs. It
 uses the cost that the agent recorded, or else the list price of the model.
-Discounts and subscriptions aren’t included. `unknown` means that the logs have
-no token counts or that the model has no list price. A `+` after a total marks a
-minimum, and a note says what is missing.
+Discounts and subscriptions aren’t included. A long prompt has its higher list
+price only for Claude Haiku 5.5, and the usual price for other models. `unknown`
+means that the logs have no token counts or that the model has no list price. A
+`+` after a total marks a minimum, and a note says what is missing.
 
 **Potential savings have three parts that you can check.** The text output, the
 terminal UI and `usage.potential_savings_parts` in `scan --json` list them. They
