@@ -404,6 +404,141 @@ fn path(field: &str) -> Result<(String, String), String> {
     Ok((accessor, guards.join(" && ")))
 }
 
+/// An operator map such as `{"gt": 10}`. A stored rule may hold a value that
+/// its operator cannot use. That part is left out, and the rest still requires
+/// a number.
+fn range_check(
+    accessor: &str,
+    presence: String,
+    values: &serde_json::Map<String, Value>,
+) -> Result<String, String> {
+    let equal = match values.get("eq") {
+        Some(bound) => equals(accessor, bound)?,
+        None => None,
+    };
+    // Equals also compares text, true and false, so on its own it must not
+    // require a number.
+    if let Some(equal) = &equal
+        && values.len() == 1
+    {
+        return Ok(format!("{presence} && {equal}"));
+    }
+    let mut checks = vec![presence, numeric(accessor)];
+    checks.extend(equal);
+    for (operation, symbol) in [("gt", ">"), ("lt", "<"), ("gte", ">="), ("lte", "<=")] {
+        match values.get(operation) {
+            Some(Value::Number(bound)) => {
+                let bound = finite(bound)?;
+                checks.push(format!("double({accessor}) {symbol} {}", number(bound)));
+            }
+            Some(Value::Object(bound)) => {
+                if let Some(field) = referenced_field(bound) {
+                    let (right, guard) = path(field)?;
+                    checks.extend([
+                        guard,
+                        numeric(&right),
+                        format!("double({accessor}) {symbol} double({right})"),
+                    ]);
+                }
+            }
+            _ => {}
+        }
+    }
+    Ok(checks.join(" && "))
+}
+
+/// Compares the whole value. Case and spaces count in text. A number, `true` or
+/// `false` equals the same word written as text, in both directions. `None` if
+/// the bound cannot be compared.
+fn equals(accessor: &str, bound: &Value) -> Result<Option<String>, String> {
+    let text = |expected: &str| -> Result<String, String> {
+        Ok(format!(
+            "(type({accessor}) == string && {accessor} == {})",
+            literal(expected)?
+        ))
+    };
+    let same_number = |expected: f64| {
+        format!(
+            "({} && double({accessor}) >= {} && double({accessor}) <= {})",
+            numeric(accessor),
+            number(expected - 1e-9),
+            number(expected + 1e-9)
+        )
+    };
+    let same_boolean =
+        |expected: bool| format!("(type({accessor}) == bool && {accessor} == {expected})");
+    Ok(match bound {
+        Value::Number(bound) => {
+            let bound = finite(bound)?;
+            Some(format!(
+                "({} || {})",
+                same_number(bound),
+                text(&bound.to_string())?
+            ))
+        }
+        Value::Bool(bound) => Some(same_boolean(*bound)),
+        Value::String(bound) if bound.is_empty() => None,
+        Value::String(bound) => {
+            let number = typed_number(bound);
+            let boolean = bound.parse::<bool>().ok();
+            let other = number.map(same_number).or(boolean.map(same_boolean));
+            Some(match other {
+                Some(other) => format!("({} || {other})", text(bound)?),
+                None => text(bound)?,
+            })
+        }
+        Value::Object(bound) => match referenced_field(bound) {
+            Some(field) => {
+                let (right, guard) = path(field)?;
+                let both = |kind: &str| {
+                    format!(
+                        "(type({accessor}) == {kind} && type({right}) == {kind} && {accessor} == {right})"
+                    )
+                };
+                Some(format!(
+                    "{guard} && (({} && {} && double({accessor}) == double({right})) || {} || {})",
+                    numeric(accessor),
+                    numeric(&right),
+                    both("string"),
+                    both("bool")
+                ))
+            }
+            None => None,
+        },
+        Value::Null | Value::Array(_) => None,
+    })
+}
+
+/// A number that a person typed. Like the service, it accepts `_` between two
+/// digits, as in `1_000`.
+fn typed_number(text: &str) -> Option<f64> {
+    let digit = |byte: Option<&u8>| byte.is_some_and(u8::is_ascii_digit);
+    let bytes = text.as_bytes();
+    let separated = bytes.iter().enumerate().all(|(index, byte)| {
+        *byte != b'_' || (index > 0 && digit(bytes.get(index - 1)) && digit(bytes.get(index + 1)))
+    });
+    if !separated {
+        return None;
+    }
+    let number = text.replace('_', "").parse::<f64>().ok()?;
+    number.is_finite().then_some(number)
+}
+
+/// The field that a bound of the form `{"field": "path"}` names.
+fn referenced_field(bound: &serde_json::Map<String, Value>) -> Option<&str> {
+    bound
+        .get("field")
+        .and_then(Value::as_str)
+        .filter(|field| bound.len() == 1 && !field.is_empty())
+}
+
+fn finite(bound: &serde_json::Number) -> Result<f64, String> {
+    bound
+        .as_f64()
+        .filter(|value| value.is_finite())
+        .ok_or_else(|| "condition bound exceeds double range".into())
+}
+
 pub fn condition_to_cel(condition: &Condition) -> Result<String, String> {
     if condition.event_type.len() > SOURCE_BYTES_MAX
         || condition.field_checks.len() > EVENT_NODES_MAX
@@ -498,49 +633,7 @@ fn field_check(field: &str, expected: &Value) -> Result<String, String> {
                     )
                 }
             } else {
-                let mut checks = vec![presence, numeric(&accessor)];
-                for (operation, symbol) in [
-                    ("gt", ">"),
-                    ("lt", "<"),
-                    ("gte", ">="),
-                    ("lte", "<="),
-                    ("eq", "=="),
-                ] {
-                    match values.get(operation) {
-                        Some(Value::Number(bound)) => {
-                            let bound = bound
-                                .as_f64()
-                                .filter(|value| value.is_finite())
-                                .ok_or("condition bound exceeds double range")?;
-                            if operation == "eq" {
-                                checks.push(format!(
-                                    "double({accessor}) >= {} && double({accessor}) <= {}",
-                                    number(bound - 1e-9),
-                                    number(bound + 1e-9)
-                                ));
-                            } else {
-                                checks
-                                    .push(format!("double({accessor}) {symbol} {}", number(bound)));
-                            }
-                        }
-                        Some(Value::Object(bound)) if bound.len() == 1 => {
-                            if let Some(field) = bound
-                                .get("field")
-                                .and_then(Value::as_str)
-                                .filter(|field| !field.is_empty())
-                            {
-                                let (right, guard) = path(field)?;
-                                checks.extend([
-                                    guard,
-                                    numeric(&right),
-                                    format!("double({accessor}) {symbol} double({right})"),
-                                ]);
-                            }
-                        }
-                        _ => {}
-                    }
-                }
-                checks.join(" && ")
+                range_check(&accessor, presence, values)?
             }
         }
         Value::Null => "false".into(),

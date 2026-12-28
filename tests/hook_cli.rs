@@ -178,6 +178,38 @@ fn rules_read_the_input_by_either_name() -> TestResult {
     Ok(())
 }
 
+// Regression: a rule that compares a command with a text never matched it, and
+// matched every number instead.
+#[test]
+fn an_equals_rule_blocks_only_the_exact_command() -> TestResult {
+    let fixture = Fixture::new()?;
+    let mut policy = rule("BLOCK");
+    policy["condition"] =
+        json!({"field_checks": {"tool_input.command": {"eq": "echo synthetic-block"}}});
+    fixture.write_policy("user", &json!({"rules": [policy]}))?;
+    for agent in ["claude", "codex"] {
+        for (command, matches) in [
+            (json!("echo synthetic-block"), true),
+            (json!("Echo synthetic-block"), false),
+            (json!("echo  synthetic-block"), false),
+            (json!("echo synthetic-block "), false),
+            (json!("echo synthetic-block now"), false),
+            (json!(5), false),
+        ] {
+            let event = json!({"hook_event_name": "PreToolUse", "tool_name": "Bash",
+                "tool_input": {"command": command}})
+            .to_string();
+            let output = fixture.run(&["--mode", "enforce", "--agent", agent], event.as_bytes())?;
+            if matches {
+                blocked(&output);
+            } else {
+                silent(&output);
+            }
+        }
+    }
+    Ok(())
+}
+
 // Regression: the generated rule for Codex had the tool name from the history,
 // so it never matched a call. An installed rule works without a change.
 #[test]

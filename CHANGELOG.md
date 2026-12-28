@@ -20,6 +20,13 @@ and this project adheres to
 
 ### Fixed
 
+- A local rule or a synced workspace rule that compared a field with a text,
+  such as `{"eq": "make clean"}`, never matched that text and matched every
+  number instead. `eq` now compares the whole value, where case and spaces
+  count. A number, `true` or `false` also equals the same word written as text,
+  and two fields can be equal as numbers, texts or booleans. Stored rules with
+  `eq` and a text, `true`, `false` or a number change what they match.
+  Comparisons that still cannot work, such as `{"gt": "5"}`, match as before.
 - `gentrail scan` counted every message that omp, Codex or Antigravity sent to a
   subagent as a task, so one request with four such messages counted as five
   tasks. These messages, and those that omp writes itself, are no longer counted
