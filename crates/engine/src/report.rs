@@ -368,6 +368,8 @@ pub struct SourceCoverage {
     pub unknown: u64,
     pub unmatched: u64,
     pub unresolved: u64,
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub left_out_calls: u64,
     pub limited: bool,
 }
 
@@ -389,6 +391,10 @@ pub struct Coverage {
     pub unmatched_tool_results: u64,
     pub unknown_tool_outcomes: u64,
     pub unresolved_tool_calls: u64,
+    /// Calls that the totals leave out: without an ID or a name, or with too many
+    /// others open.
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub left_out_calls: u64,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub bounded: Option<ScanBounds>,
 }
@@ -413,6 +419,7 @@ impl Coverage {
             || self.invalid_records > 0
             || self.unsupported_records > 0
             || self.undated_records > 0
+            || self.left_out_calls > 0
     }
 
     pub fn uncertain(&self) -> bool {
@@ -498,6 +505,7 @@ pub(crate) fn merge_coverage(target: &mut Coverage, value: &Coverage) {
     target.unmatched_tool_results += value.unmatched_tool_results;
     target.unknown_tool_outcomes += value.unknown_tool_outcomes;
     target.unresolved_tool_calls += value.unresolved_tool_calls;
+    target.left_out_calls += value.left_out_calls;
     if let Some(bounds) = &value.bounded {
         let target = target.bound();
         target.oversized_records += bounds.oversized_records;

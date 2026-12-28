@@ -4,12 +4,13 @@ mod support;
 use flate2::read::GzDecoder;
 use gentrail_local::{
     fix::Agent,
+    hook::run_for_agent,
     saas::{
         Connection, DecideRequest, Decision, ImportOptions, OtlpWireFormat, WhenUnreachable,
         decide, discover_local_session_counts, import_custom_history_in_scope,
         import_history_with_options, sync_sessions, verify_access,
     },
-    scope::Scope,
+    scope::{Mode, Scope},
 };
 use serde_json::{Value, json};
 use std::{
@@ -3031,7 +3032,6 @@ fn a_call_allowed_without_its_later_step_is_reported_as_unchecked() {
 #[cfg(unix)]
 #[test]
 fn a_decision_names_a_dangerous_command_that_shortening_hides() {
-    use gentrail_local::{hook::run_for_agent, scope::Mode};
     let server = MockServer::start("synthetic-hidden", "allow");
     let tmp = tempfile::tempdir().unwrap();
     connect(&server, tmp.path(), Agent::Omp, "synthetic-hidden");
@@ -3101,7 +3101,6 @@ fn check_input(payload: &Value) -> Value {
 #[cfg(unix)]
 #[test]
 fn only_correlate_non_blocking_checks_with_native_session_and_call_ids() {
-    use gentrail_local::{hook::run_for_agent, scope::Mode};
     for mode in ["allow", "warn", "block", "ask"] {
         let server = MockServer::start("synthetic-link", mode);
         let tmp = tempfile::tempdir().unwrap();
@@ -3684,7 +3683,6 @@ fn an_antigravity_import_leaves_out_the_size_of_a_cut_off_output() {
 
 #[test]
 fn live_results_have_a_size_only_when_the_event_shows_what_the_model_got() {
-    use gentrail_local::{hook::run_for_agent, scope::Mode};
     let server = MockServer::start("live-sizes", "allow");
     let temp = tempfile::tempdir().unwrap();
     let home = temp.path();
@@ -3727,6 +3725,332 @@ fn live_results_have_a_size_only_when_the_event_shows_what_the_model_got() {
             expected.map(|(id, size)| (id.to_owned(), size)).into()
         );
     }
+}
+
+/// The IDs that name an observation: the trace, the session and the helper in it.
+fn observation_names(spans: &[Value]) -> BTreeSet<(String, String, String)> {
+    spans
+        .iter()
+        .filter(|span| span["name"] == "Tool observation")
+        .map(|span| {
+            let child = span_text(span, "gentrail.child_session_id").unwrap_or_default();
+            (
+                span["traceId"].as_str().unwrap().to_owned(),
+                span_text(span, "session.id").unwrap().to_owned(),
+                child.to_owned(),
+            )
+        })
+        .collect()
+}
+
+fn write_agy_conversation(folder: &std::path::Path, conversation: &str, trajectory: &str) {
+    fs::create_dir_all(folder).unwrap();
+    let db = rusqlite::Connection::open(folder.join(format!("{conversation}.db"))).unwrap();
+    db.execute_batch(include_str!("fixtures/agy.sql")).unwrap();
+    db.execute_batch("CREATE TABLE trajectory_meta (trajectory_id TEXT, cascade_id TEXT);")
+        .unwrap();
+    db.execute(
+        "INSERT INTO trajectory_meta VALUES (?1, ?2)",
+        [trajectory, conversation],
+    )
+    .unwrap();
+}
+
+/// Reports the calls of `agy.sql` as Antigravity does after each one.
+fn run_agy_hook(home: &std::path::Path, mode: Mode, more: &Value) {
+    for (id, tool) in [
+        ("synthetic-call-1", "run_command"),
+        ("synthetic-call-2", "synthetic_mcp"),
+        ("synthetic-call-3", "synthetic_generic"),
+    ] {
+        let mut event = json!({
+            "hookEventName": "PostToolUse", "stepIdx": 2, "result": "PRIVATE", "error": "",
+            "toolCall": {"id": id, "name": tool, "args": {}},
+        });
+        let fields = more.as_object().unwrap().clone();
+        event.as_object_mut().unwrap().extend(fields);
+        let answer = gentrail_local::hook::agy_for_agent(
+            &Scope::User,
+            Some(home),
+            mode,
+            Some(Agent::Agy),
+            &mut event.to_string().as_bytes(),
+        );
+        assert_eq!(answer, json!({}));
+    }
+}
+
+#[test]
+fn a_live_antigravity_call_has_the_ids_of_its_import() {
+    let server = MockServer::start("agy-live", "allow");
+    let temp = tempfile::tempdir().unwrap();
+    let home = temp.path();
+    connect(&server, home, Agent::Agy, "agy-live");
+    let app = home.join(".gemini/antigravity-cli");
+    let folder = app.join("conversations");
+    write_agy_conversation(&folder, "conversation-main", "trajectory-main");
+    write_agy_conversation(&folder, "conversation-helper", "trajectory-helper");
+    let helpers = app.join("brain/conversation-main/.system_generated/subagents");
+    fs::create_dir_all(&helpers).unwrap();
+    fs::write(
+        helpers.join("helper.json"),
+        json!({"conversationId": "conversation-helper"}).to_string(),
+    )
+    .unwrap();
+
+    for conversation in ["conversation-main", "conversation-helper"] {
+        let ids =
+            json!({"conversationId": conversation, "rootConversationId": "conversation-main"});
+        run_agy_hook(home, Mode::Observe, &ids);
+    }
+    let live = observed_tools(&server);
+    import_history_with_options(home, Agent::Agy, &whole_history(), None).unwrap();
+    let imported = observed_tools(&server);
+    let names = observation_names(&live);
+    assert_eq!(names.len(), 6);
+    assert_eq!(names, observation_names(&imported));
+    assert!(
+        names
+            .iter()
+            .all(|(_, session, _)| session == "trajectory-main")
+    );
+    // Nothing that an import doesn't send.
+    assert!(attribute_keys(&live).is_subset(&attribute_keys(&imported)));
+
+    // The check before a call names the call that the import has.
+    let event = json!({
+        "hookEventName": "PreToolUse", "conversationId": "conversation-helper",
+        "rootConversationId": "conversation-main",
+        "toolCall": {"id": "synthetic-call-1", "name": "run_command", "args": {}},
+    });
+    let answer = gentrail_local::hook::agy_for_agent(
+        &Scope::User,
+        Some(home),
+        Mode::Enforce,
+        Some(Agent::Agy),
+        &mut event.to_string().as_bytes(),
+    );
+    assert_eq!(answer, json!({}));
+    let check = server.take_otlp().remove(0);
+    let target = check_input(&check)["observation_trace_id"].clone();
+    assert!(names.iter().any(|(trace, ..)| target == trace.as_str()));
+    let spans = otlp_spans(std::slice::from_ref(&check));
+    assert_eq!(span_text(&spans[0], "session.id"), Some("trajectory-main"));
+}
+
+#[test]
+fn an_antigravity_call_is_checked_whatever_its_other_ids_are() {
+    let server = MockServer::start("agy-odd", "block");
+    let temp = tempfile::tempdir().unwrap();
+    connect(&server, temp.path(), Agent::Agy, "agy-odd");
+    for field in [
+        "rootConversationId",
+        "parentConversationId",
+        "parentToolCallId",
+    ] {
+        for odd in [json!(5), json!({}), json!([]), json!(true), Value::Null] {
+            let mut event = json!({
+                "hookEventName": "PreToolUse", "conversationId": "conversation",
+                "toolCall": {"id": "call", "name": "run_command", "args": {}},
+            });
+            event[field] = odd;
+            let answer = gentrail_local::hook::agy_for_agent(
+                &Scope::User,
+                Some(temp.path()),
+                Mode::Enforce,
+                Some(Agent::Agy),
+                &mut event.to_string().as_bytes(),
+            );
+            assert_eq!(answer["decision"], "deny", "{event}");
+        }
+    }
+}
+
+#[test]
+fn a_live_antigravity_call_keeps_its_id_if_the_history_cannot_answer() {
+    let server = MockServer::start("agy-locked", "allow");
+    let temp = tempfile::tempdir().unwrap();
+    let home = temp.path();
+    connect(&server, home, Agent::Agy, "agy-locked");
+    let session_of = |conversation: &str| {
+        let ids = json!({"conversationId": conversation});
+        let started = std::time::Instant::now();
+        run_agy_hook(home, Mode::Observe, &ids);
+        assert!(started.elapsed() < std::time::Duration::from_secs(6));
+        let names = observation_names(&observed_tools(&server));
+        let sessions: BTreeSet<_> = names.into_iter().map(|(_, session, _)| session).collect();
+        assert_eq!(sessions.len(), 1);
+        sessions.into_iter().next().unwrap()
+    };
+    let folder = home.join(".gemini/antigravity/conversations");
+    assert_eq!(session_of("missing"), "missing");
+    fs::create_dir_all(&folder).unwrap();
+    assert_eq!(session_of("missing"), "missing");
+    // An ID is never a path.
+    write_agy_conversation(&home.join(".gemini/antigravity"), "outside", "trajectory");
+    assert_eq!(session_of("../outside"), "../outside");
+    fs::write(folder.join("damaged.db"), "not a database").unwrap();
+    assert_eq!(session_of("damaged"), "damaged");
+
+    write_agy_conversation(&folder, "busy", "trajectory-busy");
+    let path = folder.join("busy.db");
+    let db = rusqlite::Connection::open(&path).unwrap();
+    // A write-ahead log that isn't in the file yet.
+    db.execute_batch(
+        "PRAGMA journal_mode=WAL; UPDATE trajectory_meta SET trajectory_id='trajectory-new';",
+    )
+    .unwrap();
+    assert_eq!(session_of("busy"), "trajectory-new");
+    let exclusive = rusqlite::Connection::open(&path).unwrap();
+    drop(db);
+    exclusive
+        .execute_batch("PRAGMA locking_mode=EXCLUSIVE; UPDATE trajectory_meta SET cascade_id='x';")
+        .unwrap();
+    assert_eq!(session_of("busy"), "busy");
+    drop(exclusive);
+    // A transaction that is open or was cut off.
+    // The ID is there, but only the row that names the conversation counts.
+    fs::write(folder.join("busy.db-journal"), [0xd9]).unwrap();
+    assert_eq!(session_of("busy"), "busy");
+    write_agy_conversation(&folder, "open", "trajectory-open");
+    fs::write(folder.join("open.db-journal"), [0xd9]).unwrap();
+    assert_eq!(session_of("open"), "trajectory-open");
+    fs::remove_file(folder.join("busy.db-journal")).unwrap();
+    assert_eq!(session_of("busy"), "trajectory-new");
+
+    // Two copies that don't agree.
+    let other = home.join(".gemini/antigravity-cli/conversations");
+    write_agy_conversation(&other, "busy", "trajectory-other");
+    assert_eq!(session_of("busy"), "busy");
+}
+
+#[test]
+fn a_live_antigravity_call_fails_if_the_agent_says_so() {
+    let server = MockServer::start("agy-failed", "allow");
+    let temp = tempfile::tempdir().unwrap();
+    let home = temp.path();
+    connect(&server, home, Agent::Agy, "agy-failed");
+    let failed = |more: Value| -> Vec<bool> {
+        let mut event = json!({"conversationId": "failing"});
+        let fields = more.as_object().unwrap().clone();
+        event.as_object_mut().unwrap().extend(fields);
+        run_agy_hook(home, Mode::Observe, &event);
+        let spans = observed_tools(&server);
+        assert!(!json!(spans).to_string().contains("PRIVATE"));
+        spans
+            .chunks(2)
+            .map(|pair| pair[0]["status"]["code"] == 2)
+            .collect()
+    };
+    assert_eq!(failed(json!({"error": "PRIVATE"})), [true; 3]);
+    assert_eq!(failed(json!({"error": " "})), [false; 3]);
+    assert_eq!(failed(json!({"error": null})), [false; 3]);
+    // Only a command has an exit code.
+    let result = |text: &str| failed(json!({"result": text}));
+    assert_eq!(
+        result("Command exited with code 2.\n\nCommand output:\nPRIVATE"),
+        [true, false, false]
+    );
+    assert_eq!(
+        result("Command exited with code 0.\n\nCommand output:\nCommand exited with code 2."),
+        [false; 3]
+    );
+    assert_eq!(result("PRIVATE\nCommand exited with code 2."), [false; 3]);
+}
+
+#[test]
+fn an_import_reads_a_conversation_again_after_an_open_transaction() {
+    let server = MockServer::start("agy-journal", "allow");
+    let temp = tempfile::tempdir().unwrap();
+    let home = temp.path();
+    connect(&server, home, Agent::Agy, "agy-journal");
+    let folder = home.join(".gemini/antigravity/conversations");
+    fs::create_dir_all(&folder).unwrap();
+    let work = temp.path().join("work.db");
+    let db = rusqlite::Connection::open(&work).unwrap();
+    db.execute_batch(include_str!("fixtures/agy.sql")).unwrap();
+    db.execute_batch(
+        "CREATE TABLE later AS SELECT * FROM steps WHERE idx>2; DELETE FROM steps WHERE idx>2;
+         PRAGMA cache_size=2; BEGIN; INSERT INTO steps SELECT * FROM later;
+         CREATE TABLE filler AS SELECT zeroblob(90000);",
+    )
+    .unwrap();
+    fs::copy(
+        temp.path().join("work.db-journal"),
+        folder.join("a.db-journal"),
+    )
+    .unwrap();
+    db.execute_batch("COMMIT").unwrap();
+    drop(db);
+    // As if the computer stopped after the last write and before the commit.
+    fs::copy(&work, folder.join("a.db")).unwrap();
+    let options = ImportOptions {
+        window_days: None,
+        ..ImportOptions::default()
+    };
+    let import = || import_history_with_options(home, Agent::Agy, &options, None).unwrap();
+    assert_eq!(import().tool_calls_found, 1);
+    assert_eq!(import().sessions_skipped_resumed, 1);
+    // The commit only removes the journal.
+    fs::remove_file(folder.join("a.db-journal")).unwrap();
+    assert_eq!(import().tool_calls_found, 3);
+}
+
+#[test]
+fn a_live_call_of_a_codex_subagent_has_the_ids_of_its_import() {
+    let server = MockServer::start("codex-live", "allow");
+    let temp = tempfile::tempdir().unwrap();
+    let home = temp.path();
+    connect(&server, home, Agent::Codex, "codex-live");
+    let folder = home.join(".codex/sessions/2026/12/28");
+    fs::create_dir_all(&folder).unwrap();
+    let spawn = json!({"subagent": {"thread_spawn": {"parent_thread_id": "main", "depth": 1}}});
+    for (session, source) in [("main", json!("cli")), ("helper", spawn)] {
+        let line = |kind: &str, payload: Value| {
+            json!({"timestamp": "2026-12-28T10:00:00Z", "type": kind, "payload": payload})
+                .to_string()
+        };
+        let call = json!({"type": "function_call", "name": "shell", "arguments": "{}",
+            "call_id": format!("call-{session}")});
+        let output = json!({"type": "function_call_output", "output": "ok",
+            "call_id": format!("call-{session}")});
+        let lines = [
+            line("session_meta", json!({"id": session, "source": source})),
+            line("response_item", call),
+            line("response_item", output),
+        ];
+        fs::write(
+            folder.join(format!("rollout-{session}.jsonl")),
+            lines.join("\n") + "\n",
+        )
+        .unwrap();
+    }
+    let hook = |event: &str, mode: Mode, call: &str, agent_id: Value| {
+        let event = json!({"hook_event_name": event, "session_id": "main", "tool_name": "shell",
+            "agent_id": agent_id, "tool_use_id": call, "tool_input": {}, "tool_response": "ok"});
+        run_for_agent(
+            &Scope::User,
+            Some(home),
+            mode,
+            Some(Agent::Codex),
+            &mut event.to_string().as_bytes(),
+        );
+    };
+    hook("PostToolUse", Mode::Observe, "call-main", Value::Null);
+    hook("PostToolUse", Mode::Observe, "call-helper", json!("helper"));
+    let live = observation_names(&observed_tools(&server));
+    import_history_with_options(home, Agent::Codex, &whole_history(), None).unwrap();
+    assert_eq!(live.len(), 2);
+    assert_eq!(live, observation_names(&observed_tools(&server)));
+
+    // The check before a call names the call that the import has.
+    hook("PreToolUse", Mode::Enforce, "call-helper", json!("helper"));
+    let target = check_input(&server.take_otlp()[0])["observation_trace_id"].clone();
+    assert!(live.iter().any(|(trace, ..)| target == trace.as_str()));
+    // An ID that isn't one changes nothing.
+    hook("PostToolUse", Mode::Observe, "call-main", json!(7));
+    let odd = observation_names(&observed_tools(&server));
+    assert!(odd.len() == 1 && odd.is_subset(&live));
 }
 
 fn observed_tools(server: &MockServer) -> Vec<Value> {
@@ -3901,7 +4225,6 @@ fn codex_output_objects_and_encoded_results_distinguish_failure_success_and_unkn
 #[cfg(unix)]
 #[test]
 fn live_and_historical_arguments_share_the_same_privacy_boundary() {
-    use gentrail_local::{hook::run_for_agent, scope::Mode};
     for agent in [Agent::Omp, Agent::Codex] {
         let server = MockServer::start("synthetic-redaction", "allow");
         let tmp = tempfile::tempdir().unwrap();

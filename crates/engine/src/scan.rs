@@ -9,8 +9,8 @@ use crate::pii::RECORD_BYTES_MAX;
 use crate::report::{Counts, Coverage, Projects, Report, Source};
 use crate::scope::Scope;
 use crate::transcript_files::{
-    ANALYSIS_VERSION, Budget, DEPTH_MAX, READ_FAILED, TranscriptFormat, excluded_entry,
-    fingerprint, open_transcript, transcript_format,
+    ANALYSIS_VERSION, Budget, DEPTH_MAX, READ_FAILED, ROOTS, TranscriptFormat, excluded_entry,
+    fingerprint, open_transcript, roots, transcript_format,
 };
 use cap_fs_ext::DirExt;
 use cap_std::fs::Dir;
@@ -131,40 +131,6 @@ pub fn discover(home: &Path) -> Vec<Source> {
         })
         .collect()
 }
-
-const ROOTS: &[(&[&str], Source)] = &[
-    (&[".claude", "projects"], Source::Claude),
-    (&[".config", "claude", "projects"], Source::Claude),
-    (
-        &["Library", "Application Support", "Claude", "projects"],
-        Source::Claude,
-    ),
-    (&[".codex", "sessions"], Source::Codex),
-    (&[".codex", "archived_sessions"], Source::Codex),
-    (&[".config", "codex", "sessions"], Source::Codex),
-    (&[".config", "codex", "archived_sessions"], Source::Codex),
-    (
-        &["Library", "Application Support", "codex", "sessions"],
-        Source::Codex,
-    ),
-    (&[".pi", "agent", "sessions"], Source::Pi),
-    (&[".config", "pi", "sessions"], Source::Pi),
-    (
-        &["Library", "Application Support", "pi", "sessions"],
-        Source::Pi,
-    ),
-    (&[".omp", "agent", "sessions"], Source::Omp),
-    (&[".config", "omp", "sessions"], Source::Omp),
-    (
-        &["Library", "Application Support", "omp", "sessions"],
-        Source::Omp,
-    ),
-    (
-        &[".gemini", "antigravity-cli", "conversations"],
-        Source::Agy,
-    ),
-    (&[".gemini", "antigravity", "conversations"], Source::Agy),
-];
 
 fn open_root(home: &Dir, components: &[&str]) -> io::Result<Dir> {
     components
@@ -290,16 +256,12 @@ fn scan_impl(
             }
             continue;
         }
-        let mut roots = 0;
+        let mut roots_found = 0;
         cache.outside_window = 0;
         budget.prior_files = total.files;
-        let paths: Vec<std::path::PathBuf> = ROOTS
-            .iter()
-            .filter(|(_, agent)| *agent == source)
-            .map(|(components, _)| components.iter().collect())
-            .collect();
+        let paths: Vec<std::path::PathBuf> = roots(source).collect();
         cache.copies = Copies::find(
-            &home,
+            (&home, &canonical_home),
             &paths,
             source,
             scope,
@@ -311,7 +273,7 @@ fn scan_impl(
             budget.check()?;
             match open_root(&home, components) {
                 Ok(root) => {
-                    roots += 1;
+                    roots_found += 1;
                     if let ScanMode::Analyze(_, _, reading) = mode {
                         reading(source);
                     }
@@ -330,7 +292,10 @@ fn scan_impl(
                 }
                 Err(error) if error.kind() == io::ErrorKind::NotFound => {
                     // XDG Codex roots are aliases, not additional required sources.
-                    if !components.starts_with(&[".config", "codex"]) {
+                    // Most people don't have the IDE of Antigravity.
+                    if !components.starts_with(&[".config", "codex"])
+                        && !components.starts_with(&[".gemini", "antigravity-ide"])
+                    {
                         report.coverage.missing_roots += 1;
                     }
                 }
@@ -356,7 +321,7 @@ fn scan_impl(
             total.by_source.insert(
                 source,
                 crate::report::SourceCoverage {
-                    roots,
+                    roots: roots_found,
                     files: c.files,
                     unsupported: c.unsupported_files,
                     outside_scope: c.outside_scope_files,
@@ -373,6 +338,7 @@ fn scan_impl(
                     unknown: c.unknown_tool_outcomes,
                     unmatched: c.unmatched_tool_results,
                     unresolved: c.unresolved_tool_calls,
+                    left_out_calls: c.left_out_calls,
                     limited: c.bounded.is_some(),
                 },
             );
@@ -563,7 +529,13 @@ impl SessionFile<'_> {
                 )?;
             }
             TranscriptFormat::Sqlite => {
-                crate::agy_database::scan_path(self.path, &mut selected, &mut None, None)?;
+                crate::agy_database::scan_path(
+                    self.path,
+                    &mut selected,
+                    &mut None,
+                    None,
+                    &|step| self.copied.contains(step),
+                )?;
             }
         }
         source_counts_mut(report, source).merge_enrichments(source_counts(&selected, source));
@@ -777,6 +749,7 @@ fn process_pending_transcript(
                 &mut events,
                 None,
                 sqlite_resume,
+                &|step| item.copied.contains(step),
             ) {
                 Ok(outcome) => {
                     resumed = outcome.resumed;
@@ -798,7 +771,7 @@ fn process_pending_transcript(
                                 last_row_hash: tail.last_row_hash,
                             },
                             attribution_selected: true,
-                            copied: String::new(),
+                            copied: item.copied.name(tail.last_idx as u64 + 1),
                             core_counts: crate::history::CoreCounts::from_counts(&file_report.agy),
                             pre_finish_coverage: tail.pre_finish_coverage,
                             state: tail.state,
@@ -809,10 +782,11 @@ fn process_pending_transcript(
                     }
                 }
                 Err(_) => {
-                    if item.has_wal {
-                        file_report.coverage.files += 1;
-                    }
-                    file_report.coverage.bound().skipped_files += 1;
+                    // Nothing of a file that is left out may count.
+                    let has_wal = item.has_wal;
+                    let mut payload = ScannedPayload::damaged(item, template, cached, bytes);
+                    payload.file_report.coverage.files += u32::from(has_wal);
+                    return Ok(payload);
                 }
             }
         }
@@ -828,6 +802,21 @@ fn process_pending_transcript(
         modified_history_indices,
         next_cursor,
     })
+}
+
+/// Whether a database has a write-ahead log. An error if the scan can't use it.
+fn has_wal(directory: &Dir, name: &OsString) -> io::Result<bool> {
+    let mut wal_name = name.clone();
+    wal_name.push("-wal");
+    match directory.symlink_metadata(&wal_name) {
+        Ok(metadata) if metadata.is_file() => {
+            open_transcript(directory, &wal_name)?;
+            Ok(true)
+        }
+        Ok(_) => Err(io::ErrorKind::InvalidInput.into()),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(false),
+        Err(error) => Err(error),
+    }
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -933,12 +922,15 @@ fn scan_directory(
                 .relative
                 .join(plain.map_or(name.as_os_str(), |plain| plain.as_ref()));
             let key = crate::history::History::session_key(&session, scope);
-            let fingerprint = fingerprint(
+            let Ok(fingerprint) = fingerprint(
                 directory,
                 &name,
                 &opened,
                 matches!(format, TranscriptFormat::Sqlite),
-            )?;
+            ) else {
+                report.coverage.bound().skipped_files += 1;
+                continue;
+            };
             // Reuse a whole-file classification across windows. If any outputs
             // were outside consent, only the identical window can reuse it.
             let mut cache_key = fingerprint.clone();
@@ -1008,36 +1000,11 @@ fn scan_directory(
             }
             if cache.presidio.is_none() {
                 let has_wal = if matches!(format, TranscriptFormat::Sqlite) {
-                    let mut journal_name = name.clone();
-                    journal_name.push("-journal");
-                    match directory.symlink_metadata(&journal_name) {
-                        Ok(_) => {
-                            report.coverage.unsupported_files += 1;
-                            continue;
-                        }
-                        Err(error) if error.kind() == io::ErrorKind::NotFound => {}
-                        Err(_) => return Err("cannot inspect conversation journal".into()),
-                    }
-                    let mut wal_name = name.clone();
-                    wal_name.push("-wal");
-                    match directory.symlink_metadata(&wal_name) {
-                        Ok(metadata) => {
-                            if !metadata.is_file() || metadata.file_type().is_symlink() {
-                                return Err("conversation journal must be a regular file".into());
-                            }
-                            let file = open_transcript(directory, &wal_name)
-                                .map_err(|_| "cannot open conversation journal")?;
-                            let opened = file
-                                .metadata()
-                                .map_err(|_| "cannot inspect conversation journal")?;
-                            if !opened.is_file() {
-                                return Err("invalid conversation journal file".into());
-                            }
-                            true
-                        }
-                        Err(error) if error.kind() == io::ErrorKind::NotFound => false,
-                        Err(_) => return Err("cannot inspect conversation journal".into()),
-                    }
+                    let Ok(has_wal) = has_wal(directory, &name) else {
+                        report.coverage.bound().skipped_files += 1;
+                        continue;
+                    };
+                    has_wal
                 } else {
                     false
                 };
@@ -1120,39 +1087,20 @@ fn scan_directory(
                     }
                 }
                 TranscriptFormat::Sqlite => {
-                    let mut journal_name = name.clone();
-                    journal_name.push("-journal");
-                    match directory.symlink_metadata(&journal_name) {
-                        Ok(_) => {
-                            report.coverage.unsupported_files += 1;
-                            continue;
-                        }
-                        Err(error) if error.kind() == io::ErrorKind::NotFound => {}
-                        Err(_) => return Err("cannot inspect conversation journal".into()),
-                    }
-                    let mut wal_name = name.clone();
-                    wal_name.push("-wal");
-                    match directory.symlink_metadata(&wal_name) {
-                        Ok(metadata) => {
-                            if !metadata.is_file() || metadata.file_type().is_symlink() {
-                                return Err("conversation journal must be a regular file".into());
-                            }
-                            let file = open_transcript(directory, &wal_name)
-                                .map_err(|_| "cannot open conversation journal")?;
-                            let opened_wal = file
-                                .metadata()
-                                .map_err(|_| "cannot inspect conversation journal")?;
-                            if !opened_wal.is_file() {
-                                return Err("invalid conversation journal file".into());
-                            }
-                            target.coverage.files += 1;
-                        }
-                        Err(error) if error.kind() == io::ErrorKind::NotFound => {}
-                        Err(_) => return Err("cannot inspect conversation journal".into()),
-                    }
+                    let Ok(has_wal) = has_wal(directory, &name) else {
+                        report.coverage.bound().skipped_files += 1;
+                        continue;
+                    };
+                    target.coverage.files += u32::from(has_wal);
                     let disk_path = dir_path.join(&name);
-                    if crate::agy_database::scan_path(&disk_path, target, &mut events, detector)
-                        .is_err()
+                    if crate::agy_database::scan_path(
+                        &disk_path,
+                        target,
+                        &mut events,
+                        detector,
+                        &|step| copied.contains(step),
+                    )
+                    .is_err()
                     {
                         report.coverage.bound().skipped_files += 1;
                         continue;
@@ -1164,13 +1112,13 @@ fn scan_directory(
                 let after = transcript
                     .metadata()
                     .map_err(|_| "cannot inspect scanned transcript")?;
-                if fingerprint
-                    != self::fingerprint(
-                        directory,
-                        &name,
-                        &after,
-                        matches!(format, TranscriptFormat::Sqlite),
-                    )?
+                if self::fingerprint(
+                    directory,
+                    &name,
+                    &after,
+                    matches!(format, TranscriptFormat::Sqlite),
+                )
+                .map_or(true, |after| after != fingerprint)
                 {
                     // Live agents append while we scan. Use only the initial JSONL
                     // prefix for this report and never cache a moving target.
@@ -1348,13 +1296,13 @@ fn scan_directory(
                     .transcript
                     .metadata()
                     .map_err(|_| "cannot inspect scanned transcript")?;
-                if item.fingerprint
-                    != self::fingerprint(
-                        directory,
-                        &item.name,
-                        &after,
-                        matches!(item.format, TranscriptFormat::Sqlite),
-                    )?
+                if self::fingerprint(
+                    directory,
+                    &item.name,
+                    &after,
+                    matches!(item.format, TranscriptFormat::Sqlite),
+                )
+                .map_or(true, |after| after != item.fingerprint)
                 {
                     if matches!(item.format, TranscriptFormat::JsonLines)
                         && after.len() > item.opened_len
@@ -1553,7 +1501,11 @@ fn prepare_resume(
                 last_row_hash,
             },
         ) => {
-            if dev != cdev || ino != cino || last_idx < 0 {
+            if dev != cdev
+                || ino != cino
+                || last_idx < 0
+                || cursor.copied != copied.name(last_idx as u64 + 1)
+            {
                 return None;
             }
             let prior_enrichments = history.load_enrichments(key)?.counts;

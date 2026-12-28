@@ -15,20 +15,32 @@ use rusqlite::{Connection, MAIN_DB, OpenFlags};
 use sha2::{Digest, Sha256};
 use std::ffi::OsString;
 use std::fs::{self, File};
-use std::io;
+use std::io::{self, Read as _, Seek as _, SeekFrom};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU32, Ordering};
-use tempfile::NamedTempFile;
+use std::time::Duration;
+use tempfile::{NamedTempFile, TempDir};
 
 /// Per-row SQLite VM opcode watchdog (`10_000 * 1000 = 10M` ops without
 /// yielding a row stops corrupt cyclic B-trees without capping session length).
 const WATCHDOG_TICKS_PER_ROW_MAX: u32 = 10_000;
+/// How long a scan or an import waits for a lock.
+const BUSY_WAIT: Duration = Duration::from_secs(1);
+/// How long a hook waits for one, and for all of its lookups together.
+const HOOK_BUSY_WAIT: Duration = Duration::from_millis(50);
+const HOOK_WAIT: Duration = Duration::from_millis(150);
 
 struct OpenedDatabase {
     connection: Connection,
-    _snapshot: Option<NamedTempFile>,
+    _snapshot: Option<Snapshot>,
     watchdog: Arc<AtomicU32>,
+}
+
+/// A private copy, which goes away with the connection.
+enum Snapshot {
+    File(#[allow(dead_code)] NamedTempFile),
+    Folder(#[allow(dead_code)] TempDir),
 }
 
 fn sibling_path(path: &Path, suffix: &str) -> PathBuf {
@@ -126,14 +138,14 @@ fn open_immutable_file(path: &Path) -> Result<(Connection, Arc<AtomicU32>), Stri
     Ok((connection, watchdog))
 }
 
-fn try_open_live_wal(path: &Path) -> Option<(Connection, Arc<AtomicU32>)> {
+fn try_open_live_wal(path: &Path, busy: Duration) -> Option<(Connection, Arc<AtomicU32>)> {
     let mut connection = Connection::open_with_flags(
         path,
         OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX,
     )
     .ok()?;
     let watchdog = configure_connection(&mut connection).ok()?;
-    connection.execute_batch("PRAGMA busy_timeout=1000;").ok()?;
+    connection.busy_timeout(busy).ok()?;
     // Acquire a consistent MVCC WAL read snapshot across all tables.
     watchdog.store(0, Ordering::Relaxed);
     connection.execute_batch("BEGIN;").ok()?;
@@ -145,19 +157,108 @@ fn try_open_live_wal(path: &Path) -> Option<(Connection, Arc<AtomicU32>)> {
     Some((connection, watchdog))
 }
 
+/// Whether the rollback journal says that a transaction is open or was cut off.
+/// Like SQLite, ignores a journal that is empty or starts with a zero, which some
+/// journal modes keep after each transaction.
+fn has_open_journal(path: &Path) -> Result<bool, String> {
+    let journal = sibling_path(path, "-journal");
+    match fs::symlink_metadata(&journal) {
+        Ok(_) => {}
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(false),
+        Err(_) => return Err("cannot inspect conversation journal".into()),
+    }
+    let mut first = [0_u8; 1];
+    let read = open_regular_file(&journal)?
+        .read(&mut first)
+        .map_err(|_| "cannot inspect conversation journal")?;
+    Ok(read > 0 && first[0] != 0)
+}
+
+/// The size, the time and the place of a file, to see whether it changed.
+fn file_state(file: &File) -> Result<(u64, std::time::SystemTime, u64), String> {
+    let meta = file
+        .metadata()
+        .map_err(|_| "cannot inspect conversation database")?;
+    let modified = meta
+        .modified()
+        .map_err(|_| "cannot inspect conversation database")?;
+    #[cfg(unix)]
+    let inode = std::os::unix::fs::MetadataExt::ino(&meta);
+    #[cfg(not(unix))]
+    let inode = 0;
+    Ok((meta.len(), modified, inode))
+}
+
+/// Opens a database as it was before a transaction that is open or was cut off.
+/// SQLite has to write to undo one, so it gets a private copy. The files of the
+/// agent are only read.
+fn open_rolled_back(path: &Path) -> Result<OpenedDatabase, String> {
+    const CHANGED: &str = "conversation database changed while it was copied";
+    /// The end of a journal that names a file which SQLite could delete.
+    const JOURNAL_MAGIC: [u8; 8] = [0xd9, 0xd5, 0x05, 0xf9, 0x20, 0xa1, 0x63, 0xd7];
+    let journal_path = sibling_path(path, "-journal");
+    let mut database = open_regular_file(path)?;
+    let mut journal = open_regular_file(&journal_path)?;
+    let before = (file_state(&database)?, file_state(&journal)?);
+    let mut end = [0_u8; 8];
+    if journal
+        .seek(SeekFrom::End(-8))
+        .and_then(|_| journal.read_exact(&mut end))
+        .and_then(|()| journal.rewind())
+        .is_err()
+        || end == JOURNAL_MAGIC
+    {
+        return Err("conversation rollback journal unsupported".into());
+    }
+    let folder = tempfile::tempdir().map_err(|_| "cannot create conversation snapshot")?;
+    let copy = folder.path().join("conversation.db");
+    for (from, to) in [
+        (&mut database, copy.clone()),
+        (&mut journal, sibling_path(&copy, "-journal")),
+    ] {
+        let mut to = File::create_new(to).map_err(|_| "cannot create conversation snapshot")?;
+        io::copy(from, &mut to).map_err(|_| "cannot write conversation snapshot")?;
+    }
+    // The agent can go on writing meanwhile, or start again with new files.
+    let again = (
+        file_state(&open_regular_file(path)?)?,
+        file_state(&open_regular_file(&journal_path).map_err(|_| CHANGED)?)?,
+    );
+    if again != before || (file_state(&database)?, file_state(&journal)?) != before {
+        return Err(CHANGED.into());
+    }
+    {
+        let mut writer = Connection::open_with_flags(
+            &copy,
+            OpenFlags::SQLITE_OPEN_READ_WRITE | OpenFlags::SQLITE_OPEN_NO_MUTEX,
+        )
+        .map_err(|_| "cannot open conversation snapshot")?;
+        configure_connection(&mut writer)?;
+        // The first read undoes the transaction.
+        writer
+            .query_row("SELECT count(*) FROM sqlite_schema", [], |row| {
+                row.get::<_, i64>(0)
+            })
+            .map_err(|_| "invalid conversation database")?;
+    }
+    if has_open_journal(&copy)? {
+        return Err("cannot undo an open conversation transaction".into());
+    }
+    let (connection, watchdog) = open_immutable_file(&copy)?;
+    Ok(OpenedDatabase {
+        connection,
+        _snapshot: Some(Snapshot::Folder(folder)),
+        watchdog,
+    })
+}
+
 /// Open a SQLite conversation database with O(1) RAM regardless of file size.
 fn open_database(path: &Path) -> Result<OpenedDatabase, String> {
     let db_meta = fs::symlink_metadata(path).map_err(|_| "cannot inspect conversation database")?;
     if !db_meta.is_file() || db_meta.file_type().is_symlink() {
         return Err("conversation database must be a regular file".into());
     }
-    let journal_path = sibling_path(path, "-journal");
-    match fs::symlink_metadata(&journal_path) {
-        Ok(_) => return Err("conversation rollback journal unsupported".into()),
-        Err(err) if err.kind() == io::ErrorKind::NotFound => {}
-        Err(_) => return Err("cannot inspect conversation journal".into()),
-    }
-
+    let has_journal = has_open_journal(path)?;
     let wal_path = sibling_path(path, "-wal");
     let has_wal = match fs::symlink_metadata(&wal_path) {
         Ok(meta) => {
@@ -182,6 +283,13 @@ fn open_database(path: &Path) -> Result<OpenedDatabase, String> {
         Err(_) => return Err("cannot inspect conversation shared-memory index".into()),
     };
 
+    if has_journal {
+        if has_wal {
+            return Err("conversation has two journals".into());
+        }
+        return open_rolled_back(path);
+    }
+
     // Tier 1: No non-empty WAL -> open directly on disk with immutable=1.
     if !has_wal {
         let (connection, watchdog) = open_immutable_file(path)?;
@@ -193,7 +301,7 @@ fn open_database(path: &Path) -> Result<OpenedDatabase, String> {
     }
 
     // Tier 2: Active WAL with existing -shm -> zero-copy native SQLite MVCC read.
-    if has_shm && let Some((connection, watchdog)) = try_open_live_wal(path) {
+    if has_shm && let Some((connection, watchdog)) = try_open_live_wal(path, BUSY_WAIT) {
         return Ok(OpenedDatabase {
             connection,
             _snapshot: None,
@@ -209,7 +317,7 @@ fn open_database(path: &Path) -> Result<OpenedDatabase, String> {
     let (connection, watchdog) = open_immutable_file(snapshot.path())?;
     Ok(OpenedDatabase {
         connection,
-        _snapshot: Some(snapshot),
+        _snapshot: Some(Snapshot::File(snapshot)),
         watchdog,
     })
 }
@@ -343,8 +451,62 @@ pub(crate) fn scan_path(
     report: &mut Report,
     history: &mut Option<Vec<crate::events::Event>>,
     detector: Option<crate::records::ScanDetector>,
+    is_copy: &dyn Fn(u64) -> bool,
 ) -> Result<(), String> {
-    scan_path_incremental(path, report, history, detector, None).map(|_| ())
+    scan_path_incremental(path, report, history, detector, None, is_copy).map(|_| ())
+}
+
+/// Calls `visit` with the place of each step and with what identifies it, until it
+/// returns false. Returns whether the conversation belongs to a subagent. Fails for
+/// every order of steps that `scan_connection` rejects: a conversation that isn't
+/// counted must not own a step, or a copy would leave it out and nothing counts it.
+pub(crate) fn each_step(
+    path: &Path,
+    mut visit: impl FnMut(u64, crate::agy::StepIdentity) -> bool,
+) -> Result<bool, String> {
+    let OpenedDatabase {
+        connection,
+        watchdog,
+        ..
+    } = &open_database(path)?;
+    if !has_regular_table(connection, watchdog, "steps")? {
+        return Err("no conversation steps".into());
+    }
+    let subagent = has_parent_references(connection, watchdog);
+    watchdog.store(0, Ordering::Relaxed);
+    let mut query = connection
+        .prepare("SELECT rowid, idx FROM steps ORDER BY idx")
+        .map_err(|_| "cannot query conversation database")?;
+    let mut rows = query
+        .query([])
+        .map_err(|_| "cannot query conversation database")?;
+    let mut previous = None;
+    loop {
+        watchdog.store(0, Ordering::Relaxed);
+        let row = rows
+            .next()
+            .map_err(|_| "cannot read conversation database row")?;
+        let Some(row) = row else {
+            return Ok(subagent);
+        };
+        let rowid: i64 = row.get(0).map_err(|_| "invalid conversation step rowid")?;
+        let index: i64 = row.get(1).map_err(|_| "invalid conversation step index")?;
+        let Ok(place) = u64::try_from(index) else {
+            return Err("invalid conversation step order".into());
+        };
+        if previous.replace(place) >= Some(place) {
+            return Err("invalid conversation step order".into());
+        }
+        let step = connection
+            .blob_open(MAIN_DB, "steps", "step_payload", rowid, true)
+            .ok()
+            .and_then(|blob| decode_step_stream(&blob, true).ok());
+        if let Some(step) = step.as_ref().and_then(crate::agy::StepIdentity::of)
+            && !visit(place, step)
+        {
+            return Ok(subagent);
+        }
+    }
 }
 
 /// Stream rows from an on-disk SQLite conversation database, resuming from
@@ -355,6 +517,7 @@ pub(crate) fn scan_path_incremental(
     history: &mut Option<Vec<crate::events::Event>>,
     detector: Option<crate::records::ScanDetector>,
     resume: Option<SqliteResume>,
+    is_copy: &dyn Fn(u64) -> bool,
 ) -> Result<SqliteScanOutcome, String> {
     let opened = open_database(path)?;
     scan_connection(
@@ -364,6 +527,7 @@ pub(crate) fn scan_path_incremental(
         history,
         detector,
         resume,
+        is_copy,
     )
 }
 
@@ -374,6 +538,7 @@ fn scan_connection(
     history: &mut Option<Vec<crate::events::Event>>,
     detector: Option<crate::records::ScanDetector>,
     resume: Option<SqliteResume>,
+    is_copy: &dyn Fn(u64) -> bool,
 ) -> Result<SqliteScanOutcome, String> {
     if !has_regular_table(connection, watchdog, "steps")? {
         report.coverage.unsupported_files += 1;
@@ -462,6 +627,7 @@ fn scan_connection(
         }
         previous = Some(index);
         prefix_count += 1;
+        state.is_copy = is_copy(index as u64);
         let kind = row
             .get_ref(2)
             .ok()
@@ -692,6 +858,85 @@ pub fn read_trajectory_id_for_db(path: &Path) -> Option<String> {
     read_trajectory_ids(&opened.connection, &opened.watchdog, fallback)
         .ok()
         .map(|(session_id, _)| session_id)
+}
+
+/// The session IDs that an import gives these conversations, for a hook. A hook
+/// names a conversation by the name of its file, and an import by the trajectory
+/// ID in it. Returns `None` for a conversation whose file is missing, locked or slow
+/// to read. Never copies a file, and never waits for longer than
+/// `HOOK_WAIT`.
+pub fn trajectory_ids_for_hook(
+    home: &Path,
+    conversations: [Option<&str>; 2],
+) -> [Option<String>; 2] {
+    let home = home.to_owned();
+    let names = conversations.map(|name| name.map(str::to_owned));
+    let (send, receive) = std::sync::mpsc::sync_channel(1);
+    // A disk can stall for longer than any limit of SQLite, so don't wait for the
+    // thread. It ends with the hook.
+    let started = std::thread::Builder::new().spawn(move || {
+        let ids = names.map(|name| hook_trajectory_id(&home, &name?));
+        let _ = send.send(ids);
+    });
+    started
+        .ok()
+        .and_then(|_| receive.recv_timeout(HOOK_WAIT).ok())
+        .unwrap_or_default()
+}
+
+fn hook_trajectory_id(home: &Path, conversation: &str) -> Option<String> {
+    // It becomes the name of a file.
+    let is_name = |byte: u8| byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_');
+    if conversation.is_empty() || conversation.len() > 128 || !conversation.bytes().all(is_name) {
+        return None;
+    }
+    let home = home.canonicalize().ok()?;
+    let mut found = None;
+    for root in crate::transcript_files::roots(crate::report::Source::Agy) {
+        let Ok(folder) = home.join(root).canonicalize() else {
+            continue;
+        };
+        if !folder.starts_with(&home) {
+            continue;
+        }
+        for extension in ["db", "sqlite", "sqlite3"] {
+            let path = folder.join(format!("{conversation}.{extension}"));
+            if !fs::symlink_metadata(&path).is_ok_and(|meta| meta.is_file()) {
+                continue;
+            }
+            let writing = has_open_journal(&path).ok()?;
+            let (connection, watchdog) = open_for_hook(&path)?;
+            let (id, cascade) =
+                read_trajectory_ids(&connection, &watchdog, conversation.to_owned()).ok()?;
+            // Half of a transaction can be in the file. The ID stays the same for a
+            // whole conversation, so take it if the row names this one.
+            if writing && cascade.as_deref() != Some(conversation) {
+                return None;
+            }
+            // Copies in two folders can only name the session if they agree.
+            if found.as_ref().is_some_and(|found| *found != id) {
+                return None;
+            }
+            found = Some(id);
+        }
+    }
+    found
+}
+
+/// Opens a database that the agent can be writing, without a lock that it would
+/// have to wait for.
+fn open_for_hook(path: &Path) -> Option<(Connection, Arc<AtomicU32>)> {
+    let size = |suffix: &str| match fs::symlink_metadata(sibling_path(path, suffix)) {
+        Ok(meta) => meta.is_file().then_some(meta.len()),
+        Err(error) => (error.kind() == io::ErrorKind::NotFound).then_some(0),
+    };
+    if size("-wal")? == 0 {
+        return open_immutable_file(path).ok();
+    }
+    if size("-shm")? == 0 {
+        return None;
+    }
+    try_open_live_wal(path, HOOK_BUSY_WAIT)
 }
 
 fn read_trajectory_ids(

@@ -106,8 +106,8 @@ pub fn match_text(text: &str) -> Result<Match, String> {
 /// Stream-scan arbitrarily large UTF-8 text for PII in fixed overlapping
 /// windows without loading the full payload into RAM. It stops at the first
 /// match, and a window can cut a value short, so the kind is known only when the
-/// first window holds the whole text.
-pub fn match_reader(reader: &mut impl std::io::Read) -> Result<Match, String> {
+/// first window holds the whole text. Returns `None` if it isn't UTF-8.
+pub fn match_reader(reader: &mut impl std::io::Read) -> Result<Option<Match>, String> {
     const WINDOW_BYTES: usize = 65_536;
     const OVERLAP_BYTES: usize = 4_096;
 
@@ -130,24 +130,24 @@ pub fn match_reader(reader: &mut impl std::io::Read) -> Result<Match, String> {
             buf.extend_from_slice(&scratch[..n]);
         }
         if buf.is_empty() {
-            return Ok(Match::None);
+            return Ok(Some(Match::None));
         }
         let valid_len = match std::str::from_utf8(&buf) {
             Ok(s) => s.len(),
             Err(err) if err.error_len().is_none() && !eof => err.valid_up_to(),
-            Err(_) => return Err("invalid UTF-8 in local PII stream".into()),
+            Err(_) => return Ok(None),
         };
         if valid_len > 0 {
             let text = std::str::from_utf8(&buf[..valid_len])
                 .map_err(|_| "invalid UTF-8 in local PII stream".to_owned())?;
             match detect_text(text) {
                 Ok(findings) if findings.is_empty() => {}
-                Ok(findings) if first && eof => return Ok(Match::of(&findings)),
-                Ok(_) | Err(_) => return Ok(Match::Unknown),
+                Ok(findings) if first && eof => return Ok(Some(Match::of(&findings))),
+                Ok(_) | Err(_) => return Ok(Some(Match::Unknown)),
             }
         }
         if eof {
-            return Ok(Match::None);
+            return Ok(Some(Match::None));
         }
         first = false;
         let mut keep_from = valid_len.saturating_sub(OVERLAP_BYTES);
@@ -155,7 +155,7 @@ pub fn match_reader(reader: &mut impl std::io::Read) -> Result<Match, String> {
             keep_from += 1;
         }
         if keep_from == 0 {
-            return Err("invalid UTF-8 in local PII stream".into());
+            return Ok(None);
         }
         buf.drain(..keep_from);
     }
@@ -483,7 +483,7 @@ fn streaming_pii_reader_handles_window_and_utf8_boundaries(tc: hegel::TestCase) 
     payload.push_str(&"y".repeat(4096));
     let mut cursor = std::io::Cursor::new(payload.as_bytes());
     let expected = if has_pii { Match::Unknown } else { Match::None };
-    assert_eq!(match_reader(&mut cursor).unwrap(), expected);
+    assert_eq!(match_reader(&mut cursor), Ok(Some(expected)));
 }
 
 #[cfg(test)]
@@ -504,5 +504,6 @@ fn a_match_has_one_kind_or_is_mixed(tc: hegel::TestCase) {
         Some(_) => Match::Kind(Kind::Mixed),
     };
     assert_eq!(match_text(&text), Ok(expected));
-    assert_eq!(match_reader(&mut text.as_bytes()), Ok(expected));
+    assert_eq!(match_reader(&mut text.as_bytes()), Ok(Some(expected)));
+    assert_eq!(match_reader(&mut b"caf\xc3".as_slice()), Ok(None));
 }

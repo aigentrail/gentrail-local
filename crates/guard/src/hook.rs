@@ -85,14 +85,22 @@ pub fn agy_for_agent(
         if let Some(parent_session) = payload
             .get("parentConversationId")
             .or_else(|| payload.get("parentSessionId"))
-            .filter(|v| !v.is_null())
+            // An ID of another type would make the whole event unreadable, and an
+            // unreadable event isn't checked.
+            .filter(|v| v.is_string())
+            .or_else(|| {
+                // The same as `conversationId`, except in a subagent.
+                payload
+                    .get("rootConversationId")
+                    .filter(|root| root.is_string() && **root != payload["conversationId"])
+            })
         {
             obj.insert("parent_session_id".to_owned(), parent_session.clone());
         }
         if let Some(parent_call) = call
             .get("parentToolCallId")
             .or_else(|| payload.get("parentToolCallId"))
-            .filter(|v| !v.is_null())
+            .filter(|v| v.is_string())
         {
             obj.insert("parent_tool_call_id".to_owned(), parent_call.clone());
         }
@@ -104,12 +112,31 @@ pub fn agy_for_agent(
         {
             obj.insert("is_subagent".to_owned(), json!(true));
         }
+        if agy_failed(&payload) {
+            obj.insert("tool_failed".to_owned(), json!(true));
+        }
     }
     match run_for_agent_parsed(scope, home, mode, agent, None, Some(event)) {
         Outcome::Block(reason) => json!({"decision":"deny","reason":reason}),
         Outcome::Warn(reason) => json!({"decision":"ask","reason":reason}),
         Outcome::Allow => json!({}),
     }
+}
+
+/// Antigravity runs the same hook after every call and names a failure in `error`.
+/// The text of a command's result starts with its exit code. Only the report to the
+/// workspace uses this: the controls and rules that count failures stay as they are.
+fn agy_failed(payload: &Value) -> bool {
+    let named = payload["error"]
+        .as_str()
+        .is_some_and(|error| !error.trim().is_empty());
+    named
+        || payload["toolCall"]["name"] == "run_command"
+            && payload["result"]
+                .as_str()
+                .and_then(|text| text.strip_prefix("Command exited with code "))
+                .and_then(|text| text.split(['.', '\n']).next()?.trim().parse::<i64>().ok())
+                .is_some_and(|code| code != 0)
 }
 
 pub fn run(scope: &Scope, home: Option<&Path>, mode: Mode, input: &mut impl Read) -> Outcome {
@@ -239,7 +266,7 @@ fn run_checked(
                 }
             };
             if let Ok(event) = serde_json::from_slice::<saas::saas::live::Event<'_>>(bytes) {
-                event.report_result(&conn);
+                event.report_result(home, agent, &conn);
                 if mode == Mode::Enforce {
                     event.count_result(home, &conn);
                 }
@@ -374,7 +401,7 @@ fn run_checked(
     let Some(conn) = connection else {
         return Ok(combined);
     };
-    let Some(check) = event.check(&conn) else {
+    let Some(mut check) = event.check(&conn) else {
         return Ok(combined);
     };
     if !remote {
@@ -383,6 +410,7 @@ fn run_checked(
             Outcome::Warn(_) => "WARN",
             Outcome::Allow => "ALLOW",
         };
+        event.name_for_history(&mut check, home, agent, &conn);
         check.report(&conn, decision, "cached-policy", "local");
         return Ok(combined);
     }
@@ -401,6 +429,7 @@ fn run_checked(
     } else {
         &resp.outcome
     };
+    event.name_for_history(&mut check, home, agent, &conn);
     check.report(&conn, label, &resp.rule, outcome);
     let reason = if resp.message.is_empty() {
         "Gentrail policy requires review of this tool call".to_owned()

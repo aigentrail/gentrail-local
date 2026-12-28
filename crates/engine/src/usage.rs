@@ -689,6 +689,12 @@ impl Report {
             coverage.invalid_records, coverage.unsupported_records, coverage.undated_records,
             coverage.unmatched_tool_results, coverage.unknown_tool_outcomes, coverage.unresolved_tool_calls,
         ));
+        if coverage.left_out_calls > 0 {
+            output.push_str(&format!(
+                "Left out: {} tool calls without an ID or a name, or with too many open\n",
+                coverage.left_out_calls
+            ));
+        }
         if coverage.unattributed_records > 0 {
             output.push_str(&format!(
                 "Skipped before project metadata: {} records\n",

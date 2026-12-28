@@ -103,6 +103,11 @@ pub(super) fn source_details(
                 (c.unknown, "result", "with unknown status"),
                 (c.unmatched, "result", "without a matching call"),
                 (c.unresolved, "call", "without a result"),
+                (
+                    c.left_out_calls,
+                    "call",
+                    "left out (no ID or name, or too many open)",
+                ),
             ],
         );
         if sessions == 0 && c.roots > 0 {
@@ -1084,6 +1089,7 @@ pub(super) fn scan_coverage(
         ("Unmatched results", coverage.unmatched_tool_results),
         ("Unknown outcomes", coverage.unknown_tool_outcomes),
         ("Unresolved calls", coverage.unresolved_tool_calls),
+        ("Calls left out", coverage.left_out_calls),
     ] {
         if value > 0 {
             lines.push(Line::styled(

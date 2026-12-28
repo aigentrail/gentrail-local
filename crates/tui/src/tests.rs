@@ -73,6 +73,7 @@ pub(super) fn report() -> Report {
             unmatched_tool_results: 7,
             unknown_tool_outcomes: 8,
             unresolved_tool_calls: 9,
+            left_out_calls: 10,
             bounded: None,
         },
     }

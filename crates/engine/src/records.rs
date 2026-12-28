@@ -21,6 +21,8 @@ use crate::usage::{Response, Tokens};
 use crate::verification::{Act, At, Moves, Timeline, edit_of};
 
 const PENDING_MAX: usize = 4096;
+/// A step is only written again shortly after it.
+const ENDED_MAX: usize = 1024;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub enum CallPhase {
@@ -133,6 +135,19 @@ pub struct RecordState {
     history_risk_adjustment: i64,
     #[serde(with = "pending_map")]
     pending: HashMap<[u8; 32], PendingCall>,
+    /// Calls without an ID or a name, and those beyond `PENDING_MAX`.
+    #[serde(default)]
+    left_out_calls: u64,
+    /// How many of those without an ID were only requested. Antigravity can record
+    /// the same call again when it runs.
+    #[serde(default)]
+    left_out_requests: u64,
+    /// The requested calls beyond `PENDING_MAX`. They can still count when they run.
+    #[serde(default)]
+    crowded_out: std::collections::BTreeSet<u64>,
+    /// Antigravity: the last calls that ended, and whether they failed.
+    #[serde(default)]
+    ended_calls: std::collections::VecDeque<(u64, bool)>,
     previous: [u8; 32],
     failures: u32,
     turn_calls: u32,
@@ -259,7 +274,7 @@ fn id_time(raw: Option<&RawValue>) -> Option<i64> {
 /// Records of the same response are close together, even with parallel subagents.
 const RESPONSES_MAX: usize = 32;
 
-fn call_key(id: &str) -> u64 {
+pub(crate) fn call_key(id: &str) -> u64 {
     let digest = Sha256::digest(id.as_bytes());
     u64::from_le_bytes(std::array::from_fn(|index| digest[index]))
 }
@@ -799,14 +814,16 @@ impl RecordState {
     }
 
     /// Stream-scan an arbitrarily large output payload for PII in fixed windows
-    /// without allocating the full text in RAM.
+    /// without allocating the full text in RAM. Returns false if it isn't UTF-8.
     pub(crate) fn count_output_reader(
         &mut self,
         reader: &mut impl std::io::Read,
         presidio_preview: Option<&str>,
         counts: &mut Counts,
-    ) -> Result<(), String> {
-        let mut matched = crate::pii::match_reader(reader)?;
+    ) -> Result<bool, String> {
+        let Some(mut matched) = crate::pii::match_reader(reader)? else {
+            return Ok(false);
+        };
         if matched == Match::None
             && let Some(detector) = &self.detector
             && let Some(text) = presidio_preview
@@ -819,7 +836,7 @@ impl RecordState {
                 detector
                     .partial
                     .store(true, std::sync::atomic::Ordering::Relaxed);
-                return Ok(());
+                return Ok(true);
             }
             matched = Match::of(
                 &detector
@@ -829,7 +846,7 @@ impl RecordState {
             );
         }
         self.count_match(matched, counts);
-        Ok(())
+        Ok(true)
     }
 
     /// A record that we can't read can hold an edit.
@@ -946,6 +963,7 @@ impl RecordState {
 
     pub fn finish(&self, report: &mut Report) {
         report.coverage.unresolved_tool_calls += self.unresolved_calls();
+        report.coverage.left_out_calls += self.left_out_calls + self.crowded_out.len() as u64;
         report.diagnostics.merge(self.diagnostics.clone());
         let mut metrics = self.session_metrics.clone();
         for response in &self.responses {
@@ -992,6 +1010,11 @@ impl RecordState {
             project.merge(&metrics);
             project.checks.push(checks);
         }
+    }
+
+    pub(crate) fn is_open(&self, id: &str) -> bool {
+        self.pending
+            .contains_key(&<[u8; 32]>::from(Sha256::digest(id.as_bytes())))
     }
 
     pub(crate) fn unresolved_calls(&self) -> u64 {
@@ -1301,13 +1324,64 @@ impl RecordState {
     /// Remembers the copied calls without a result. The fork can still get one, and
     /// the file of the original counts the call.
     fn follow_copied_calls(&mut self, entry: &Entry) {
-        entry.each_call(|id, asks| {
-            if !asks {
-                self.copied_calls.remove(&id);
-            } else if self.copied_calls.len() < PENDING_MAX {
-                self.copied_calls.insert(id);
+        entry.each_call(|id, asks| self.follow_copied_call(id, asks));
+    }
+
+    pub(crate) fn follow_copied_call(&mut self, id: u64, asks: bool) {
+        if !asks {
+            self.copied_calls.remove(&id);
+        } else if self.copied_calls.len() < PENDING_MAX {
+            self.copied_calls.insert(id);
+        }
+    }
+
+    /// Whether the original counts this call. Forgets it with its result.
+    pub(crate) fn has_copied_call(&mut self, id: &str, ends: bool) -> bool {
+        let key = call_key(id);
+        if ends {
+            self.copied_calls.remove(&key)
+        } else {
+            self.copied_calls.contains(&key)
+        }
+    }
+
+    pub(crate) fn end_call(&mut self, id: u64, failed: bool) {
+        if self.ended_calls.len() == ENDED_MAX {
+            self.ended_calls.pop_front();
+        }
+        self.ended_calls.push_back((id, failed));
+    }
+
+    /// Whether the call ended before. A failure that comes later still counts once,
+    /// as it does in an import.
+    pub(crate) fn has_ended(
+        &mut self,
+        id: &str,
+        name: &str,
+        failed: bool,
+        counts: &mut Counts,
+    ) -> bool {
+        let key = call_key(id);
+        let Some((_, was)) = self.ended_calls.iter_mut().find(|(ended, _)| *ended == key) else {
+            return false;
+        };
+        if failed && !std::mem::replace(was, true) {
+            counts.failed_tool_calls += 1;
+            self.session_metrics.failed_tool_calls =
+                self.session_metrics.failed_tool_calls.saturating_add(1);
+            let name: String = name.trim().chars().take(32).collect();
+            let name = sanitize_tool_name(&name, ToolClass::from_name(&name));
+            if let Some(stats) = counts.tool_stats.get_mut(&name) {
+                stats.failures += 1;
             }
-        });
+        }
+        true
+    }
+
+    /// What comes next doesn't follow from what was counted before.
+    pub(crate) fn break_run(&mut self) {
+        self.frustration = Default::default();
+        self.sequence.break_chain();
     }
 
     /// Adds the usage of a Claude, pi or omp record.
@@ -1918,6 +1992,18 @@ impl RecordState {
         Ok(())
     }
 
+    fn leave_out_call(&mut self, phase: CallPhase) {
+        if phase == CallPhase::Requested {
+            self.left_out_requests += 1;
+        } else if self.left_out_requests > 0 {
+            self.left_out_requests -= 1;
+            return;
+        }
+        self.left_out_calls += 1;
+    }
+
+    /// Counts a call. Returns false if it can't be told apart from others. Then only
+    /// the coverage has it.
     pub fn call(
         &mut self,
         id: &str,
@@ -1925,16 +2011,26 @@ impl RecordState {
         input: Option<&Value>,
         phase: CallPhase,
         counts: &mut Counts,
-    ) -> Result<(), String> {
+    ) -> Result<bool, String> {
         if id.is_empty() || name.is_empty() {
-            return Err("missing tool identity".into());
+            self.leave_out_call(phase);
+            return Ok(false);
         }
         let key: [u8; 32] = Sha256::digest(id.as_bytes()).into();
         if phase == CallPhase::Requested && self.pending.contains_key(&key) {
-            return Ok(());
+            return Ok(true);
         }
-        if !self.pending.contains_key(&key) && self.pending.len() >= PENDING_MAX {
-            return Err("too many unresolved tool calls".into());
+        if !self.pending.contains_key(&key) {
+            let short = call_key(id);
+            if self.pending.len() < PENDING_MAX {
+                self.crowded_out.remove(&short);
+            } else if phase == CallPhase::Requested && self.crowded_out.len() < PENDING_MAX {
+                self.crowded_out.insert(short);
+                return Ok(false);
+            } else {
+                self.left_out_calls += u64::from(!self.crowded_out.contains(&short));
+                return Ok(false);
+            }
         }
         let (normalized, raw_serialized) = normalize_and_raw_input(input)?;
         let mut fingerprint = Sha256::new();
@@ -2064,7 +2160,7 @@ impl RecordState {
             },
         );
         debug_assert!(self.pending.len() <= PENDING_MAX);
-        Ok(())
+        Ok(true)
     }
 
     fn subject(&self, pattern: Pattern, call: &PendingCall) -> Subject {
@@ -2656,9 +2752,9 @@ mod tests {
         assert!(state.timestamp.is_none());
     }
 
-    // Regression: Capacity must reject new calls but still accept duplicate IDs.
+    // Regression: Capacity must leave out new calls but still accept duplicate IDs.
     #[test]
-    fn record_and_pending_call_limits_reject_overflow() {
+    fn record_and_pending_call_limits_leave_out_overflow() {
         let mut state = RecordState::default();
         let mut report = report();
         assert!(
@@ -2682,25 +2778,23 @@ mod tests {
                 .unwrap();
         }
         assert_eq!(state.unresolved_calls(), PENDING_MAX as u64);
-        assert!(
+        let mut call = |id: &str, phase| {
             state
-                .call(
-                    "overflow",
-                    "shell",
-                    None,
-                    CallPhase::Requested,
-                    &mut report.claude
-                )
-                .is_err()
-        );
-        state
-            .call("0", "shell", None, CallPhase::Requested, &mut report.claude)
-            .unwrap();
-        assert!(
-            state
-                .call("", "shell", None, CallPhase::Requested, &mut report.claude)
-                .is_err()
-        );
+                .call(id, "shell", None, phase, &mut report.claude)
+                .unwrap()
+        };
+        assert!(!call("overflow", CallPhase::Requested));
+        assert!(!call("overflow", CallPhase::Executed));
+        assert!(call("0", CallPhase::Requested));
+        assert!(!call("", CallPhase::Requested));
+        // The call that was left out above, and two that nobody requested.
+        for _ in 0..3 {
+            assert!(!call("", CallPhase::Executed));
+        }
+        assert_eq!(report.claude.tool_calls, PENDING_MAX as u64);
+        state.finish(&mut report);
+        assert_eq!(report.coverage.left_out_calls, 4);
+        assert!(report.coverage.has_read_gaps());
     }
 
     #[hegel::test]
