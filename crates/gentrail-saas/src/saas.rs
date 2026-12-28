@@ -810,6 +810,42 @@ fn hex_id(seed: &str, bytes: usize) -> String {
     digest[..bytes].iter().map(|b| format!("{b:02x}")).collect()
 }
 
+pub(super) fn fresh_id() -> Option<String> {
+    let mut bytes = [0u8; 16];
+    getrandom::fill(&mut bytes).ok()?;
+    Some(bytes.iter().map(|b| format!("{b:02x}")).collect())
+}
+
+pub(super) fn send_live_spans<T: serde::Serialize>(
+    conn: &Connection,
+    spans: &[T],
+    timeout: Duration,
+) {
+    let payload = json!({
+        "resourceSpans": [{
+            "resource": {
+                "attributes": [
+                    attr_str("service.name", "gentrail-local"),
+                    attr_str("service.version", env!("CARGO_PKG_VERSION")),
+                    attr_str("gentrail.agent_id", &conn.agent_id),
+                    attr_str("gentrail.client", &conn.client),
+                ]
+            },
+            "scopeSpans": [{
+                "scope": { "name": "gentrail.guard", "version": env!("CARGO_PKG_VERSION") },
+                "spans": spans,
+            }]
+        }]
+    });
+    if let Ok(body) = serde_json::to_vec(&payload) {
+        let _ = http_with_timeout(timeout)
+            .post(&conn.trace_url())
+            .header("Content-Type", "application/json")
+            .header("Authorization", &format!("Bearer {}", conn.api_key))
+            .send(body);
+    }
+}
+
 /// Exports OTLP/HTTP JSON traces to `POST <ingest>/v1/traces`.
 pub fn export_otlp_traces(conn: &Connection, report: &Report) -> Result<usize, String> {
     conn.validate()?;

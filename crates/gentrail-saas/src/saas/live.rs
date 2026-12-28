@@ -2,8 +2,8 @@
 //! result with native session and call IDs can be joined to a historical call.
 use super::{
     Connection, DecideRequest, DecideResponse, SubagentMeta, attr_int, attr_str,
-    build_tool_observation_spans, decide_prepared, hex_id, http_with_timeout,
-    sanitize_decision_args, sanitize_tool_args, tool_observation_trace_id, unreachable_response,
+    build_tool_observation_spans, decide_prepared, fresh_id, hex_id, sanitize_decision_args,
+    sanitize_tool_args, send_live_spans, tool_observation_trace_id, unreachable_response,
 };
 use gentrail_core::{result_size::result_characters, risk::SentKinds};
 use serde::Deserialize;
@@ -53,12 +53,6 @@ pub struct Event<'a> {
 
 fn native_id(id: Option<&str>) -> Option<&str> {
     id.filter(|s| !s.trim().is_empty() && s.len() <= 256 && !s.chars().any(char::is_control))
-}
-
-pub(super) fn fresh_id() -> Option<String> {
-    let mut bytes = [0u8; 16];
-    getrandom::fill(&mut bytes).ok()?;
-    Some(bytes.iter().map(|b| format!("{b:02x}")).collect())
 }
 
 fn now_ns() -> u64 {
@@ -192,7 +186,7 @@ impl Event<'_> {
             now_ns(),
             &subagent,
         );
-        send(conn, &spans, HOOK_TIMEOUT);
+        send_live_spans(conn, &spans, HOOK_TIMEOUT);
     }
 }
 
@@ -254,7 +248,7 @@ pub(super) fn report_check(
     if decision == "BLOCK" {
         attrs.push(attr_int("aigentrail.invocation.blocks", 1));
     }
-    send(
+    send_live_spans(
         conn,
         &[json!({
             "name": name, "kind": 1, "traceId": req.invocation_id,
@@ -278,31 +272,5 @@ pub fn verify_reporting(conn: &Connection) -> Result<(), String> {
         // Another collector may refuse an empty batch after accepting the key.
         200..300 | 400 => Ok(()),
         status => Err(format!("live report check rejected with HTTP {status}")),
-    }
-}
-
-pub(super) fn send<T: serde::Serialize>(conn: &Connection, spans: &[T], timeout: Duration) {
-    let payload = json!({
-        "resourceSpans": [{
-            "resource": {
-                "attributes": [
-                    attr_str("service.name", "gentrail-local"),
-                    attr_str("service.version", env!("CARGO_PKG_VERSION")),
-                    attr_str("gentrail.agent_id", &conn.agent_id),
-                    attr_str("gentrail.client", &conn.client),
-                ]
-            },
-            "scopeSpans": [{
-                "scope": { "name": "gentrail.guard", "version": env!("CARGO_PKG_VERSION") },
-                "spans": spans,
-            }]
-        }]
-    });
-    if let Ok(body) = serde_json::to_vec(&payload) {
-        let _ = http_with_timeout(timeout)
-            .post(&conn.trace_url())
-            .header("Content-Type", "application/json")
-            .header("Authorization", &format!("Bearer {}", conn.api_key))
-            .send(body);
     }
 }

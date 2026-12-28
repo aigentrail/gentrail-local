@@ -1,3 +1,5 @@
+mod cycles;
+
 use serde::Deserialize;
 use std::collections::BTreeMap;
 use std::error::Error;
@@ -119,7 +121,12 @@ fn run() -> Result<()> {
             .collect();
         fs::write(CEILING, contents)?;
     }
-    println!("Slop: {} rules checked", counts.len());
+    let modules = cycles::check_workspace()?;
+    println!(
+        "Slop: {} rules checked, {} modules acyclic",
+        counts.len(),
+        modules
+    );
     Ok(())
 }
 

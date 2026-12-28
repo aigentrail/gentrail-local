@@ -8,7 +8,7 @@
 mod rules;
 mod task;
 
-use super::{Connection, attr_str, hex_id, http_with_timeout, live};
+use super::{Connection, attr_str, fresh_id, hex_id, http_with_timeout, send_live_spans};
 use rules::{Config, Mode, State, Verdict};
 use serde::{Deserialize, Serialize};
 use serde_json::json;
@@ -227,7 +227,7 @@ fn report(conn: &Connection, session: &str, tool: &str, verdict: &Verdict) {
     let spans: Vec<_> = stopped
         .chain(watched)
         .filter_map(|(control, mode, output)| {
-            let trace = live::fresh_id()?;
+            let trace = fresh_id()?;
             let name = control.describe();
             let input = json!({"gentrail_control": control.name(), "mode": mode, "tool": tool});
             let at = now_ns().to_string();
@@ -250,7 +250,7 @@ fn report(conn: &Connection, session: &str, tool: &str, verdict: &Verdict) {
         })
         .collect();
     if !spans.is_empty() {
-        live::send(conn, &spans, REPORT_TIMEOUT);
+        send_live_spans(conn, &spans, REPORT_TIMEOUT);
     }
 }
 

@@ -17,12 +17,13 @@
 //! It keeps no text, no ID and no path in plain form.
 
 use crate::history::History;
-use crate::records::{ParsedLine, Place, RecordState};
-use crate::scan::{
-    Budget, TranscriptFormat, excluded_entry, fingerprint, open_transcript, transcript_format,
-};
+use crate::records::{ParsedLine, Place, RecordState, is_uuid, plain};
 use crate::scope::Scope;
 use crate::source::Source;
+use crate::transcript_files::{
+    Budget, DEPTH_MAX, TranscriptFormat, excluded_entry, fingerprint, open_transcript,
+    transcript_format,
+};
 use cap_fs_ext::DirExt;
 use cap_std::fs::Dir;
 use chrono::{DateTime, Utc};
@@ -147,21 +148,6 @@ impl Line<'_> {
 }
 
 /// The text of a JSON string without escapes, which no ID has.
-pub(crate) fn plain(raw: Option<&RawValue>) -> Option<&str> {
-    raw?.get()
-        .strip_prefix('"')?
-        .strip_suffix('"')
-        .filter(|id| !id.is_empty() && !id.contains('\\'))
-}
-
-pub(crate) fn is_uuid(id: &str) -> bool {
-    id.len() == 36
-        && id.bytes().enumerate().all(|(at, byte)| match at {
-            8 | 13 | 18 | 23 => byte == b'-',
-            _ => byte.is_ascii_hexdigit(),
-        })
-}
-
 /// What a record is known by: its own ID, and the ID of the record it was copied
 /// from if the agent says so.
 type Keys = [Option<u64>; 2];
@@ -427,7 +413,7 @@ fn list(
             continue;
         };
         if metadata.is_dir() {
-            if depth < crate::scan::DEPTH_MAX
+            if depth < DEPTH_MAX
                 && let Ok(child) = directory.open_dir_nofollow(&name)
             {
                 list(&child, &path.join(&name), depth + 1, source, files, budget)?;

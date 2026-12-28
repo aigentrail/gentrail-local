@@ -9,7 +9,7 @@
 use super::{
     CollectContext, CollectTarget, CollectedImport, Connection, ProjectNames, SESSION_FOLDERS_MAX,
     fast_jsonl::{FastMessage, FastTimestamp},
-    hex_id, live, otlp_proto, process_jsonl_file,
+    hex_id, otlp_proto, process_jsonl_file, send_live_spans,
 };
 use gentrail_core::{
     agent::Agent,
@@ -208,7 +208,7 @@ pub fn report(home: &Path, agent: Agent, event: &[u8]) -> Option<()> {
         &otlp_proto::hex_encode(&found.span.trace_id),
     )
     .ok()?;
-    live::send(&conn, &[found.span], HTTP_TIMEOUT);
+    send_live_spans(&conn, &[found.span], HTTP_TIMEOUT);
     Some(())
 }
 

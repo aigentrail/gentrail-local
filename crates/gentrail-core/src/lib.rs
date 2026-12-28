@@ -63,6 +63,7 @@ pub mod test_output;
 #[doc(hidden)]
 pub mod test_signal;
 mod tokens;
+mod transcript_files;
 pub mod usage;
 pub mod verification;
 pub mod workspace_suggestions;

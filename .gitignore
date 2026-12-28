@@ -68,6 +68,7 @@
 !/tools/dst-query.sh
 !/tools/slop/BUILD.bazel
 !/tools/slop/Cargo.toml
+!/tools/slop/src/cycles.rs
 !/tools/slop/src/main.rs
 !/tools/smoke-onboarding.sh
 !/tools/sync-model-prices.sh

@@ -232,9 +232,24 @@ impl Fork {
     }
 }
 
+pub(crate) fn plain(raw: Option<&RawValue>) -> Option<&str> {
+    raw?.get()
+        .strip_prefix('"')?
+        .strip_suffix('"')
+        .filter(|id| !id.is_empty() && !id.contains('\\'))
+}
+
+pub(crate) fn is_uuid(id: &str) -> bool {
+    id.len() == 36
+        && id.bytes().enumerate().all(|(at, byte)| match at {
+            8 | 13 | 18 | 23 => byte == b'-',
+            _ => byte.is_ascii_hexdigit(),
+        })
+}
+
 /// The time in an ID of Codex, a UUID of version 7.
 fn id_time(raw: Option<&RawValue>) -> Option<i64> {
-    let id = crate::copies::plain(raw).filter(|id| crate::copies::is_uuid(id))?;
+    let id = plain(raw).filter(|id| is_uuid(id))?;
     if id.as_bytes()[14] != b'7' {
         return None;
     }

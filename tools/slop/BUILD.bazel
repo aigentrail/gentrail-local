@@ -6,7 +6,10 @@ VERSION = module_version()
 
 rust_binary(
     name = "slop",
-    srcs = ["src/main.rs"],
+    srcs = [
+        "src/cycles.rs",
+        "src/main.rs",
+    ],
     aliases = aliases(),
     crate_root = "src/main.rs",
     edition = "2024",
