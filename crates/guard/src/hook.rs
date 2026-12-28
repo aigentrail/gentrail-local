@@ -85,12 +85,14 @@ pub fn agy_for_agent(
         if let Some(parent_session) = payload
             .get("parentConversationId")
             .or_else(|| payload.get("parentSessionId"))
-            .filter(|v| !v.is_null())
+            // An ID of another type would make the whole event unreadable, and an
+            // unreadable event isn't checked.
+            .filter(|v| v.is_string())
             .or_else(|| {
                 // The same as `conversationId`, except in a subagent.
                 payload
                     .get("rootConversationId")
-                    .filter(|root| **root != payload["conversationId"])
+                    .filter(|root| root.is_string() && **root != payload["conversationId"])
             })
         {
             obj.insert("parent_session_id".to_owned(), parent_session.clone());
@@ -98,7 +100,7 @@ pub fn agy_for_agent(
         if let Some(parent_call) = call
             .get("parentToolCallId")
             .or_else(|| payload.get("parentToolCallId"))
-            .filter(|v| !v.is_null())
+            .filter(|v| v.is_string())
         {
             obj.insert("parent_tool_call_id".to_owned(), parent_call.clone());
         }

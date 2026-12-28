@@ -3839,6 +3839,34 @@ fn a_live_antigravity_call_has_the_ids_of_its_import() {
 }
 
 #[test]
+fn an_antigravity_call_is_checked_whatever_its_other_ids_are() {
+    let server = MockServer::start("agy-odd", "block");
+    let temp = tempfile::tempdir().unwrap();
+    connect(&server, temp.path(), Agent::Agy, "agy-odd");
+    for field in [
+        "rootConversationId",
+        "parentConversationId",
+        "parentToolCallId",
+    ] {
+        for odd in [json!(5), json!({}), json!([]), json!(true), Value::Null] {
+            let mut event = json!({
+                "hookEventName": "PreToolUse", "conversationId": "conversation",
+                "toolCall": {"id": "call", "name": "run_command", "args": {}},
+            });
+            event[field] = odd;
+            let answer = gentrail_local::hook::agy_for_agent(
+                &Scope::User,
+                Some(temp.path()),
+                Mode::Enforce,
+                Some(Agent::Agy),
+                &mut event.to_string().as_bytes(),
+            );
+            assert_eq!(answer["decision"], "deny", "{event}");
+        }
+    }
+}
+
+#[test]
 fn a_live_antigravity_call_keeps_its_id_if_the_history_cannot_answer() {
     let server = MockServer::start("agy-locked", "allow");
     let temp = tempfile::tempdir().unwrap();

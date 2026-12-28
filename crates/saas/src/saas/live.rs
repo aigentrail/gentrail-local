@@ -56,7 +56,7 @@ pub struct Event<'a> {
     /// The adapter for Antigravity sets it, which reports a failure apart from the
     /// result.
     #[serde(default)]
-    tool_failed: bool,
+    tool_failed: Value,
     /// Counted by the pi and omp extension, which never passes the result on.
     result_characters: Option<u64>,
 }
@@ -228,7 +228,7 @@ impl Event<'_> {
             return;
         }
         let is_error = self.hook_event_name == "PostToolUseFailure"
-            || self.tool_failed
+            || self.tool_failed == true
             || super::tool_failed(&self.tool_response);
         let ids = self.history_ids(home, agent).unwrap_or_else(|| HistoryIds {
             writer: session.to_owned(),
