@@ -4,6 +4,7 @@
 //! The web app of Gentrail finds them in the same way, and
 //! `tests/fixtures/risky_commands.json` is the same file there.
 
+use std::collections::HashMap;
 use std::sync::LazyLock;
 
 use regex::{Regex, RegexSet};
@@ -144,9 +145,11 @@ fn add_text(value: &Value, text: &mut String) {
 }
 
 fn without_documents(text: &str) -> String {
-    let mut lines = text.split('\n');
+    let mut lines = text.split('\n').enumerate();
+    // Look an end up once, because a text can start many documents without one.
+    let last: HashMap<_, _> = lines.clone().map(|(at, line)| (line.trim(), at)).collect();
     let mut kept = Vec::new();
-    while let Some(line) = lines.next() {
+    while let Some((at, line)) = lines.next() {
         kept.push(line);
         let end = SHELL
             .document
@@ -155,7 +158,8 @@ fn without_documents(text: &str) -> String {
         // Without its end the document could hide a command, so it stays.
         if let Some(end) = end
             && !SHELL.document_runs.is_match(line)
-            && let Some(length) = lines.clone().position(|line| line.trim() == end)
+            && last.get(end.as_str()).is_some_and(|last| *last > at)
+            && let Some(length) = lines.clone().position(|(_, line)| line.trim() == end)
         {
             lines.nth(length);
         }
@@ -250,6 +254,14 @@ impl SentKinds {
         Self(kinds)
     }
 
+    /// The names to send for a call. `None` if the history has no arguments,
+    /// because then nothing checked them.
+    pub fn names(tool: &str, input: Option<&Value>) -> Option<String> {
+        input
+            .filter(|input| !input.is_null())
+            .map(|input| Self::of(tool, input).to_string())
+    }
+
     /// Reads the arguments of a call from their JSON. `None` if they can't be
     /// read, because then nothing checked them. The text of a file, which can be
     /// long, is skipped.
@@ -266,7 +278,9 @@ impl SentKinds {
         }
         let reader = std::io::BufReader::new(reader);
         let input = if is_shell(tool) {
-            serde_json::from_reader(reader).ok()?
+            serde_json::from_reader(reader)
+                .ok()
+                .filter(|input: &Value| !input.is_null())?
         } else {
             let fields: Fields = serde_json::from_reader(reader).ok()?;
             serde_json::json!({"command": fields.command, "cmd": fields.cmd, "chars": fields.chars})
@@ -382,7 +396,9 @@ mod tests {
                 assert_eq!(read, Some(sent), "{tool} {input}");
             }
         }
-        assert_eq!(SentKinds::from_reader("Bash", &b"{\"command\":"[..]), None);
+        for unknown in ["{\"command\":", "null"] {
+            assert_eq!(SentKinds::from_reader("Bash", unknown.as_bytes()), None);
+        }
     }
 
     // Regression: The local history has rows with the five categories of earlier versions.
@@ -393,6 +409,16 @@ mod tests {
         let stored: crate::agent::Diagnostics = serde_json::from_value(row)?;
         assert_eq!(stored.risks, [1, 2, 3, 4, 5, 0, 0, 0]);
         Ok(())
+    }
+
+    // Regression: The time grew with the square of the documents without an end.
+    #[test]
+    fn unclosed_documents_are_read_once() {
+        let text = "cat <<EOFX > a\nrm -rf x\n".repeat(50_000);
+        let start = std::time::Instant::now();
+        let sent = SentKinds::of("Bash", &json!({"command": text})).to_string();
+        assert_eq!(sent, "destructive_shell");
+        assert!(start.elapsed().as_secs() < 20);
     }
 
     // Exhaustive: A mention never hides the command after it.

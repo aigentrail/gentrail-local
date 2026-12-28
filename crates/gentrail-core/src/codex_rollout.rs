@@ -173,7 +173,7 @@ impl Rollout {
                     let raw = ["input", "arguments", "action"]
                         .iter()
                         .find_map(|key| p.get(key).filter(|value| !value.is_null()));
-                    call[RISK_KINDS] = raw.map(|raw| SentKinds::of(name, raw).to_string()).into();
+                    call[RISK_KINDS] = SentKinds::names(name, raw).into();
                 }
                 Some(json!({"role": "assistant", "content": [call]}))
             }

@@ -927,7 +927,7 @@ impl<'a> JsonlSessionCollector<'a> {
                         let risks = if native {
                             block[rollout::RISK_KINDS].as_str().map(str::to_owned)
                         } else {
-                            raw_args.map(|args| SentKinds::of(name, args).to_string())
+                            SentKinds::names(name, raw_args)
                         };
                         let args = raw_args.map_or_else(
                             || json!({}),
@@ -1214,9 +1214,7 @@ pub(super) fn process_custom_jsonl_file(
                 }
                 let tool_input = record.tool_input;
                 session.record_tool_call_with(call_id, tool_name, at_ns, subagent.clone(), || {
-                    let risks = tool_input
-                        .filter(|_| parse_args)
-                        .map(|input| SentKinds::of(tool_name, input).to_string());
+                    let risks = SentKinds::names(tool_name, tool_input.filter(|_| parse_args));
                     let args = sanitize_custom_tool_input(ctx.client_name, parse_args, tool_input);
                     (args, risks)
                 });

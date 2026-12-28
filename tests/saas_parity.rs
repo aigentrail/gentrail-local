@@ -3518,6 +3518,15 @@ fn imports_name_the_kinds_of_risky_commands_that_the_upload_leaves_out() {
                     "content":[{"type":"toolCall","id":id,"name":"bash","arguments":{"command":command}}]}}),
             });
         }
+        // Nothing checked a call that was recorded without its arguments.
+        if matches!(agent, Agent::Claude | Agent::Pi | Agent::Omp) {
+            let block = json!({"type":"tool_use","id":"broken","name":"Bash","input":null});
+            lines.push(
+                json!({"type":"assistant","sessionId":"risks","timestamp":at,
+                "message":{"role":"assistant","content":[block]}}),
+            );
+            expected.insert("broken".to_owned(), None);
+        }
         if agent == Agent::Codex {
             let script = "await tools.exec_command({cmd:\"PRIVATE=1 git reset --hard\"});";
             lines.push(codex(
