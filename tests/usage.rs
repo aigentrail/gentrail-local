@@ -380,6 +380,105 @@ fn totals_match_the_source_records() {
     }
 }
 
+// Regression: One call with more than 100,000 prompt tokens had the short price.
+#[test]
+fn long_prompts_of_haiku_have_their_own_price_in_every_agent() {
+    let haiku = "claude-haiku-5-5";
+    let day = "2026-01-10T10:00:00Z";
+    let claude = |tokens: u64, id: &str| {
+        let usage = json!({"input_tokens":tokens - 80_000,"cache_read_input_tokens":60_000,
+            "cache_creation_input_tokens":20_000,"output_tokens":1000});
+        claude_turn(day, id, haiku, Some(usage)).to_vec()
+    };
+    let native = |tokens: u64, second: u32, id: &str| {
+        let usage = json!({"input":tokens - 80_000,"cacheRead":60_000,"cacheWrite":20_000,
+            "output":1000});
+        omp_answer(second, id, haiku, usage)
+    };
+    let context = || codex(day, "turn_context", json!({"model":haiku}));
+    let count = |total, last| codex_count("2026-01-10T10:00:01Z", total, last);
+    // 60,000 cached tokens at $0.01 or $0.05, 20,000 written ones at $0.125 or
+    // $0.625, the rest at $0.10 or $0.50, and 1000 at $0.50 or $2.50 per 1M.
+    let (short, long) = (5_600, 28_001);
+    let pi = ".pi/agent/sessions/shop/session.jsonl";
+    let omp = ".omp/agent/sessions/shop/session.jsonl";
+    let claude_path = ".claude/projects/shop/session.jsonl";
+    let codex_path = ".codex/sessions/2026/01/rollout-shop.jsonl";
+    let side = |tokens: u64| {
+        json!({"type":"model_usage","id":"side","timestamp":day,"purpose":"title","model":haiku,
+            "usage":{"input":tokens - 80_000,"cacheRead":60_000,"cacheWrite":20_000,"output":1000}})
+    };
+    for (name, path, records, micros) in [
+        ("claude", claude_path, claude(100_000, "a"), short),
+        ("claude", claude_path, claude(100_001, "a"), long),
+        // Together over the limit, but each call is below it.
+        (
+            "claude, two calls",
+            claude_path,
+            [claude(100_000, "a"), claude(100_000, "b")].concat(),
+            2 * short,
+        ),
+        ("pi", pi, vec![native(100_001, 1, "a")], long),
+        ("omp", omp, vec![native(100_001, 1, "a")], long),
+        (
+            "omp, two calls",
+            omp,
+            vec![native(100_000, 1, "a"), native(100_000, 2, "b")],
+            2 * short,
+        ),
+        (
+            "omp, beside the conversation",
+            omp,
+            vec![side(100_001)],
+            long,
+        ),
+        // 1000 answer tokens, and 100,001 or 200,000 for the prompt.
+        (
+            "codex",
+            codex_path,
+            vec![
+                context(),
+                count([100_001, 0, 1000], Some([100_001, 0, 1000])),
+            ],
+            52_501,
+        ),
+        // A difference between two totals can be more than one call.
+        (
+            "codex, totals only",
+            codex_path,
+            vec![
+                context(),
+                count([1000, 0, 0], Some([1000, 0, 0])),
+                count([201_000, 0, 1000], None),
+            ],
+            100 + 20_500,
+        ),
+    ] {
+        let home = tempfile::tempdir().unwrap();
+        write(home.path(), path, &records);
+        let report = scan_all_ways(home.path(), END);
+        let project = report.projects.values().next().unwrap();
+        assert_eq!(project.estimated_cost_micros, micros, "{name}");
+        let models: Vec<_> = project.models.iter().map(String::as_str).collect();
+        assert_eq!(models, [haiku], "{name}");
+    }
+
+    // A name with the mark for a long prompt is the same model.
+    let home = tempfile::tempdir().unwrap();
+    let tagged = json!({"input":10,"output":0});
+    let marked = omp_answer(3, "c", "claude-haiku-5-5:long-prompt", tagged);
+    let mut answers = [native(100_001, 1, "a"), marked];
+    for answer in &mut answers {
+        answer["message"]["stopReason"] = json!("stop");
+    }
+    write(home.path(), omp, &answers);
+    let report = scan_all_ways(home.path(), END);
+    let project = report.projects.values().next().unwrap();
+    assert_eq!(project.estimated_cost_micros, long + 5);
+    assert_eq!(project.models.len(), 1);
+    assert_eq!(project.call_outcomes.len(), 1);
+}
+
 #[test]
 fn supporting_requests_are_split_by_purpose_inside_the_totals() {
     let home = tempfile::tempdir().unwrap();

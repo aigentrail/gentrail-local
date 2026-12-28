@@ -61,6 +61,22 @@ fn parse_row(line: &'static str) -> Option<(&'static str, ModelPrice)> {
     fields.next().is_none().then_some((key, price))
 }
 
+const HAIKU: &str = "claude-haiku-5-5";
+/// Marks a call as one with a long prompt in the name of its model.
+const LONG_PROMPT_TAG: &str = ":long-prompt";
+/// The key for the calls of [`HAIKU`] with more prompt tokens than
+/// [`HAIKU_LONG_PROMPT_TOKENS`]. Workspaces use the same key and limit.
+const HAIKU_LONG_PROMPT: &str = "claude-haiku-5-5:long-prompt";
+const HAIKU_LONG_PROMPT_TOKENS: u64 = 100_000;
+/// <https://platform.claude.com/docs/en/about-claude/pricing> (read 2026-12-05).
+/// The synced table has one price for each model.
+const HAIKU_LONG_PROMPT_PRICE: ModelPrice = ModelPrice {
+    input: 0.5,
+    output: 2.5,
+    cache_read: 0.05,
+    cache_write: 0.625,
+};
+
 pub fn as_of() -> &'static str {
     table().as_of
 }
@@ -110,7 +126,7 @@ const ROUTE_PREFIXES: &[&str] = &[
     "qwen/",
     "zhipuai/",
 ];
-const ROUTE_SUFFIXES: &[&str] = &["-v1:0", "-v1", "@default", "-maas", ":long-prompt"];
+const ROUTE_SUFFIXES: &[&str] = &["-v1:0", "-v1", "@default", "-maas"];
 
 /// The first GPT-4o cost twice as much as the later `gpt-4o`, so its date must stay.
 const FIRST_GPT_4O: &str = "gpt-4o-2024-05-13";
@@ -121,10 +137,26 @@ const FIRST_GPT_4O: &str = "gpt-4o-2024-05-13";
 pub fn normalize(raw: &str) -> String {
     let lower = raw.trim().to_ascii_lowercase();
     let mut name = lower.split('[').next().unwrap_or_default();
+    let tagged = name.strip_suffix(LONG_PROMPT_TAG);
+    name = tagged.unwrap_or(name);
     while let Some(inner) = unwrap_route(name) {
         name = inner;
     }
+    // No other model has a price of its own for long prompts here.
+    if tagged.is_some() && is_haiku(name) {
+        name = HAIKU_LONG_PROMPT;
+    }
     name.to_owned()
+}
+
+/// Whether a name without routes is [`HAIKU`], which OpenRouter writes with a dot.
+fn is_haiku(name: &str) -> bool {
+    name == HAIKU || name == "claude-haiku-5.5"
+}
+
+/// The model without the mark for a long prompt, which is no model of its own.
+pub(crate) fn untagged(model: &str) -> &str {
+    model.strip_suffix(LONG_PROMPT_TAG).unwrap_or(model)
 }
 
 /// The name without one route part or date, or `None` when nothing is left to remove.
@@ -176,6 +208,9 @@ fn has_mixed_output(name: &str) -> bool {
 }
 
 fn find_exact(key: &str) -> Option<ModelPrice> {
+    if key == HAIKU_LONG_PROMPT {
+        return Some(HAIKU_LONG_PROMPT_PRICE);
+    }
     let prices = &table().prices;
     prices
         .binary_search_by_key(&key, |(k, _)| *k)
@@ -224,6 +259,22 @@ pub fn lookup(model: &str) -> Option<ModelPrice> {
         return find_exact(&dot_variant);
     }
     None
+}
+
+/// Like [`lookup`], for the tokens of one call. A total of several calls says
+/// nothing about the prompt of each, so it must not come here.
+pub fn lookup_call(model: &str, tokens: &Tokens) -> Option<ModelPrice> {
+    let prompt = tokens.total().saturating_sub(tokens.output);
+    if prompt > HAIKU_LONG_PROMPT_TOKENS && is_haiku(&normalize(model)) {
+        return Some(HAIKU_LONG_PROMPT_PRICE);
+    }
+    lookup(model)
+}
+
+/// Every list price that a call of `model` can have.
+pub(crate) fn all_prices(model: &str) -> impl Iterator<Item = ModelPrice> {
+    let long = is_haiku(&normalize(model)).then_some(HAIKU_LONG_PROMPT_PRICE);
+    lookup(model).into_iter().chain(long)
 }
 
 impl ModelPrice {
@@ -368,6 +419,44 @@ mod tests {
             assert_eq!(normalize(routed), plain);
             assert!(lookup(plain).is_some(), "{plain} has no price");
             assert_eq!(lookup(routed), lookup(plain), "{routed}");
+        }
+    }
+
+    // Regression: One call with a long prompt had the price of a short one.
+    #[test]
+    fn one_call_with_a_long_prompt_has_the_long_price() {
+        let long = Some(HAIKU_LONG_PROMPT_PRICE);
+        let short = lookup(HAIKU);
+        assert_ne!(short, long);
+        let prompt = |input, cache_read, cache_write| Tokens {
+            input,
+            // The answer is no part of the prompt.
+            output: 50_000,
+            cache_read,
+            cache_write,
+            cache_write_1h: cache_write / 2,
+        };
+        let (limit, over) = (prompt(0, 60_000, 40_000), prompt(1, 60_000, 40_000));
+        assert_eq!(lookup_call(HAIKU, &limit), short);
+        for name in [
+            HAIKU,
+            "claude-haiku-5-5[1m]",
+            "anthropic/claude-haiku-5.5",
+            "us.anthropic.claude-haiku-5-5-20261001-v1:0",
+        ] {
+            assert_eq!(lookup_call(name, &over), long, "{name}");
+        }
+        // $0.50, $2.50, $0.05, $0.625 and, for one hour, $1 per 1M.
+        let cost = long.map(|price| price.cost_micros(&over));
+        assert_eq!(cost, Some(1 + 125_000 + 3_000 + 12_500 + 20_000));
+        // The mark means the same without the counts, also behind a route.
+        assert_eq!(lookup("anthropic/claude-haiku-5-5:long-prompt"), long);
+        assert_eq!(lookup("anthropic/claude-haiku-5.5:long-prompt"), long);
+        assert_eq!(untagged("claude-haiku-5-5:long-prompt"), HAIKU);
+        // Other models have one price here.
+        for name in ["claude-haiku-4-5", "claude-sonnet-5-6", "gpt-6.2-sol"] {
+            assert_eq!(lookup_call(name, &prompt(900_000, 0, 0)), lookup(name));
+            assert_eq!(lookup(&format!("{name}:long-prompt")), lookup(name));
         }
     }
 

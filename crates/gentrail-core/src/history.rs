@@ -43,6 +43,16 @@ pub(crate) enum TailKind {
     },
 }
 
+impl TailKind {
+    /// How many bytes of the file were read.
+    pub(crate) fn offset(&self) -> u64 {
+        match self {
+            Self::JsonLines { offset, .. } => *offset,
+            Self::SqliteAgy { .. } => 0,
+        }
+    }
+}
+
 /// Content-free incremental resume checkpoint for an active transcript.
 #[derive(Clone, serde::Serialize, serde::Deserialize)]
 pub(crate) struct TailCursor {
@@ -50,6 +60,9 @@ pub(crate) struct TailCursor {
     pub analysis_version: String,
     pub kind: TailKind,
     pub attribution_selected: bool,
+    /// Names the records that were left out as copies.
+    #[serde(default)]
+    pub copied: String,
     pub core_counts: CoreCounts,
     pub pre_finish_coverage: Coverage,
     pub state: crate::records::RecordState,
@@ -223,6 +236,7 @@ impl History {
                 session_key TEXT PRIMARY KEY REFERENCES sessions ON DELETE CASCADE,
                 payload TEXT NOT NULL
             );
+            CREATE TABLE IF NOT EXISTS session_copies (session_key TEXT PRIMARY KEY, payload TEXT NOT NULL);
             CREATE INDEX IF NOT EXISTS sessions_revision ON sessions(revision);
             CREATE INDEX IF NOT EXISTS events_timestamp ON tool_events(session_key,timestamp);
         ")?;
@@ -308,6 +322,27 @@ impl History {
         (cursor.schema_version == TAIL_CURSOR_SCHEMA_VERSION
             && cursor.analysis_version == expected_analysis_version)
             .then_some(cursor)
+    }
+
+    /// Where the copied records of a session are, as `save_copies` stored it.
+    pub(crate) fn copies(&self, key: &str) -> Option<String> {
+        let mut stmt = self
+            .connection
+            .prepare_cached("SELECT payload FROM session_copies WHERE session_key = ?")
+            .ok()?;
+        stmt.query_row([key], |row| row.get(0)).ok()
+    }
+
+    pub(crate) fn save_copies(&self, key: &str, payload: &str) -> Result<(), String> {
+        let mut stmt = self
+            .connection
+            .prepare_cached(
+                "INSERT OR REPLACE INTO session_copies(session_key, payload) VALUES(?, ?)",
+            )
+            .map_err(|_| DATABASE_ERROR)?;
+        stmt.execute(params![key, payload])
+            .map_err(|_| DATABASE_ERROR)?;
+        Ok(())
     }
 
     pub(crate) fn save_tail_cursor(&self, key: &str, cursor: &TailCursor) -> Result<(), String> {

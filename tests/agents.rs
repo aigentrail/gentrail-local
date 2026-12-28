@@ -44,18 +44,25 @@ fn scan(home: &Path, end: &str) -> Result<(Value, Vec<u8>), Box<dyn std::error::
 #[test]
 fn pi_and_omp_both_layouts_and_credential_exclusion() -> Result<(), Box<dyn std::error::Error>> {
     let home = TempDir::new()?;
-    for root in [".pi/agent/sessions", ".config/pi/sessions"] {
+    // Another session has other IDs. The same file twice would count once.
+    for (root, id) in [(".pi/agent/sessions", "p"), (".config/pi/sessions", "q")] {
+        let session = include_str!("fixtures/pi.jsonl");
         install(
             home.path(),
             &format!("{root}/project/session.jsonl"),
-            include_bytes!("fixtures/pi.jsonl"),
+            session
+                .replace(r#""message","id":"p"#, &format!(r#""message","id":"{id}"#))
+                .as_bytes(),
         )?;
     }
-    for root in [".omp/agent/sessions", ".config/omp/sessions"] {
+    for (root, id) in [(".omp/agent/sessions", "o"), (".config/omp/sessions", "q")] {
+        let session = include_str!("fixtures/omp.jsonl");
         install(
             home.path(),
             &format!("{root}/project/session.jsonl"),
-            include_bytes!("fixtures/omp.jsonl"),
+            session
+                .replace(r#""message","id":"o"#, &format!(r#""message","id":"{id}"#))
+                .as_bytes(),
         )?;
     }
     for relative in [

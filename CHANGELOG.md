@@ -26,6 +26,31 @@ and this project adheres to
   as tasks, corrections or repeated prompts. A message that you write to an omp
   subagent yourself still counts. Workspaces also no longer start a new task for
   a message that omp writes itself.
+- `gentrail scan` counted work again when an agent copied it into a new session
+  file, as omp, pi, Codex and Claude Code do for a fork. A copied record now
+  counts once in tasks, tool calls, model calls, tokens, costs, repeated prompts
+  and findings, if its ID shows that it is a copy. What you ask in the fork
+  still counts. Gentrail compares the IDs of the records, never their text.
+  Copies without such an ID still count again, for example from older versions
+  of Codex. To find copies, the local store keeps hashes of some record and
+  session IDs. The next scan reads your sessions again. Workspaces still count
+  the token use of the copies again.
+- A Codex fork of a session with a subagent's header counted none of your
+  requests in it. The first header in the file now decides whose session it is.
+- `gentrail scan --scope repo` and `--scope dir` stopped with an error when a
+  Codex or Claude Code fork in the project had copied records from another
+  directory. The fork now belongs to the project by its own directory, and its
+  records from elsewhere are left out. If Gentrail can't tell whether a record
+  is a copy from elsewhere or your work in the fork, the coverage shows it.
+- The list price of a Claude Haiku 5.5 call with more than 100,000 prompt tokens
+  was too low, because the scan used the price for short prompts. Such calls now
+  cost what they cost in workspaces. The same goes for the cost that omp's
+  uploaded reports give for requests beside the conversation. A custom agent
+  doesn't say how many calls a count is for, so it keeps the price for short
+  prompts.
+- A request that starts with `/skill:<name>` in omp was not counted as a task,
+  and neither was one from a guest of a shared session or from a side question.
+  Each now counts as one task, in the scan and in workspaces.
 
 ## [0.8.16] - 2026-12-27
 

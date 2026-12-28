@@ -37,17 +37,20 @@ const SPEND_MICROS_MIN: u64 = 25_000_000;
 const SESSION_ROWS_MAX: usize = 10;
 
 impl Session {
-    /// The list price of each model in the session, to see later if it changed.
+    /// The list prices of each model in the session, to see later if they changed.
     pub(crate) fn prices(&self) -> impl Iterator<Item = (String, String)> {
         self.models.iter().filter_map(|model| {
-            let price = crate::model_prices::lookup(model)?;
-            let rates = [
-                price.input,
-                price.output,
-                price.cache_read,
-                price.cache_write,
-            ];
-            Some((model.clone(), format!("{rates:?}")))
+            let rates: Vec<_> = crate::model_prices::all_prices(model)
+                .flat_map(|price| {
+                    [
+                        price.input,
+                        price.output,
+                        price.cache_read,
+                        price.cache_write,
+                    ]
+                })
+                .collect();
+            (!rates.is_empty()).then(|| (model.clone(), format!("{rates:?}")))
         })
     }
 }

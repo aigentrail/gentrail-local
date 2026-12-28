@@ -28,6 +28,9 @@ pub(crate) struct Response {
     pub routine: Option<bool>,
     /// Set only for a request beside the conversation. See `supporting_purpose`.
     pub purpose: Option<String>,
+    /// Whether these can be the tokens of several calls. Their prompts are unknown.
+    #[serde(default)]
+    pub several_calls: bool,
 }
 
 const MODELS_MAX: usize = 32;
@@ -93,7 +96,11 @@ impl Response {
             .cache_write_tokens
             .saturating_add(self.tokens.cache_write);
         let model = self.model.as_deref().unwrap_or_default();
-        let price = model_prices::lookup(model);
+        let price = if self.several_calls {
+            model_prices::lookup(model)
+        } else {
+            model_prices::lookup_call(model, &self.tokens)
+        };
         let cost = request_cost_micros(self.recorded_micros, price.as_ref(), &self.tokens);
         if let Some(purpose) = &self.purpose {
             let known = &mut session.supporting;
@@ -213,6 +220,7 @@ impl ProjectMetrics {
     pub(crate) fn count_call(&mut self, model: Option<&str>, failed: bool) {
         let known = &mut self.call_outcomes;
         let model = model
+            .map(model_prices::untagged)
             .filter(|model| known.len() < MODELS_MAX || known.contains_key(*model))
             .unwrap_or(UNKNOWN_MODEL);
         known

@@ -56,9 +56,11 @@ by calls.
 
 **Spend is an estimate.** Gentrail reads token counts from the agent logs. It
 uses the cost that the agent recorded, or else the list price of the model.
-Discounts and subscriptions aren’t included. `unknown` means that the logs have
-no token counts or that the model has no list price. A `+` after a total marks a
-minimum, and a note says what is missing.
+Discounts and subscriptions aren’t included. A long prompt has its higher list
+price only for Claude Haiku 5.5, and the usual price for other models and for
+custom agents. `unknown` means that the logs have no token counts or that the
+model has no list price. A `+` after a total marks a minimum, and a note says
+what is missing.
 
 **Potential savings have three parts that you can check.** The text output, the
 terminal UI and `usage.potential_savings_parts` in `scan --json` list them. They
@@ -846,7 +848,8 @@ ways. These differences are normal:
 | ----------------------------------- | ------------------------------------------------------------------------------ | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
 | Which activity                      | The session files in the folders that you scan, for the 30 days up to the scan | Only what was sent: the history that you imported and the reports of connected hooks, up to the last update of the page                                                       |
 | Sessions                            | A subagent with its own session file is a session                              | A subagent is part of the session that started it                                                                                                                             |
-| Tasks                               | Each of your prompts                                                           | Each prompt with recorded token use                                                                                                                                           |
+| Tasks                               | Each of your prompts, also `/skill:<name>` in omp                              | Each prompt with recorded token use                                                                                                                                           |
+| Copies in a fork                    | Counted once, as long as the agent recorded IDs or turns                       | The token use that a fork copied counts again                                                                                                                                 |
 | Tokens                              | With the requests that omp makes beside the conversation, such as for titles   | Without them                                                                                                                                                                  |
 | Spend                               | The cost that the agent recorded, or else the list price                       | Always the list price. A model without one has no cost                                                                                                                        |
 | Cache writes in the spend           | The list price of a cache write, or the input price if there is none           | 1.25 times the input price, or the input price for OpenAI models                                                                                                              |
@@ -855,7 +858,7 @@ ways. These differences are normal:
 | Risky commands in long text         | The whole command is checked                                                   | Only the sent part is checked: up to 400 characters, without long quoted text and heredocs. An import leaves out Codex `exec` scripts. With `--strip-args` nothing is checked |
 | Personal data                       | Tool outputs with a match, also email addresses                                | Card numbers, IDs and secrets in the calls that were sent, but no email addresses                                                                                             |
 | Failed model calls                  | All that the agent recorded                                                    | Failures after the last answer of a session are missing until the session goes on                                                                                             |
-| Extra requests and approvals of omp | All in the session files, also those that a fork copied                        | Without copies in a fork, and without those after the last answer of a session until it goes on, so it says "at least"                                                        |
+| Extra requests and approvals of omp | All in the session files, without copies in a fork                             | Without copies in a fork, and without those after the last answer of a session until it goes on, so it says "at least"                                                        |
 | Reasons for failed tool calls       | Read from the output                                                           | Often not recorded, because the output isn't sent                                                                                                                             |
 
 ### Risky actions

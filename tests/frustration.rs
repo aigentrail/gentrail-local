@@ -223,6 +223,10 @@ fn only_requests_from_a_person_are_tasks() -> Result<(), Box<dyn std::error::Err
             .extend(extra.as_object().unwrap().clone());
         json!({"type":"message","timestamp":at,"message":message})
     };
+    let skill = |kind: &str, who: &str, details: Value| {
+        json!({"type":"custom_message","timestamp":at,"customType":kind,"display":true,
+            "attribution":who,"content":"The text of the skill","details":details})
+    };
     let codex = |source: Value| json!({"type":"session_meta","timestamp":at,"payload":{"id":"c","source":source}});
     let codex_said = || json!({"type":"event_msg","timestamp":at,"payload":{"type":"user_message","message":"No, try again"}});
     let folder = ".omp/agent/sessions/demo/2026-01-10T00-00-00-000Z_main";
@@ -318,6 +322,48 @@ fn only_requests_from_a_person_are_tasks() -> Result<(), Box<dyn std::error::Err
             )],
             2,
             1,
+        ),
+        (
+            "requests that omp stores with a kind of their own",
+            "omp",
+            vec![(
+                format!("{folder}.jsonl"),
+                vec![
+                    header(json!({})),
+                    skill(
+                        "skill-prompt",
+                        "user",
+                        json!({"name":"deploy","args":"now"}),
+                    ),
+                    // Only the request is the same, the text of the skill isn't.
+                    skill(
+                        "skill-prompt",
+                        "user",
+                        json!({"prompt":"/skill:deploy now"}),
+                    ),
+                    skill("collab-prompt", "user", json!({"from":"guest"})),
+                    skill("btw-inject", "user", Value::Null),
+                    // omp and its extensions add these on their own.
+                    skill("skill-prompt", "agent", json!({"name":"deploy"})),
+                    skill("ultrathink-notice", "user", Value::Null),
+                    skill("async-result", "agent", json!({"jobs":[]})),
+                ],
+            )],
+            4,
+            2,
+        ),
+        (
+            "a skill that omp loads for a helper",
+            "omp",
+            vec![(
+                format!("{folder}/One.jsonl"),
+                vec![
+                    header(json!({})),
+                    skill("skill-prompt", "agent", json!({"name":"deploy"})),
+                ],
+            )],
+            0,
+            0,
         ),
         (
             "a helper of Codex",

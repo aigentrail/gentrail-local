@@ -97,6 +97,7 @@ fn project_attribution_never_replays_a_preamble(tc: hegel::TestCase) {
             &mut 0,
             &scope,
             None,
+            &Default::default(),
         )?;
         Ok::<_, String>(report)
     };
@@ -241,6 +242,7 @@ fn line_framing_and_record_budget() -> Result<(), Box<dyn std::error::Error>> {
             &mut 0,
             &Scope::User,
             None,
+            &Default::default(),
         )?;
         assert_eq!(report.claude.tasks, 1);
     }
@@ -259,6 +261,7 @@ fn line_framing_and_record_budget() -> Result<(), Box<dyn std::error::Error>> {
                 &mut 0,
                 &Scope::User,
                 None,
+                &Default::default(),
             )?;
             assert_eq!(
                 report
@@ -314,6 +317,7 @@ fn oversized_records_resume_at_line_boundaries_without_bridging_calls()
             &mut 0,
             &Scope::User,
             None,
+            &Default::default(),
         )?;
         assert_eq!(report.claude.tasks, 1);
         assert_eq!(report.claude.tool_calls, 1);
@@ -360,6 +364,7 @@ fn bounded_scope_files_are_excluded_atomically() -> Result<(), Box<dyn std::erro
             &mut total_bytes,
             &scope,
             None,
+            &Default::default(),
         )?;
         assert_eq!(
             report.claude.tasks, 7,

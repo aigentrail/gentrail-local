@@ -107,6 +107,27 @@ pub struct RecordState {
     pub(crate) base_history_len: usize,
     #[serde(skip)]
     pub(crate) modified_history_indices: Vec<usize>,
+    /// Set for a record that another session file already has.
+    #[serde(skip)]
+    pub(crate) is_copy: bool,
+    /// The copied calls whose result is still to come.
+    #[serde(default)]
+    copied_calls: std::collections::BTreeSet<u64>,
+    /// Codex: set after the header that names the session of the file.
+    #[serde(default)]
+    named: bool,
+    /// The rest is only set in a scan of one project. Codex: the session of the
+    /// file, by its first header.
+    #[serde(default)]
+    first_session: Option<u64>,
+    /// Whether the file has records of another session.
+    #[serde(default)]
+    is_fork: bool,
+    /// Whether the last directory in a fork is outside of the project.
+    #[serde(default)]
+    is_away: bool,
+    #[serde(default)]
+    fork: Fork,
     source: Option<Source>,
     timestamp: Option<DateTime<Utc>>,
     history_risk_adjustment: i64,
@@ -152,8 +173,82 @@ pub struct RecordState {
     outcomes: std::collections::VecDeque<u64>,
 }
 
+/// What the directory of a record means for a scan of one project.
+pub(crate) enum Place {
+    /// It says whether the file belongs to the project.
+    Decides(Option<bool>),
+    /// The record belongs to work elsewhere, which a fork brought along.
+    Away,
+    /// The same, but it could also be the first work in the fork.
+    Unclear,
+}
+
+/// Codex writes the copies all at once when it makes a fork. A record this much
+/// later is the fork's own.
+const FORK_MS_MAX: i64 = 5_000;
+/// Most forks take less time than this, so nothing is unclear before.
+const FORK_MS_USUAL: i64 = 1_000;
+
+/// What tells the copies in a Codex fork from its own records.
+#[derive(Default, Clone, Serialize, Deserialize)]
+struct Fork {
+    /// When the header was written.
+    written: Option<i64>,
+    /// When the session began, by its ID.
+    began: Option<i64>,
+    /// Whether the open turn began in a session before.
+    copied_turn: bool,
+    /// Set after the last copy.
+    is_past_copies: bool,
+}
+
+impl Fork {
+    /// Reads the next record after the header. Returns whether it is a copy, or
+    /// `None` if nothing shows it.
+    fn is_copy(&mut self, entry: &Entry) -> Option<bool> {
+        if self.is_past_copies {
+            return Some(false);
+        }
+        let payload = entry.payload.as_ref();
+        let turn = payload.and_then(|payload| id_time(payload.turn_id));
+        let own_turn = turn.zip(self.began).map(|(turn, began)| turn >= began);
+        if let Some(own) = own_turn {
+            self.copied_turn = !own;
+        }
+        let copied_turn = self.copied_turn;
+        let kind = payload.and_then(|payload| payload.kind.as_deref());
+        if matches!(
+            kind,
+            Some("task_complete" | "turn_complete" | "turn_aborted")
+        ) {
+            self.copied_turn = false;
+        }
+        if copied_turn {
+            return Some(true);
+        }
+        let after = entry.timestamp?.timestamp_millis() - self.written?;
+        self.is_past_copies = own_turn == Some(true) || after > FORK_MS_MAX;
+        (self.is_past_copies || after <= FORK_MS_USUAL).then_some(!self.is_past_copies)
+    }
+}
+
+/// The time in an ID of Codex, a UUID of version 7.
+fn id_time(raw: Option<&RawValue>) -> Option<i64> {
+    let id = crate::copies::plain(raw).filter(|id| crate::copies::is_uuid(id))?;
+    if id.as_bytes()[14] != b'7' {
+        return None;
+    }
+    i64::from_str_radix(&format!("{}{}", &id[..8], &id[9..13]), 16).ok()
+}
+
 /// Records of the same response are close together, even with parallel subagents.
 const RESPONSES_MAX: usize = 32;
+
+fn call_key(id: &str) -> u64 {
+    let digest = Sha256::digest(id.as_bytes());
+    u64::from_le_bytes(std::array::from_fn(|index| digest[index]))
+}
+
 /// The model name on messages that Claude Code writes itself, without a request.
 const SYNTHETIC_MODEL: &str = "<synthetic>";
 
@@ -390,6 +485,11 @@ struct Payload<'a> {
     // Raw: another kind of payload can give `id` any shape.
     #[serde(borrow)]
     id: Option<&'a RawValue>,
+    // Only in the header of a Codex session.
+    #[serde(borrow)]
+    forked_from_id: Option<&'a RawValue>,
+    #[serde(borrow)]
+    turn_id: Option<&'a RawValue>,
     #[serde(borrow)]
     cwd: Option<&'a RawValue>,
 }
@@ -448,10 +548,18 @@ pub(crate) struct Entry<'a> {
     // result or a queued message holds beside its text.
     #[serde(borrow)]
     subtype: Option<&'a RawValue>,
+    // omp: who sent a message that has its own kind, and its text.
+    #[serde(borrow)]
+    attribution: Option<&'a RawValue>,
+    #[serde(borrow)]
+    content: Option<&'a RawValue>,
     #[serde(rename = "isCompactSummary", borrow)]
     is_compact_summary: Option<&'a RawValue>,
     #[serde(borrow)]
     uuid: Option<&'a RawValue>,
+    // Which record Claude Code's SDK copied into a fork.
+    #[serde(rename = "forkedFrom", borrow)]
+    forked_from: Option<&'a RawValue>,
     // The record before this one. `null` stands for the start.
     #[serde(rename = "parentUuid", borrow, deserialize_with = "present_raw")]
     parent_uuid: Option<&'a RawValue>,
@@ -494,6 +602,79 @@ impl<'a> Entry<'a> {
             Source::Pi | Source::Omp if self.kind.as_deref() == Some("session") => self.cwd.clone(),
             Source::Codex | Source::Pi | Source::Omp | Source::Agy => None,
         })
+    }
+
+    /// Whether an agent says that it copied this record from another session.
+    pub(crate) fn names_origin(&self) -> bool {
+        raw_value(self.forked_from).is_some_and(|origin| !origin.is_null())
+    }
+
+    /// Names each call in the record with true, and each call that it has a result
+    /// for with false.
+    pub(crate) fn each_call(&self, mut step: impl FnMut(u64, bool)) {
+        let mut step = |id: Option<&str>, asks: bool| {
+            if let Some(id) = id {
+                step(call_key(id), asks);
+            }
+        };
+        if let Some(message) = &self.message {
+            step(message.tool_call_id.as_deref(), false);
+            if let Some(Content::Blocks(blocks)) = message.content.map(Content::parse) {
+                for block in blocks.iter().flatten() {
+                    match block.kind.as_deref() {
+                        Some("tool_use" | "toolCall") => step(block.id.as_deref(), true),
+                        Some("tool_result") => step(block.tool_use_id.as_deref(), false),
+                        _ => {}
+                    }
+                }
+            }
+        } else if let Some(payload) = &self.payload {
+            match payload.kind.as_deref() {
+                Some("function_call" | "custom_tool_call" | "local_shell_call") => {
+                    step(payload.call_id.as_deref(), true);
+                }
+                Some("function_call_output" | "custom_tool_call_output") => {
+                    step(payload.call_id.as_deref(), false);
+                }
+                _ => {}
+            }
+        }
+    }
+
+    /// The answer of the model that the record is a part of. Claude Code writes one
+    /// answer as several records.
+    pub(crate) fn response(&self) -> Option<u64> {
+        let id = self.message.as_ref()?.id?;
+        Some(call_key(id.get()))
+    }
+
+    /// The request that a person sent to omp in another way than as a message: with
+    /// `/skill:<name>`, as a guest of a shared session, or from a side question. omp
+    /// writes no user message for these.
+    fn sent_request(&self, source: Source) -> Option<String> {
+        if source != Source::Omp
+            || self.kind.as_deref() != Some("custom_message")
+            || self.attribution?.get() != "\"user\""
+        {
+            return None;
+        }
+        let skill = match self.custom_type?.get() {
+            "\"skill-prompt\"" => true,
+            "\"collab-prompt\"" | "\"btw-inject\"" => false,
+            _ => return None,
+        };
+        // The text of a skill is mostly the skill, not what the person typed.
+        if skill && let Some(details) = raw_value(self.details) {
+            let part = |name: &str| details[name].as_str().filter(|text| !text.is_empty());
+            if let Some(prompt) = part("prompt") {
+                return Some(prompt.to_owned());
+            }
+            if let Some(name) = part("name") {
+                let arguments = part("args").unwrap_or_default();
+                return Some(format!("/skill:{name} {arguments}").trim_end().to_owned());
+            }
+        }
+        Some(self.content.map(Content::parse)?.text().into_owned())
     }
 
     /// Whether the texts before this record left the context of the model.
@@ -643,6 +824,78 @@ impl RecordState {
         self.repeats.forget_texts();
     }
 
+    /// Whether a subagent has this record, as far as its file says so up to here.
+    pub(crate) fn is_subagent_record(&mut self, entry: &Entry, source: Source) -> bool {
+        if source == Source::Claude {
+            return entry.is_sidechain == Some(true);
+        }
+        let header = matches!(entry.kind.as_deref(), Some("session" | "session_meta"));
+        if header && !std::mem::replace(&mut self.named, true) {
+            self.identify(entry, source);
+        }
+        self.checks.is_subagent()
+    }
+
+    /// Decides for a scan of one project what the directory of a record says.
+    /// `included` is whether it is in the project, `None` for a record without one.
+    ///
+    /// A fork brings directories of the sessions it was copied from. They say
+    /// nothing about the fork, only where the records up to the next directory
+    /// belong. What is outside is left out like a copy. After the last copy, the
+    /// fork's own header counts again until there is a new directory.
+    pub(crate) fn place_in_scope(
+        &mut self,
+        entry: &Entry,
+        source: Source,
+        included: Result<Option<bool>, String>,
+    ) -> Result<Place, String> {
+        match source {
+            Source::Codex if entry.kind.as_deref() == Some("session_meta") => {
+                let payload = entry.payload.as_ref();
+                let id = payload.and_then(|payload| payload.id);
+                let id = call_key(id.map_or("", RawValue::get));
+                let Some(first) = self.first_session else {
+                    self.first_session = Some(id);
+                    let from = payload.and_then(|payload| payload.forked_from_id);
+                    self.is_fork = raw_value(from).is_some_and(|from| !from.is_null());
+                    self.fork.written = entry.timestamp.map(|time| time.timestamp_millis());
+                    self.fork.began = id_time(payload.and_then(|payload| payload.id));
+                    // The session's own header, which decides about the file.
+                    return included.map(Place::Decides);
+                };
+                self.is_fork |= id != first;
+            }
+            Source::Claude => self.is_fork |= entry.names_origin(),
+            _ => {}
+        }
+        if !self.is_fork {
+            return included.map(Place::Decides);
+        }
+        // Nobody can fix the directory of a copy, so an unclear one is outside too.
+        let included = included.unwrap_or(Some(false));
+        let was_past = self.fork.is_past_copies;
+        let copy = if source == Source::Codex {
+            self.fork.is_copy(entry)
+        } else {
+            Some(true)
+        };
+        if let Some(inside) = included {
+            self.is_away = !inside;
+        } else if copy == Some(false) && !was_past {
+            self.is_away = false;
+        }
+        Ok(match (self.is_away, copy) {
+            (false, _) => Place::Decides(included),
+            (true, None) if included.is_none() => Place::Unclear,
+            (true, _) => Place::Away,
+        })
+    }
+
+    /// Whether the last directory in the file was one outside of the project.
+    pub(crate) fn is_away(&self) -> bool {
+        self.is_away
+    }
+
     pub(crate) fn mark_subagent(&mut self) {
         self.saw_sidechain = true;
     }
@@ -665,6 +918,7 @@ impl RecordState {
     pub(crate) fn after_unreadable(&self) -> Self {
         Self {
             checks: self.checks.next_part(),
+            named: self.named,
             ..Self::default()
         }
     }
@@ -825,13 +1079,23 @@ impl RecordState {
             return Ok(());
         };
         self.timestamp = Some(timestamp);
-        self.identify(&entry, source);
-        let in_window = timestamp >= report.window_start && timestamp < report.window_end_exclusive;
-        // Running totals need the records before the window as their baseline.
-        if source == Source::Codex {
-            self.observe_rollout(raw, &entry, in_window);
+        // A fork of Codex copies the headers of the sessions above it after its own.
+        let foreign = source == Source::Codex
+            && entry.kind.as_deref() == Some("session_meta")
+            && std::mem::replace(&mut self.named, true);
+        if !foreign && !self.is_copy {
+            self.identify(&entry, source);
         }
-        if !in_window {
+        let in_window = timestamp >= report.window_start && timestamp < report.window_end_exclusive;
+        let counts_here = in_window && !self.is_copy;
+        // Running totals need the records that don't count here as their baseline.
+        if source == Source::Codex {
+            self.observe_rollout(raw, &entry, counts_here);
+        }
+        if self.is_copy {
+            self.follow_copied_calls(&entry);
+        }
+        if !counts_here {
             self.frustration = Default::default();
             self.sequence.break_chain();
             return Ok(());
@@ -869,7 +1133,8 @@ impl RecordState {
                 .parent_tool_call_id
                 .as_deref()
                 .is_some_and(|s| !s.trim().is_empty())
-            || (entry.kind.as_deref() == Some("session_meta")
+            || (!foreign
+                && entry.kind.as_deref() == Some("session_meta")
                 && entry.payload.as_ref().is_some_and(|p| {
                     p.parent_thread_id
                         .as_deref()
@@ -901,7 +1166,12 @@ impl RecordState {
             } else if source == Source::Omp && entry.kind.as_deref() == Some("custom") {
                 self.observe_approval(&entry);
             } else if source == Source::Omp && entry.kind.as_deref() == Some("custom_message") {
-                self.observe_jobs(&entry);
+                if let Some(text) = entry.sent_request(source) {
+                    counts.tasks += 1;
+                    self.observe_prompt(&text, true, timestamp, counts);
+                } else {
+                    self.observe_jobs(&entry);
+                }
             }
             return Ok(());
         }
@@ -1013,6 +1283,18 @@ impl RecordState {
         Ok(())
     }
 
+    /// Remembers the copied calls without a result. The fork can still get one, and
+    /// the file of the original counts the call.
+    fn follow_copied_calls(&mut self, entry: &Entry) {
+        entry.each_call(|id, asks| {
+            if !asks {
+                self.copied_calls.remove(&id);
+            } else if self.copied_calls.len() < PENDING_MAX {
+                self.copied_calls.insert(id);
+            }
+        });
+    }
+
     /// Adds the usage of a Claude, pi or omp record.
     fn observe_response(&mut self, entry: &Entry, content: Option<&Content>, source: Source) {
         let hash = |parts: &[&str]| {
@@ -1054,6 +1336,7 @@ impl RecordState {
                     purpose: Some(crate::usage::supporting_purpose(
                         raw_value(entry.purpose).as_ref().and_then(Value::as_str),
                     )),
+                    several_calls: false,
                 });
             }
             return;
@@ -1090,6 +1373,7 @@ impl RecordState {
             recorded_micros: usage.map_or(0, Usage::recorded_micros),
             routine: only_routine_tools(content),
             purpose: None,
+            several_calls: false,
         });
     }
 
@@ -1130,6 +1414,8 @@ impl RecordState {
             self.respond(Response {
                 model: model_name(message["model"].as_str()),
                 tokens,
+                // Only the difference of two totals is left then.
+                several_calls: !record["payload"]["info"]["last_token_usage"].is_object(),
                 ..Response::default()
             });
         }
@@ -1219,7 +1505,7 @@ impl RecordState {
                     entry.id,
                     entry.parent_id,
                     message && role == Some("assistant"),
-                    message && role == Some("user"),
+                    (message && role == Some("user")) || entry.sent_request(source).is_some(),
                 )
             }
             Source::Codex | Source::Agy => return,
@@ -1422,7 +1708,8 @@ impl RecordState {
         if let Some(model) = &response.model
             && self.session_metrics.models.len() < 8
         {
-            self.session_metrics.models.insert(model.clone());
+            let name = crate::model_prices::untagged(model);
+            self.session_metrics.models.insert(name.to_owned());
         }
         let same = self
             .responses
@@ -1817,6 +2104,10 @@ impl RecordState {
         counts: &mut Counts,
         coverage: &mut Coverage,
     ) -> Result<(), String> {
+        // The original has the call. Only the text of the result is new.
+        if !self.copied_calls.is_empty() && self.copied_calls.remove(&call_key(id)) {
+            return self.count_output(text, counts);
+        }
         // Attribute the result to the original call, not the result's date.
         if let Some(failed) = failed
             && let Some(call) = self
