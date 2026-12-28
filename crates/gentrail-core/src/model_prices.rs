@@ -143,10 +143,15 @@ pub fn normalize(raw: &str) -> String {
         name = inner;
     }
     // No other model has a price of its own for long prompts here.
-    if tagged.is_some() && name == HAIKU {
+    if tagged.is_some() && is_haiku(name) {
         name = HAIKU_LONG_PROMPT;
     }
     name.to_owned()
+}
+
+/// Whether a name without routes is [`HAIKU`], which OpenRouter writes with a dot.
+fn is_haiku(name: &str) -> bool {
+    name == HAIKU || name == "claude-haiku-5.5"
 }
 
 /// The model without the mark for a long prompt, which is no model of its own.
@@ -260,7 +265,7 @@ pub fn lookup(model: &str) -> Option<ModelPrice> {
 /// nothing about the prompt of each, so it must not come here.
 pub fn lookup_call(model: &str, tokens: &Tokens) -> Option<ModelPrice> {
     let prompt = tokens.total().saturating_sub(tokens.output);
-    if prompt > HAIKU_LONG_PROMPT_TOKENS && normalize(model) == HAIKU {
+    if prompt > HAIKU_LONG_PROMPT_TOKENS && is_haiku(&normalize(model)) {
         return Some(HAIKU_LONG_PROMPT_PRICE);
     }
     lookup(model)
@@ -268,7 +273,7 @@ pub fn lookup_call(model: &str, tokens: &Tokens) -> Option<ModelPrice> {
 
 /// Every list price that a call of `model` can have.
 pub(crate) fn all_prices(model: &str) -> impl Iterator<Item = ModelPrice> {
-    let long = (normalize(model) == HAIKU).then_some(HAIKU_LONG_PROMPT_PRICE);
+    let long = is_haiku(&normalize(model)).then_some(HAIKU_LONG_PROMPT_PRICE);
     lookup(model).into_iter().chain(long)
 }
 
@@ -436,6 +441,7 @@ mod tests {
         for name in [
             HAIKU,
             "claude-haiku-5-5[1m]",
+            "anthropic/claude-haiku-5.5",
             "us.anthropic.claude-haiku-5-5-20261001-v1:0",
         ] {
             assert_eq!(lookup_call(name, &over), long, "{name}");
@@ -445,6 +451,7 @@ mod tests {
         assert_eq!(cost, Some(1 + 125_000 + 3_000 + 12_500 + 20_000));
         // The mark means the same without the counts, also behind a route.
         assert_eq!(lookup("anthropic/claude-haiku-5-5:long-prompt"), long);
+        assert_eq!(lookup("anthropic/claude-haiku-5.5:long-prompt"), long);
         assert_eq!(untagged("claude-haiku-5-5:long-prompt"), HAIKU);
         // Other models have one price here.
         for name in ["claude-haiku-4-5", "claude-sonnet-5-6", "gpt-6.2-sol"] {
