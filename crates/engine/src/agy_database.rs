@@ -854,8 +854,8 @@ pub fn read_trajectory_id_for_db(path: &Path) -> Option<String> {
 
 /// The session IDs that an import gives these conversations, for a hook. A hook
 /// names a conversation by the name of its file, and an import by the trajectory
-/// ID in it. Returns `None` for a conversation whose file is missing, locked, in
-/// recovery or slow to read. Never copies a file, and never waits for longer than
+/// ID in it. Returns `None` for a conversation whose file is missing, locked or slow
+/// to read. Never copies a file, and never waits for longer than
 /// `HOOK_WAIT`.
 pub fn trajectory_ids_for_hook(
     home: &Path,
@@ -896,9 +896,15 @@ fn hook_trajectory_id(home: &Path, conversation: &str) -> Option<String> {
             if !fs::symlink_metadata(&path).is_ok_and(|meta| meta.is_file()) {
                 continue;
             }
+            let writing = has_open_journal(&path).ok()?;
             let (connection, watchdog) = open_for_hook(&path)?;
-            let (id, _) =
+            let (id, cascade) =
                 read_trajectory_ids(&connection, &watchdog, conversation.to_owned()).ok()?;
+            // Half of a transaction can be in the file. The ID stays the same for a
+            // whole conversation, so take it if the row names this one.
+            if writing && cascade.as_deref() != Some(conversation) {
+                return None;
+            }
             // Copies in two folders can only name the session if they agree.
             if found.as_ref().is_some_and(|found| *found != id) {
                 return None;
@@ -916,9 +922,6 @@ fn open_for_hook(path: &Path) -> Option<(Connection, Arc<AtomicU32>)> {
         Ok(meta) => meta.is_file().then_some(meta.len()),
         Err(error) => (error.kind() == io::ErrorKind::NotFound).then_some(0),
     };
-    if has_open_journal(path).ok()? {
-        return None;
-    }
     if size("-wal")? == 0 {
         return open_immutable_file(path).ok();
     }

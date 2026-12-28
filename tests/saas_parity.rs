@@ -3881,8 +3881,12 @@ fn a_live_antigravity_call_keeps_its_id_if_the_history_cannot_answer() {
     assert_eq!(session_of("busy"), "busy");
     drop(exclusive);
     // A transaction that is open or was cut off.
+    // The ID is there, but only the row that names the conversation counts.
     fs::write(folder.join("busy.db-journal"), [0xd9]).unwrap();
     assert_eq!(session_of("busy"), "busy");
+    write_agy_conversation(&folder, "open", "trajectory-open");
+    fs::write(folder.join("open.db-journal"), [0xd9]).unwrap();
+    assert_eq!(session_of("open"), "trajectory-open");
     fs::remove_file(folder.join("busy.db-journal")).unwrap();
     assert_eq!(session_of("busy"), "trajectory-new");
 
