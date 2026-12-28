@@ -434,6 +434,156 @@ fn a_fork_in_another_project_keeps_its_copies_in_a_project_scan() -> TestResult 
     Ok(())
 }
 
+/// The path and the records of a subagent that starts with a copy of `copied` and
+/// then has a request from its agent.
+fn subagent(agent: Agent, name: &str, second: usize, copied: &[Value]) -> (String, Vec<Value>) {
+    let mut records = agent.header(name, second, None);
+    records.extend(agent.copy(copied, name, second));
+    records.extend(agent.turn(name, second + 1, "from the agent", 9));
+    let mut path = agent.path(name);
+    match agent {
+        Claude | ClaudeSdk => {
+            path = format!(".claude/projects/-work-demo/a/subagents/{name}.jsonl");
+            for record in &mut records {
+                record["isSidechain"] = json!(true);
+            }
+        }
+        Codex => {
+            records[0]["payload"]["source"] =
+                json!({"subagent": {"thread_spawn": {"parent_thread_id": uuid("a", 0)}}});
+            records[0]["payload"]["forked_from_id"] = json!(uuid("a", 0));
+        }
+        Pi => records[0]["parentToolCallId"] = json!("call"),
+        Omp => {
+            // Only the folder of its session says what it is.
+            let session = "2026-01-10T00-00-00-000Z_019b0000-0000-7000-8000-000000000001";
+            path = format!(".omp/agent/sessions/-work-demo/{session}/{name}.jsonl");
+        }
+    }
+    (path, records)
+}
+
+// Regression: A subagent that started with a copy of the session took its requests,
+// which count as no task there.
+#[test]
+fn a_subagent_never_takes_the_requests_of_a_person() -> TestResult {
+    for agent in AGENTS {
+        // The subagent starts before or after the fork, and its name comes first or last.
+        for (name, second) in [("0", 100), ("z", 100), ("0", 300), ("z", 300)] {
+            let what = format!("{agent:?}: subagent {name} at {second}");
+            let home = Home::new()?;
+            let mut original = agent.header("a", 0, None);
+            original.extend(agent.turn("a", 10, "go", 1));
+            original.extend(agent.turn("a", 20, "go", 2));
+            let copied = &original[usize::from(matches!(agent, Pi | Omp))..];
+            let (path, records) = subagent(agent, name, second, copied);
+            home.write(&path, &records)?;
+            home.write(&agent.path("a"), &original)?;
+            let tasks = |name: &str| -> Result<_, Box<dyn std::error::Error>> {
+                let report = home.scan(name)?;
+                let counts = agent.counts(&report);
+                Ok((counts.tasks, counts.tool_calls))
+            };
+            // What the agent asked is a task in no file.
+            assert_eq!(tasks("original")?, (2, 3), "{what}");
+            let mut fork = agent.header("b", 200, Some("a"));
+            fork.extend(agent.copy(copied, "b", 200));
+            fork.extend(agent.turn("b", 210, "go on", 3));
+            home.write(&agent.path("b"), &fork)?;
+            assert_eq!(tasks("fork")?, (3, 4), "{what}");
+            fs::remove_file(home.0.path().join(agent.path("a")))?;
+            assert_eq!(tasks("original gone")?, (3, 4), "{what}");
+        }
+    }
+    Ok(())
+}
+
+// Regression: A file that the scan leaves out still took the records of its forks.
+#[test]
+fn a_file_that_is_left_out_takes_no_records() -> TestResult {
+    let end = END.parse()?;
+    let demo = Scope::Dir("/work/demo".into());
+    for agent in AGENTS {
+        let home = Home::new()?;
+        let mut original = agent.header("a", 0, None);
+        original.extend(agent.turn("a", 10, "go", 1));
+        let copied = &original[usize::from(matches!(agent, Pi | Omp))..];
+        let mut fork = agent.header("b", 100, Some("a"));
+        fork.extend(agent.copy(copied, "b", 100));
+        fork.extend(agent.turn("b", 110, "go on", 2));
+        home.write(&agent.path("b"), &fork)?;
+        // A scan of one project skips a file with a record that is too large.
+        let mut large = original.clone();
+        large.push(json!({"type": "large", "timestamp": at(90), "data": "x".repeat(17 << 20)}));
+        home.write(&agent.path("a"), &large)?;
+        for _ in 0..2 {
+            let fresh = scan::scan_scoped(home.0.path(), end, &demo)?;
+            assert_eq!(agent.counts(&fresh).tasks, 2, "{agent:?}: large record");
+            let cached = scan::scan_cached(home.0.path(), end, &demo)?;
+            assert_eq!(cached.projects, fresh.projects, "{agent:?}: large record");
+        }
+
+        // The store still knows the original from the scan before.
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            home.write(&agent.path("a"), &original)?;
+            check(agent, &home.scan("readable")?, 2, 2, "readable");
+            let path = home.0.path().join(agent.path("a"));
+            fs::set_permissions(&path, fs::Permissions::from_mode(0o000))?;
+            // An administrator can read it anyway.
+            if fs::File::open(&path).is_err() {
+                check(agent, &home.scan("unreadable")?, 2, 1, "unreadable");
+            }
+        }
+    }
+    Ok(())
+}
+
+// Regression: Files were only compared if their first four records were the same.
+#[test]
+fn copies_are_found_after_a_compaction_and_after_new_records() -> TestResult {
+    for agent in [Claude, ClaudeSdk, Pi, Omp] {
+        let home = Home::new()?;
+        let mut original = agent.header("a", 0, None);
+        original.extend(agent.turn("a", 10, "go", 1));
+        original.extend(agent.turn("a", 20, "go", 2));
+        home.write(&agent.path("a"), &original)?;
+        let mut fork = agent.header("b", 100, Some("a"));
+        // What an agent or a hook notes at the start of a session.
+        fork.extend((0..6).map(|index| {
+            json!({"type": "attachment", "uuid": uuid("b", 500 + index),
+                "id": format!("n{index}"), "timestamp": at(100), "sessionId": "b",
+                "cwd": "/work/demo"})
+        }));
+        let copied = &original[usize::from(matches!(agent, Pi | Omp))..];
+        fork.extend(agent.copy(copied, "b", 100));
+        fork.extend(agent.turn("b", 110, "go on", 3));
+        home.write(&agent.path("b"), &fork)?;
+        check(agent, &home.scan("new records")?, 3, 2, "new records");
+    }
+
+    for agent in [Claude, ClaudeSdk] {
+        // The fork starts with the compaction, or right after it.
+        for skipped in [0, 1] {
+            let home = Home::new()?;
+            let mut original = agent.turn("a", 10, "go", 1);
+            original.extend(agent.turn("a", 20, "go", 2));
+            let before = original.len();
+            original.push(json!({"type": "system", "subtype": "compact_boundary",
+                "uuid": uuid("a", 30), "timestamp": at(30), "sessionId": "a",
+                "cwd": "/work/demo", "content": "Conversation compacted"}));
+            original.extend(agent.turn("a", 40, "go", 3));
+            home.write(&agent.path("a"), &original)?;
+            let mut fork = agent.copy(&original[before + skipped..], "b", 100);
+            fork.extend(agent.turn("b", 110, "go on", 4));
+            home.write(&agent.path("b"), &fork)?;
+            check(agent, &home.scan("compaction")?, 4, 2, "compaction");
+        }
+    }
+    Ok(())
+}
+
 // Regression: The copied records of a session in another directory stopped the scan.
 #[test]
 fn copies_from_another_directory_dont_decide_the_scope() -> TestResult {

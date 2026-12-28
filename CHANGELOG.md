@@ -27,12 +27,14 @@ and this project adheres to
   subagent yourself still counts. Workspaces also no longer start a new task for
   a message that omp writes itself.
 - `gentrail scan` counted work again when an agent copied it into a new session
-  file, as omp, pi, Codex and Claude Code do for a fork. Tasks, tool calls,
-  model calls, tokens, costs, repeated prompts, findings and the other totals
-  now count each copied record once. What you ask in the fork still counts.
-  Gentrail compares the IDs of the records, never their text. The next scan
-  reads your sessions again. Workspaces still count the token use of the copies
-  again.
+  file, as omp, pi, Codex and Claude Code do for a fork. A copied record now
+  counts once in tasks, tool calls, model calls, tokens, costs, repeated prompts
+  and findings, if its ID shows that it is a copy. What you ask in the fork
+  still counts. Gentrail compares the IDs of the records, never their text.
+  Copies without such an ID still count again, for example from older versions
+  of Codex. To find copies, the local store keeps hashes of some record and
+  session IDs. The next scan reads your sessions again. Workspaces still count
+  the token use of the copies again.
 - A Codex fork of a session with a subagent's header counted none of your
   requests in it. The first header in the file now decides whose session it is.
 - `gentrail scan --scope repo` and `--scope dir` stopped with an error when a

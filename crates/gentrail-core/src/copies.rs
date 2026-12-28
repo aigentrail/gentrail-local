@@ -3,11 +3,21 @@
 //! A fork, a rewind or an edited request starts a new session file with the records
 //! of an earlier one. The work happened once, so the scan counts such a record in
 //! one file and leaves it out in the others. Only IDs decide what is a copy, never
-//! a text: a person can ask for the same thing twice.
+//! a text: a person can ask for the same thing twice. A record that has no ID, or
+//! that no other file is known to share, counts wherever it is.
 //!
-//! What stays on disk are the places of the copies, no ID and no text.
+//! The local store keeps one row for each session file, under a hash of its path:
+//! - its size and the time of its last change
+//! - hashes of its session ID and of the IDs of some of its records, by which the
+//!   files are found that belong together
+//! - its first and last time, whether it is a fork, and whether it is in the scope
+//! - a hash of the files that it was compared with
+//! - the byte places of the copies in it
+//!
+//! It keeps no text, no ID and no path in plain form.
 
 use crate::history::History;
+use crate::records::{ParsedLine, Place, RecordState};
 use crate::scan::{
     Budget, TranscriptFormat, excluded_entry, fingerprint, open_transcript, transcript_format,
 };
@@ -32,9 +42,13 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 #[path = "copies_tests.rs"]
 mod tests;
 
-/// A copy starts with the first records of its original. A few of them are enough
-/// to find the files that belong together, also if an agent changed one of them.
+/// Most copies start with the first records of their original. A few of them are
+/// enough to find the files that belong together, also if an agent changed one.
 const LINKS_MAX: usize = 4;
+/// How many records after a compaction of Claude Code link files too. A fork can
+/// start with the compaction, or right after it.
+const LINKS_AFTER_COMPACTION: usize = 2;
+const COMPACTION: &str = "compact_boundary";
 /// Files without IDs aren't read further than this to look for one.
 const HEAD_BYTES_MAX: u64 = 1024 * 1024;
 /// Leaves room below the limit of the local store for one value.
@@ -115,6 +129,20 @@ struct Line<'a> {
     forked_from: Option<&'a RawValue>,
     #[serde(borrow)]
     payload: Option<Payload<'a>>,
+    #[serde(rename = "isMeta", borrow)]
+    is_meta: Option<&'a RawValue>,
+    #[serde(borrow)]
+    subtype: Option<&'a RawValue>,
+}
+
+impl Line<'_> {
+    /// Whether a person or a model wrote it, not the agent or a hook.
+    fn is_message(&self) -> bool {
+        matches!(
+            self.kind.as_deref(),
+            Some("user" | "assistant" | "message" | "custom_message")
+        ) && self.is_meta.is_none_or(|meta| meta.get() != "true")
+    }
 }
 
 /// The text of a JSON string without escapes, which no ID has.
@@ -262,6 +290,11 @@ struct File {
 struct Record {
     place: Range<u64>,
     keys: Keys,
+    /// Whether the scan counts it in this file, if no other file owns it.
+    counts: bool,
+    /// Whether it stands for the work of a subagent there. A request in it counts
+    /// as no task.
+    subagent: bool,
 }
 
 /// The records of one file, with its first and last time.
@@ -336,7 +369,9 @@ impl Copies {
         let mut copies = Self::default();
         for family in families(&files) {
             budget.check()?;
-            for (index, copied) in compare(home, &mut files, &family, source, window, budget)? {
+            for (index, copied) in
+                compare(home, &mut files, &family, source, scope, window, budget)?
+            {
                 if !copied.0.is_empty() {
                     copies
                         .0
@@ -498,9 +533,29 @@ fn read_head(home: &Dir, file: &File, source: Source, scope: &Scope) -> io::Resu
     let mut head = Head::default();
     let mut reader = Reader::default();
     let mut inside = matches!(scope, Scope::User).then_some(true);
-    let mut keys = 0;
+    let (mut keys, mut messages) = (0, 0);
     let mut first = true;
+    let mut at_start = true;
+    let mut after_compaction = 0;
+    let compaction = memchr::memmem::Finder::new(COMPACTION);
     each_line(home, file, |place, raw| {
+        if !at_start {
+            // Only the compactions matter in the rest.
+            if after_compaction == 0 && compaction.find(raw).is_none() {
+                return true;
+            }
+            if let Ok(line) = serde_json::from_slice::<Line>(raw) {
+                let found = reader.keys(&line, source);
+                if plain(line.subtype) == Some(COMPACTION) {
+                    after_compaction = 1 + LINKS_AFTER_COMPACTION;
+                }
+                if after_compaction > 0 && found != [None, None] {
+                    after_compaction -= 1;
+                    head.links.extend(found.into_iter().flatten());
+                }
+            }
+            return true;
+        }
         if inside.is_none()
             && let Ok(crate::records::ParsedLine::Entry(entry)) = crate::records::parse_line(raw)
             && let Ok(directory) = entry.scope_directory(source)
@@ -528,36 +583,90 @@ fn read_head(home: &Dir, file: &File, source: Source, scope: &Scope) -> io::Resu
                     head.links.extend(sessions.map(|id| hash(&["session", id])));
                 }
             }
-            if keys < LINKS_MAX {
-                let found = reader.keys(&line, source);
-                keys += usize::from(found[0].is_some());
+            let found = reader.keys(&line, source);
+            let compacts = plain(line.subtype) == Some(COMPACTION);
+            if compacts {
+                after_compaction = 1 + LINKS_AFTER_COMPACTION;
+            }
+            // An agent or a hook can write records of its own before the copies, so
+            // the first messages count apart.
+            let message = line.is_message() && messages < LINKS_MAX;
+            if found != [None, None] && (keys < LINKS_MAX || message || after_compaction > 0) {
+                keys += 1;
+                messages += usize::from(message);
+                after_compaction = after_compaction.saturating_sub(1);
                 head.links.extend(found.into_iter().flatten());
             }
         }
-        (keys < LINKS_MAX || inside.is_none()) && place.end < HEAD_BYTES_MAX
+        let linked = keys >= LINKS_MAX && (messages >= LINKS_MAX || source == Source::Codex);
+        at_start = !(linked && inside.is_some()) && place.end < HEAD_BYTES_MAX;
+        at_start || source == Source::Claude
     })?;
     head.inside = inside == Some(true);
     Ok(head)
 }
 
-fn read_contents(home: &Dir, file: &File, source: Source) -> io::Result<Contents> {
+/// Reads the records of a file the way the scan does. One that the scan won't
+/// report must not own a record, or its work would count nowhere.
+fn read_contents(home: &Dir, file: &File, source: Source, scope: &Scope) -> io::Result<Contents> {
+    let project = !matches!(scope, Scope::User);
     let mut contents = Contents::default();
     let mut reader = Reader::default();
+    let mut state = RecordState::default();
+    if source == Source::Omp {
+        state.place(&file.path);
+    }
+    let mut selected = !project;
+    let mut left_out = false;
     each_line(home, file, |place, raw| {
-        if raw.len() <= crate::pii::RECORD_BYTES_MAX
-            && let Ok(line) = serde_json::from_slice::<Line>(raw)
-        {
+        let content = raw.strip_suffix(b"\n").unwrap_or(raw);
+        if content.len() >= crate::pii::RECORD_BYTES_MAX {
+            // A scan of one project skips the whole file then.
+            left_out = project;
+            return !left_out;
+        }
+        let entry = match crate::records::parse_line(content) {
+            Ok(ParsedLine::Entry(entry)) => Some(entry),
+            _ => None,
+        };
+        let mut away = false;
+        if project && let Some(entry) = &entry {
+            let included = entry
+                .scope_directory(source)
+                .and_then(|directory| scope.admits_directory(directory.as_deref()));
+            match state.place_in_scope(entry, source, included) {
+                Ok(Place::Decides(Some(true))) => selected = true,
+                Ok(Place::Decides(None)) => {}
+                Ok(Place::Away) => away = true,
+                Ok(Place::Decides(Some(false))) | Err(_) => {
+                    left_out = true;
+                    return false;
+                }
+            }
+        }
+        if let Ok(line) = serde_json::from_slice::<Line>(content) {
+            let subagent = entry
+                .as_ref()
+                .is_some_and(|entry| state.is_subagent_record(entry, source));
             if let Some(time) = line.timestamp.map(|time| time.timestamp_millis()) {
                 let (first, last) = contents.span.unwrap_or((time, time));
                 contents.span = Some((first.min(time), last.max(time)));
             }
             let keys = reader.keys(&line, source);
             if keys != [None, None] {
-                contents.records.push(Record { place, keys });
+                contents.records.push(Record {
+                    place,
+                    keys,
+                    counts: selected && !away && entry.is_some() && line.timestamp.is_some(),
+                    subagent,
+                });
             }
         }
         true
     })?;
+    if left_out {
+        contents.records.clear();
+    }
     Ok(contents)
 }
 
@@ -604,6 +713,7 @@ fn compare(
     files: &mut [File],
     family: &[usize],
     source: Source,
+    scope: &Scope,
     window: &Range<DateTime<Utc>>,
     budget: &Budget,
 ) -> Result<Vec<(usize, Copied)>, String> {
@@ -613,9 +723,15 @@ fn compare(
     let counts = |span: Option<(i64, i64)>| {
         span.is_some_and(|(first, last)| last >= window.start && first < window.end)
     };
+    // Nothing else shows that a file can't be opened any more.
+    let opens: Vec<_> = family
+        .iter()
+        .map(|index| each_line(home, &files[*index], |_, _| false).is_ok())
+        .collect();
     let name = |files: &[File]| {
         let mut digest = Sha256::new();
-        for index in family {
+        for (index, opens) in family.iter().zip(&opens) {
+            digest.update([u8::from(*opens)]);
             let known = files[*index].known.as_ref()?;
             digest.update(files[*index].session.as_os_str().as_encoded_bytes());
             digest.update([0]);
@@ -636,9 +752,9 @@ fn compare(
             return Ok(known);
         }
     }
-    let mut contents = in_parallel(family, |index| {
+    let contents = in_parallel(family, |index| {
         budget.check()?;
-        Ok(read_contents(home, &files[index], source).unwrap_or_default())
+        Ok(read_contents(home, &files[index], source, scope).unwrap_or_default())
     })?;
     let mut order: Vec<usize> = (0..family.len())
         .filter(|place| counts(contents[*place].span))
@@ -652,18 +768,41 @@ fn compare(
         head.map(|head| (head.fork, head.start.unwrap_or(i64::MAX), *place))
     });
     let mut found = vec![Copied::default(); family.len()];
-    let mut owners = HashMap::new();
-    for place in order {
-        for record in std::mem::take(&mut contents[place].records) {
-            let keys = record.keys.iter().flatten();
-            if keys
-                .clone()
-                .any(|key| owners.get(key).is_some_and(|owner| *owner != place))
-            {
-                found[place].add(&record.place);
+    // A copy with an ID of its own names the one before, up to the first.
+    let origins: HashMap<u64, u64> = contents
+        .iter()
+        .flat_map(|contents| &contents.records)
+        .filter_map(|record| Some((record.keys[0]?, record.keys[1]?)))
+        .collect();
+    let first = |keys: &Keys| {
+        let mut key = keys[1].or(keys[0])?;
+        // Damaged files could name each other.
+        for _ in 0..files.len() {
+            match origins.get(&key) {
+                Some(origin) => key = *origin,
+                None => break,
             }
-            for key in keys {
-                owners.entry(*key).or_insert(place);
+        }
+        Some(key)
+    };
+    let mut owners = HashMap::<u64, (bool, usize)>::new();
+    for place in &order {
+        for record in contents[*place].records.iter().filter(|r| r.counts) {
+            let Some(key) = first(&record.keys) else {
+                continue;
+            };
+            let owner = owners.entry(key).or_insert((record.subagent, *place));
+            // Only a file that a person wrote in counts their request.
+            if owner.0 && !record.subagent {
+                *owner = (false, *place);
+            }
+        }
+    }
+    for place in &order {
+        for record in &contents[*place].records {
+            let owner = first(&record.keys).and_then(|key| owners.get(&key));
+            if owner.is_some_and(|(_, owner)| owner != place) {
+                found[*place].add(&record.place);
             }
         }
     }

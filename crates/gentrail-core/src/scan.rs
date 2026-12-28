@@ -17,7 +17,7 @@ use std::path::Path;
 use std::sync::Arc;
 use std::time::SystemTime;
 
-const ANALYSIS_VERSION: &str = "analysis-v42";
+const ANALYSIS_VERSION: &str = "analysis-v43";
 const PREFIX_HASH_WINDOW: usize = 4096;
 const LINE_READER_CAPACITY: usize = 64 * 1024;
 pub(crate) const DEPTH_MAX: u32 = 32;

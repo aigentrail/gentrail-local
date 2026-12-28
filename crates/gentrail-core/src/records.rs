@@ -721,6 +721,18 @@ impl RecordState {
         self.repeats.forget_texts();
     }
 
+    /// Whether a subagent has this record, as far as its file says so up to here.
+    pub(crate) fn is_subagent_record(&mut self, entry: &Entry, source: Source) -> bool {
+        if source == Source::Claude {
+            return entry.is_sidechain == Some(true);
+        }
+        let header = matches!(entry.kind.as_deref(), Some("session" | "session_meta"));
+        if header && !std::mem::replace(&mut self.named, true) {
+            self.identify(entry, source);
+        }
+        self.checks.is_subagent()
+    }
+
     /// Decides for a scan of one project what the directory of a record says.
     /// `included` is whether it is in the project, `None` for a record without one.
     ///
