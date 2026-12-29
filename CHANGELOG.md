@@ -20,6 +20,16 @@ and this project adheres to
 
 ### Fixed
 
+- Codex sessions with paginated history showed 0 tasks. Codex uses it for new
+  sessions of the terminal since 0.147, of `codex exec` since 0.148 and of the
+  app since 0.151, and records your prompts there in another form. The scan now
+  reads both forms, and a prompt that a session has in both counts once.
+  Corrections, repeated prompts and rapid aborts were missing for these sessions
+  too, and a new prompt didn't end a run of failed calls, so their retry loops
+  can be lower now. The next scan reads your sessions again. The cost warning
+  for a finished task could have the spend of several tasks. The import already
+  took the tasks from the turns of Codex, so the web app shows the same numbers
+  as before.
 - Token use and spend of Codex 0.153 and later were wrong, mostly too low. Codex
   records the tokens of each response in a line of its own, and Gentrail read
   only the session totals that can follow it. No total follows a remote

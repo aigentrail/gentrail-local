@@ -754,6 +754,54 @@ fn a_codex_task_counts_a_response_once_from_its_record_or_its_event() -> TestRes
     Ok(())
 }
 
+// Regression: with paginated history, a prompt is an item, so the first report of a
+// session had the use of all its tasks as one.
+#[test]
+fn a_codex_prompt_in_an_item_starts_a_task() -> TestResult {
+    let event =
+        |payload: Value| json!({"type": "event_msg", "payload": payload}).to_string() + "\n";
+    let item = |kind: &str| {
+        event(
+            json!({"type": "item_completed", "turn_id": "t", "item": {"type": kind,
+            "content": [{"type": "text", "text": "\"user_message\" \"UserMessage\""}]}}),
+        )
+    };
+    let said = || event(json!({"type": "user_message", "message": "Go on"}));
+    let count = |total: u64| {
+        event(json!({"type": "token_count", "info": {
+            "total_token_usage": {"total_tokens": total},
+            "last_token_usage": {"input_tokens": 100, "cached_input_tokens": 40, "output_tokens": 9}}}))
+    };
+    for (name, prompt) in [
+        ("an item", item("UserMessage")),
+        ("both forms", said() + &item("UserMessage")),
+        ("an event", said()),
+    ] {
+        let home = Home::new(alert("watch"))?;
+        let rollout = home
+            .path
+            .join(".codex/sessions/2026/12/04/rollout-x-session-1.jsonl");
+        // Only a prompt of a person starts a task, not the answer or a hook.
+        let lines = [
+            prompt.clone(),
+            count(10),
+            prompt,
+            count(20),
+            item("AgentMessage"),
+            count(30),
+            item("HookPrompt"),
+            count(40),
+        ];
+        append(&rollout, &lines.concat())?;
+        let stop =
+            json!({"hook_event_name": "Stop", "session_id": "session-1", "transcript_path": null});
+        assert!(home.hook("codex", &stop)?.status.success());
+        let served = home.server.served();
+        assert_eq!(served.tasks[0]["usage"][0]["Calls"], 3, "{name}");
+    }
+    Ok(())
+}
+
 // Regression: a cursor of 0.8.16 keeps its total, so a repeated event stays uncounted.
 #[test]
 fn a_cursor_of_an_earlier_release_goes_on_for_codex() -> TestResult {

@@ -37,6 +37,31 @@ struct Open {
     aborted: bool,
 }
 
+/// The prompts of the open turn. A turn can have a prompt as a `user_message` event, as
+/// an item, or in both forms.
+#[derive(Clone, Default, Serialize, Deserialize)]
+pub(crate) struct Prompts(VecDeque<(u64, i32)>);
+
+const PROMPTS_MAX: usize = 64;
+
+impl Prompts {
+    /// Whether this isn't the other form of a prompt that counted already.
+    pub(crate) fn is_new(&mut self, text: &str, is_item: bool) -> bool {
+        let (text, step) = (key(text), if is_item { -1 } else { 1 });
+        if let Some((_, more)) = self.0.iter_mut().find(|(known, _)| *known == text) {
+            // Above zero there are more events than items, below zero more items.
+            let is_new = *more * step >= 0;
+            *more += step;
+            return is_new;
+        }
+        if self.0.len() == PROMPTS_MAX {
+            self.0.pop_front();
+        }
+        self.0.push_back((text, step));
+        true
+    }
+}
+
 fn key(id: &str) -> u64 {
     let digest = Sha256::digest(id.as_bytes());
     u64::from_le_bytes(std::array::from_fn(|index| digest[index]))

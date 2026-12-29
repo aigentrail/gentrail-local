@@ -388,10 +388,15 @@ fn is_claude_prompt(line: &[u8]) -> bool {
     }
 }
 
+/// A session with paginated history has an item in place of the event.
 fn is_codex_prompt(line: &[u8]) -> bool {
-    contains(line, r#""user_message""#)
+    (contains(line, r#""user_message""#) || contains(line, r#""UserMessage""#))
         && serde_json::from_slice::<Value>(line).is_ok_and(|value| {
-            value["type"] == "event_msg" && value["payload"]["type"] == "user_message"
+            let payload = &value["payload"];
+            value["type"] == "event_msg"
+                && (payload["type"] == "user_message"
+                    || (payload["type"] == "item_completed"
+                        && payload["item"]["type"] == "UserMessage"))
         })
 }
 

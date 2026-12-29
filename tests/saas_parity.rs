@@ -9034,6 +9034,64 @@ fn a_codex_response_keeps_the_id_of_its_event_and_a_lone_record_has_its_own() {
     assert_eq!(again, []);
 }
 
+// Regression: paginated history has a prompt as an item. The import takes the task of a
+// call from the turn, so the item must change neither the task nor the ID, and its text
+// must stay on the computer.
+#[test]
+fn a_codex_prompt_in_an_item_changes_nothing_in_an_import() {
+    let server = MockServer::start("codex-items", "allow");
+    let now = chrono::DateTime::<chrono::Utc>::from(std::time::SystemTime::now());
+    let at = now - chrono::Duration::hours(2);
+    let temp = tempfile::tempdir().unwrap();
+    let home = temp.path().canonicalize().unwrap();
+    connect(&server, &home, Agent::Codex, "codex-items");
+    let path = home.join(".codex/sessions/2026/12/20/rollout-file.jsonl");
+    fs::create_dir_all(path.parent().unwrap()).unwrap();
+    let event = |payload: Value| codex_line(at, "event_msg", payload);
+    let mut sent = Vec::new();
+    for prompt in [
+        json!({"type": "user_message", "message": "private canary"}),
+        json!({"type": "item_completed", "turn_id": "turn", "item": {"type": "UserMessage",
+            "content": [{"type": "text", "text": "private canary"}]}}),
+    ] {
+        let mut lines = codex_start(at, "main");
+        for turn in ["one", "two"] {
+            let call = json!({"type": "function_call", "name": "exec_command",
+                "call_id": turn, "arguments": "{}"});
+            let count = u64::from(turn == "two") + 1;
+            lines.extend([
+                event(json!({"type": "task_started", "turn_id": turn})),
+                codex_line(
+                    at,
+                    "turn_context",
+                    json!({"turn_id": turn, "model": "gpt-5.4"}),
+                ),
+                event(prompt.clone()),
+                codex_response(at, "main", turn),
+                codex_line(at, "response_item", call),
+                codex_event(at, count),
+                // A second prompt in the same turn.
+                event(prompt.clone()),
+                event(json!({"type": "task_complete", "turn_id": turn})),
+            ]);
+        }
+        let text: String = lines.iter().map(|line| format!("{line}\n")).collect();
+        fs::write(&path, text).unwrap();
+        import_history_with_options(&home, Agent::Codex, &whole_history(), None).unwrap();
+        let spans = uploaded_spans(&server);
+        let is_usage = |span: &&Value| span_text(span, "gentrail.usage.record") == Some("true");
+        let turns: BTreeSet<_> = spans
+            .iter()
+            .filter(is_usage)
+            .map(|span| span_text(span, "gentrail.usage.turn_id"))
+            .collect();
+        assert_eq!((spans.iter().filter(is_usage).count(), turns.len()), (2, 2));
+        assert!(!format!("{spans:?}").contains("canary"));
+        sent.push(spans);
+    }
+    assert_eq!(sent[0], sent[1]);
+}
+
 // Regression: an import between a record and its event gave the response the ID of its
 // record, and the next import sent it again with the ID of the event.
 #[test]
