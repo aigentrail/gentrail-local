@@ -19,13 +19,13 @@ expression: fixture.draw()
  This computer   6 matches in 4 sessions, 2025-12-02 to 2026-01-01, this agent only
  Your workspace  9 matches, sessions not counted, 2026-11-26 to 2026-12-26, all agents
  together
+ Rule version    1
+ Confidence      high on this computer, high in your workspace
+ Impact          Not known: this has no price
 
  Sent from your workspace. Nothing changes until you approve it here.
  If you approve or dismiss it, your workspace sees that, the time and this computer's
  count.
-
-
-
 
 
 

@@ -268,9 +268,10 @@ and press `w` for **From your workspace**. It works in user scope only.
 The workspace names only the kind of suggestion and the agent. The text that you
 read and approve is part of Gentrail, so a server cannot put text or a command
 in your files. You see your computer's count and the workspace's count, with
-what each covers. Read the diff to the end, then approve. Nothing changes
-without this, and no command approves for you. `u` undoes the change and `d`
-dismisses the suggestion.
+what each covers, the version of the rule that counted, how sure each side is
+and the money per month if it is known. Read the diff to the end, then approve.
+Nothing changes without this, and no command approves for you. `u` undoes the
+change and `d` dismisses the suggestion.
 
 `gentrail recommendations --workspace` lists what was sent and the state of
 each. Add `--json` for scripts.

@@ -378,6 +378,15 @@ fn workspace_recommendations(home: &Path, json: bool) -> Result<(), String> {
                     "sent": entry.sent,
                     "this_computer": here,
                     "workspace": theirs,
+                    "rule_version": {
+                        "this_computer": entry.evidence().rule_version,
+                        "workspace": entry.theirs.as_ref().map(|theirs| theirs.evidence.rule_version),
+                    },
+                    "confidence": {
+                        "this_computer": entry.confidence(),
+                        "workspace": entry.theirs.as_ref().and_then(|theirs| theirs.confidence.as_ref()),
+                    },
+                    "usd_per_month": entry.theirs.as_ref().and_then(|theirs| theirs.usd_per_month),
                     "result": entry.outcome_text(),
                 })
             }).collect::<Vec<_>>(),
@@ -408,7 +417,7 @@ fn workspace_recommendations(home: &Path, json: bool) -> Result<(), String> {
                         item.suggestion(),
                         entry.state_text()
                     ));
-                    for (label, count) in entry.counts() {
+                    for (label, count) in entry.counts().into_iter().chain(entry.details()) {
                         text.push_str(&format!("  {label}: {count}\n"));
                     }
                     if let Some(result) = entry.outcome_text() {
