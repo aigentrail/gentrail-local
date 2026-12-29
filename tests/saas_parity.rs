@@ -8545,3 +8545,88 @@ mod live_usage {
         );
     }
 }
+
+// Regression: a reader that numbered more or fewer lines than 0.8.16 gave new IDs to
+// every call below them, and the next import counted those calls twice.
+#[test]
+fn every_call_keeps_the_id_that_release_0_8_16_gave_it() {
+    use sha2::Digest as _;
+    #[derive(serde::Deserialize)]
+    struct File {
+        agent: String,
+        fixture: String,
+        path: String,
+        /// The model or tool of a call, its session, and its number or ID.
+        records: BTreeMap<String, (String, String)>,
+    }
+    let files: Vec<File> = serde_json::from_str(include_str!("fixtures/record_ids.json")).unwrap();
+    let server = MockServer::start("record-ids", "allow");
+    let temp = tempfile::tempdir().unwrap();
+    let home = temp.path().canonicalize().unwrap();
+    let fixtures = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures");
+    for file in &files {
+        let (from, to) = (fixtures.join(&file.fixture), home.join(&file.path));
+        fs::create_dir_all(to.parent().unwrap()).unwrap();
+        if to.extension().unwrap() != "db" {
+            fs::copy(from, to).unwrap();
+            continue;
+        }
+        let conversation = to.file_stem().unwrap().to_str().unwrap();
+        let trajectory = conversation.replace("conversation", "trajectory");
+        let db = rusqlite::Connection::open(&to).unwrap();
+        db.execute_batch(&fs::read_to_string(from).unwrap())
+            .unwrap();
+        db.execute_batch(&format!(
+            "CREATE TABLE trajectory_meta (trajectory_id TEXT, cascade_id TEXT);
+             INSERT INTO trajectory_meta VALUES ('{trajectory}', '{conversation}');"
+        ))
+        .unwrap();
+    }
+    let helpers =
+        home.join(".gemini/antigravity-cli/brain/conversation-main/.system_generated/subagents");
+    fs::create_dir_all(&helpers).unwrap();
+    let helper = json!({"conversationId": "conversation-helper"});
+    fs::write(helpers.join("helper.json"), helper.to_string()).unwrap();
+
+    for agent in [
+        Agent::Claude,
+        Agent::Codex,
+        Agent::Pi,
+        Agent::Omp,
+        Agent::Agy,
+    ] {
+        let client = agent.name();
+        connect(&server, &home, agent, "record-ids");
+        import_history_with_options(&home, agent, &whole_history(), None).unwrap();
+        let mut sent = BTreeSet::new();
+        for span in uploaded_spans(&server) {
+            let name = if span_text(&span, "gentrail.usage.record") == Some("true") {
+                span_text(&span, "gen_ai.request.model")
+            } else {
+                span_text(&span, "gen_ai.tool.name")
+            };
+            if let Some(name) = name {
+                let id = span["traceId"].as_str().unwrap().to_owned();
+                sent.insert((name.to_owned(), id));
+            }
+        }
+        let mut expected = BTreeSet::new();
+        for file in files.iter().filter(|file| file.agent == client) {
+            let path = home.join(&file.path).display().to_string();
+            for (name, (session, record)) in &file.records {
+                let known = format!("{client}\0history-import\0gentrail-{client}\0{session}");
+                let seed = if name.starts_with("model-") {
+                    format!("usage\0{known}\0import:{path}#{record}\0{name}")
+                } else {
+                    format!("execution\0{known}\0{record}")
+                };
+                let id = &format!("{:x}", sha2::Sha256::digest(seed.as_bytes()))[..32];
+                expected.insert((name.clone(), id.to_owned()));
+            }
+        }
+        // Calls that 0.8.16 couldn't read can come on top, with names of their own.
+        sent.retain(|(name, _)| expected.iter().any(|(known, _)| known == name));
+        assert!(expected.len() > 30, "{client}");
+        assert_eq!(sent, expected, "{client}");
+    }
+}

@@ -623,7 +623,11 @@ impl<'a> JsonlSessionCollector<'a> {
         let replaced = is_odd
             .then(|| fast_jsonl::replace_half_characters(line_buf))
             .flatten();
-        let Some(rec) = first.or_else(|| serde_json::from_slice(replaced.as_deref()?).ok()) else {
+        let rec = first.or_else(|| {
+            let repaired = serde_json::from_slice(replaced.as_deref()?).ok();
+            repaired.filter(|rec: &fast_jsonl::FastLine<'_>| !rec.changes_session())
+        });
+        let Some(rec) = rec else {
             self.lines_not_read += 1;
             return LineDecision::Continue;
         };
@@ -834,34 +838,29 @@ impl<'a> JsonlSessionCollector<'a> {
     }
 
     fn observe_codex_line(&mut self, line_buf: &[u8]) -> LineDecision {
-        let Ok(probe) = serde_json::from_slice::<FastCodexProbe<'_>>(line_buf) else {
-            self.lines_not_read += 1;
-            return LineDecision::Continue;
-        };
-        let record_idx = self.turn_idx;
-        self.turn_idx += 1;
-        if !matches!(self.ctx.scope, Scope::User) && probe.kind.checked().is_err() {
-            return LineDecision::ExcludeFile;
-        }
-        if probe.can_skip_dom() {
-            if !self.admitted {
-                return LineDecision::Continue;
-            }
+        let probe = serde_json::from_slice::<FastCodexProbe<'_>>(line_buf).ok();
+        if let Some(probe) = &probe {
             let at_ns = probe
                 .timestamp
                 .as_ref()
                 .and_then(fast_jsonl::FastTimestamp::to_ns)
                 .unwrap_or(self.fallback_ns);
             let selected = self.window.contains(&at_ns);
-            if probe.skip_without_dom(selected) {
-                self.session.contains_future |= at_ns > *self.window.end();
+            if probe.can_skip_dom() && (!self.admitted || probe.skip_without_dom(selected)) {
+                self.session.contains_future |= self.admitted && at_ns > *self.window.end();
+                // The number has to be the same as for a line that is read in full.
+                self.turn_idx += usize::from(fast_jsonl::is_whole_value(line_buf));
                 return LineDecision::Continue;
             }
         }
+        // Codex writes no half characters, so such a line isn't repaired. Its model and
+        // totals would change the records of the calls after it.
         let Ok(val) = serde_json::from_slice::<Value>(line_buf) else {
             self.lines_not_read += 1;
             return LineDecision::Continue;
         };
+        let record_idx = self.turn_idx;
+        self.turn_idx += 1;
         match self.check_codex_scope(&val) {
             ScopeDecision::Include => {}
             ScopeDecision::SkipRecord => return LineDecision::Continue,

@@ -143,11 +143,12 @@ and this project adheres to
 
 - An import left out a model call of Claude Code, pi or omp if `cache_creation`
   was a number, if `metadata` was a text, or if a text in its line was cut in
-  the middle of an emoji. Such calls now count. All other calls keep the IDs
-  that they had in version 0.8.16, so importing them again doesn't count them
-  twice. A nightly build of December 27 or 28 gave other IDs to the calls below
-  some of these lines. If you imported with one, the next import can count them
-  again.
+  the middle of an emoji. Such calls now count. All other calls of every agent
+  keep the IDs that they had in version 0.8.16, so importing them again doesn't
+  count them twice. A nightly build of December 27 or 28 gave other IDs to the
+  calls below some lines, also in sessions of Codex: below a line with half an
+  emoji or with the same field twice, for example. If you imported with one, the
+  next import can count them again.
 
 ## [0.8.16] - 2026-12-27
 

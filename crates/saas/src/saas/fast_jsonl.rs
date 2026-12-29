@@ -220,6 +220,15 @@ impl<'a> FastLine<'a> {
         matches!(self.kind.as_deref(), Some("session" | "session_meta"))
     }
 
+    /// Whether a repaired line would give the calls after it to another session than
+    /// releases up to 0.8.16 did. They would then count twice.
+    pub fn changes_session(&self) -> bool {
+        self.is_session_header()
+            || self
+                .record_session_id()
+                .is_some_and(|id| id.contains('\u{fffd}'))
+    }
+
     pub fn parent_session(&self) -> Option<&str> {
         if self.kind.as_deref() != Some("session") {
             return None;
@@ -525,6 +534,37 @@ pub(super) fn replace_half_characters(json: &[u8]) -> Option<Vec<u8>> {
         };
     }
     replaced
+}
+
+/// Whether `serde_json::Value` could read all of `json`. `IgnoredAny` doesn't tell: it
+/// also passes over half characters, invalid UTF-8 and lists of any depth.
+pub(super) fn is_whole_value(json: &[u8]) -> bool {
+    struct Whole;
+    impl<'de> Deserialize<'de> for Whole {
+        fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+            deserializer.deserialize_any(WholeVisitor)
+        }
+    }
+    struct WholeVisitor;
+    impl<'de> Visitor<'de> for WholeVisitor {
+        type Value = Whole;
+        fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+            f.write_str("any value")
+        }
+        fn visit_unit<E: serde::de::Error>(self) -> Result<Self::Value, E> {
+            Ok(Whole)
+        }
+        fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> Result<Self::Value, A::Error> {
+            while seq.next_element::<Whole>()?.is_some() {}
+            Ok(Whole)
+        }
+        fn visit_map<M: MapAccess<'de>>(self, mut map: M) -> Result<Self::Value, M::Error> {
+            while map.next_entry::<Whole, Whole>()?.is_some() {}
+            Ok(Whole)
+        }
+        ignore_json_values!(Whole; visit_bool(bool), visit_i64(i64), visit_u64(u64), visit_f64(f64), visit_str(&str));
+    }
+    serde_json::from_slice::<Whole>(json).is_ok()
 }
 
 #[derive(Default, Deserialize)]
