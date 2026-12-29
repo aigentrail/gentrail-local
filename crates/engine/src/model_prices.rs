@@ -3,6 +3,7 @@
 //! once into a sorted slice, so lookups are binary searches with no allocation.
 
 use crate::tokens::Tokens;
+use sha2::{Digest, Sha256};
 use std::sync::OnceLock;
 
 const SOURCE: &str = include_str!("model_prices.tsv");
@@ -100,6 +101,15 @@ const EXTRA_PRICES: &[(&str, ModelPrice)] = &[
             cache_write: 10.0,
         },
     ),
+    (
+        "claude-mythos-5",
+        ModelPrice {
+            input: 10.0,
+            output: 50.0,
+            cache_read: 1.0,
+            cache_write: 12.5,
+        },
+    ),
     // Grok 4.7 Fast costs twice the rates of Grok 4.7 and is only sold in Grok
     // Build: <https://docs.x.ai/developers/pricing> (read 2026-12-29). As for
     // `grok-4.7`, the page's higher rates for prompts of 200K tokens and more
@@ -114,6 +124,25 @@ const EXTRA_PRICES: &[(&str, ModelPrice)] = &[
         },
     ),
 ];
+
+/// Changes with any price, so that sessions which were read with other prices are
+/// read again. A new rule for names needs a new `ANALYSIS_VERSION`.
+pub(crate) fn version() -> String {
+    let rows = SOURCE.lines().filter(|line| !line.starts_with('#'));
+    let mut hash = Sha256::new();
+    rows.for_each(|row| hash.update(format!("{row}\n")));
+    hash.update(format!("{EXTRA_PRICES:?}{HAIKU_LONG_PROMPT_PRICE:?}"));
+    let hash = hash.finalize();
+    format!(
+        "{:02x}{:02x}{:02x}{:02x}",
+        hash[0], hash[1], hash[2], hash[3]
+    )
+}
+
+#[cfg(test)]
+pub(crate) fn names() -> impl Iterator<Item = &'static str> {
+    table().prices.iter().map(|(name, _)| *name)
+}
 
 pub fn as_of() -> &'static str {
     table().as_of
@@ -654,6 +683,7 @@ mod tests {
             ("gemini-4-hydrogen-medium", 1.5, 7.5, 0.075),
             ("grok-4.7-fast", 4.0, 12.0, 1.0),
             ("xai/grok-4.7-fast", 4.0, 12.0, 1.0),
+            ("claude-mythos-5", 10.0, 50.0, 1.0),
             ("claude-mythos-5-2", 8.0, 40.0, 0.2),
             ("claude-mythos-5.1", 10.0, 50.0, 0.25),
             ("kimi-k3.2-flash", 0.3, 1.2, 0.006),

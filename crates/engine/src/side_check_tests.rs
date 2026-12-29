@@ -266,6 +266,8 @@ fn rows(project: Option<u32>, count: usize) -> Vec<Row> {
 fn made_sample(rows: Vec<Row>) -> Sample {
     Sample {
         prices: vec![(PRICE.0.into(), PRICE.1.into())],
+        names_unpriced: true,
+        priced_late: false,
         rows: Some(rows),
     }
 }

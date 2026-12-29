@@ -391,8 +391,7 @@ impl HarnessSpec {
                     project_name = name.to_owned();
                 }
                 if let Some(model) = record.model {
-                    let name = crate::model_prices::untagged(model);
-                    metrics.models.insert(name.to_owned());
+                    metrics.add_model(model);
                     last_model = Some(model.to_owned());
                 }
                 if record.is_subagent

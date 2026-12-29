@@ -6,9 +6,21 @@ use cap_std::fs::Dir;
 use std::ffi::OsString;
 use std::io::{self, BufReader, Read};
 use std::path::Path;
+use std::sync::LazyLock;
 use std::time::SystemTime;
 
-pub(crate) const ANALYSIS_VERSION: &str = "analysis-v52";
+const ANALYSIS_VERSION: &str = "analysis-v52";
+
+/// What the stored results of a session depend on beside its file: how it is read,
+/// and the prices behind its cost.
+pub(crate) fn analysis_version() -> &'static str {
+    static VERSION: LazyLock<String> = LazyLock::new(|| {
+        let prices = crate::model_prices::version();
+        format!("{ANALYSIS_VERSION}-{prices}")
+    });
+    &VERSION
+}
+
 /// How many folders below its session root an agent's file can be, in a scan and in
 /// an import.
 pub const DEPTH_MAX: u32 = 32;
@@ -103,7 +115,7 @@ pub(crate) fn fingerprint(
         ))
     }
     // Project metadata may follow an unattributed preamble.
-    let mut result = format!("{ANALYSIS_VERSION}:{}", stamp(metadata)?);
+    let mut result = format!("{}:{}", analysis_version(), stamp(metadata)?);
     if sqlite {
         for suffix in ["-wal", "-journal"] {
             let mut sidecar = name.clone();

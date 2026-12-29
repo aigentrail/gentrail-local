@@ -228,7 +228,8 @@ numbers from before the first change stay.
 
 Some changes leave nothing to compare. If you stop using a model that fails,
 there are no calls of it after the change, and the result says so. If the list
-price of a model changed in between, costs are not compared.
+price of a model changed in between, or a model got its first one, costs are not
+compared.
 
 ### What else changed
 
@@ -244,9 +245,10 @@ same two windows.
 
 There is no cost line when the main number is already the median cost of a
 session. A session without a known cost is left out of the cost and counted. If
-the list price of a model changed, the cost is unknown. Too many unknown test
-results leave the counts without a verdict. An early result has no verdicts. A
-finished one says "no clear change" by the same two rules as the main number.
+the list price of a model changed, or a model got its first one, the cost is
+unknown. Too many unknown test results leave the counts without a verdict. An
+early result has no verdicts. A finished one says "no clear change" by the same
+two rules as the main number.
 
 Only projects with at least 5 sessions in both windows are compared. When they
 hold less than half of the sessions of either window, Gentrail says that the

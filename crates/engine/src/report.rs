@@ -296,9 +296,10 @@ impl ProjectMetrics {
         self.usage_span = join_spans(self.usage_span, other.usage_span);
     }
 
-    /// Adds a model to the names, which are only shown as examples.
+    /// Adds a model to the names. A comparison of costs needs all of them. The limit
+    /// is only there for broken files.
     pub(crate) fn add_model(&mut self, model: &str) {
-        if self.models.len() < 8 {
+        if self.models.len() < 1_000 {
             let name = crate::model_prices::untagged(model);
             self.models.insert(name.to_owned());
         }

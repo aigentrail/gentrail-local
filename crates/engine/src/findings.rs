@@ -53,6 +53,18 @@ impl Session {
             (!rates.is_empty()).then(|| (model.clone(), format!("{rates:?}")))
         })
     }
+
+    /// What a comparison keeps of the models: the list prices, or for a session
+    /// that is left out of the costs the models without one, each with an empty
+    /// price.
+    pub(crate) fn compared_prices(&self) -> Vec<(String, String)> {
+        if self.cost_micros.is_some() {
+            return self.prices().collect();
+        }
+        let unpriced = |model: &&String| crate::model_prices::lookup(model).is_none();
+        let models = self.models.iter().filter(unpriced);
+        models.map(|model| (model.clone(), String::new())).collect()
+    }
 }
 
 impl Facts {
