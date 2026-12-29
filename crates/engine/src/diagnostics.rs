@@ -5,6 +5,7 @@
 
 use crate::harness::HarnessRegistry;
 use serde::Serialize;
+use serde_json::Value;
 use std::collections::BTreeSet;
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -69,6 +70,50 @@ fn is_active_home(home: &Path) -> bool {
     }
 }
 
+/// The commands of a JSON config, one per line, or the whole text of a script.
+/// Other settings, such as permission rules, can name the same paths.
+fn hook_commands(path: &Path, content: String) -> String {
+    if path.extension().is_none_or(|extension| extension != "json") {
+        return content;
+    }
+    let mut commands = String::new();
+    // An agent can't run the hooks of a file that isn't valid JSON.
+    if let Ok(config) = serde_json::from_str(&content) {
+        collect_commands(&config, &mut commands);
+    }
+    commands
+}
+
+fn collect_commands(value: &Value, out: &mut String) {
+    match value {
+        Value::Object(fields) => {
+            for (key, field) in fields {
+                match (key.as_str(), field) {
+                    // Its command is not a hook.
+                    ("statusLine", _) => {}
+                    ("command", Value::String(command)) => {
+                        out.push_str(command);
+                        out.push('\n');
+                    }
+                    ("command" | "args", Value::Array(words)) => {
+                        for word in words.iter().filter_map(Value::as_str) {
+                            out.push_str(word);
+                            out.push('\n');
+                        }
+                    }
+                    _ => collect_commands(field, out),
+                }
+            }
+        }
+        Value::Array(items) => {
+            for item in items {
+                collect_commands(item, out);
+            }
+        }
+        _ => {}
+    }
+}
+
 fn inspect_hook_file(
     harness: &str,
     label: &str,
@@ -89,6 +134,7 @@ fn inspect_hook_file(
     let Ok(content) = fs::read_to_string(path) else {
         return;
     };
+    let content = hook_commands(path, content);
     let display = path.display().to_string();
     if content.contains("/tmp/") || content.contains("/var/folders/") {
         out.hook_anomalies.push(HookAnomaly {
@@ -203,6 +249,21 @@ mod tests {
             home.join(".config/pi/extensions/gentrail-local-user.js"),
             "const bin = '/tmp/preview/target/debug/gentrail';",
         )?;
+        // The hook is installed. Only a permission rule, a matcher and the
+        // status line name a temporary path.
+        fs::create_dir_all(home.join(".codex"))?;
+        fs::write(
+            home.join(".config/claude/settings.local.json"),
+            r#"{"permissions":{"allow":["Bash(ls /tmp/x)","Read(/var/folders/**)"]},
+                "statusLine":{"type":"command","command":"/tmp/status/target/debug/line"},
+                "hooks":{"PreToolUse":[{"matcher":"Write(/tmp/**)","hooks":[
+                    {"type":"command","command":"/usr/local/bin/gentrail hook"}]}]}}"#,
+        )?;
+        fs::write(
+            home.join(".codex/hooks.json"),
+            r#"{"hooks":{"PreToolUse":[{"matcher":"*","hooks":[
+                {"type":"command","command":"/usr/bin/env","args":["/tmp/gt/gentrail","hook"]}]}]}}"#,
+        )?;
         fs::write(home.join(".claude/CLAUDE.md"), "# Rules\n")?;
         fs::write(home.join(".config/claude/CLAUDE.md"), "# XDG Rules\n")?;
 
@@ -219,6 +280,15 @@ mod tests {
                     .ends_with(".config/pi/extensions/gentrail-local-user.js")
                 && a.code == "hook_temp_path"
         }));
+        assert!(diag.hook_anomalies.iter().any(|a| a.harness == "codex"
+            && a.path.ends_with(".codex/hooks.json")
+            && a.code == "hook_temp_path"));
+        assert!(
+            !diag
+                .hook_anomalies
+                .iter()
+                .any(|a| a.path.ends_with("settings.local.json"))
+        );
         assert!(
             diag.instruction_files
                 .iter()

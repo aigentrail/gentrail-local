@@ -89,12 +89,6 @@ impl ScanProgressReporter {
         }
     }
 
-    fn warn(&self, message: &str) {
-        if let Ok(mut state) = self.state.lock() {
-            Self::emit_line(&mut state, &format!("gentrail: {message}"));
-        }
-    }
-
     fn finish(&self, files: u32, skipped: u32) {
         if let Ok(mut state) = self.state.lock()
             && (self.immediate || state.emitted_any)
@@ -162,7 +156,7 @@ pub(crate) fn run_scan(
     selection: Option<hooks::Selection>,
     format: Option<ScanFormat>,
     recommendations: bool,
-    reviewer: fix::ReviewerChoice,
+    reviewer: Option<fix::Agent>,
     progress: bool,
 ) -> Result<(), String> {
     let (home, end) = scan_inputs(home, end)?;
@@ -181,7 +175,8 @@ pub(crate) fn run_scan(
     });
     match format {
         ScanFormat::Text => {
-            let (result, _) = run_analyzed_scan(&home, end, &scope, sources, reviewer, progress)?;
+            let (result, review_outcome) =
+                run_analyzed_scan(&home, end, &scope, sources, reviewer, progress)?;
             let mut text = result.plain_text(&scope);
             let any_saas = gentrail_local::saas::Connection::list(&home)
                 .map(|list| !list.is_empty())
@@ -191,7 +186,8 @@ pub(crate) fn run_scan(
                     "\nOptional: connect to Gentrail SaaS for org dashboards and shared policies with `gentrail setup --agent NAME`.\n",
                 );
             }
-            write_output(text.as_bytes())
+            write_output(text.as_bytes())?;
+            review_result(review_outcome)
         }
         ScanFormat::Json if recommendations => {
             let (result, review_outcome) =
@@ -216,7 +212,8 @@ pub(crate) fn run_scan(
             }
             result.report.add_local_counts(&mut val);
             result.add_about_json(&mut val);
-            write_json(&val)
+            write_json(&val)?;
+            review_result(review_outcome)
         }
         ScanFormat::Json => {
             // The suggestions get the numbers of this scan too. Numbers of a future
@@ -246,47 +243,25 @@ fn run_analyzed_scan(
     end: chrono::DateTime<chrono::Utc>,
     scope: &Scope,
     sources: Option<&[gentrail_local::report::Source]>,
-    reviewer: fix::ReviewerChoice,
+    reviewer: Option<fix::Agent>,
     progress: bool,
 ) -> Result<(analysis::Analysis, fix::ReviewOutcome), String> {
-    let explicit = matches!(reviewer, fix::ReviewerChoice::Explicit(_));
-    let resolved = match fix::resolve_reviewer(home, reviewer) {
-        Ok(installed) => Ok(installed),
-        Err(err) if explicit => return Err(err),
-        Err(err) => Err(err),
-    };
+    // Only `--reviewer` starts an agent. It can read session logs and costs
+    // usage, so the agent that the TUI saved is no reason to start one here.
+    let installed = reviewer
+        .map(|agent| fix::select(&fix::reviewers(), Some(agent)))
+        .transpose()?;
 
     let reporter = ScanProgressReporter::new(progress);
     reporter.start(scope);
     let mut result = scan::analyze_sources_with_progress(home, end, scope, sources, &|update| {
         reporter.on_scan(update);
     })?;
-    let cancelled = AtomicBool::new(false);
-    let review_outcome = match (reviewer, resolved) {
-        (fix::ReviewerChoice::None, _) => fix::ReviewOutcome::Disabled,
-        (_, Ok(Some(installed))) => {
+    let review_outcome = match installed {
+        None => fix::ReviewOutcome::Disabled,
+        Some(installed) => {
             reporter.reviewing(installed.agent.name());
-            let outcome = fix::enrich_analysis(&mut result, home, &installed, &cancelled);
-            if let fix::ReviewOutcome::Failed { agent, error } = &outcome {
-                if explicit {
-                    return Err(format!("reviewer {agent} failed: {error}"));
-                }
-                reporter.warn(&format!("reviewer {agent} failed ({error})"));
-            }
-            outcome
-        }
-        (_, Ok(None)) => fix::ReviewOutcome::NotConfigured,
-        (_, Err(error)) => {
-            let saved = gentrail_local::preferences::load_saved_reviewer(home)
-                .ok()
-                .flatten()
-                .map_or_else(|| "saved".to_owned(), |agent| agent.name().to_owned());
-            result.recommendations.clear();
-            reporter.warn(&format!("reviewer {saved} unavailable ({error})"));
-            fix::ReviewOutcome::Failed {
-                agent: saved,
-                error,
-            }
+            fix::enrich_analysis(&mut result, home, &installed, &AtomicBool::new(false))
         }
     };
     let skipped = result
@@ -297,6 +272,16 @@ fn run_analyzed_scan(
         .map_or(0, |limits| limits.skipped_files);
     reporter.finish(result.report.coverage.files, skipped);
     Ok((result, review_outcome))
+}
+
+/// Fails the command after its output, which still has the local suggestions.
+fn review_result(outcome: fix::ReviewOutcome) -> Result<(), String> {
+    match outcome {
+        fix::ReviewOutcome::Failed { agent, error } => Err(format!(
+            "reviewer {agent} failed: {error}. The suggestions are from the local scan"
+        )),
+        _ => Ok(()),
+    }
 }
 
 pub(crate) fn run_fix(

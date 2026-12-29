@@ -8,6 +8,20 @@ and this project adheres to
 
 ## [Unreleased]
 
+### Added
+
+- `gentrail scan --reviewer NAME` asks an agent for its suggestions, as the
+  terminal UI can. The agent can read your session logs and uses your plan or
+  API credit, so a scan starts one only with this option, never because of the
+  reviewer that you chose in the terminal UI. If the review fails, the scan
+  prints the local suggestions and exits with code `2`.
+- `gentrail scan --progress` shows on stderr which history is being read, for
+  `--text` and `--recommendations`.
+- `gentrail doctor` also checks the hooks that Claude Code, Codex, pi and omp
+  have in `~/.config` for temporary paths and debug builds. It looks only at the
+  commands of the hooks, so a permission rule with such a path is no longer
+  reported.
+
 ### Changed
 
 - A report to a workspace now says which kinds of risky commands a tool call
@@ -20,6 +34,9 @@ and this project adheres to
 
 ### Fixed
 
+- If the review of a scan failed in the terminal UI, the local suggestions were
+  gone and the same agent could start again. They now stay, and a message says
+  that the review failed.
 - The overview of `gentrail tui` could show more retry loops than the table of a
   scan and the suggestion about repeated failures. It also counted a tool that
   failed three times in a row with different input. It now shows the same number

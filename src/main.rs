@@ -72,7 +72,8 @@ Usage:
 scan reads the last 30 days of local Claude Code, Codex, pi, omp and Antigravity sessions.
 scan shows recommendations and activity in terminals. Pipes default to aggregate JSON.
 --recommendations includes ranked suggestions, diagnostics, and reviewer status in JSON.
---reviewer runs the same harness review as the TUI (defaults to your saved TUI reviewer, or `none` for local pre-scan only).
+--reviewer NAME starts that agent to replace the local suggestions with its own. It can read your session logs and uses your plan or API credit.
+Without --reviewer, scan starts no agent, also if you chose one in the TUI. If the review fails, scan shows the local suggestions and exits 2.
 --progress writes ongoing scan status to stderr even when stderr is redirected. Scans over 2s report progress automatically.
 recommendations --workspace lists what your workspace sent to this computer and the state of each. It approves nothing.
 fix --recommendation ID reviews one open suggestion. --dry-run prints the exact prompt without launching an agent.
