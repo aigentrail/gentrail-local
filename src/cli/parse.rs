@@ -209,7 +209,8 @@ struct CoreOptions {
     agent: Option<fix::Agent>,
     recommendation: Option<String>,
     recommendations: bool,
-    reviewer: Option<fix::ReviewerChoice>,
+    /// `Some(None)` is an explicit `--reviewer none`.
+    reviewer: Option<Option<fix::Agent>>,
     progress: bool,
     mode: Option<Mode>,
     theme: Option<tui::Theme>,
@@ -399,8 +400,11 @@ fn apply_core_value(
         }
         ("scan", "--reviewer") if opts.reviewer.is_none() => {
             opts.reviewer = Some(match text("--reviewer must be UTF-8")? {
-                "none" | "off" => fix::ReviewerChoice::None,
-                name => fix::ReviewerChoice::Explicit(fix::Agent::parse(name)?),
+                "none" | "off" => None,
+                name => Some(
+                    fix::Agent::parse(name)
+                        .map_err(|_| "--reviewer must be claude, codex, pi, omp, agy, or none")?,
+                ),
             });
         }
         ("tui", "--theme") if opts.theme.is_none() => {
@@ -584,9 +588,8 @@ fn build_core_command(
             scope: resolve_scope()?,
             selection: opts.selection,
             format: opts.format,
-            recommendations: opts.recommendations
-                || matches!(opts.reviewer, Some(fix::ReviewerChoice::Explicit(_))),
-            reviewer: opts.reviewer.unwrap_or(fix::ReviewerChoice::Saved),
+            recommendations: opts.recommendations || opts.reviewer.flatten().is_some(),
+            reviewer: opts.reviewer.flatten(),
             progress: opts.progress,
         }),
         _ => Ok(Command::Evaluate {

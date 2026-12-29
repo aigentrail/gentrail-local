@@ -19,23 +19,11 @@ When asked, compare rates over equivalent windows and scopes. Include baseline, 
 
 pub use engine::agent::{Agent, Diagnostics, InstalledAgent, RiskPattern, ToolClass, detect};
 
-/// How a scan selects an AI reviewer harness (shared between CLI and TUI).
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub enum ReviewerChoice {
-    /// Use the saved consented reviewer from local settings.
-    #[default]
-    Saved,
-    /// Explicitly run with this reviewer harness.
-    Explicit(Agent),
-    /// Skip harness enrichment and return local pre-scan results only.
-    None,
-}
-
 /// Outcome of the optional harness enrichment step on a scan `Analysis`.
 #[derive(Clone, Debug, PartialEq, Eq, serde::Serialize)]
 #[serde(tag = "status", rename_all = "snake_case")]
 pub enum ReviewOutcome {
-    NotConfigured,
+    /// The scan was not asked for a review.
     Disabled,
     NoSessions {
         agent: String,
@@ -50,22 +38,8 @@ pub enum ReviewOutcome {
     },
 }
 
-/// Resolve the reviewer executable for a scan according to `choice`.
-pub fn resolve_reviewer(
-    home: &Path,
-    choice: ReviewerChoice,
-) -> Result<Option<InstalledAgent>, String> {
-    match choice {
-        ReviewerChoice::None => Ok(None),
-        ReviewerChoice::Explicit(agent) => select(&reviewers(), Some(agent)).map(Some),
-        ReviewerChoice::Saved => match engine::preferences::load_saved_reviewer(home)? {
-            Some(agent) => select(&reviewers(), Some(agent)).map(Some),
-            None => Ok(None),
-        },
-    }
-}
-
 /// Run the shared harness enrichment step used by both TUI and CLI scans.
+/// A review that fails leaves the local suggestions as they are.
 pub fn enrich_analysis(
     analysis: &mut engine::analysis::Analysis,
     home: &Path,
@@ -81,10 +55,7 @@ pub fn enrich_analysis(
             agent,
             recommendations,
         },
-        Err(error) => {
-            analysis.recommendations.clear();
-            ReviewOutcome::Failed { agent, error }
-        }
+        Err(error) => ReviewOutcome::Failed { agent, error },
     }
 }
 

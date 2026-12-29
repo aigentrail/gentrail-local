@@ -50,6 +50,66 @@ fn changed_consent_never_launches_a_stale_reviewer() -> Result<(), Box<dyn std::
     Ok(())
 }
 
+// Regression: A failed review removed the local suggestions from the screen.
+#[test]
+fn failed_review_keeps_local_suggestions_and_starts_no_second_agent()
+-> Result<(), Box<dyn std::error::Error>> {
+    let home = tempfile::tempdir()?;
+    let executable = home.path().join("pi");
+    std::fs::write(&executable, "#!/bin/sh\nexit 1\n")?;
+    std::fs::set_permissions(&executable, std::fs::Permissions::from_mode(0o700))?;
+    let installed = fix::select(
+        &fix::detect(Some(home.path().as_os_str())),
+        Some(fix::Agent::Pi),
+    )?;
+    let mut analysis = Analysis::from(crate::tests::report());
+    analysis
+        .sessions_by_agent
+        .insert(engine::report::Source::Pi, 2);
+    analysis.recommendations.push(analysis::Recommendation {
+        id: "fixture".into(),
+        agent: "pi".into(),
+        title: "Check environment".into(),
+        count: 2,
+        sessions: 2,
+        evidence: Vec::new(),
+        action: "Check paths".into(),
+        state: analysis::State::Open,
+    });
+    let outcome = fix::enrich_analysis(&mut analysis, home.path(), &installed, &Default::default());
+    assert!(matches!(outcome, fix::ReviewOutcome::Failed { .. }));
+    assert_eq!(analysis.recommendations.len(), 1);
+
+    for view in [View::Home, View::Recommendations] {
+        let mut app = App::new(Configuration {
+            home: home.path().to_owned(),
+            use_agent_dirs: false,
+            scope: Scope::User,
+            mode: Mode::Observe,
+            theme: Theme::Dark,
+            end: None,
+        });
+        app.preferred = Some(fix::Agent::Pi);
+        app.view = view;
+        let (sender, receiver) = mpsc::sync_channel(1);
+        let mut progress = ScanProgress::new(Instant::now()).1;
+        progress.reviewer = Some(Ok(installed.clone()));
+        progress.review_failed = std::sync::Arc::new(true.into());
+        app.scan = ScanState::Loading(receiver, Scope::User, progress);
+        sender.send(Ok(analysis.clone()))?;
+        assert_eq!(app.poll()?, Action::Continue);
+        let mut terminal = Terminal::new(TestBackend::new(120, 40))?;
+        terminal.draw(|frame| app.draw(frame))?;
+        let screen = format!("{:?}", terminal.backend().buffer());
+        assert!(screen.contains("The agent review failed"));
+        let ScanState::Ready(shown) = &app.scan else {
+            return Err("expected results".into());
+        };
+        assert_eq!(shown.recommendations.len(), 1);
+    }
+    Ok(())
+}
+
 #[hegel::test]
 #[allow(clippy::unwrap_used)]
 fn review_uses_aggregates_and_only_launches_the_confirmed_prompt(tc: hegel::TestCase) {

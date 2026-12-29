@@ -378,6 +378,7 @@ struct ScanProgress {
     agent: &'static str,
     cancelled: std::sync::Arc<std::sync::atomic::AtomicBool>,
     reviewer: Option<Result<fix::InstalledAgent, String>>,
+    review_failed: std::sync::Arc<std::sync::atomic::AtomicBool>,
 }
 
 impl ScanProgress {
@@ -392,6 +393,7 @@ impl ScanProgress {
                 cancelled: Default::default(),
                 agent: "local sessions",
                 reviewer: None,
+                review_failed: Default::default(),
             },
         )
     }
@@ -734,6 +736,7 @@ impl App {
             .as_ref()
             .and_then(|res| res.as_ref().ok().cloned());
         let cancel_flag = selection.cancelled.clone();
+        let review_failed = progress.review_failed.clone();
         let reading = std::sync::Mutex::new(reading);
         let worker = std::thread::Builder::new()
             .name("gentrail-scan".into())
@@ -746,7 +749,11 @@ impl App {
                 if let Ok(analysis) = &mut result
                     && let Some(installed) = &harness
                 {
-                    let _ = fix::enrich_analysis(analysis, &home, installed, &cancel_flag);
+                    let outcome = fix::enrich_analysis(analysis, &home, installed, &cancel_flag);
+                    review_failed.store(
+                        matches!(outcome, fix::ReviewOutcome::Failed { .. }),
+                        std::sync::atomic::Ordering::Relaxed,
+                    );
                 }
                 // Quitting may discard the UI result. Redacted history remains local.
                 let _ = sender.send(result);
@@ -855,7 +862,15 @@ impl App {
                     self.view = View::ScanDetails;
                 }
                 let mut action = Action::Continue;
-                if self.view == View::Recommendations && self.overlay.is_none() {
+                if progress
+                    .review_failed
+                    .load(std::sync::atomic::Ordering::Relaxed)
+                {
+                    // Don't start the agent a second time.
+                    self.notice = Some(Notice::Error(
+                        "The agent review failed. Showing local results.".into(),
+                    ));
+                } else if self.view == View::Recommendations && self.overlay.is_none() {
                     match progress.reviewer.take() {
                         Some(Ok(installed))
                             if Some(installed.agent) == self.preferred

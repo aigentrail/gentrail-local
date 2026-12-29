@@ -83,16 +83,13 @@ fn onboarding_guide_help_and_json_scan_contract() -> TestResult {
             .iter()
             .any(|v| v.as_str().is_some_and(|s| s.ends_with(".claude/CLAUDE.md")))
     );
-    assert_eq!(
-        parsed["reviewer"]["status"].as_str(),
-        Some("not_configured")
-    );
+    assert_eq!(parsed["reviewer"]["status"].as_str(), Some("disabled"));
     Ok(())
 }
 
 #[cfg(unix)]
 #[test]
-fn doctor_detects_claude_xdg_hook_and_cli_matches_tui_reviewer_enrichment() -> TestResult {
+fn doctor_detects_claude_xdg_hook_and_only_the_reviewer_option_starts_an_agent() -> TestResult {
     use std::os::unix::fs::PermissionsExt;
 
     let bin = support::gentrail_bin();
@@ -193,61 +190,73 @@ fn doctor_detects_claude_xdg_hook_and_cli_matches_tui_reviewer_enrichment() -> T
         "llm-fix-xdg-hook"
     );
 
-    // 3. Saving the same consented reviewer in history.db (TUI preference)
-    //    automatically runs the identical enrichment on plain CLI scans.
+    // 3. The agent that the TUI saved is not started, whatever the output is.
     {
         let mut history = gentrail_local::history::History::open(&home)?;
         let tx = history.connection.transaction()?;
         gentrail_local::preferences::save_reviewer(&tx, Some(gentrail_local::fix::Agent::Pi))?;
         tx.commit()?;
     }
-    let saved_json_out = Command::new(bin)
-        .env("HOME", &home)
-        .env("PATH", &fake_bin)
-        .env_remove("XDG_CONFIG_HOME")
-        .args([
-            "scan",
-            "--scope",
-            "user",
-            "--as-of",
-            "2026-02-01T00:00:00Z",
-            "--json",
-            "--recommendations",
-            "--home",
-            &home.to_string_lossy(),
-        ])
-        .stdin(Stdio::null())
-        .output()?;
-    assert!(saved_json_out.status.success());
-    let saved_json: Value = serde_json::from_slice(&saved_json_out.stdout)?;
-    assert_eq!(saved_json["reviewer"]["status"], "enriched");
-    assert_eq!(
-        saved_json["recommendations"],
-        explicit_json["recommendations"]
-    );
+    // A local suggestion needs its pattern in two sessions.
+    fs::copy(
+        home.join(".claude/projects/demo/session.jsonl"),
+        home.join(".claude/projects/demo/second.jsonl"),
+    )?;
+    let started = home.join("started");
+    let scan = |agent: &str, options: &[&str]| -> Result<_, Box<dyn std::error::Error>> {
+        fs::write(
+            &stub,
+            format!("#!/bin/sh\n: > '{}'\n{agent}", started.display()),
+        )?;
+        let _ = fs::remove_file(&started);
+        let output = Command::new(bin)
+            .env("HOME", &home)
+            .env("PATH", &fake_bin)
+            .env_remove("XDG_CONFIG_HOME")
+            .args(["scan", "--scope", "user", "--as-of", "2026-02-01T00:00:00Z"])
+            .args(["--home", &home.to_string_lossy()])
+            .args(options)
+            .stdin(Stdio::null())
+            .output()?;
+        Ok((output, started.exists()))
+    };
+    let mut local = Value::Null;
+    for options in [
+        &["--json", "--recommendations"][..],
+        &["--json", "--recommendations", "--reviewer", "none"],
+        &["--text"],
+        &["--json"],
+        &[],
+    ] {
+        let (output, ran) = scan("exit 1\n", options)?;
+        assert!(output.status.success(), "{options:?}");
+        assert!(!ran, "{options:?} started the saved agent");
+        if options.contains(&"--recommendations") {
+            local = serde_json::from_slice(&output.stdout)?;
+            assert_eq!(local["reviewer"]["status"], "disabled");
+            assert_eq!(
+                local["recommendations"][0]["id"],
+                "claude-unchanged-retries"
+            );
+        }
+    }
 
-    let saved_text_out = Command::new(bin)
-        .env("HOME", &home)
-        .env("PATH", &fake_bin)
-        .env_remove("XDG_CONFIG_HOME")
-        .args([
-            "scan",
-            "--scope",
-            "user",
-            "--as-of",
-            "2026-02-01T00:00:00Z",
-            "--text",
-            "--home",
-            &home.to_string_lossy(),
-        ])
-        .stdin(Stdio::null())
-        .output()?;
-    assert!(saved_text_out.status.success());
-    let saved_text = String::from_utf8_lossy(&saved_text_out.stdout);
-    assert!(
-        saved_text.contains("Repair stale Claude XDG hook")
-            && saved_text.contains("llm-fix-xdg-hook"),
-        "CLI --text should display the exact same agent-enriched recommendation: {saved_text}"
-    );
+    // 4. A review that fails keeps the local suggestions and fails the command.
+    for agent in ["exit 1\n", "echo 'no suggestions'\n"] {
+        let (output, ran) = scan(agent, &["--json", "--reviewer", "pi"])?;
+        assert!(ran);
+        assert_eq!(output.status.code(), Some(2));
+        assert!(String::from_utf8_lossy(&output.stderr).contains("reviewer pi failed"));
+        let failed: Value = serde_json::from_slice(&output.stdout)?;
+        assert_eq!(failed["reviewer"]["status"], "failed");
+        assert_eq!(failed["recommendations"], local["recommendations"]);
+        let (text, _) = scan(agent, &["--text", "--reviewer", "pi"])?;
+        assert_eq!(text.status.code(), Some(2));
+        assert_eq!(text.stdout, scan(agent, &["--text"])?.0.stdout);
+    }
+
+    let (unknown, ran) = scan("exit 0\n", &["--reviewer", "bogus"])?;
+    assert!(!ran && !unknown.status.success());
+    assert!(String::from_utf8_lossy(&unknown.stderr).contains("--reviewer must be"));
     Ok(())
 }

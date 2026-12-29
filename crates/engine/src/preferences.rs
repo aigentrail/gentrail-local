@@ -229,16 +229,6 @@ pub fn load_reviewer_row(history: &History) -> Result<Option<Option<crate::agent
     }))
 }
 
-/// Load the saved consented reviewer for `home` without creating a database
-/// if the user has never configured local history yet.
-pub fn load_saved_reviewer(home: &Path) -> Result<Option<crate::agent::Agent>, String> {
-    if !home.join(".gentrail").join("history.db").is_file() {
-        return Ok(None);
-    }
-    let history = History::open(home)?;
-    Ok(load_reviewer_row(&history)?.flatten())
-}
-
 /// Persist the chosen reviewer and consent marker inside an active transaction.
 pub fn save_reviewer(
     tx: &rusqlite::Transaction<'_>,

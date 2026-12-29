@@ -523,6 +523,12 @@ CLI scans default to user-wide logs, unlike the terminal interface.
 | Check installed rule hooks                            | `gentrail hooks status`             |
 | Test configured protection hooks                      | `gentrail verify`                   |
 
+`gentrail scan` starts no agent, also if you chose a reviewer in Settings. To
+get the suggestions of an agent, name it: `gentrail scan --reviewer claude`. It
+runs in the current directory, can read your session logs and uses your plan or
+API credit. If the review fails, the scan prints the local suggestions and exits
+with code `2`. The JSON report has the result under `reviewer`.
+
 In the JSON report, `coverage.by_agent` splits the coverage gaps by agent. Each
 agent also has:
 
@@ -1122,6 +1128,10 @@ Gentrail runs offline by default. These actions have separate opt-in boundaries:
   transcripts. Reviewers run with tools disabled and without project context
   files. Organization-managed policies may still apply. Choose **Local
   analysis** in Settings to turn off future reviews.
+- **Review from the command line:** `gentrail scan --reviewer NAME` starts that
+  agent with aggregate findings and the paths of your session logs, which it can
+  read. Its provider gets what it reads. Without `--reviewer`, `gentrail scan`
+  starts no agent.
 - **Interactive agent handoff:** Explicitly requesting a native agent review or
   launching `gentrail fix` is separate from the saved background choice.
   Handoffs use aggregate evidence rather than raw transcripts. The interactive
