@@ -132,6 +132,9 @@ impl OutputSizes {
 
 pub(crate) type Projects = std::collections::BTreeMap<String, ProjectMetrics>;
 
+/// The calls by tool in one session file, with the time of its first event.
+pub(crate) type SessionTools = (Source, Option<DateTime<Utc>>, BTreeMap<String, ToolStats>);
+
 /// What the findings need and the report's totals lose: which agent it was, and
 /// each session on its own.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -140,6 +143,7 @@ pub struct Facts {
     pub(crate) sessions: Vec<Session>,
     /// The approvals by tool in each session, with the time of its first event.
     pub(crate) approvals: Vec<(Source, DateTime<Utc>, BTreeMap<String, ToolApprovals>)>,
+    pub(crate) tools: Vec<SessionTools>,
     /// What each session file edited and tested.
     pub(crate) checks: Vec<(Source, crate::verification::Timeline)>,
 }
@@ -196,6 +200,14 @@ pub enum Problem {
         model: String,
         agents: Vec<ModelCalls>,
         /// The calls of all other models. `None` when there was no other one.
+        others: Option<CallOutcomes>,
+    },
+    /// The tool with the most failed calls. As on Home, the calls of all agents
+    /// count together.
+    FailingTool {
+        tool: String,
+        agents: Vec<ModelCalls>,
+        /// The calls of all other tools. `None` when there was no other one.
         others: Option<CallOutcomes>,
     },
     BackgroundSpend {

@@ -205,6 +205,7 @@ in the time after it.
 | ------------------------------------- | ---------------------------------------------------- | ----------------------------- |
 | A suggestion                          | Sessions with a match                                | 10 sessions                   |
 | A model fails often                   | Failed calls of this model                           | 50 calls                      |
+| A tool fails often                    | Failed calls of this tool                            | 50 calls                      |
 | Requests beside the conversation      | Their cost per day on which a session started        | 7 of these active days        |
 | Approvals that nobody could answer    | Requests for this tool that were denied without a UI | 10 requests                   |
 | A few sessions hold most of the spend | Median cost of a session                             | 20 sessions with a known cost |
@@ -369,6 +370,7 @@ only in the local history.
 | Problem                               | Shown when, in the last 30 days                                                                                                                                |
 | ------------------------------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------- |
 | A model fails often                   | At least 50 calls of the model, of which at least 10 and at least 10% ended in an error. Only pi and omp record this.                                          |
+| A tool fails often                    | At least 10 and at least 15% of the calls of one tool failed, in all agents together. Only the tool with the most failed calls is listed, as on Home.          |
 | Requests beside the conversation      | One purpose of omp's extra requests, such as `composer-prediction`, cost at least $1. Without any list price, at least 50 requests; the cost is then unknown.  |
 | Approvals that nobody could answer    | At least 5 requests for one tool were denied because there was no interactive UI. Only omp records this. Allowing a tool lets the agent run it without asking. |
 | A few sessions hold most of the spend | At least 20 sessions with a known cost that add up to at least $25, of which the top 10% made at least half.                                                   |
@@ -556,10 +558,10 @@ Only parts with a match are listed. All but the categories of risky actions add
 up to the total, and `unknown` is the part that the history doesn't explain.
 
 `findings` lists the [named problems](#named-problems). Each entry has `kind`
-(`failing_model`, `background_spend`, `approval_dead_end`, `session_costs`,
-`repeated_delegation`, `later_reread`, `later_repeated_search` or
-`edits_taken_back`), `title`, `action`, `subject` (the `type` and `name` of the
-model, purpose, tool, agent type, file or project, or `null`) and `impact`:
+(`failing_model`, `failing_tool`, `background_spend`, `approval_dead_end`,
+`session_costs`, `repeated_delegation`, `later_reread`, `later_repeated_search`
+or `edits_taken_back`), `title`, `action`, `subject` (the `type` and `name` of
+the model, purpose, tool, agent type, file or project, or `null`) and `impact`:
 `usd`, or `null` with the `reason` that the cost is unknown. The other fields
 have the counts. It is an empty list if no problem reached its limit.
 

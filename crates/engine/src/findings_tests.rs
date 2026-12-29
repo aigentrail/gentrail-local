@@ -106,6 +106,73 @@ fn agents_share_an_entry_only_for_the_same_step() {
     assert_eq!(problems[0].json()["agents"].as_array().unwrap().len(), 1);
 }
 
+fn tools(sessions: &[(Source, &str, u64, u64)]) -> Facts {
+    let mut facts = Facts::default();
+    for &(agent, tool, calls, failures) in sessions {
+        let stats = ToolStats { calls, failures };
+        let stats = BTreeMap::from([(tool.to_owned(), stats)]);
+        facts.tools.push((agent, None, stats));
+    }
+    facts
+}
+
+// Exhaustive: Exercise both limits of a failing tool, which are the ones of Home.
+#[test]
+fn a_tool_needs_enough_failures_and_share() {
+    for (total, failed, shown) in [
+        (10, 10, true),
+        (9, 9, false),
+        (66, 10, true),
+        (67, 10, false),
+        (100, 15, true),
+        (101, 15, false),
+    ] {
+        let facts = tools(&[(Source::Claude, "Bash", total, failed)]);
+        assert_eq!(failing_tool(&facts).is_some(), shown, "{total} {failed}");
+    }
+    assert!(failing_tool(&Facts::default()).is_none());
+}
+
+// Regression: Home advised to fix a tool that failed 20 of 30 times, and the scan
+// of the same sessions said that there were no recommendations.
+#[test]
+fn a_failing_tool_counts_all_agents_and_only_the_worst_one_shows() {
+    let facts = tools(&[
+        (Source::Claude, "Bash", 20, 6),
+        (Source::Claude, "Bash", 10, 2),
+        (Source::Pi, "bash", 12, 5),
+        (Source::Claude, "Edit", 12, 12),
+        (Source::Claude, "Read", 40, 0),
+    ]);
+    let problem = failing_tool(&facts).unwrap();
+    // The spelling with the most calls.
+    assert_eq!(problem.subject(), Some(("tool", "Bash")));
+    assert_eq!(problem.id(), "failing_tool/any/bash");
+    assert!(problem.action().contains("build, test and lint commands"));
+    let entry = problem.json();
+    assert_eq!(
+        entry["agents"],
+        json!([
+            {"agent":"claude","calls":30,"failed":8,"failed_pct":27},
+            {"agent":"pi","calls":12,"failed":5,"failed_pct":42},
+        ])
+    );
+    assert_eq!(
+        entry["other_tools"],
+        json!({"calls":52,"failed":12,"failed_pct":23})
+    );
+    assert_eq!(entry["impact"]["usd"], Value::Null);
+
+    let only = failing_tool(&tools(&[(Source::Claude, "Edit", 12, 12)])).unwrap();
+    assert!(!only.action().contains("build, test and lint commands"));
+    let end = DateTime::<Utc>::UNIX_EPOCH;
+    let details = only.details(end, end);
+    assert_eq!(details[1], "No other tool to compare with.");
+
+    let hostile = failing_tool(&tools(&[(Source::Claude, HOSTILE, 12, 12)])).unwrap();
+    assert!(!hostile.headline().contains('\n'));
+}
+
 fn spend(agent: Source, purpose: &str, usage: SupportingUsage) -> Facts {
     let mut facts = Facts::default();
     facts

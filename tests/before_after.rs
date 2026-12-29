@@ -49,6 +49,23 @@ fn calls(failed: usize) -> Vec<Value> {
     (0..10).map(call).collect()
 }
 
+/// 10 calls of a tool, of which `failed` failed.
+fn tool_calls(name: &str, failed: usize) -> Vec<Value> {
+    let call = |index: usize| {
+        let id = format!("{name}-{index}");
+        [
+            json!({"type":"message","message":{"role":"assistant","model":"made-up-large",
+                "content":[{"type":"toolCall","id":id,"name":name,
+                    "arguments":{"command":format!("make check-{index}")}}],
+                "usage":{"input":100,"output":10,"cost":{"total":0.01}},"stopReason":"toolUse"}}),
+            json!({"type":"message","message":{"role":"toolResult","toolCallId":id,
+                "toolName":name,"isError":index < failed,
+                "content":[{"type":"text","text":"made up"}]}}),
+        ]
+    };
+    (0..10).flat_map(call).collect()
+}
+
 fn background(usd: f64) -> Value {
     json!({"type":"model_usage","purpose":"composer-prediction","model":"claude-sonnet-5-6",
         "usage":{"input":50,"output":5,"cost":{"total":usd}}})
@@ -143,6 +160,40 @@ fn a_failing_model_goes_from_collecting_to_a_comparison_and_back() {
     let again = result(home, 31);
     assert_eq!((again.state, again.started), (State::Collecting, day(31)));
     assert_eq!(again.before, ready.before);
+}
+
+// Integration: the calls of a tool are counted for each session on its own.
+#[test]
+fn a_failing_tool_is_compared_after_a_change() {
+    let home = tempfile::tempdir().unwrap();
+    let home = home.path();
+    for index in -20..0 {
+        let mut records = tool_calls("bash", 4);
+        records.extend(tool_calls("read", 0));
+        session(home, "work", index, 0, &records);
+    }
+    let problem = marked(home, "A tool fails often");
+    let page = problem.details(day(-30), day(0));
+    assert_eq!(
+        page[..2],
+        [
+            "omp: 80 of 200 calls failed (40%).",
+            "Your other tools: 0 of 200 calls failed (0%)."
+        ]
+    );
+    for index in 0..31 {
+        session(home, "work", index, 0, &tool_calls("Bash", 1));
+    }
+    assert_eq!(
+        result(home, 12).headline(),
+        "Early result: 12 of 120 calls failed"
+    );
+    let ready = result(home, 30);
+    assert_eq!(ready.trend, Some(Trend::Lower));
+    assert_eq!(
+        ready.headline(),
+        "After the change: 40% → 10% of calls failed"
+    );
 }
 
 // Regression: a key pressed by mistake must not fix the numbers from before.

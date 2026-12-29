@@ -25,6 +25,10 @@ and this project adheres to
   of your computer and of the workspace, and its impact in money, in the
   terminal UI and in `gentrail recommendations --workspace`. What is not known
   says so.
+- A scan names the tool that fails most, with the failed calls of each agent and
+  one step to take, if at least 10 and at least 15% of its calls failed. Home
+  had this advice, but a scan of the same sessions had none. See
+  [Named problems](docs/guide.md#named-problems).
 
 ### Changed
 

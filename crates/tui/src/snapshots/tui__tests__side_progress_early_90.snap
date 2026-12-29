@@ -2,7 +2,7 @@
 source: crates/tui/src/tests.rs
 expression: screen_text(&terminal)
 ---
-  ◆  1 See  2 Optimize  3 Control  4 Settings  5 Problems (1)                    r Rescan 
+  ◆  1 See  2 Optimize  3 Control  4 Settings  5 Problems (2)                    r Rescan 
 ──────────────────────────────────────────────────────────────────────────────────────────
                                                                                           
                                                                                           

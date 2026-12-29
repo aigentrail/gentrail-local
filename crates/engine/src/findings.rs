@@ -15,9 +15,12 @@ use crate::comparison::Measure;
 use crate::events::Event;
 use crate::repeats::{What, above_limits};
 pub(crate) use crate::report::Session;
-use crate::report::{CallOutcomes, Report, Source, SupportingUsage, format_count};
+use crate::report::{
+    CallOutcomes, Counts, Projects, Report, Source, SupportingUsage, ToolStats, format_count,
+};
 pub use crate::report::{Facts, ModelCalls, Problem, PurposeSpend, SessionRow, ToolDenials};
 pub use crate::source::plain_name;
+use crate::taxonomy::ToolClass;
 use crate::usage::{LocalCounts, LocalCoverage, UNKNOWN_MODEL, match_parts, usd, usd_number};
 use chrono::{DateTime, Utc};
 use serde::Serialize;
@@ -27,6 +30,9 @@ use std::collections::BTreeMap;
 const FAILING_CALLS_MIN: u64 = 50;
 const FAILING_FAILED_MIN: u64 = 10;
 const FAILING_PERCENT_MIN: u64 = 10;
+// The same two limits as on Home.
+const FAILING_TOOL_FAILED_MIN: u64 = 10;
+const FAILING_TOOL_PERCENT_MIN: u64 = 15;
 const BACKGROUND_MICROS_MIN: u64 = 1_000_000;
 /// Without a price the amount can't be checked, so the requests are counted.
 const BACKGROUND_UNPRICED_REQUESTS_MIN: u64 = 50;
@@ -94,8 +100,17 @@ impl Facts {
         }
     }
 
+    /// Adds the calls by tool of one session file.
+    pub(crate) fn add_tools(&mut self, agent: Source, counts: &Counts, projects: &Projects) {
+        if !counts.tool_stats.is_empty() {
+            let spans = projects.values().filter_map(|metrics| metrics.span);
+            let first = spans.map(|(first, _)| first).min();
+            self.tools.push((agent, first, counts.tool_stats.clone()));
+        }
+    }
+
     /// Adds the part of one session file that is inside the report window.
-    pub(crate) fn add(&mut self, agent: Source, projects: &crate::report::Projects) {
+    pub(crate) fn add(&mut self, agent: Source, projects: &Projects) {
         for (project, metrics) in projects {
             let check = (!metrics.checks.is_empty()).then_some(self.checks.len());
             let checks = metrics.checks.iter().cloned();
@@ -156,6 +171,39 @@ fn failing_step(agent: Source) -> &'static str {
     }
 }
 
+/// One agent can write a tool as `Bash` and another one as `bash`.
+fn tool_key(name: &str) -> String {
+    plain_name(name).to_lowercase()
+}
+
+/// The calls of this tool, however an agent writes its name.
+pub(crate) fn calls_of(tools: &BTreeMap<String, ToolStats>, tool: &str) -> CallOutcomes {
+    let key = tool_key(tool);
+    let mut calls = CallOutcomes::default();
+    for (_, stats) in tools.iter().filter(|(name, _)| tool_key(name) == key) {
+        calls.merge(&outcomes(stats));
+    }
+    calls
+}
+
+fn outcomes(stats: &ToolStats) -> CallOutcomes {
+    CallOutcomes {
+        calls: stats.calls,
+        failed: stats.failures,
+    }
+}
+
+fn failing_tool_step(tool: &str) -> &'static str {
+    match ToolClass::from_name(tool) {
+        ToolClass::Shell => {
+            "Look at the first failed command and fix its cause. Then write your build, test and lint commands in the agent's instruction file, so it runs the right ones the first time."
+        }
+        _ => {
+            "Look at the first failed call. Check its input, the working directory, the permissions and the setup of this tool, and fix the cause once."
+        }
+    }
+}
+
 fn background_step(agent: Source, purpose: &str) -> &'static str {
     match (agent, purpose) {
         (Source::Omp, "composer-prediction") => {
@@ -180,6 +228,7 @@ fn approval_step(agent: Source) -> &'static str {
 const SESSIONS_STEP: &str =
     "Open these sessions and see what made them long. Start a new session for a new task.";
 const FAILED_COST: &str = "A failed call usually records no tokens.";
+const TOOL_COST: &str = "The estimate for failed calls covers all tools together.";
 const DENIED_COST: &str = "A denied call records no cost of its own.";
 const NO_PRICE: &str = "Some requests have no list price.";
 const REPEATED_MAX: usize = 5;
@@ -203,7 +252,7 @@ fn repeated_step(what: What) -> &'static str {
 impl Problem {
     pub(crate) fn measure(&self) -> Measure {
         match self {
-            Self::FailingModel { .. } => Measure::FailingModel,
+            Self::FailingModel { .. } | Self::FailingTool { .. } => Measure::FailingModel,
             Self::BackgroundSpend { .. } => Measure::BackgroundSpend,
             Self::ApprovalDeadEnd { .. } => Measure::ApprovalDeadEnd,
             Self::SessionCosts { .. } => Measure::SessionCosts,
@@ -214,6 +263,7 @@ impl Problem {
     fn kind(&self) -> &'static str {
         match self {
             Self::FailingModel { .. } => "failing_model",
+            Self::FailingTool { .. } => "failing_tool",
             Self::BackgroundSpend { .. } => "background_spend",
             Self::ApprovalDeadEnd { .. } => "approval_dead_end",
             Self::SessionCosts { .. } => "session_costs",
@@ -229,7 +279,9 @@ impl Problem {
     /// Empty when the problem is about all agents.
     pub(crate) fn agents(&self) -> Vec<Source> {
         match self {
-            Self::FailingModel { agents, .. } => agents.iter().map(|row| row.agent).collect(),
+            Self::FailingModel { agents, .. } | Self::FailingTool { agents, .. } => {
+                agents.iter().map(|row| row.agent).collect()
+            }
             Self::BackgroundSpend { agents, .. } => agents.iter().map(|row| row.agent).collect(),
             Self::ApprovalDeadEnd { agents, .. } => agents.iter().map(|row| row.agent).collect(),
             Self::Repeated { agents, .. } => agents.iter().map(|row| row.agent).collect(),
@@ -243,6 +295,10 @@ impl Problem {
         if let Self::Repeated { name, project, .. } = self {
             return format!("{}/any/{project}/{name}", self.kind());
         }
+        // All agents share the step, and the next scan can find another spelling.
+        if let Self::FailingTool { tool, .. } = self {
+            return format!("{}/any/{}", self.kind(), tool_key(tool));
+        }
         let step = if self.agents().contains(&Source::Omp) {
             "omp"
         } else {
@@ -255,6 +311,7 @@ impl Problem {
     pub fn title(&self) -> &'static str {
         match self {
             Self::FailingModel { .. } => "A model fails often",
+            Self::FailingTool { .. } => "A tool fails often",
             Self::BackgroundSpend { .. } => "Requests beside the conversation",
             Self::ApprovalDeadEnd { .. } => "Approvals that nobody could answer",
             Self::SessionCosts { .. } => "A few sessions hold most of the spend",
@@ -273,6 +330,7 @@ impl Problem {
             Self::FailingModel { agents, .. } => {
                 failing_step(first(agents.iter().map(|a| a.agent)))
             }
+            Self::FailingTool { tool, .. } => failing_tool_step(tool),
             Self::BackgroundSpend { purpose, agents } => {
                 background_step(first(agents.iter().map(|a| a.agent)), purpose)
             }
@@ -288,6 +346,7 @@ impl Problem {
     pub fn subject(&self) -> Option<(&'static str, &str)> {
         match self {
             Self::FailingModel { model, .. } => Some(("model", model)),
+            Self::FailingTool { tool, .. } => Some(("tool", tool)),
             Self::BackgroundSpend { purpose, .. } => Some(("purpose", purpose)),
             Self::ApprovalDeadEnd { tool, .. } => Some(("tool", tool)),
             Self::SessionCosts { .. } => None,
@@ -314,7 +373,14 @@ impl Problem {
     /// The counts and amounts, one line each. The same numbers are in the JSON.
     pub fn details(&self, start: DateTime<Utc>, end: DateTime<Utc>) -> Vec<String> {
         match self {
-            Self::FailingModel { agents, others, .. } => {
+            Self::FailingModel { agents, others, .. }
+            | Self::FailingTool { agents, others, .. } => {
+                let tool = matches!(self, Self::FailingTool { .. });
+                let (one, many) = if tool {
+                    ("tool", "tools")
+                } else {
+                    ("model", "models")
+                };
                 let mut lines: Vec<_> = agents
                     .iter()
                     .map(|row| {
@@ -329,14 +395,15 @@ impl Problem {
                     .collect();
                 lines.push(match others {
                     Some(other) => format!(
-                        "Your other models: {} of {} calls failed ({}%).",
+                        "Your other {many}: {} of {} calls failed ({}%).",
                         format_count(other.failed),
                         format_count(other.calls),
                         percent(other.failed, other.calls)
                     ),
-                    None => "No other model to compare with.".to_owned(),
+                    None => format!("No other {one} to compare with."),
                 });
-                lines.push(format!("Cost of the failed calls: unknown. {FAILED_COST}"));
+                let reason = if tool { TOOL_COST } else { FAILED_COST };
+                lines.push(format!("Cost of the failed calls: unknown. {reason}"));
                 lines
             }
             Self::BackgroundSpend { agents, .. } => agents
@@ -482,20 +549,27 @@ impl Problem {
     pub fn json(&self) -> Value {
         let impact = |usd: Option<u64>, reason: Option<&str>| json!({"usd": usd.map(usd_number), "reason": reason});
         let mut entry = match self {
-            Self::FailingModel { agents, others, .. } => json!({
-                "agents": agents.iter().map(|row| json!({
-                    "agent": row.agent,
-                    "calls": row.calls,
-                    "failed": row.failed,
-                    "failed_pct": percent(row.failed, row.calls),
-                })).collect::<Vec<_>>(),
-                "other_models": others.map(|other| json!({
-                    "calls": other.calls,
-                    "failed": other.failed,
-                    "failed_pct": percent(other.failed, other.calls),
-                })),
-                "impact": impact(None, Some(FAILED_COST)),
-            }),
+            Self::FailingModel { agents, others, .. }
+            | Self::FailingTool { agents, others, .. } => {
+                let (key, reason) = match self {
+                    Self::FailingTool { .. } => ("other_tools", TOOL_COST),
+                    _ => ("other_models", FAILED_COST),
+                };
+                json!({
+                    "agents": agents.iter().map(|row| json!({
+                        "agent": row.agent,
+                        "calls": row.calls,
+                        "failed": row.failed,
+                        "failed_pct": percent(row.failed, row.calls),
+                    })).collect::<Vec<_>>(),
+                    key: others.map(|other| json!({
+                        "calls": other.calls,
+                        "failed": other.failed,
+                        "failed_pct": percent(other.failed, other.calls),
+                    })),
+                    "impact": impact(None, Some(reason)),
+                })
+            }
             Self::BackgroundSpend { agents, .. } => {
                 let mut total = SupportingUsage::default();
                 for row in agents {
@@ -646,6 +720,54 @@ fn failing_models(facts: &Facts) -> Vec<Problem> {
     problems
 }
 
+/// Only the worst one, as on Home. The next one shows when this one is fixed.
+fn failing_tool(facts: &Facts) -> Option<Problem> {
+    let mut tools = BTreeMap::<String, BTreeMap<Source, CallOutcomes>>::new();
+    let mut spellings = BTreeMap::<(String, String), u64>::new();
+    for (agent, _, stats) in &facts.tools {
+        for (name, stats) in stats {
+            let key = tool_key(name);
+            *spellings
+                .entry((key.clone(), plain_name(name)))
+                .or_default() += stats.calls;
+            let agents = tools.entry(key).or_default();
+            agents.entry(*agent).or_default().merge(&outcomes(stats));
+        }
+    }
+    let total = |agents: &BTreeMap<Source, CallOutcomes>| {
+        let mut all = CallOutcomes::default();
+        agents.values().for_each(|calls| all.merge(calls));
+        all
+    };
+    let (key, _) = tools
+        .iter()
+        .map(|(key, agents)| (key, total(agents)))
+        .filter(|(key, calls)| {
+            !key.is_empty()
+                && calls.failed >= FAILING_TOOL_FAILED_MIN
+                && calls.failed.saturating_mul(100)
+                    >= calls.calls.saturating_mul(FAILING_TOOL_PERCENT_MIN)
+        })
+        .max_by_key(|(key, calls)| (calls.failed, std::cmp::Reverse(*key)))?;
+    let mut others = CallOutcomes::default();
+    for (_, agents) in tools.iter().filter(|(other, _)| *other != key) {
+        others.merge(&total(agents));
+    }
+    let names = spellings.iter().filter(|((name, _), _)| name == key);
+    let ((_, tool), _) =
+        names.max_by_key(|((_, name), calls)| (**calls, std::cmp::Reverse(name)))?;
+    let row = |(agent, calls): (&Source, &CallOutcomes)| ModelCalls {
+        agent: *agent,
+        calls: calls.calls,
+        failed: calls.failed,
+    };
+    Some(Problem::FailingTool {
+        tool: tool.clone(),
+        agents: tools[key].iter().map(row).collect(),
+        others: (others.calls > 0).then_some(others),
+    })
+}
+
 fn background_spend(facts: &Facts) -> Vec<Problem> {
     let purposes = facts.agents.iter().flat_map(|(&agent, metrics)| {
         metrics
@@ -773,6 +895,7 @@ fn repeated(facts: &Facts) -> Vec<Problem> {
 
 pub(crate) fn build(report: &Report) -> Vec<Problem> {
     let mut problems = failing_models(&report.facts);
+    problems.extend(failing_tool(&report.facts));
     problems.extend(background_spend(&report.facts));
     problems.extend(approval_dead_ends(
         report
