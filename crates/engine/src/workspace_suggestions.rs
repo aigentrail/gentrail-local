@@ -141,14 +141,25 @@ pub struct Report {
 }
 
 impl Evidence {
-    /// The count in words. An unknown count is never 0.
+    /// The count in words. An unknown count is never 0, and says why.
     pub fn text(&self) -> String {
+        let dates = match (&self.from, &self.to) {
+            (Some(from), Some(to)) => format!(", {from} to {to}"),
+            _ => String::new(),
+        };
         let Some(count) = self.count else {
             return match self.reason.as_deref() {
-                Some("not_scanned") => "Not scanned yet",
-                _ => "Not known",
-            }
-            .into();
+                Some("not_scanned") if dates.is_empty() => "Not scanned yet".into(),
+                Some("not_scanned") => format!("Not known: the scan found no sessions{dates}"),
+                Some("incomplete_data") => {
+                    format!(
+                        "Not known: no match found, but some records could not be checked{dates}"
+                    )
+                }
+                Some("no_report") => "Not known: no report yet".into(),
+                Some("old_report") => "Not known: the last report is too old to have it".into(),
+                _ => "Not known".into(),
+            };
         };
         let plural = |n: u64| if n == 1 { "" } else { "es" };
         let mut text = format!("{count} match{}", plural(count));
@@ -157,9 +168,7 @@ impl Evidence {
             Some(sessions) => text.push_str(&format!(" in {sessions} sessions")),
             None => text.push_str(", sessions not counted"),
         }
-        if let (Some(from), Some(to)) = (&self.from, &self.to) {
-            text.push_str(&format!(", {from} to {to}"));
-        }
+        text.push_str(&dates);
         match self.covers.as_deref() {
             Some("all_agents") => text.push_str(", all agents together"),
             Some("agent") => text.push_str(", this agent only"),
@@ -703,19 +712,24 @@ impl Store {
         Ok(Some(report))
     }
 
-    /// Numbers of the last scan of this agent. Unknown stays unknown.
+    /// Numbers of the last scan of this agent, with the dates of that scan. The
+    /// reasons are the words that the workspace takes.
     fn evidence(&self, id: &str) -> Result<(Evidence, Option<String>), String> {
         let Some(observed) = impact::observed(&self.history, SCOPE, id)? else {
             return Ok((unscanned(), None));
         };
-        // An incomplete scan that found nothing cannot say there is nothing.
-        let count = (observed.complete || observed.count > 0).then_some(observed.count);
+        // A scan that found nothing can say so only if it read everything, and
+        // there was something to read.
+        let is_proof = observed.complete && observed.has_sessions;
+        let count = (is_proof || observed.count > 0).then_some(observed.count);
         let sessions = observed
             .sessions
             .map(u64::from)
-            .filter(|sessions| observed.complete || *sessions > 0);
+            .filter(|sessions| is_proof || *sessions > 0);
         let reason = if count.is_some() && sessions.is_some() {
             None
+        } else if observed.complete && !observed.has_sessions {
+            Some("not_scanned".to_owned())
         } else if observed.complete {
             Some("sessions_not_counted".to_owned())
         } else {
@@ -731,7 +745,7 @@ impl Store {
                 covers: Some("agent".into()),
                 reason,
             },
-            observed.complete.then(|| "high".to_owned()),
+            is_proof.then(|| "high".to_owned()),
         ))
     }
 
@@ -774,6 +788,15 @@ impl Store {
                         after: sample(result.after),
                         reason: None,
                     },
+                    // A finished result stays true. Its numbers were counted alike.
+                    Some(result)
+                        if result.reason == Some(Reason::CountedDifferently)
+                            && let Some(done) = &report.outcome
+                            && done.state == Measured::Ready
+                            && done.since == Some(since) =>
+                    {
+                        done.clone()
+                    }
                     Some(result) if result.state == State::Unknown => unknown(
                         Some(since),
                         match result.reason {

@@ -408,6 +408,7 @@ impl Observations {
             .iter()
             .map(|(&source, &sessions)| crate::impact::Sample {
                 source,
+                complete: false,
                 sessions,
                 matched_sessions: Some(
                     self.items

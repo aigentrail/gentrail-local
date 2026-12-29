@@ -130,3 +130,165 @@ fn the_list_and_the_state_can_be_read_but_nothing_approved() {
             .all(|line| line.starts_with("GET /api/v1/agent-suggestions?schema=1 "))
     );
 }
+
+const CLAUDE: &str = "claude-unchanged-retries";
+const CODEX: &str = "codex-unchanged-retries";
+
+fn asked(ids: &[&str]) -> Value {
+    let suggestions: Vec<_> = ids
+        .iter()
+        .map(|id| {
+            json!({"schema_version": 1, "id": id, "kind": "unchanged-retries",
+                "agent": id.split('-').next(), "scope": "user", "params": {},
+                "request": {"state": "sent", "at": "2026-12-26T17:00:00Z"},
+                "evidence": {"rule_version": 1, "from": null, "to": null, "count": null,
+                    "sessions": null, "covers": "all_agents", "reason": "no_report"},
+                "impact": {"usd_per_month": null, "reason": "cannot_be_priced"},
+                "confidence": null, "reports": []})
+        })
+        .collect();
+    json!({"schema_version": 1, "suggestions": suggestions})
+}
+
+/// The same command fails this often. A line of `between` follows each failure.
+fn claude_session(name: &str, failures: u32, labels: bool, between: &str) -> String {
+    let mut text = String::new();
+    let mut add = |second: u32, role: &str, content: Value| {
+        let record = json!({"type": role, "sessionId": name, "uuid": format!("{name}-{second}"),
+            "timestamp": format!("2026-12-20T10:00:{second:02}Z"),
+            "message": {"role": role, "content": content}});
+        text.push_str(&format!("{record}\n"));
+        if role == "user" {
+            text.push_str(between);
+        }
+    };
+    add(0, "user", json!("Build it"));
+    for call in 0..failures {
+        let id = format!("{name}-call-{call}");
+        let mut input = json!({"command": "make app"});
+        if labels {
+            input["description"] = format!("Build the app, try {call}").into();
+        }
+        let ask = json!([{"type": "tool_use", "id": id, "name": "Bash", "input": input}]);
+        add(2 * call + 1, "assistant", ask);
+        let result = json!([{"type": "tool_result", "tool_use_id": id, "is_error": true,
+            "content": "Exit code 2"}]);
+        add(2 * call + 2, "user", result);
+    }
+    text
+}
+
+fn write_session(home: &Path, path: &str, text: &str) {
+    let path = home.join(path);
+    fs::create_dir_all(path.parent().unwrap()).unwrap();
+    fs::write(path, text).unwrap();
+}
+
+fn scan(home: &Path, agent: &str, day: u32) -> Value {
+    let end = format!("2026-12-{day}T00:00:00Z");
+    let mut args = vec!["scan", "--json", "--recommendations", "--reviewer", "none"];
+    args.extend(["--agent", agent, "--as-of", &end]);
+    let output = gentrail(home, &args);
+    assert!(output.status.success(), "{output:?}");
+    serde_json::from_slice(&output.stdout).unwrap()
+}
+
+/// What the program says that this computer counted.
+fn here(home: &Path, id: &str) -> String {
+    let output = gentrail(home, &["recommendations", "--workspace", "--json"]);
+    let list: Value = serde_json::from_slice(&output.stdout).unwrap();
+    let rows = list["suggestions"].as_array().unwrap();
+    let row = rows.iter().find(|row| row["id"] == id).unwrap();
+    row["this_computer"].as_str().unwrap().to_owned()
+}
+
+const TITLE: &str = "{\"type\":\"summary\",\"summary\":\"Build\",\"leafUuid\":\"x\"}\n";
+
+// Regression: A line without a date that Claude Code writes for itself, or another
+// description of the same command, ended a run of failures. The suggestion then
+// counted nothing although the same scan counted the loops.
+#[test]
+fn loops_count_with_notes_and_other_descriptions_between_the_failures() {
+    let (url, _) = server(asked(&[CLAUDE]));
+    for (labels, between) in [(false, ""), (false, TITLE), (true, ""), (true, TITLE)] {
+        let home = tempfile::tempdir().unwrap();
+        connect(&url, home.path());
+        for name in ["one", "two"] {
+            let path = format!(".claude/projects/app/{name}.jsonl");
+            // Two scans, so that the second one starts inside the loop.
+            write_session(
+                home.path(),
+                &path,
+                &claude_session(name, 2, labels, between),
+            );
+        }
+        scan(home.path(), "all", 27);
+        assert!(here(home.path(), CLAUDE).starts_with("0 matches"));
+        for name in ["one", "two"] {
+            let path = format!(".claude/projects/app/{name}.jsonl");
+            let all = claude_session(name, 3, labels, between);
+            let old = fs::read_to_string(home.path().join(&path)).unwrap();
+            let added = all.strip_prefix(&old).unwrap();
+            let mut file = fs::OpenOptions::new()
+                .append(true)
+                .open(home.path().join(&path))
+                .unwrap();
+            file.write_all(added.as_bytes()).unwrap();
+        }
+        let report = scan(home.path(), "all", 28);
+        assert_eq!(report["claude"]["retry_loops"], 2, "{labels} {between}");
+        assert_eq!(report["coverage"]["undated_records"], 0);
+        assert_eq!(report["recommendations"][0]["id"], CLAUDE);
+        assert_eq!(report["recommendations"][0]["count"], 2);
+        assert_eq!(
+            here(home.path(), CLAUDE),
+            "2 matches in 2 sessions, 2026-11-28 to 2026-12-28, this agent only"
+        );
+    }
+}
+
+// Regression: A scan of another agent, or a gap in its files, made the number of
+// this agent unknown.
+#[test]
+fn a_count_depends_only_on_the_files_and_scans_of_its_agent() {
+    let (url, _) = server(asked(&[CLAUDE, CODEX]));
+    let home = tempfile::tempdir().unwrap();
+    let home = home.path();
+    connect(&url, home);
+    assert_eq!(here(home, CLAUDE), "Not scanned yet");
+    write_session(
+        home,
+        ".claude/projects/app/one.jsonl",
+        &claude_session("one", 3, false, ""),
+    );
+    scan(home, "all", 26);
+    let first = "1 match in 1 session, 2026-11-26 to 2026-12-26, this agent only";
+    assert_eq!(here(home, CLAUDE), first);
+    assert_eq!(
+        here(home, CODEX),
+        "Not known: the scan found no sessions, 2026-11-26 to 2026-12-26"
+    );
+
+    let codex = ".codex/sessions/2026/12/20/rollout-x.jsonl";
+    let message = json!({"timestamp": "2026-12-20T10:00:00Z", "type": "event_msg",
+        "payload": {"type": "user_message", "message": "Build it"}});
+    write_session(home, codex, &format!("{message}\n{{broken\n"));
+    scan(home, "codex", 27);
+    // The number stays, with the dates of its own scan.
+    assert_eq!(here(home, CLAUDE), first);
+    let unknown = "Not known: no match found, but some records could not be checked, \
+                   2026-11-27 to 2026-12-27";
+    assert_eq!(here(home, CODEX), unknown);
+
+    // Claude Code was read completely, so a zero is a zero.
+    write_session(
+        home,
+        ".claude/projects/app/one.jsonl",
+        &claude_session("one", 2, false, ""),
+    );
+    scan(home, "all", 28);
+    assert_eq!(
+        here(home, CLAUDE),
+        "0 matches in 0 sessions, 2026-11-28 to 2026-12-28, this agent only"
+    );
+}

@@ -146,7 +146,13 @@ fn counted(value: Value) -> Option<Evidence> {
     evidence.covers = evidence
         .covers
         .filter(|covers| matches!(covers.as_str(), "all_agents" | "agent"));
-    evidence.reason = None;
+    evidence.reason = evidence.reason.filter(|reason| {
+        evidence.count.is_none()
+            && matches!(
+                reason.as_str(),
+                "no_report" | "old_report" | "incomplete_data"
+            )
+    });
     Some(evidence)
 }
 
@@ -404,6 +410,23 @@ mod tests {
         assert!(item.reported.is_none());
         let theirs = item.theirs.unwrap();
         assert_eq!((theirs.count, theirs.to), (Some(9), None));
+        // Only known words say why a number is missing.
+        for (reason, text) in [
+            ("no_report", "Not known: no report yet"),
+            (
+                "old_report",
+                "Not known: the last report is too old to have it",
+            ),
+            (
+                "incomplete_data",
+                "Not known: no match found, but some records could not be checked",
+            ),
+            ("<anything>", "Not known"),
+        ] {
+            let evidence = json!({"rule_version": 1, "from": null, "to": null, "count": null,
+                "sessions": null, "covers": "all_agents", "reason": reason});
+            assert_eq!(counted(evidence).unwrap().text(), text);
+        }
         // An ID that is not the local one is not this suggestion.
         assert!(
             listed(json!({"id": "codex-other", "kind": "unchanged-retries",

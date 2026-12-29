@@ -262,7 +262,12 @@ fn scan_json_splits_coverage_gaps_by_agent() -> Result<(), Box<dyn std::error::E
         fs::write(path, text)
     };
     let undated = "{\"type\":\"summary\"}\n";
-    write(".claude/projects/project/session.jsonl", undated)?;
+    // A message or an event without a date is a gap for Claude Code. Its notes
+    // have none.
+    write(
+        ".claude/projects/project/session.jsonl",
+        &format!("{undated}{{\"type\":\"user\"}}\n{{\"type\":\"queue-operation\"}}\n"),
+    )?;
     write(".omp/agent/sessions/a.jsonl", &undated.repeat(2))?;
     write(".omp/agent/sessions/b.jsonl", "not json\n")?;
     write(
@@ -282,7 +287,7 @@ fn scan_json_splits_coverage_gaps_by_agent() -> Result<(), Box<dyn std::error::E
                 assert_eq!(sum, value, "{total}");
             }
         }
-        assert_eq!(agents["claude"]["undated_records"], 1);
+        assert_eq!(agents["claude"]["undated_records"], 2);
         assert_eq!(agents["omp"]["undated_records"], 2);
         assert_eq!(agents["omp"]["invalid_records"], 1);
         assert_eq!(agents["omp"]["missing_roots"], 2);
