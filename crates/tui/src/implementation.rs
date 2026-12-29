@@ -590,15 +590,15 @@ impl Session {
                 (!undo).then_some(Decision::WriteFailed),
                 Some(error.clone()),
             ),
+            // There was no change to approve, so there is no answer to send.
+            Some(ResultKind::Unavailable(reason)) => (
+                None,
+                Some(format!(
+                    "{}. Nothing was changed.",
+                    reason.trim_end_matches('.')
+                )),
+            ),
             _ => (None, None),
-        }
-    }
-
-    /// Why there is no change to review. The person decided nothing then.
-    pub(super) fn unavailable(&self) -> Option<&str> {
-        match self.results.first() {
-            Some(ResultKind::Unavailable(reason)) => Some(reason),
-            _ => None,
         }
     }
 

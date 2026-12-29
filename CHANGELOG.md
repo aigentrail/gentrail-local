@@ -45,7 +45,8 @@ and this project adheres to
 - Reviewing a suggestion from your workspace no longer tells the workspace that
   the change failed, if your instruction file is a link or cannot be read. You
   had not approved anything at that point. The terminal UI now says what is
-  wrong and sends nothing.
+  wrong and sends nothing. A new sign-in also no longer sends an old dismissal
+  for a request that came after it.
 - If the review of a scan failed in the terminal UI, the local suggestions were
   gone and the same agent could start again. They now stay, and a message says
   that the review failed.

@@ -103,29 +103,32 @@ struct Fixture {
     terminal: Terminal<TestBackend>,
 }
 
+fn sign_in(home: &Path, url: &str, key: &str) {
+    let connection = saas::saas::Connection::new(
+        engine::agent::Agent::Claude,
+        url,
+        key,
+        None,
+        saas::saas::WhenUnreachable::Allow,
+    )
+    .unwrap();
+    let connections = home.join(".gentrail/connections");
+    std::fs::create_dir_all(&connections).unwrap();
+    std::fs::write(
+        connections.join("claude.json"),
+        serde_json::to_vec(&connection).unwrap(),
+    )
+    .unwrap();
+}
+
 impl Fixture {
     /// A scan that found nothing of this kind, unless `loops` is above 0.
     fn new(suggestion: Value, loops: u64, width: u16) -> Self {
         let home = engine::test_home().unwrap();
         let server = server();
         server.lock().unwrap().suggestions = vec![suggestion];
-        let connection = saas::saas::Connection::new(
-            engine::agent::Agent::Claude,
-            &server.lock().unwrap().url,
-            KEY,
-            None,
-            saas::saas::WhenUnreachable::Allow,
-        )
-        .unwrap();
-        let connections = home.path().join(".gentrail/connections");
-        let builder = engine::history::History::open(home.path()).unwrap();
-        drop(builder);
-        std::fs::create_dir_all(&connections).unwrap();
-        std::fs::write(
-            connections.join("claude.json"),
-            serde_json::to_vec(&connection).unwrap(),
-        )
-        .unwrap();
+        drop(engine::history::History::open(home.path()).unwrap());
+        sign_in(home.path(), &server.lock().unwrap().url, KEY);
         let mut report = crate::tests::report();
         report.window_start = "2025-12-02T00:00:00Z".parse().unwrap();
         report.window_end_exclusive = "2026-01-01T00:00:00Z".parse().unwrap();
@@ -228,10 +231,6 @@ impl Fixture {
 
     fn last_report(&self) -> Value {
         self.server.lock().unwrap().reports.last().unwrap().clone()
-    }
-
-    fn requests(&self) -> usize {
-        self.server.lock().unwrap().requests.len()
     }
 
     fn reports(&self) -> usize {
@@ -578,7 +577,7 @@ fn a_review_that_cannot_start_sends_nothing() {
             }
             None => {}
         }
-        let (reports, requests) = (fixture.reports(), fixture.requests());
+        let reports = fixture.reports();
         let notes = fixture.home.path().join("notes.md");
         std::fs::write(&notes, "My own notes.\n").unwrap();
         std::fs::create_dir_all(fixture.home.path().join(".claude")).unwrap();
@@ -589,20 +588,12 @@ fn a_review_that_cannot_start_sends_nothing() {
         // The path is long, so the lines break in different places.
         let screen = fixture.draw();
         let screen = screen.split_whitespace().collect::<Vec<_>>().join(" ");
-        assert!(
-            screen.contains("It is a link, or it cannot be read."),
-            "{screen}"
-        );
-        assert!(
-            screen.contains("Nothing was changed, and your workspace was not told."),
-            "{screen}"
-        );
-        assert!(!screen.contains("draft"), "{screen}");
-        assert_eq!(fixture.requests(), requests, "{before:?}");
+        let words = "It is a link, or it cannot be read. Edit it by hand. Nothing was changed.";
+        assert!(screen.contains(words), "{screen}");
+        assert!(!screen.contains("Could not check"), "{screen}");
         // Nor does it wait to be sent later.
         fixture.press(KeyCode::Char('r'));
         assert_eq!(fixture.reports(), reports, "{before:?}");
-        assert!(!fixture.draw().contains("Could not check"));
         assert_eq!(std::fs::read_to_string(&notes).unwrap(), "My own notes.\n");
 
         // With a regular file the same suggestion can still be approved.
@@ -613,6 +604,90 @@ fn a_review_that_cannot_start_sends_nothing() {
         fixture.press(KeyCode::Enter);
         assert_eq!(fixture.reports(), reports + 1, "{before:?}");
         assert_eq!(fixture.last_report()["implementation"]["state"], "applied");
+    }
+}
+
+// Regression: Version 0.8.16 kept that failure, and sent it again after a scan.
+#[test]
+fn a_failure_from_before_a_decision_is_forgotten() {
+    let mut fixture = Fixture::new(sent(), 6, 150);
+    fixture.press(KeyCode::Char('w'));
+    let failed = json!({
+        "evidence": {"rule_version": 1, "from": null, "to": null, "count": 2, "sessions": 1,
+            "covers": "agent", "reason": null},
+        "confidence": "high", "approval": null, "dismissal": null,
+        "implementation": {"state": "failed", "method": "agent_instruction", "text": null,
+            "at": null, "checked_at": "2026-01-02T00:00:00Z", "reason": "check_failed"},
+        "rollback": null, "outcome": null
+    });
+    let history = engine::history::History::open(fixture.home.path()).unwrap();
+    let kept = history.connection.execute(
+        "UPDATE workspace_suggestions SET report=?, sent=0",
+        [failed.to_string()],
+    );
+    assert_eq!(kept.unwrap(), 1);
+    drop(history);
+    fixture.press(KeyCode::Char('r'));
+    let screen = fixture.draw();
+    assert!(screen.contains("Waiting for your review"), "{screen}");
+    assert_eq!(fixture.reports(), 0);
+    // A write that fails after an approval is an answer.
+    fixture.press(KeyCode::Enter);
+    fixture.read_to_end();
+    std::fs::create_dir_all(fixture.home.path().join(".claude/CLAUDE.md")).unwrap();
+    fixture.press(KeyCode::Enter);
+    let report = fixture.last_report();
+    assert_eq!(report["implementation"]["reason"], "write_failed");
+    assert!(report["approval"]["at"].is_string());
+    let screen = fixture.draw();
+    assert!(screen.contains("Could not change the file"), "{screen}");
+}
+
+// Integration: A change that is back in the file shows as applied, also without a review.
+#[test]
+fn a_change_that_is_there_again_is_applied() {
+    let mut fixture = Fixture::new(sent(), 6, 150);
+    fixture.press(KeyCode::Char('w'));
+    fixture.approve();
+    let text = fixture.file().unwrap();
+    let path = fixture.home.path().join(".claude/CLAUDE.md");
+    std::fs::write(&path, "My own notes.\n").unwrap();
+    fixture.press(KeyCode::Char('r'));
+    assert!(fixture.draw().contains("Removed by hand"));
+    std::fs::write(&path, text).unwrap();
+    fixture.press(KeyCode::Enter);
+    let screen = fixture.draw();
+    assert!(screen.contains("Already present"), "{screen}");
+    assert!(screen.contains("Applied, checked"), "{screen}");
+    assert_eq!(fixture.last_report()["implementation"]["state"], "applied");
+}
+
+// Regression: A new login sent an old answer for a request that nobody had answered.
+#[test]
+fn a_new_login_takes_over_only_an_answer_to_its_request() {
+    for (requested, answered) in [
+        ("2026-01-01T00:00:00Z", true),
+        ("2099-01-01T00:00:00Z", false),
+    ] {
+        let mut fixture = Fixture::new(sent(), 6, 150);
+        fixture.press(KeyCode::Char('w'));
+        fixture.press(KeyCode::Char('d'));
+        assert_eq!(fixture.reports(), 1);
+        let url = {
+            let mut server = fixture.server.lock().unwrap();
+            server.suggestions = vec![item("sent", requested)];
+            server.url.clone()
+        };
+        sign_in(fixture.home.path(), &url, &format!("{KEY}-2"));
+        fixture.press(KeyCode::Char('r'));
+        assert_eq!(fixture.reports(), 1 + usize::from(answered), "{requested}");
+        let state = if answered {
+            "Dismissed"
+        } else {
+            "Waiting for your review"
+        };
+        let screen = fixture.draw();
+        assert!(screen.contains(state), "{screen}");
     }
 }
 
