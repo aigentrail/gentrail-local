@@ -195,6 +195,34 @@ impl Report {
             .as_ref()
             .map_or(Change::None, |implementation| implementation.state)
     }
+
+    /// Where a request of this time stands.
+    fn status(&self, requested: DateTime<Utc>) -> Status {
+        // A failure, a "no" or an undo from before the latest send does not
+        // answer it.
+        let answers = |at: Option<DateTime<Utc>>| at.is_some_and(|at| at >= requested);
+        let checked_at = self
+            .implementation
+            .as_ref()
+            .and_then(|implementation| implementation.checked_at);
+        match self.change() {
+            Change::Applied => Status::Applied,
+            Change::Changed => Status::Changed,
+            Change::Failed if checked_at.is_none() || answers(checked_at) => Status::Failed,
+            Change::Unsupported => Status::Unsupported,
+            _ if answers(self.dismissal.map(|dismissal| dismissal.at)) => Status::Dismissed,
+            Change::RolledBack if answers(self.rollback.map(|rollback| rollback.at)) => {
+                Status::RolledBack
+            }
+            _ => Status::Waiting,
+        }
+    }
+
+    /// Up to 0.8.16 a review of a file that cannot be changed was kept as a
+    /// failure, before the person decided. A real one follows an approval.
+    fn undecided(&self) -> bool {
+        self.change() == Change::Failed && self.approval.is_none()
+    }
 }
 
 /// What the person did, or what went wrong, since the last look.
@@ -205,8 +233,6 @@ pub enum Event {
     Restored,
     /// The file could not be changed.
     WriteFailed,
-    /// The change could not be shown for review.
-    CheckFailed,
 }
 
 /// The one word for what a suggestion waits for.
@@ -246,27 +272,9 @@ impl Entry {
         if self.kind.is_none() || self.agent.is_none() {
             return Status::Unsupported;
         }
-        let Some(report) = &self.report else {
-            return Status::Waiting;
-        };
-        // A failure, a "no" or an undo from before the latest send does not
-        // answer it.
-        let answers = |at: Option<DateTime<Utc>>| at.is_some_and(|at| at >= self.request.at);
-        let checked_at = report
-            .implementation
+        self.report
             .as_ref()
-            .and_then(|implementation| implementation.checked_at);
-        match report.change() {
-            Change::Applied => Status::Applied,
-            Change::Changed => Status::Changed,
-            Change::Failed if checked_at.is_none() || answers(checked_at) => Status::Failed,
-            Change::Unsupported => Status::Unsupported,
-            _ if answers(report.dismissal.map(|dismissal| dismissal.at)) => Status::Dismissed,
-            Change::RolledBack if answers(report.rollback.map(|rollback| rollback.at)) => {
-                Status::RolledBack
-            }
-            _ => Status::Waiting,
-        }
+            .map_or(Status::Waiting, |report| report.status(self.request.at))
     }
 
     /// Whether the workspace view has a row for it. A request that was
@@ -414,7 +422,7 @@ impl Store {
         Ok(Self { history })
     }
 
-    /// Keeps the request. A login with no state of its own takes over the state
+    /// Keeps the request. A login with no state of its own takes over the answer
     /// that this computer has for the same server, or the one that the server
     /// kept, so a new login or a lost table does not forget a change.
     pub fn listed(
@@ -439,8 +447,18 @@ impl Store {
                 )
                 .optional()
                 .map_err(|_| ERROR)?;
+            // An old answer is not the answer to a newer request, which can be
+            // from another workspace.
+            let earlier = earlier.filter(|(report, _)| {
+                report
+                    .as_deref()
+                    .and_then(|text| serde_json::from_str(text).ok())
+                    .is_some_and(|report: Report| {
+                        !report.undecided() && report.status(item.request.at) != Status::Waiting
+                    })
+            });
             let (report, seq, sent) = match earlier {
-                Some((report, seq)) if report.is_some() => (report, seq, false),
+                Some((report, seq)) => (report, seq, false),
                 _ => (
                     item.reported
                         .as_ref()
@@ -547,7 +565,9 @@ impl Store {
                     .map_err(|_| ERROR)?
                     .and_then(|text| serde_json::from_str(&text).ok()),
                 here: (unscanned(), None),
-                report: report.and_then(|text| serde_json::from_str(&text).ok()),
+                report: report
+                    .and_then(|text| serde_json::from_str(&text).ok())
+                    .filter(|report: &Report| !report.undecided()),
                 seq: row.get(7).map_err(|_| ERROR)?,
                 sent: row.get(8).map_err(|_| ERROR)?,
             });
@@ -729,22 +749,15 @@ impl Store {
                 report.approval = None;
             }
             Some(Event::Restored) => report.dismissal = None,
-            Some(failure @ (Event::WriteFailed | Event::CheckFailed))
-                if !ours && next.state != Change::Changed =>
-            {
-                let reason = if failure == Event::WriteFailed {
-                    report.approval = Some(At { at: now });
-                    "write_failed"
-                } else {
-                    "check_failed"
-                };
+            Some(Event::WriteFailed) if !ours && next.state != Change::Changed => {
+                report.approval = Some(At { at: now });
                 report.dismissal = None;
                 report.rollback = None;
                 next = Implementation {
                     state: Change::Failed,
                     method: Some(method(&item)),
                     checked_at: Some(answered),
-                    reason: Some(reason.into()),
+                    reason: Some("write_failed".into()),
                     ..Implementation::default()
                 };
             }

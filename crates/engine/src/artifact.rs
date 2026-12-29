@@ -95,7 +95,7 @@ pub fn preview(home: &Path, scope: &Scope, item: &Recommendation) -> Result<Prev
     validate_path(&path)?;
     let current = read(&path).map_err(|_| {
         format!(
-            "Cannot update {} directly. Save a draft to edit it manually.",
+            "Cannot update {} directly. It is a link, or it cannot be read. Edit it by hand.",
             path.display()
         )
     })?;

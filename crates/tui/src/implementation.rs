@@ -590,9 +590,13 @@ impl Session {
                 (!undo).then_some(Decision::WriteFailed),
                 Some(error.clone()),
             ),
+            // There was no change to approve, so there is no answer to send.
             Some(ResultKind::Unavailable(reason)) => (
-                (!undo).then_some(Decision::CheckFailed),
-                Some(reason.clone()),
+                None,
+                Some(format!(
+                    "{}. Nothing was changed.",
+                    reason.trim_end_matches('.')
+                )),
             ),
             _ => (None, None),
         }

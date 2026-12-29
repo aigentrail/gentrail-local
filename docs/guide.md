@@ -277,11 +277,21 @@ change and `d` dismisses the suggestion.
 `gentrail recommendations --workspace` lists what was sent and the state of
 each. Add `--json` for scripts.
 
-Gentrail asks the workspace only when you open this view or run that command. It
-sends the state after you decide here, and after a later scan in the same
-session. If the workspace cannot be reached, your change still works, and the
-state is sent the next time you open the view or run the command. An old
-workspace answers that it does not support this yet.
+Gentrail asks the workspace only when you open this view or run that command.
+Before you approve or dismiss a suggestion, it sends nothing about it, also when
+you start a review and leave it. There are two exceptions: Gentrail's text for
+it is already in your instruction file, or your version does not know the
+suggestion.
+
+After your decision it sends the state. It sends it again when something
+changed, such as the text in the file or the numbers of a new scan: the next
+time you open the view or run the command, and after a scan in the same session.
+If the workspace cannot be reached, your change still works, and the state is
+sent the next time. An old workspace answers that it does not support this yet.
+
+Gentrail does not change an instruction file that is a link. The review then
+says so and changes nothing. Add the text by hand, or press `d` to dismiss the
+suggestion. Gentrail does not track text that you add by hand.
 
 After a change, the result shows **Collecting**. Your workspace gets numbers
 only when the [comparison](#before-and-after) is finished: the sessions, and the
@@ -1163,8 +1173,8 @@ Gentrail runs offline by default. These actions have separate opt-in boundaries:
   locally. Upload requires an explicit HTTPS endpoint and confirmation, or
   `--yes`. `gentrail connect --dry-run --output summary.json` writes a preview
   without sending it. There is no default receiver or background sync.
-- **Suggestions from your workspace:** After you decide on one, or a change for
-  it is already in your instruction file, the
+- **Suggestions from your workspace:** After you decide on one, or if its text
+  is already in your instruction file, or if your version does not know it, the
   [workspace view](#suggestions-from-your-workspace) sends its ID, the rule
   version, the dates of your last scan, how many matches in how many sessions, a
   confidence word, the state (such as applied or rolled back) with its times,
