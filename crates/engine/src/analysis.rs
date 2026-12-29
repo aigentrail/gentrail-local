@@ -196,7 +196,12 @@ impl Analysis {
             .filter(|&i| self.actionable(&self.recommendations[i]))
             .collect();
         if open.is_empty() {
-            output.push_str("No open recommendations.\n");
+            // A named problem above is advice too.
+            output.push_str(if self.report.problems.is_empty() {
+                "No open recommendations.\n"
+            } else {
+                "No other recommendations.\n"
+            });
         }
         let mut listed = std::collections::BTreeSet::<usize>::new();
         for index in open {

@@ -4,7 +4,7 @@
 //! and says so here. The names stay in the local history and on the screen.
 
 use crate::comparison::{Comparison, Reason, Window, compare};
-use crate::findings::{Facts, Problem, plain_name};
+use crate::findings::{Facts, Problem, calls_of, plain_name};
 use crate::history::History;
 use crate::priced_late::priced_late;
 use crate::report::{CallOutcomes, Report, Source};
@@ -66,6 +66,14 @@ fn count(
                     }
                 }
                 window.add_share(calls.failed, calls.calls);
+            }
+        }
+        Problem::FailingTool { tool, .. } => {
+            for (agent, first, tools) in &facts.tools {
+                if agents.contains(agent) && first.is_some_and(|first| first >= start) {
+                    let calls = calls_of(tools, tool);
+                    window.add_share(calls.failed, calls.calls);
+                }
             }
         }
         Problem::BackgroundSpend { purpose, .. } => {

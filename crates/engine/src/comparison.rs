@@ -29,7 +29,7 @@ const SEPARATED_MIN: f64 = 1.96;
 pub enum Measure {
     /// Sessions with a match of a suggestion.
     Matches,
-    /// Failed calls of one model.
+    /// Failed calls of one model or one tool.
     FailingModel,
     /// Cost of one purpose, for each day on which a session started.
     BackgroundSpend,

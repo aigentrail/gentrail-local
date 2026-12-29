@@ -548,6 +548,7 @@ impl SessionFile<'_> {
             source_counts_mut(report, source).merge_enrichments(counts);
             report.merge_projects(projects);
             report.facts.add(source, projects);
+            report.facts.add_tools(source, counts, projects);
             return Ok(());
         }
         if spans().all(|(first, last)| last < window.start || first >= window.end) {
@@ -581,9 +582,11 @@ impl SessionFile<'_> {
                 )?;
             }
         }
-        source_counts_mut(report, source).merge_enrichments(source_counts(&selected, source));
+        let counts = source_counts(&selected, source);
+        source_counts_mut(report, source).merge_enrichments(counts);
         report.merge_projects(&selected.projects);
         report.facts.add(source, &selected.projects);
+        report.facts.add_tools(source, counts, &selected.projects);
         Ok(())
     }
 }
