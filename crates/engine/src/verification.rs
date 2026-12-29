@@ -66,7 +66,12 @@ pub(crate) enum Act {
 }
 
 impl Act {
-    pub(crate) fn of(source: Option<Source>, name: &str, input: Option<&Value>) -> Self {
+    pub(crate) fn of(
+        source: Option<Source>,
+        name: &str,
+        input: Option<&Value>,
+        project: Option<&Root>,
+    ) -> Self {
         let decoded = input
             .and_then(Value::as_str)
             .and_then(|text| serde_json::from_str::<Value>(text).ok())
@@ -80,7 +85,7 @@ impl Act {
             name
         };
         if is_edit_tool(name, input) {
-            return edit_of(edited_files(input));
+            return edit_of(edited_files(input), project);
         }
         // A cell of omp's `eval` can start a test from Python or JavaScript.
         if source == Some(Source::Omp) && name == "eval" {
@@ -113,14 +118,14 @@ impl Act {
             .unwrap_or_default();
         let joined = match words.as_slice() {
             [] => None,
-            ["apply_patch", patch, ..] => return edit_of(patched_files(patch)),
+            ["apply_patch", patch, ..] => return edit_of(patched_files(patch), project),
             ["bash" | "sh" | "zsh", "-c" | "-lc", script] => Some(json!({"command": script})),
             words => Some(json!({"command": words.join(" ")})),
         };
         let Some(command) = shell_command(name, joined.as_ref().unwrap_or(input)) else {
             return Self::Nothing;
         };
-        let mut act = shell_act(command);
+        let mut act = shell_act(command, project);
         if let Self::Shell { background, .. } = &mut act {
             *background |= input["run_in_background"] == true || input["async"] == true;
         }
@@ -138,8 +143,49 @@ fn is_docs(path: &str) -> bool {
 /// Not a file of the project's work: a file in a temporary folder or in omp's
 /// `local://` space, or an omp address that sends a message (`agent://`),
 /// controls a job (`proc://`) or changes a setting (`cfg://`). A relative path
-/// never is one.
-pub(crate) fn is_scratch(path: &str) -> bool {
+/// never is one, and neither is a file of a project that itself is in a temporary
+/// folder.
+pub(crate) fn is_scratch(path: &str, project: Option<&Root>) -> bool {
+    is_temporary(path) && !project.is_some_and(|project| project.holds(path))
+}
+
+/// A project in a temporary folder. Its path isn't kept, only a hash.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub(crate) struct Root {
+    folder: [u8; 16],
+    length: usize,
+}
+
+impl Root {
+    /// `None` for any other project, which needs no exception.
+    pub(crate) fn of(project: &str) -> Option<Self> {
+        let folder = Self::plain(project).trim_end_matches('/');
+        // The temporary folder itself is one too.
+        is_temporary(&format!("{folder}/")).then(|| Self {
+            folder: id_key(folder),
+            length: folder.len(),
+        })
+    }
+
+    /// macOS has two names for the same folder.
+    pub(crate) fn plain(path: &str) -> &str {
+        path.strip_prefix("/private")
+            .filter(|path| path.starts_with("/tmp") || path.starts_with("/var/"))
+            .unwrap_or(path)
+    }
+
+    fn holds(&self, path: &str) -> bool {
+        self.below(path).is_some()
+    }
+
+    /// The part of a path below the project, with the `/` before it.
+    fn below<'a>(&self, path: &'a str) -> Option<&'a str> {
+        let (folder, below) = Self::plain(path).split_at_checked(self.length)?;
+        (below.starts_with('/') && id_key(folder) == self.folder).then_some(below)
+    }
+}
+
+fn is_temporary(path: &str) -> bool {
     [
         "/tmp/",
         "/private/tmp/",
@@ -169,12 +215,12 @@ pub(crate) fn unwrap_header(path: &str) -> &str {
 }
 
 /// What a change of these files is. Without a name it counts as an edit of code.
-pub(crate) fn edit_of<'a>(files: impl IntoIterator<Item = &'a str>) -> Act {
+pub(crate) fn edit_of<'a>(files: impl IntoIterator<Item = &'a str>, root: Option<&Root>) -> Act {
     let (mut named, mut project, mut docs) = (false, false, true);
     for file in files {
         named = true;
         let file = unwrap_header(file);
-        if !is_scratch(file) {
+        if !is_scratch(file, root) {
             project = true;
             docs &= is_docs(file);
         }
@@ -254,6 +300,8 @@ fn unquote(path: &str) -> &str {
 /// One command and the operator that follows it.
 struct Segment {
     words: Vec<String>,
+    /// The files that its output goes to.
+    targets: Vec<String>,
     then: &'static str,
 }
 
@@ -261,12 +309,25 @@ fn segments(command: &str, depth: u8, out: &mut Vec<Segment>) {
     if depth >= DEPTH_MAX {
         return;
     }
-    let mut words = Vec::new();
+    let (mut words, mut targets) = (Vec::new(), Vec::new());
+    let mut redirected = false;
     let mut tokens = shell_tokens(command, true).into_iter();
     loop {
         let token = tokens.next();
         let then = match &token {
             Some(token) if !token.operator => {
+                if std::mem::take(&mut redirected) {
+                    targets.push(token.text.clone());
+                } else if (!token.quoted || token.text.starts_with('>'))
+                    && let Some((_, target)) = token.text.rsplit_once('>')
+                {
+                    let target = target.trim_start_matches('|');
+                    redirected = target.is_empty();
+                    // `2>&1` and `2>/dev/null` write no file.
+                    if !redirected && !target.starts_with('&') {
+                        targets.push(target.to_owned());
+                    }
+                }
                 words.push(token.text.clone());
                 continue;
             }
@@ -283,10 +344,16 @@ fn segments(command: &str, depth: u8, out: &mut Vec<Segment>) {
             return;
         }
         match unwrap_wrappers(&words) {
-            Unwrapped::Script(script) => segments(script, depth + 1, out),
+            Unwrapped::Script(script) => {
+                segments(script, depth + 1, out);
+                if let Some(last) = out.last_mut() {
+                    last.targets.append(&mut targets);
+                }
+            }
             Unwrapped::Words([]) => {}
             Unwrapped::Words(words) => out.push(Segment {
                 words: words.to_vec(),
+                targets: std::mem::take(&mut targets),
                 then: "",
             }),
         }
@@ -297,6 +364,8 @@ fn segments(command: &str, depth: u8, out: &mut Vec<Segment>) {
             last.then = then;
         }
         words.clear();
+        targets.clear();
+        redirected = false;
         if token.is_none() {
             return;
         }
@@ -310,9 +379,9 @@ fn ships(words: &[String]) -> bool {
             || (program == Some("gh") && words.iter().any(|word| word == "create")))
 }
 
-fn rewrites(words: &[String]) -> bool {
+fn rewrites(words: &[String], project: Option<&Root>) -> bool {
     let code = |path: &str| {
-        !is_scratch(path)
+        !is_scratch(path, project)
             && path.rsplit_once('.').is_some_and(|(_, end)| {
                 matches!(
                     end,
@@ -386,6 +455,148 @@ fn moves(words: &[String]) -> Moves {
     }
 }
 
+/// What `xargs` starts, or the words themselves.
+fn behind_xargs(words: &[String]) -> &[String] {
+    let [first, rest @ ..] = words else {
+        return words;
+    };
+    if basename(first) != "xargs" {
+        return words;
+    }
+    let mut words = rest;
+    while let [flag, rest @ ..] = words
+        && flag.starts_with('-')
+    {
+        let has_value = matches!(
+            flag.as_str(),
+            "-I" | "-J" | "-L" | "-n" | "-P" | "-R" | "-S" | "-s" | "-d" | "-E" | "-a"
+        ) || matches!(
+            flag.as_str(),
+            "--max-args" | "--max-procs" | "--max-lines" | "--delimiter" | "--arg-file"
+        );
+        words = rest.get(usize::from(has_value)..).unwrap_or_default();
+    }
+    match unwrap_wrappers(words) {
+        Unwrapped::Words(program) => program,
+        Unwrapped::Script(_) => words,
+    }
+}
+
+/// A Git command or formatter that only shows something. [`moves`] knows few.
+fn only_shows(words: &[String]) -> bool {
+    let has = |starts: &[&str]| {
+        let mut words = words.iter();
+        words.any(|word| starts.iter().any(|start| word.starts_with(start)))
+    };
+    let short = |flag: char| {
+        let mut words = words.iter();
+        words.any(|word| word.starts_with('-') && !word.starts_with("--") && word.contains(flag))
+    };
+    match (
+        basename(words.first().map_or("", String::as_str)),
+        words.get(1).map_or("", String::as_str),
+    ) {
+        ("git", _) => git_shows(&words[1..]),
+        ("gofmt", _) => !has(&["-w", "--w"]),
+        ("prettier", _) => !short('w') && !has(&["--write"]),
+        ("rustfmt" | "nixfmt", _) | ("cargo", "fmt") => has(&["--check"]),
+        _ => false,
+    }
+}
+
+/// The same for the words after `git`.
+fn git_shows(mut words: &[String]) -> bool {
+    // The flags before the command. A setting (`-c`) can start a program.
+    while let [flag, rest @ ..] = words
+        && flag.starts_with('-')
+    {
+        let known = |flags: &[&str]| flags.contains(&flag.split('=').next().unwrap_or_default());
+        let skip = if known(&["-C", "--git-dir", "--work-tree", "--namespace"]) {
+            usize::from(!flag.contains('='))
+        } else if known(&["--no-pager", "-P", "--no-optional-locks", "--version"]) {
+            0
+        } else {
+            return false;
+        };
+        words = rest.get(skip..).unwrap_or_default();
+    }
+    let Some((command, rest)) = words.split_first() else {
+        return true;
+    };
+    let first = rest.first().map_or("", String::as_str);
+    let only = |flags: &[&str]| rest.iter().all(|word| flags.contains(&word.as_str()));
+    if rest.iter().any(|word| word.starts_with("--output")) {
+        return false;
+    }
+    match command.as_str() {
+        "status" | "log" | "diff" | "show" | "blame" | "grep" | "rev-parse" | "ls-files"
+        | "rev-list" | "ls-tree" | "ls-remote" | "cat-file" | "show-ref" | "for-each-ref"
+        | "merge-base" | "name-rev" | "describe" | "check-ignore" | "version" | "help" => true,
+        "branch" => only(&[
+            "--show-current",
+            "--list",
+            "--all",
+            "--remotes",
+            "-a",
+            "-r",
+            "-v",
+            "-vv",
+        ]),
+        "tag" => matches!(first, "" | "-l" | "--list"),
+        "remote" => only(&["-v", "--verbose"]) || matches!(first, "show" | "get-url"),
+        "reflog" => matches!(first, "" | "show"),
+        "stash" => matches!(first, "list" | "show"),
+        "worktree" => first == "list",
+        "config" => {
+            let mut rest = rest.iter().map(String::as_str);
+            let first = rest
+                .find(|word| !matches!(*word, "--global" | "--local" | "--system" | "--worktree"));
+            matches!(
+                first,
+                Some("get" | "list" | "--get" | "--get-all" | "--get-regexp" | "--list" | "-l")
+            )
+        }
+        _ => false,
+    }
+}
+
+/// Whether nothing in this segment can change a file, as far as its own words show.
+/// Git and the formatters are judged on their own.
+fn is_harmless(segment: &Segment, project: Option<&Root>) -> bool {
+    let words = behind_xargs(&segment.words);
+    let program = words.first().map_or("", |word| basename(word));
+    let known = matches!(
+        program,
+        "" | "git"
+            | "gofmt"
+            | "prettier"
+            | "rustfmt"
+            | "nixfmt"
+            | "true"
+            | "set"
+            | "export"
+            | "sort"
+            | "uniq"
+            | "cut"
+            | "tr"
+            | "jq"
+            | "test"
+            | "["
+    );
+    // The output of another command can be part of a word.
+    !words
+        .iter()
+        .any(|word| word.contains("$(") || word.contains('`'))
+        && (known
+            || moves(words) != Moves::Nothing
+            || only_reads(words)
+            || check_kind(words).is_some())
+        && segment
+            .targets
+            .iter()
+            .all(|file| file == "/dev/null" || is_scratch(file, project))
+}
+
 const NAMED: [(&str, Runner); 11] = [
     ("pytest", Runner::Pytest),
     ("unittest", Runner::Unittest),
@@ -445,9 +656,17 @@ fn only_reads(words: &[String]) -> bool {
     }
 }
 
-fn shell_act(command: &str) -> Act {
+fn shell_act(command: &str, project: Option<&Root>) -> Act {
     let mut all = Vec::new();
     segments(command, 0, &mut all);
+    // A script in a temporary folder is no test, unless the project is there.
+    if let Some(project) = project {
+        for word in all.iter_mut().flat_map(|segment| &mut segment.words) {
+            if let Some(below) = project.below(word) {
+                *word = format!(".{below}");
+            }
+        }
+    }
     // A line break or `;` at the end changes nothing.
     if let Some(last) = all.last_mut()
         && last.then == ";"
@@ -465,9 +684,15 @@ fn shell_act(command: &str) -> Act {
     };
     let (mut test, mut weaker, mut shipped, mut rewritten) = (None, None, false, false);
     let (mut checked, mut moved) = (false, Moves::Nothing);
+    // Next to something that can change a file, a command that only shows something
+    // can be what names the file.
+    let shows = all.iter().all(|segment| is_harmless(segment, project));
     for (index, segment) in all.iter().enumerate() {
-        rewritten |= rewrites(&segment.words);
-        moved = moved.max(moves(&segment.words));
+        let program = behind_xargs(&segment.words);
+        rewritten |= rewrites(program, project);
+        if !(shows && only_shows(program)) {
+            moved = moved.max(moves(program));
+        }
         if ships(&segment.words) && !checked {
             shipped = true;
         }
@@ -1125,6 +1350,22 @@ impl Summary {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_script_in_a_temporary_folder_is_a_test_only_if_the_project_is_there() {
+        for (project, command, test) in [
+            ("/tmp/shop", "/tmp/shop/run_tests.sh", true),
+            ("/private/tmp/shop", "/tmp/shop/run_tests.sh", true),
+            ("/private/tmp/shop", "bash /tmp/shop/run_tests.sh", true),
+            ("/private/tmp/shop", "./run_tests.sh", true),
+            ("/private/tmp/shop", "/tmp/other/run_tests.sh", false),
+            ("/work/shop", "/tmp/shop/run_tests.sh", false),
+        ] {
+            let act = shell_act(command, Root::of(project).as_ref());
+            let found = matches!(act, Act::Shell { test: Some(_), .. });
+            assert_eq!(found, test, "{project} {command}");
+        }
+    }
 
     #[hegel::test]
     #[allow(clippy::unwrap_used)]

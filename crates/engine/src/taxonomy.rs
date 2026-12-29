@@ -721,8 +721,6 @@ fn shell_words(command: &str) -> Option<Vec<&str>> {
 
 /// Far above every limit. It only bounds a broken file.
 const FOUND_KEPT: usize = 4096;
-/// Changes of files closer than this are kept as one.
-pub(crate) const CHANGE_GAP_MS: i64 = 60_000;
 pub(crate) const CHANGES_KEPT: usize = 256;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
@@ -784,22 +782,18 @@ impl Log {
     }
 
     pub(crate) fn change(&mut self, at: i64) {
-        let first = self
-            .changes
-            .partition_point(|&(_, to)| to < at - CHANGE_GAP_MS);
-        let (mut from, mut to, mut end) = (at, at, first);
-        while let Some(&(next_from, next_to)) = self.changes.get(end)
-            && next_from <= at + CHANGE_GAP_MS
-        {
-            (from, to, end) = (from.min(next_from), to.max(next_to), end + 1);
+        let place = self.changes.partition_point(|&(_, to)| to < at);
+        if self.changes.get(place).is_some_and(|&(from, _)| from <= at) {
+            return;
         }
-        self.changes.splice(first..end, [(from, to)]);
-        // Too many: the last two become one, which can only hide a repeat.
+        self.changes.insert(place, (at, at));
+        // Too many: the closest two become one, which can only hide a repeat.
         if self.changes.len() > CHANGES_KEPT
-            && let Some((_, to)) = self.changes.pop()
-            && let Some(last) = self.changes.last_mut()
+            && let Some(next) = (1..self.changes.len())
+                .min_by_key(|next| self.changes[*next].0 - self.changes[*next - 1].1)
         {
-            last.1 = to;
+            let (_, to) = self.changes.remove(next);
+            self.changes[next - 1].1 = to;
         }
     }
 

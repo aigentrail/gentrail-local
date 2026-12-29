@@ -18,7 +18,7 @@ use crate::sequence::Sequence;
 use crate::source::is_opaque_token;
 use crate::taxonomy::{Operation, Pattern};
 use crate::usage::{Response, Tokens};
-use crate::verification::{Act, At, Moves, Timeline, edit_of};
+use crate::verification::{Act, At, Moves, Root, Timeline, edit_of};
 
 const PENDING_MAX: usize = 4096;
 /// A step is only written again shortly after it.
@@ -162,6 +162,12 @@ pub struct RecordState {
     subjects: Vec<Subject>,
     seen_prompts: std::collections::BTreeSet<[u8; 32]>,
     project_name: Option<String>,
+    /// Set after the first directory in the file.
+    #[serde(default)]
+    has_directory: bool,
+    /// The project, if that directory is a temporary one.
+    #[serde(default)]
+    root: Option<Root>,
     /// Set when the session has activity that the report counts.
     active: bool,
     first_ts: Option<DateTime<Utc>>,
@@ -951,6 +957,8 @@ impl RecordState {
         Self {
             checks: self.checks.next_part(),
             named: self.named,
+            has_directory: self.has_directory,
+            root: self.root.clone(),
             ..Self::default()
         }
     }
@@ -1149,11 +1157,18 @@ impl RecordState {
             .payload
             .as_ref()
             .and_then(|payload| raw_value(payload.cwd));
+        let cwd = entry
+            .cwd
+            .as_deref()
+            .or_else(|| payload_cwd.as_ref().and_then(Value::as_str));
+        if !self.has_directory
+            && let Some(cwd) = cwd.filter(|cwd| !cwd.is_empty())
+        {
+            self.has_directory = true;
+            self.root = Root::of(cwd);
+        }
         if self.project_name.is_none()
-            && let Some(cwd) = entry
-                .cwd
-                .as_deref()
-                .or_else(|| payload_cwd.as_ref().and_then(Value::as_str))
+            && let Some(cwd) = cwd
             && let Some(base) = std::path::Path::new(cwd)
                 .file_name()
                 .and_then(|n| n.to_str())
@@ -1759,7 +1774,7 @@ impl RecordState {
                 && proposed["totalReplacements"] != 0
             {
                 let files = proposed["files"].as_array().into_iter().flatten();
-                let act = edit_of(files.filter_map(Value::as_str));
+                let act = edit_of(files.filter_map(Value::as_str), self.root.as_ref());
                 self.checks.add(&act, at, Some(false), "");
                 self.repeats.rewritten();
             }
@@ -2078,7 +2093,7 @@ impl RecordState {
         use crate::test_signal::{self, Tool};
         let tool = Tool::for_call(self.source, name);
         let exact_test = test_signal::ExactTest::detect(operation, input);
-        let act = Act::of(self.source, name, input);
+        let act = Act::of(self.source, name, input, self.root.as_ref());
         let detail = crate::about::detail(tool_class, operation, input);
         let at = match self.pending.get(&key) {
             Some(previous) => previous.at,
@@ -2139,7 +2154,7 @@ impl RecordState {
             name,
             (tool_class, operation, &act),
             input,
-            at.0,
+            (at.0, self.root.as_ref()),
         );
         self.pending.insert(
             key,
