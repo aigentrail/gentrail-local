@@ -29,8 +29,10 @@ use std::{
 type ScriptedTraceResponse = (String, Vec<(String, String)>, String);
 
 /// Modes such as `allow reserve 503` give a decision, then fail one later step.
-fn failing_step(mode: &str) -> Option<(&str, &str, &str)> {
-    let mut parts = mode.split(' ');
+/// `allow reserve policy_changed then warn no failure` also scripts the decision
+/// that names the first one as its parent.
+fn failing_step(mode: &str, second: bool) -> Option<(&str, &str, &str)> {
+    let mut parts = mode.split(" then ").nth(usize::from(second))?.split(' ');
     Some((parts.next()?, parts.next()?, parts.next()?))
 }
 
@@ -384,7 +386,18 @@ impl MockServer {
                     let decision: Value = serde_json::from_str(&body).unwrap();
                     sent.lock().unwrap().push(decision.clone());
                     let (st, b) = match decide_mode {
-                        mode if let Some((answer, _, _)) = failing_step(mode) => {
+                        mode if let Some((answer @ ("503" | "401" | "bare"), _, _)) =
+                            failing_step(mode, decision.get("parent_request_id").is_some()) =>
+                        {
+                            match answer {
+                                "503" => ("503 Service Unavailable", "{}".to_owned()),
+                                "401" => ("401 Unauthorized", "{}".to_owned()),
+                                _ => ("200 OK", r#"{"decision":"ALLOW"}"#.to_owned()),
+                            }
+                        }
+                        mode if let Some((answer, _, _)) =
+                            failing_step(mode, decision.get("parent_request_id").is_some()) =>
+                        {
                             let id = decision["request_id"].as_str().unwrap();
                             let response = json!({
                                 "request_id": id, "decision": answer.to_uppercase(),
@@ -457,7 +470,10 @@ impl MockServer {
                         }
                     });
                     let step = if consume { "consume" } else { "reserve" };
-                    let (status, answer) = match failing_step(decide_mode) {
+                    let second = sent.lock().unwrap().iter().any(|decision| {
+                        decision["request_id"] == id && decision.get("parent_request_id").is_some()
+                    });
+                    let (status, answer) = match failing_step(decide_mode, second) {
                         Some((_, failing, failure)) if failing == step => match failure {
                             "closed" => continue,
                             "503" => ("503 Service Unavailable", "{}".to_owned()),
@@ -2968,6 +2984,228 @@ fn a_later_step_without_an_answer_follows_the_unreachable_setting() {
             assert_eq!(response.parsed_decision(), Decision::Block, "{mode}");
             assert_eq!(response.rule, "admission-unconfirmed", "{mode}");
         }
+    }
+}
+
+#[test]
+fn a_rule_change_during_the_check_is_decided_once_more() {
+    let req = DecideRequest {
+        event_type: "tool_call".into(),
+        tool_name: "bash".into(),
+        tool_id: String::new(),
+        tool_args: json!({"command":"echo ok"}),
+        agent_id: "gentrail-omp".into(),
+        invocation_id: "a".repeat(32),
+        request_id: "b".repeat(64),
+    };
+    // The mode, the decision, the rule that is named, and the later steps taken.
+    for (mode, decision, rule, steps) in [
+        (
+            "allow reserve policy_changed then allow no failure",
+            Decision::Allow,
+            "check-env",
+            3,
+        ),
+        (
+            "allow consume policy_changed then allow no failure",
+            Decision::Allow,
+            "check-env",
+            4,
+        ),
+        (
+            "log consume policy_changed then log no failure",
+            Decision::Allow,
+            "check-env",
+            4,
+        ),
+        (
+            "allow consume policy_changed then warn no failure",
+            Decision::Warn,
+            "check-env",
+            4,
+        ),
+        (
+            "warn reserve policy_changed then block no failure",
+            Decision::Block,
+            "check-env",
+            1,
+        ),
+        (
+            "allow consume policy_changed then gate no failure",
+            Decision::Block,
+            "check-env",
+            2,
+        ),
+        // Every other end of the second decision leaves the first refusal, an
+        // outage and a removed account too, whatever the outage setting is.
+        (
+            "allow reserve policy_changed then allow reserve policy_changed",
+            Decision::Block,
+            "admission-unconfirmed",
+            2,
+        ),
+        (
+            "allow consume policy_changed then allow consume policy_changed",
+            Decision::Block,
+            "admission-unconfirmed",
+            4,
+        ),
+        (
+            "allow reserve policy_changed then allow reserve quota_exhausted",
+            Decision::Block,
+            "admission-unconfirmed",
+            2,
+        ),
+        (
+            "allow reserve policy_changed then allow reserve admission_conflict",
+            Decision::Block,
+            "admission-unconfirmed",
+            2,
+        ),
+        (
+            "allow reserve policy_changed then allow reserve 503",
+            Decision::Block,
+            "admission-unconfirmed",
+            2,
+        ),
+        (
+            "allow reserve policy_changed then warn consume 503",
+            Decision::Block,
+            "admission-unconfirmed",
+            3,
+        ),
+        (
+            "allow reserve policy_changed then allow consume closed",
+            Decision::Block,
+            "admission-unconfirmed",
+            3,
+        ),
+        (
+            "allow reserve policy_changed then allow consume quota_unavailable",
+            Decision::Block,
+            "admission-unconfirmed",
+            3,
+        ),
+        (
+            "allow reserve policy_changed then 503 no failure",
+            Decision::Block,
+            "admission-unconfirmed",
+            1,
+        ),
+        (
+            "allow reserve policy_changed then 401 no failure",
+            Decision::Block,
+            "admission-unconfirmed",
+            1,
+        ),
+        (
+            "allow reserve policy_changed then bare no failure",
+            Decision::Block,
+            "admission-unconfirmed",
+            1,
+        ),
+    ] {
+        for policy in [WhenUnreachable::Allow, WhenUnreachable::Block] {
+            let server = MockServer::start("synthetic-key", mode);
+            let conn =
+                Connection::new(Agent::Omp, &server.addr, "synthetic-key", None, policy).unwrap();
+            let response = decide(&conn, &req).unwrap();
+            assert_eq!(response.parsed_decision(), decision, "{mode}");
+            assert_eq!(response.rule, rule, "{mode}");
+            assert_eq!(server.admissions.load(Ordering::Acquire), steps, "{mode}");
+            let decisions = server.decisions.lock().unwrap();
+            let [first, second] = decisions.as_slice() else {
+                panic!("{mode}: two decisions expected, got {}", decisions.len());
+            };
+            assert!(first.get("parent_request_id").is_none(), "{mode}");
+            assert_eq!(second["parent_request_id"], first["request_id"], "{mode}");
+            assert_ne!(second["request_id"], first["request_id"], "{mode}");
+            assert_ne!(
+                second["execution_commitment"], first["execution_commitment"],
+                "{mode}"
+            );
+            for same in ["invocation_id", "tool_name", "tool_args", "agent_id"] {
+                assert_eq!(second[same], first[same], "{mode}");
+            }
+        }
+    }
+    // A hook that runs again for the same call asks under the same two IDs. A
+    // held call and every other refusal are not decided again.
+    let ids = |mode| {
+        let server = MockServer::start("synthetic-key", mode);
+        let conn = Connection::new(
+            Agent::Omp,
+            &server.addr,
+            "synthetic-key",
+            None,
+            WhenUnreachable::Allow,
+        )
+        .unwrap();
+        decide(&conn, &req).unwrap();
+        let decisions = server.decisions.lock().unwrap();
+        decisions
+            .iter()
+            .map(|sent| sent["request_id"].clone())
+            .collect::<Vec<_>>()
+    };
+    let changed = "allow reserve policy_changed then allow no failure";
+    assert_eq!(ids(changed), ids(changed));
+    for mode in [
+        "allow no failure",
+        "ask reserve policy_changed",
+        "allow reserve admission_conflict",
+        "allow consume reservation_expired",
+        "allow consume 503",
+    ] {
+        assert_eq!(ids(mode).len(), 1, "{mode}");
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn the_report_names_the_decision_that_counts() {
+    use gentrail_local::{hook::run_for_agent, scope::Mode};
+    for (mode, counts, decision) in [
+        (
+            "allow consume policy_changed then warn no failure",
+            1,
+            "WARN",
+        ),
+        (
+            "allow consume policy_changed then block no failure",
+            1,
+            "BLOCK",
+        ),
+        (
+            "allow consume policy_changed then 503 no failure",
+            0,
+            "BLOCK",
+        ),
+    ] {
+        let server = MockServer::start("synthetic-report", mode);
+        let tmp = tempfile::tempdir().unwrap();
+        connect(&server, tmp.path(), Agent::Omp, "synthetic-report");
+        let event = json!({"session_id":"report","call_id":"one","hook_event_name":"PreToolUse",
+            "tool_name":"payments","tool_input":{"amount":50}})
+        .to_string();
+        run_for_agent(
+            &Scope::User,
+            Some(tmp.path()),
+            Mode::Enforce,
+            Some(Agent::Omp),
+            &mut event.as_bytes(),
+        );
+        let posts = server.take_otlp();
+        let [post] = posts.as_slice() else {
+            panic!("{mode}: one report expected");
+        };
+        let report = check_input(post);
+        let decisions = server.decisions.lock().unwrap();
+        assert_eq!(
+            report["request_id"], decisions[counts]["request_id"],
+            "{mode}"
+        );
+        assert_eq!(report["decision"], decision, "{mode}");
     }
 }
 

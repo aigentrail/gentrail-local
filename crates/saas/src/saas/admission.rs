@@ -2,7 +2,8 @@
 //! matching, unexpired consumption receipt authorizes that execution attempt.
 //! If an exchange gets no answer, `WhenUnreachable` decides, as for the decision.
 use super::{
-    Connection, DecideRequest, DecideResponse, Decision, WhenUnreachable, unreachable_response,
+    Connection, DecideRequest, DecideResponse, Decision, WhenUnreachable, hex_id,
+    unreachable_response,
 };
 use aws_lc_rs::hmac;
 use serde::Deserialize;
@@ -13,6 +14,9 @@ const PROTOCOL: &str = "operation_v1";
 /// The server's word for a step that it could not look up. It names every
 /// refusal, such as a used-up quota, with another outcome.
 const NOT_LOOKED_UP: &str = "quota_unavailable";
+/// The server's word for a rule change after the decision that only a new
+/// decision can judge. The server has closed the attempt for good.
+const RULES_CHANGED: &str = "policy_changed";
 
 /// Why a later step did not authorize the attempt.
 enum Failure {
@@ -20,12 +24,22 @@ enum Failure {
     Unavailable(String),
     /// The server refused, or its answer does not fit this attempt.
     Refused,
+    /// The server refused because the rules changed during the check.
+    RulesChanged,
+}
+
+/// How the first decision and its admission ended.
+pub(super) enum Checked {
+    Answer(DecideResponse),
+    /// The response blocks the call unless a new decision lets it run.
+    RulesChanged(DecideResponse),
 }
 
 pub(super) fn proposal(
     conn: &Connection,
     req: &DecideRequest,
     prepared: &[u8],
+    replaced: Option<&str>,
 ) -> Result<Vec<u8>, String> {
     if req.request_id.is_empty()
         || req.request_id.len() > 256
@@ -65,6 +79,9 @@ pub(super) fn proposal(
     let mut body = serde_json::to_value(req).map_err(|_| "could not encode decision request")?;
     body["admission_protocol"] = json!(PROTOCOL);
     body["execution_commitment"] = json!(commitment);
+    if let Some(replaced) = replaced {
+        body["parent_request_id"] = json!(replaced);
+    }
     serde_json::to_vec(&body).map_err(|_| "could not encode decision request".into())
 }
 
@@ -159,6 +176,9 @@ fn exchange(
     if answer["outcome"] == NOT_LOOKED_UP {
         return Err(Failure::Unavailable("the server could not check it".into()));
     }
+    if answer["outcome"] == RULES_CHANGED {
+        return Err(Failure::RulesChanged);
+    }
     serde_json::from_value(answer).map_err(|_| Failure::Refused)
 }
 
@@ -202,18 +222,24 @@ fn authorize(
     }
 }
 
+/// The ID of the one decision that may replace the attempt `request`. It is
+/// derived, so a hook that runs again for the same call finds the attempt it used.
+pub(super) fn replacement_id(request: &str) -> String {
+    hex_id(&json!(["gentrail.recheck.v1", request]).to_string(), 32)
+}
+
 pub(super) fn decision(
     http: &ureq::Agent,
     conn: &Connection,
     req: &DecideRequest,
     bytes: &[u8],
-) -> Result<DecideResponse, String> {
+) -> Result<Checked, String> {
     let raw: Value = serde_json::from_slice(bytes).map_err(|_| "invalid decision response")?;
     let mut response: DecideResponse =
         serde_json::from_value(raw.clone()).map_err(|_| "invalid decision response")?;
     let decision = response.parsed_decision();
     if decision == Decision::Block {
-        return Ok(response);
+        return Ok(Checked::Answer(response));
     }
     // Older servers return a bare decision. If the server speaks the new
     // protocol, never treat missing admission information as legacy success.
@@ -221,33 +247,29 @@ pub(super) fn decision(
     let other_request = raw
         .get("request_id")
         .is_some_and(|id| id != &req.request_id);
-    let confirmed = if other_request {
-        Err(Failure::Refused)
-    } else if legacy {
+    let confirmed = if !other_request && legacy {
         Ok(())
-    } else if raw["outcome"] != "verified" || raw["request_id"] != req.request_id {
-        Err(Failure::Refused)
     } else {
-        authorize(http, conn, &req.request_id, &raw["admission"])
+        confirm(http, conn, req, &raw)
     };
     let Err(failure) = confirmed else {
-        return Ok(response);
+        return Ok(Checked::Answer(response));
     };
     // The policy already let this call through. Without an answer to a later
     // step, the setting for an unreachable server decides, as in the first step.
-    if let Failure::Unavailable(detail) = failure
+    if let Failure::Unavailable(detail) = &failure
         && conn.when_unreachable == WhenUnreachable::Allow
     {
         match decision {
             Decision::Allow => {
-                return Ok(unreachable_response(
+                return Ok(Checked::Answer(unreachable_response(
                     conn.when_unreachable,
                     &format!("could not confirm the decision: {detail}"),
-                ));
+                )));
             }
             Decision::Warn => {
                 response.outcome = "unavailable".into();
-                return Ok(response);
+                return Ok(Checked::Answer(response));
             }
             // An approval is never assumed.
             Decision::Ask | Decision::Block => {}
@@ -257,5 +279,41 @@ pub(super) fn decision(
     response.rule = "admission-unconfirmed".into();
     response.outcome = "unavailable".into();
     response.message = "Gentrail could not confirm authorization for this attempt. Check its status before trying again.".into();
-    Ok(response)
+    // A second decision about a held call would ask for a second approval.
+    Ok(
+        if matches!(failure, Failure::RulesChanged) && decision != Decision::Ask {
+            Checked::RulesChanged(response)
+        } else {
+            Checked::Answer(response)
+        },
+    )
+}
+
+fn confirm(
+    http: &ureq::Agent,
+    conn: &Connection,
+    req: &DecideRequest,
+    raw: &Value,
+) -> Result<(), Failure> {
+    if raw["outcome"] != "verified" || raw["request_id"] != req.request_id {
+        return Err(Failure::Refused);
+    }
+    authorize(http, conn, &req.request_id, &raw["admission"])
+}
+
+/// Reads the decision that replaces a closed attempt. It either stops the call
+/// or confirms every step. Everything else, an outage too, is `None`, because the
+/// server did refuse the first attempt.
+pub(super) fn replacement(
+    http: &ureq::Agent,
+    conn: &Connection,
+    req: &DecideRequest,
+    bytes: &[u8],
+) -> Option<DecideResponse> {
+    let raw: Value = serde_json::from_slice(bytes).ok()?;
+    let response: DecideResponse = serde_json::from_value(raw.clone()).ok()?;
+    if response.parsed_decision() != Decision::Block {
+        confirm(http, conn, req, &raw).ok()?;
+    }
+    Some(response)
 }
