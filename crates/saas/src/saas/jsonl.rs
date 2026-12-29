@@ -703,11 +703,14 @@ impl<'a> JsonlSessionCollector<'a> {
         let subagent = self.update_identity(record_id, rec_subagent, rec_parent_call);
         // Only a person starts a task. Messages that the app adds, or that
         // the main agent sends to a subagent, belong to the current one.
+        // Nobody but omp writes to an advisor, so there each message counts.
+        // Its calls are marked and start no task, but without a number from
+        // the session, a copy of the file would give them others.
         if !rec.is_meta
             && (self.file_is_subagent || !rec_subagent)
             && let Some(msg) = rec.message.as_ref()
             && msg.role.as_deref() == Some("user")
-            && (self.file_is_subagent || !msg.is_from_agent())
+            && (self.file_is_subagent || self.is_advisor || !msg.is_from_agent())
             && content.has_text()
         {
             self.turn = Some(format!("prompt:{record_idx}"));
