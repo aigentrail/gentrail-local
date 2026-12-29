@@ -8,6 +8,7 @@ pub mod agy;
 pub mod agy_database;
 mod agy_proto;
 mod agy_proto_stream;
+mod agy_usage;
 pub mod analysis;
 #[doc(hidden)]
 pub mod artifact;

@@ -7,10 +7,10 @@ use serde::Deserialize;
 use serde_json::Value;
 
 use crate::agy_proto_stream::{
-    AgyModelUsage, BlobSliceReader, BlobSource, ByteRange, StreamBody, StreamCommandOutput,
-    StreamRunCommand, StreamStep, StreamTimestamp, StreamToolCall, decode_step_stream,
-    read_range_exact_bytes, read_range_prefix_utf8,
+    BlobSliceReader, BlobSource, ByteRange, StreamBody, StreamCommandOutput, StreamRunCommand,
+    StreamStep, StreamToolCall, decode_step_stream, read_range_exact_bytes, read_range_prefix_utf8,
 };
+use crate::agy_usage::{Generations, UsageRow, step_ns, stream_timestamp};
 use crate::pii::RECORD_BYTES_MAX;
 use crate::records::{CallPhase, RecordState};
 use crate::report::{Counts, Report};
@@ -73,13 +73,6 @@ pub(crate) fn record_stream_step<S: BlobSource + ?Sized>(
     let before = crate::records::event_totals(report);
     record_stream_inner(source, step, state, report)?;
     state.capture(&before, &crate::records::event_totals(report))
-}
-
-fn stream_timestamp(ts: &StreamTimestamp) -> Option<DateTime<Utc>> {
-    let nanos = u32::try_from(ts.nanos)
-        .ok()
-        .filter(|nanos| *nanos < 1_000_000_000)?;
-    DateTime::<Utc>::from_timestamp(ts.seconds, nanos)
 }
 
 fn stream_command_output(output: Option<&StreamCommandOutput>) -> Option<ByteRange> {
@@ -247,7 +240,7 @@ fn record_stream_inner<S: BlobSource + ?Sized>(
         state.break_run();
         return Ok(());
     }
-    if timestamp < report.window_start || timestamp >= report.window_end_exclusive {
+    if !report.covers(timestamp) {
         return Ok(());
     }
     state.extend_span(timestamp);
@@ -677,7 +670,10 @@ pub(crate) fn decode_step_json(raw: &[u8]) -> Option<Step> {
 }
 
 #[cfg(test)]
-pub(crate) fn decode_gen_metadata_row(raw: &[u8]) -> Option<(String, AgyModelUsage)> {
+pub(crate) fn decode_gen_metadata_row(
+    raw: &[u8],
+) -> Option<(String, crate::agy_proto_stream::AgyModelUsage)> {
+    use crate::agy_proto_stream::AgyModelUsage;
     let row = proto::GenMetadataRow::decode(raw).ok()?;
     let resp = row.response?;
     let model = resp.model.trim().to_owned();
@@ -700,17 +696,6 @@ pub(crate) fn decode_gen_metadata_row(raw: &[u8]) -> Option<(String, AgyModelUsa
             cache_read_tokens,
         },
     ))
-}
-
-fn timestamp_parts_ns(seconds: i64, nanos: i32, fallback_ns: u64) -> u64 {
-    u32::try_from(nanos)
-        .ok()
-        .filter(|n| *n < 1_000_000_000)
-        .and_then(|n| DateTime::<Utc>::from_timestamp(seconds, n))
-        .and_then(|dt| dt.timestamp_nanos_opt())
-        .filter(|&n| n > 0)
-        .map(|n| n as u64)
-        .unwrap_or(fallback_ns)
 }
 
 fn sanitize_stream_tool_args<S: BlobSource + ?Sized>(
@@ -750,7 +735,7 @@ pub struct AgyImportAccumulator {
     client_name: &'static str,
     call_order: Vec<String>,
     calls_by_id: std::collections::BTreeMap<String, AgyImportToolCall>,
-    generations: std::collections::BTreeMap<String, (u64, Option<usize>)>,
+    generations: Generations,
     prompt: Option<usize>,
     step_index: usize,
 }
@@ -763,17 +748,9 @@ impl AgyImportAccumulator {
             client_name,
             call_order: Vec::new(),
             calls_by_id: std::collections::BTreeMap::new(),
-            generations: std::collections::BTreeMap::new(),
+            generations: Generations::default(),
             prompt: None,
             step_index: 0,
-        }
-    }
-
-    fn record_generation(&mut self, generation_id: &str, at_ns: u64) {
-        if !generation_id.is_empty() {
-            self.generations
-                .entry(generation_id.to_owned())
-                .or_insert((at_ns, self.prompt));
         }
     }
 
@@ -801,19 +778,11 @@ impl AgyImportAccumulator {
     ) {
         let index = self.step_index;
         self.step_index += 1;
-        let at_ns = step
-            .metadata
-            .as_ref()
-            .and_then(|m| m.created_at.as_ref())
-            .map_or(self.fallback_ns, |ts| {
-                timestamp_parts_ns(ts.seconds, ts.nanos, self.fallback_ns)
-            });
+        let at_ns = step_ns(&step).unwrap_or(self.fallback_ns);
         if step.kind == 14 && matches!(step.body, StreamBody::UserInput(_)) {
             self.prompt = Some(index);
         }
-        if let Some(md) = &step.metadata {
-            self.record_generation(&md.generation_id, at_ns);
-        }
+        self.generations.add(&step, false, self.prompt);
         let metadata_call = step
             .metadata
             .as_ref()
@@ -897,7 +866,7 @@ impl AgyImportAccumulator {
 
     pub(crate) fn finish(
         mut self,
-        gen_rows: Vec<(usize, String, AgyModelUsage)>,
+        gen_rows: Vec<UsageRow>,
     ) -> (Vec<AgyImportToolCall>, Vec<AgyImportUsage>) {
         let mut tool_calls = Vec::with_capacity(self.call_order.len());
         for id in self.call_order {
@@ -906,12 +875,9 @@ impl AgyImportAccumulator {
             }
         }
         let mut usage_records = Vec::with_capacity(gen_rows.len());
-        for (row_idx, gen_id, usage) in gen_rows {
-            let (at_ns, prompt) = self
-                .generations
-                .get(&gen_id)
-                .copied()
-                .unwrap_or((self.fallback_ns, None));
+        for row in gen_rows {
+            let (row_idx, gen_id, usage) = (row.place, row.generation_id, row.usage);
+            let generation = self.generations.get(&gen_id).unwrap_or_default();
             let record_key = if !gen_id.is_empty() {
                 format!("gen:{gen_id}#{row_idx}")
             } else {
@@ -923,8 +889,8 @@ impl AgyImportAccumulator {
                 input_tokens: usage.input_tokens,
                 output_tokens: usage.output_tokens,
                 cache_read_tokens: usage.cache_read_tokens,
-                at_ns,
-                prompt,
+                at_ns: generation.at.unwrap_or(self.fallback_ns),
+                prompt: generation.prompt,
             });
         }
         (tool_calls, usage_records)

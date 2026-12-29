@@ -14,6 +14,7 @@ const COLLECTOR_FILES: &[&str] = &[
     "../engine/src/agy.rs",
     "../engine/src/agy_database.rs",
     "../engine/src/agy_proto_stream.rs",
+    "../engine/src/agy_usage.rs",
     "../engine/src/codex_rollout.rs",
     "../engine/src/harness.rs",
     "../engine/src/records.rs",

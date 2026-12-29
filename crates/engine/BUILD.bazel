@@ -27,6 +27,7 @@ filegroup(
         "src/agy.rs",
         "src/agy_database.rs",
         "src/agy_proto_stream.rs",
+        "src/agy_usage.rs",
         "src/codex_rollout.rs",
         "src/harness.rs",
         "src/records.rs",

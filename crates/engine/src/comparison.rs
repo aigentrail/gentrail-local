@@ -130,6 +130,9 @@ pub struct Window {
     pub unknown: u64,
     /// The part of the spend in the most expensive tenth of the sessions.
     pub top_percent: Option<u64>,
+    /// Whether the costs of Antigravity are known. Older versions didn't read them.
+    #[serde(default)]
+    pub(crate) reads_antigravity: bool,
     /// The list prices behind the amount, by model.
     pub(crate) prices: BTreeMap<String, String>,
     /// Values for the rank test, each with how often it was seen.
@@ -145,6 +148,7 @@ impl Window {
             of: 0,
             unknown: 0,
             top_percent: None,
+            reads_antigravity: true,
             prices: BTreeMap::new(),
             samples: BTreeMap::new(),
         }

@@ -188,6 +188,12 @@ pub struct RecordState {
     session_metrics: crate::report::ProjectMetrics,
     /// Codex reports usage as running totals.
     rollout: crate::codex_rollout::Rollout,
+    /// Antigravity: the calls of the model that the steps name.
+    #[serde(default)]
+    pub(crate) generations: crate::agy_usage::Generations,
+    /// Antigravity: their tokens, if the file has a table with them.
+    #[serde(skip)]
+    pub(crate) usage: Option<crate::report::ProjectMetrics>,
     /// The latest responses. More records can still add to them.
     responses: std::collections::VecDeque<Response>,
     /// Keys of the latest calls whose outcome was counted.
@@ -977,6 +983,9 @@ impl RecordState {
         for response in &self.responses {
             response.add_to(&mut metrics);
         }
+        if let Some(usage) = &self.usage {
+            metrics.merge(usage);
+        }
         let counted = metrics.usage().tokens.is_some();
         let mut checks = self.checks.clone();
         let mut open: Vec<_> = self.pending.values().collect();
@@ -993,10 +1002,10 @@ impl RecordState {
             .map(|(first, last)| (first.timestamp_millis(), last.timestamp_millis()));
         if self.active || metrics.tool_calls > 0 || counted {
             metrics.sessions = 1;
-            // Antigravity and old Codex versions leave out the counts altogether. The
-            // other agents have a record for each response.
+            // Old versions of Antigravity and Codex leave out the counts altogether.
+            // The other agents have a record for each response.
             let silent = !matches!(self.source, Some(Source::Claude | Source::Pi | Source::Omp));
-            if !counted && (silent || metrics.tool_calls > 0) {
+            if !counted && self.usage.is_none() && (silent || metrics.tool_calls > 0) {
                 metrics.sessions_without_usage = 1;
             }
             if self.saw_sidechain {
@@ -1010,6 +1019,7 @@ impl RecordState {
                 // Cap single-session wall span at 24h so resumed week-old logs don't skew totals.
                 metrics.duration_ms = elapsed.min(86_400_000);
             }
+            metrics.span = metrics.span.or(metrics.usage_span);
             let name = self
                 .project_name
                 .clone()
@@ -1809,11 +1819,8 @@ impl RecordState {
     }
 
     fn respond(&mut self, response: Response) {
-        if let Some(model) = &response.model
-            && self.session_metrics.models.len() < 8
-        {
-            let name = crate::model_prices::untagged(model);
-            self.session_metrics.models.insert(name.to_owned());
+        if let Some(model) = &response.model {
+            self.session_metrics.add_model(model);
         }
         let same = self
             .responses
