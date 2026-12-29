@@ -8,7 +8,7 @@ use std::io::{self, BufReader, Read};
 use std::path::Path;
 use std::time::SystemTime;
 
-pub(crate) const ANALYSIS_VERSION: &str = "analysis-v48";
+pub(crate) const ANALYSIS_VERSION: &str = "analysis-v49";
 /// How many folders below its session root an agent's file can be, in a scan and in
 /// an import.
 pub const DEPTH_MAX: u32 = 32;

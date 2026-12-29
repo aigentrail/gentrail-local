@@ -148,8 +148,6 @@ pub struct RecordState {
     /// Antigravity: the last calls that ended, and whether they failed.
     #[serde(default)]
     ended_calls: std::collections::VecDeque<(u64, bool)>,
-    previous: [u8; 32],
-    failures: u32,
     turn_calls: u32,
     turn_errors: u32,
     last_failed_tool: Option<String>,
@@ -979,6 +977,7 @@ impl RecordState {
             named: self.named,
             has_directory: self.has_directory,
             root: self.root.clone(),
+            sequence: self.sequence.after_unreadable(),
             ..Self::default()
         }
     }
@@ -1371,6 +1370,8 @@ impl RecordState {
 
     pub(crate) fn follow_copied_call(&mut self, id: u64, asks: bool) {
         if !asks {
+            // Another file counts it, but it is a call between two of this one.
+            self.sequence.end_run();
             self.copied_calls.remove(&id);
         } else if self.copied_calls.len() < PENDING_MAX {
             self.copied_calls.insert(id);
@@ -1932,7 +1933,7 @@ impl RecordState {
         counts: &mut Counts,
     ) {
         if !text.trim().is_empty() {
-            self.sequence.new_request();
+            self.sequence.break_chain();
             self.turn_calls = 0;
             self.turn_errors = 0;
             self.last_failed_tool = None;
@@ -2336,9 +2337,8 @@ impl RecordState {
         let (Some(pending), Some(failed)) = (pending, failed) else {
             self.repeats
                 .answer(&mut self.checks.log, id, ask, (failed, now, output));
-            self.sequence.break_chain();
+            self.sequence.end_run();
             self.frustration.outcome(false, &mut counts.frustration);
-            self.failures = 0;
             return;
         };
         let signature = pending.signature;
@@ -2362,7 +2362,6 @@ impl RecordState {
             self.subjects.push(subject);
         }
         if !failed {
-            self.failures = 0;
             self.last_failed_tool = None;
             self.same_tool_failures = 0;
             return;
@@ -2413,13 +2412,8 @@ impl RecordState {
             subject.command = crate::about::missing_program(output).unwrap_or_default();
             self.subjects.push(subject);
         }
-        if self.failures == 0 || signature != self.previous {
-            self.failures = 0;
-        }
-        self.previous = signature;
-        // Saturation prevents a very long run from wrapping and counting again.
-        self.failures = self.failures.saturating_add(1);
-        if self.failures == 3 {
+        // The same event gets both, so the total and the suggestion can't differ.
+        if self.sequence.matches[matched..].contains(&Pattern::UnchangedRetries) {
             counts.retry_loops += 1;
             debug_assert!(counts.retry_loops <= counts.failed_tool_calls / 3);
             self.diagnostics.retry_loop(pending.tool);
@@ -2431,7 +2425,7 @@ impl RecordState {
                 self.last_failed_tool = Some(pending.tool_name);
                 self.same_tool_failures = 1;
             }
-            if self.same_tool_failures == 3 && self.failures < 3 {
+            if self.same_tool_failures == 3 && self.sequence.identical_failures() < 3 {
                 counts.repeated_tool_approaches += 1;
             }
         }

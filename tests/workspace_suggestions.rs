@@ -255,7 +255,7 @@ fn a_count_depends_only_on_the_files_and_scans_of_its_agent() {
     let home = tempfile::tempdir().unwrap();
     let home = home.path();
     connect(&url, home);
-    assert_eq!(here(home, CLAUDE), "Not scanned yet");
+    assert_eq!(here(home, CLAUDE), "Not known yet: run a new scan");
     write_session(
         home,
         ".claude/projects/app/one.jsonl",
@@ -290,5 +290,78 @@ fn a_count_depends_only_on_the_files_and_scans_of_its_agent() {
     assert_eq!(
         here(home, CLAUDE),
         "0 matches in 0 sessions, 2026-11-28 to 2026-12-28, this agent only"
+    );
+}
+
+// Regression: The table of a scan and the suggestion had two counters. A line that
+// can't be read or has no date, or a request that another session has too, ended
+// only the count of the suggestion. A plain scan didn't store its numbers at all.
+#[test]
+fn every_scan_gives_the_suggestion_the_loops_of_its_table() {
+    let (url, _) = server(asked(&[CLAUDE]));
+    let other = "{\"type\":\"user\",\"uuid\":\"00000000-0000-4000-8000-000000000001\",\
+                 \"sessionId\":\"other\",\"timestamp\":\"2026-12-20T09:00:00Z\",\
+                 \"message\":{\"role\":\"user\",\"content\":\"Build it\"}}\n";
+    for between in [
+        "{broken\n",
+        "{\"type\":\"user\",\"message\":{\"role\":\"user\",\"content\":\"Go on\"}}\n",
+        "{\"type\":\"attachment\",\"attachment\":{}}\n",
+        "{\"type\":\"system\"}\n",
+        "{\"type\":\"queue-operation\"}\n",
+        other,
+    ] {
+        let home = tempfile::tempdir().unwrap();
+        connect(&url, home.path());
+        write_session(home.path(), ".claude/projects/app/first.jsonl", other);
+        for name in ["one", "two"] {
+            let path = format!(".claude/projects/app/{name}.jsonl");
+            let text = claude_session(name, 3, false, between);
+            write_session(home.path(), &path, &text);
+        }
+        let args = ["scan", "--json", "--as-of", "2026-12-28T00:00:00Z"];
+        let output = gentrail(home.path(), &args);
+        let report: Value = serde_json::from_slice(&output.stdout).unwrap();
+        assert_eq!(report["claude"]["retry_loops"], 2, "{between}");
+        assert_eq!(
+            here(home.path(), CLAUDE),
+            "2 matches in 2 sessions, 2026-11-28 to 2026-12-28, this agent only",
+            "{between}"
+        );
+    }
+}
+
+// Regression: A script that needs only the counts must get them, whatever the state
+// of the suggestions is, and a future date must not keep out later scans.
+#[test]
+fn plain_json_counts_do_not_depend_on_the_state_of_the_suggestions() {
+    let (url, _) = server(asked(&[CLAUDE]));
+    let home = tempfile::tempdir().unwrap();
+    let home = home.path();
+    connect(&url, home);
+    for name in ["one", "two"] {
+        let path = format!(".claude/projects/app/{name}.jsonl");
+        write_session(home, &path, &claude_session(name, 3, false, ""));
+    }
+    scan(home, "all", 28);
+    let before = here(home, CLAUDE);
+    assert!(before.starts_with("2 matches "));
+    let json = |end: &str| {
+        let output = gentrail(home, &["scan", "--json", "--as-of", end]);
+        let report: Value = serde_json::from_slice(&output.stdout).unwrap();
+        (report, String::from_utf8(output.stderr).unwrap())
+    };
+    json("2099-01-01T00:00:00Z");
+    assert_eq!(here(home, CLAUDE), before);
+
+    let changed = rusqlite::Connection::open(home.join(".gentrail/history.db"))
+        .unwrap()
+        .execute("UPDATE recommendation_state SET evidence='{'", [])
+        .unwrap();
+    assert!(changed > 0);
+    let (report, warning) = json("2026-12-28T00:00:00Z");
+    assert_eq!(report["claude"]["retry_loops"], 2);
+    assert!(
+        warning.contains("not all numbers could be stored"),
+        "{warning}"
     );
 }
