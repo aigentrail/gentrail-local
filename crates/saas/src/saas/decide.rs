@@ -3,7 +3,11 @@
 use super::{Connection, DECIDE_RESPONSE_BYTES_MAX, WhenUnreachable, admission, http_with_timeout};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
-use std::time::Duration;
+use std::time::{Duration, Instant};
+
+/// Three exchanges plus short best-effort reporting fit the native hook deadline.
+const EXCHANGES: u32 = 3;
+const EXCHANGE_TIMEOUT: Duration = Duration::from_secs(3);
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct DecideRequest {
@@ -39,6 +43,9 @@ impl Decision {
 
 #[derive(Clone, Debug, Deserialize)]
 pub struct DecideResponse {
+    /// The ID of the decision, if it is not the one of the request.
+    #[serde(skip)]
+    pub replaced_by: Option<String>,
     #[serde(default)]
     pub outcome: String,
     #[serde(default)]
@@ -71,15 +78,10 @@ pub(super) fn decide_prepared(
     prepared: &[u8],
 ) -> Result<DecideResponse, String> {
     conn.validate()?;
-    let body = admission::proposal(conn, req, prepared)?;
-    // Three exchanges plus short best-effort reporting fit the native hook deadline.
-    let http = http_with_timeout(Duration::from_secs(3));
-    let result = http
-        .post(&conn.endpoint)
-        .header("Content-Type", "application/json")
-        .header("Authorization", &format!("Bearer {}", conn.api_key))
-        .send(body);
-    let mut resp = match result {
+    let body = admission::proposal(conn, req, prepared, None)?;
+    let started = Instant::now();
+    let http = http_with_timeout(EXCHANGE_TIMEOUT);
+    let mut resp = match send(&http, conn, body) {
         Ok(resp) => resp,
         Err(err) => {
             return Ok(unreachable_response(
@@ -98,6 +100,7 @@ pub(super) fn decide_prepared(
     if matches!(status, 401 | 403 | 410) {
         // Account/org deleted or key revoked: go silent instead of spamming or blocking.
         return Ok(DecideResponse {
+            replaced_by: None,
             outcome: "unavailable".into(),
             rule_id: String::new(),
             revision_id: String::new(),
@@ -109,18 +112,60 @@ pub(super) fn decide_prepared(
     if status != 200 {
         return Err(format!("decide endpoint returned HTTP {status}"));
     }
-    let bytes = resp
+    let bytes = read(&mut resp).map_err(|e| format!("read decide response: {e}"))?;
+    Ok(match admission::decision(&http, conn, req, &bytes)? {
+        admission::Checked::Answer(response) => response,
+        admission::Checked::RulesChanged(blocked) => {
+            decide_again(conn, req, prepared, started).unwrap_or(blocked)
+        }
+    })
+}
+
+/// Asks once for a new decision after the rules changed during the check, within
+/// the time that the first three exchanges may take.
+fn decide_again(
+    conn: &Connection,
+    req: &DecideRequest,
+    prepared: &[u8],
+    started: Instant,
+) -> Option<DecideResponse> {
+    let left = (EXCHANGE_TIMEOUT * EXCHANGES).checked_sub(started.elapsed())?;
+    let http = http_with_timeout(EXCHANGE_TIMEOUT.min(left / EXCHANGES));
+    let again = DecideRequest {
+        request_id: admission::replacement_id(&req.request_id),
+        ..req.clone()
+    };
+    let body = admission::proposal(conn, &again, prepared, Some(&req.request_id)).ok()?;
+    let mut resp = send(&http, conn, body).ok()?;
+    if resp.status().as_u16() != 200 {
+        return None;
+    }
+    let mut response = admission::replacement(&http, conn, &again, &read(&mut resp).ok()?)?;
+    response.replaced_by = Some(again.request_id);
+    Some(response)
+}
+
+type Response = ureq::http::Response<ureq::Body>;
+
+fn send(http: &ureq::Agent, conn: &Connection, body: Vec<u8>) -> Result<Response, ureq::Error> {
+    http.post(&conn.endpoint)
+        .header("Content-Type", "application/json")
+        .header("Authorization", &format!("Bearer {}", conn.api_key))
+        .send(body)
+}
+
+fn read(response: &mut Response) -> Result<Vec<u8>, ureq::Error> {
+    response
         .body_mut()
         .with_config()
         .limit(DECIDE_RESPONSE_BYTES_MAX as u64)
         .read_to_vec()
-        .map_err(|e| format!("read decide response: {e}"))?;
-    admission::decision(&http, conn, req, &bytes)
 }
 
 pub(super) fn unreachable_response(policy: WhenUnreachable, detail: &str) -> DecideResponse {
     match policy {
         WhenUnreachable::Allow => DecideResponse {
+            replaced_by: None,
             outcome: "unavailable".into(),
             rule_id: String::new(),
             revision_id: String::new(),
@@ -129,6 +174,7 @@ pub(super) fn unreachable_response(policy: WhenUnreachable, detail: &str) -> Dec
             message: format!("Gentrail SaaS unreachable ({detail}), allowed by policy."),
         },
         WhenUnreachable::Block => DecideResponse {
+            replaced_by: None,
             outcome: "unavailable".into(),
             rule_id: String::new(),
             revision_id: String::new(),

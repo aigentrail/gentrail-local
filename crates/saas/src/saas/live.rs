@@ -269,9 +269,14 @@ impl Event<'_> {
 }
 
 impl Check<'_> {
-    pub fn decide(&self, conn: &Connection) -> DecideResponse {
-        decide_prepared(conn, &self.request, self.prepared)
-            .unwrap_or_else(|error| unreachable_response(conn.when_unreachable, &error))
+    /// Asks the server. The report then names the decision that counts.
+    pub fn decide(&mut self, conn: &Connection) -> DecideResponse {
+        let response = decide_prepared(conn, &self.request, self.prepared)
+            .unwrap_or_else(|error| unreachable_response(conn.when_unreachable, &error));
+        if let Some(id) = &response.replaced_by {
+            self.request.request_id.clone_from(id);
+        }
+        response
     }
 
     pub fn report(&self, conn: &Connection, decision: &str, rule: &str, outcome: &str) {

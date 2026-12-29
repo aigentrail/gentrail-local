@@ -20,6 +20,11 @@ and this project adheres to
 
 ### Fixed
 
+- A tool call that a workspace allows was blocked with "Gentrail could not
+  confirm authorization for this attempt" if somebody changed a rule of the
+  workspace while the call was checked. The hook now asks for one new decision,
+  which the current rules make, within the same time limit. This needs a server
+  that names the rule change. Older servers still block the call.
 - An import stopped with `HTTP 409` and stored nothing if a session and its fork
   had the same subagent files, as omp makes them for a fork. Each call of the
   subagent now counts once, and the rest of the history is imported too. This
