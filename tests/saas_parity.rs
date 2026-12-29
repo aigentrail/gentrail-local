@@ -6415,6 +6415,64 @@ fn omp_layout_and_fork_reason_decide_who_made_each_model_call() {
     assert_eq!(rows, expected);
 }
 
+// Nobody asks an omp advisor for a review: omp writes the message itself. Without a
+// number from the session, a copy of the file would send its calls as others.
+#[test]
+fn a_moved_omp_advisor_keeps_the_requests_of_its_calls() {
+    let server = MockServer::start("advisor-key", "allow");
+    let temp = tempfile::tempdir().unwrap();
+    let sessions = temp.path().join(".omp/agent/sessions");
+    let entry = |id: &str, message: Value| json!({"type": "message", "id": id, "timestamp": "2026-12-24T00:00:01Z", "message": message});
+    let review = |id: &str| {
+        entry(
+            id,
+            json!({"role": "user", "content": "session update", "synthetic": true, "attribution": "agent"}),
+        )
+    };
+    let call = |id: &str| {
+        entry(
+            id,
+            json!({"role": "assistant", "model": id, "content": [], "usage": {"input": 100, "output": 20, "cacheRead": 0, "cacheWrite": 0}}),
+        )
+    };
+    let lines = [
+        json!({"type": "session", "id": "adv", "cwd": "/work/demo"}),
+        review("review-1"),
+        call("one"),
+        call("two"),
+        review("review-2"),
+        call("three"),
+    ]
+    .map(|line| format!("{line}\n"))
+    .concat();
+    connect(&server, temp.path(), Agent::Omp, "advisor-key");
+    let mut turns: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
+    for project in ["-before-", "-after-"] {
+        let main = sessions.join(project).join("main-1.jsonl");
+        write_transcript(&main, &json!({"type": "session", "id": "main-1"}), "main");
+        let nested = sessions.join(project).join("main-1");
+        fs::create_dir_all(&nested).unwrap();
+        fs::write(nested.join("__advisor.jsonl"), &lines).unwrap();
+        import_history_with_options(temp.path(), Agent::Omp, &whole_history(), None).unwrap();
+        fs::remove_dir_all(sessions.join(project)).unwrap();
+    }
+    for span in uploaded_spans(&server) {
+        if span_text(&span, "gentrail.advisor") == Some("true")
+            && span_text(&span, "gentrail.usage.record") == Some("true")
+        {
+            let text = |key| span_text(&span, key).unwrap().to_owned();
+            turns
+                .entry(text("gen_ai.request.model"))
+                .or_default()
+                .insert(text("gentrail.usage.turn_id"));
+        }
+    }
+    assert_eq!(turns.len(), 3);
+    assert!(turns.values().all(|ids| ids.len() == 1), "{turns:?}");
+    assert_eq!(turns["one"], turns["two"]);
+    assert_ne!(turns["one"], turns["three"]);
+}
+
 // Releases before subagent attribution keyed every record on the session that
 // wrote it. The server keeps one row per trace ID, so a different key would
 // count the same model call twice after an upgrade.
