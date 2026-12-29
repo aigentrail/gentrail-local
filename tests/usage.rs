@@ -223,6 +223,314 @@ fn codex_count(at: &str, total: [u64; 3], last: Option<[u64; 3]>) -> Value {
     codex(at, "event_msg", json!({"type":"token_count","info":info}))
 }
 
+/// The usage of one response, which Codex writes when the response ends.
+fn codex_record(second: u32, turn: &str, id: &str, [input, cached, output]: [u64; 3]) -> Value {
+    let usage = json!({"input_tokens":input,"cached_input_tokens":cached,
+        "cache_write_input_tokens":0,"output_tokens":output,"reasoning_output_tokens":0,
+        "total_tokens":input + output});
+    let payload = json!({"thread_id":"thread","turn_id":turn,"session_id":"thread",
+        "root_turn_id":turn,"response_id":id,"usage":usage,"turn_token_usage":usage,
+        "thread_token_usage":usage});
+    codex(&codex_time(second), "token_usage_record", payload)
+}
+
+fn codex_time(second: u32) -> String {
+    format!("2026-01-10T10:{:02}:{:02}Z", second / 60, second % 60)
+}
+
+fn codex_turn(second: u32, turn: &str) -> [Value; 2] {
+    let at = codex_time(second);
+    [
+        codex(
+            &at,
+            "event_msg",
+            json!({"type":"task_started","turn_id":turn}),
+        ),
+        codex(
+            &at,
+            "turn_context",
+            json!({"turn_id":turn,"model":"gpt-5.4"}),
+        ),
+    ]
+}
+
+// Regression: only the `token_count` event of a response counted. Codex writes none for
+// a remote compaction or an interrupted call, so their tokens were missing.
+#[test]
+fn a_codex_response_counts_once_from_its_record_or_its_event() {
+    const PATH: &str = ".codex/sessions/2026/01/rollout-shop.jsonl";
+    // Together 1100, 220 and 30,300 tokens.
+    let (a, b, big) = ([1000, 400, 100], [200, 0, 20], [30_000, 9000, 300]);
+    let sum = |all: &[[u64; 3]]| {
+        all.iter().fold([0; 3], |total: [u64; 3], one| {
+            std::array::from_fn(|index| total[index] + one[index])
+        })
+    };
+    let record = codex_record;
+    let event = |second: u32, all: &[[u64; 3]]| {
+        codex_count(&codex_time(second), sum(all), all.last().copied())
+    };
+    let end = |second: u32, kind: &str, turn: &str| {
+        let payload = json!({"type":kind,"turn_id":turn});
+        codex(&codex_time(second), "event_msg", payload)
+    };
+    let one = codex_turn(0, "one");
+    let two = codex_turn(20, "two");
+    let model = |mut record: Value, model: &str| {
+        record["payload"]["model"] = json!(model);
+        record
+    };
+    // After a compaction, Codex estimates the context and leaves the total as it was.
+    let estimate = json!({"type":"token_count","info":{
+        "total_token_usage":{"input_tokens":1000,"cached_input_tokens":400,"output_tokens":100,"total_tokens":1100},
+        "last_token_usage":{"input_tokens":0,"cached_input_tokens":0,"output_tokens":0,"total_tokens":9000}}});
+    let estimate = codex(&codex_time(5), "event_msg", estimate);
+    // An incomplete response raises the total, but the last usage stays the earlier one.
+    let incomplete = codex_count(&codex_time(5), sum(&[a, b]), Some(a));
+    let cases: Vec<(&str, Vec<Value>, u64)> = vec![
+        (
+            "both lines",
+            vec![record(1, "one", "r1", a), event(2, &[a])],
+            1100,
+        ),
+        ("only the record", vec![record(1, "one", "r1", a)], 1100),
+        ("only the event", vec![event(2, &[a])], 1100),
+        (
+            "a repeated record and a repeated event",
+            vec![
+                record(1, "one", "r1", a),
+                record(1, "one", "r1", a),
+                event(2, &[a]),
+                event(3, &[a]),
+                record(4, "one", "r1", a),
+            ],
+            1100,
+        ),
+        (
+            "two responses with the same numbers",
+            vec![
+                record(1, "one", "r1", a),
+                event(2, &[a]),
+                record(3, "one", "r2", a),
+                event(4, &[a, a]),
+            ],
+            2200,
+        ),
+        (
+            "a remote compaction",
+            vec![
+                record(1, "one", "r1", a),
+                event(2, &[a]),
+                record(3, "one", "r2", big),
+                estimate,
+                record(6, "one", "r3", b),
+                event(7, &[a, b]),
+            ],
+            31_620,
+        ),
+        (
+            "an interrupted call",
+            [
+                vec![record(1, "one", "r1", a), end(2, "turn_aborted", "one")],
+                two.to_vec(),
+                vec![record(21, "two", "r2", b), event(22, &[a, b])],
+            ]
+            .concat(),
+            1320,
+        ),
+        (
+            "an interrupted call whose event comes in a later turn",
+            [
+                vec![
+                    record(1, "one", "r1", a),
+                    event(2, &[a]),
+                    record(3, "one", "r2", b),
+                    end(4, "turn_aborted", "one"),
+                ],
+                two.to_vec(),
+                vec![
+                    event(21, &[a, b]),
+                    record(22, "two", "r3", big),
+                    event(23, &[a, b, big]),
+                ],
+            ]
+            .concat(),
+            31_620,
+        ),
+        (
+            "an interrupted call, then an older version",
+            [
+                vec![record(1, "one", "r1", a), end(2, "turn_aborted", "one")],
+                two.to_vec(),
+                vec![event(21, &[b])],
+            ]
+            .concat(),
+            1320,
+        ),
+        (
+            "a killed session that an older version goes on with",
+            [
+                vec![record(1, "one", "r1", a)],
+                two.to_vec(),
+                vec![event(22, &[a])],
+            ]
+            .concat(),
+            2200,
+        ),
+        (
+            "an older version, then a newer one",
+            [
+                vec![event(1, &[a]), end(2, "task_complete", "one")],
+                two.to_vec(),
+                vec![record(21, "two", "r2", b), event(22, &[a, b])],
+            ]
+            .concat(),
+            1320,
+        ),
+        (
+            "one record of a turn is missing",
+            vec![
+                record(1, "one", "r1", a),
+                event(2, &[a]),
+                event(3, &[a, b]),
+                record(4, "one", "r3", big),
+                event(5, &[a, b, big]),
+            ],
+            31_620,
+        ),
+        (
+            "an event of another response after a record without one",
+            vec![
+                event(1, &[a]),
+                record(2, "one", "r2", big),
+                event(3, &[a, b]),
+            ],
+            31_620,
+        ),
+        (
+            "an incomplete response",
+            vec![
+                record(1, "one", "r1", a),
+                event(2, &[a]),
+                record(3, "one", "r2", b),
+                incomplete,
+            ],
+            1320,
+        ),
+        (
+            "a record that names its model",
+            vec![model(record(1, "one", "r1", a), "gpt-5.5"), event(2, &[a])],
+            1100,
+        ),
+        (
+            "a record without tokens",
+            vec![record(1, "one", "r0", [0; 3]), event(2, &[a])],
+            1100,
+        ),
+    ];
+    for (name, lines, tokens) in cases {
+        let records = [one.to_vec(), lines].concat();
+        let home = tempfile::tempdir().unwrap();
+        write(home.path(), PATH, &records);
+        let usage = scan_all_ways(home.path(), END).usage_json();
+        assert_eq!(usage["tokens"], tokens, "{name}: {usage}");
+        assert_eq!(usage["tokens_complete"], true, "{name}: {usage}");
+
+        // A scan can come between any two lines.
+        let home = tempfile::tempdir().unwrap();
+        for line in &records {
+            write(home.path(), PATH, std::slice::from_ref(line));
+            scan::scan_cached(home.path(), END.parse().unwrap(), &Scope::User).unwrap();
+        }
+        let usage = scan_all_ways(home.path(), END).usage_json();
+        assert_eq!(
+            usage["tokens"], tokens,
+            "{name}, one line at a time: {usage}"
+        );
+    }
+}
+
+// Regression: the event counted again if the line between it and its record was too long
+// to read.
+#[test]
+fn an_unreadable_line_between_the_record_and_its_event_changes_nothing() {
+    const PATH: &str = ".codex/sessions/2026/01/rollout-shop.jsonl";
+    let a = [1000, 400, 100];
+    let home = tempfile::tempdir().unwrap();
+    write(home.path(), PATH, &codex_turn(0, "one"));
+    write(home.path(), PATH, &[codex_record(1, "one", "r1", a)]);
+    let output = "x".repeat(17 * 1024 * 1024);
+    let long = codex(
+        &codex_time(2),
+        "response_item",
+        json!({"type":"function_call_output","call_id":"c","output":output}),
+    );
+    write(
+        home.path(),
+        PATH,
+        &[long, codex_count(&codex_time(3), a, Some(a))],
+    );
+    let usage = scan_all_ways(home.path(), END).usage_json();
+    assert_eq!(usage["tokens"], 1100, "{usage}");
+}
+
+// Regression: a repeated record has the same response ID. The latest 1024 IDs are kept.
+#[test]
+fn a_repeated_codex_record_is_known_for_1024_responses() {
+    const PATH: &str = ".codex/sessions/2026/01/rollout-shop.jsonl";
+    for (others, tokens) in [(1023, 1024 * 2), (1024, 1026 * 2)] {
+        let home = tempfile::tempdir().unwrap();
+        let mut records = codex_turn(0, "one").to_vec();
+        records.push(codex_record(1, "one", "first", [1, 0, 1]));
+        for n in 0..others {
+            records.push(codex_record(2, "one", &format!("r{n}"), [1, 0, 1]));
+        }
+        records.push(codex_record(3, "one", "first", [1, 0, 1]));
+        write(home.path(), PATH, &records);
+        let report = scan::scan_scoped(home.path(), END.parse().unwrap(), &Scope::User).unwrap();
+        assert_eq!(report.usage_json()["tokens"], tokens, "{others} between");
+    }
+}
+
+// Regression: a fork copies the records with new times, and each copy counted.
+#[test]
+fn a_codex_record_in_a_fork_counts_once() {
+    let (a, big) = ([1000, 400, 100], [30_000, 9000, 300]);
+    let copied = |start: u32| {
+        [
+            codex_turn(start, "019b0000-0000-7000-8000-000000000001").to_vec(),
+            vec![
+                codex_record(start + 1, "019b0000-0000-7000-8000-000000000001", "r1", a),
+                codex_count(&codex_time(start + 2), a, Some(a)),
+                codex_record(start + 3, "019b0000-0000-7000-8000-000000000001", "r2", big),
+            ],
+        ]
+        .concat()
+    };
+    let meta = |second: u32, id: &str, from: Option<&str>| {
+        let payload = json!({"id":id,"cwd":"/work/shop","forked_from_id":from});
+        codex(&codex_time(second), "session_meta", payload)
+    };
+    let home = tempfile::tempdir().unwrap();
+    let main = "019b0000-0000-7000-8000-00000000000a";
+    let fork = "019b0000-0000-7000-8000-00000000000b";
+    let path = |id: &str| format!(".codex/sessions/2026/01/rollout-{id}.jsonl");
+    write(home.path(), &path(main), &[meta(0, main, None)]);
+    write(home.path(), &path(main), &copied(1));
+    write(
+        home.path(),
+        &path(fork),
+        &[meta(100, fork, Some(main)), meta(100, main, None)],
+    );
+    write(home.path(), &path(fork), &copied(101));
+    let own = "019b0000-0000-7000-8000-000000000002";
+    write(home.path(), &path(fork), &codex_turn(110, own));
+    let b = [200, 0, 20];
+    write(home.path(), &path(fork), &[codex_record(111, own, "r3", b)]);
+    let usage = scan_all_ways(home.path(), END).usage_json();
+    assert_eq!(usage["tokens"], 1100 + 30_300 + 220, "{usage}");
+}
+
 #[test]
 fn totals_match_the_source_records() {
     const CLAUDE: &str = ".claude/projects/shop/session.jsonl";

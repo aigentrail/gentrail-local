@@ -698,6 +698,104 @@ fn a_codex_task_is_read_from_its_session_file() -> TestResult {
     Ok(())
 }
 
+// Regression: the cost warning read only the events, so a response without one, such as
+// a compaction, cost nothing. A response with both lines counts once.
+#[test]
+fn a_codex_task_counts_a_response_once_from_its_record_or_its_event() -> TestResult {
+    let home = Home::new(alert("watch"))?;
+    let rollout = home
+        .path
+        .join(".codex/sessions/2026/12/04/rollout-x-session-1.jsonl");
+    let line =
+        |kind: &str, payload: Value| json!({"type": kind, "payload": payload}).to_string() + "\n";
+    let usage = json!({"input_tokens": 100, "cached_input_tokens": 40, "output_tokens": 9, "total_tokens": 109});
+    let record = |id: &str| {
+        line(
+            "token_usage_record",
+            json!({"turn_id": "t", "response_id": id, "model": "gpt-6", "usage": usage}),
+        )
+    };
+    let event = |total: u64| {
+        line(
+            "event_msg",
+            json!({"type": "token_count", "info": {
+                "total_token_usage": {"total_tokens": total}, "last_token_usage": usage}}),
+        )
+    };
+    let prompt = || line("event_msg", json!({"type": "user_message"}));
+    let model = line("turn_context", json!({"model": "gpt-6", "turn_id": "t"}));
+    let stop =
+        json!({"hook_event_name": "Stop", "session_id": "session-1", "transcript_path": null});
+    // Two responses, a compaction, and a record whose event comes later.
+    let first = [
+        prompt(),
+        model,
+        record("r1"),
+        event(109),
+        record("r2"),
+        record("r3"),
+        event(218),
+        record("r4"),
+    ];
+    append(&rollout, &first.concat())?;
+    assert!(home.hook("codex", &stop)?.status.success());
+    append(
+        &rollout,
+        &[event(327), prompt(), record("r5"), event(436)].concat(),
+    )?;
+    assert!(home.hook("codex", &stop)?.status.success());
+    let served = home.server.served();
+    let calls: Vec<_> = served
+        .tasks
+        .iter()
+        .map(|task| task["usage"][0]["Calls"].clone())
+        .collect();
+    assert_eq!(calls, [json!(4), json!(1)]);
+    Ok(())
+}
+
+// Regression: a cursor of 0.8.16 keeps its total, so a repeated event stays uncounted.
+#[test]
+fn a_cursor_of_an_earlier_release_goes_on_for_codex() -> TestResult {
+    let home = Home::new(alert("watch"))?;
+    let rollout = home
+        .path
+        .join(".codex/sessions/2026/12/04/rollout-x-session-1.jsonl");
+    let count = |total: u64| {
+        json!({"type": "event_msg", "payload": {"type": "token_count", "info": {
+            "total_token_usage": {"total_tokens": total},
+            "last_token_usage": {"input_tokens": 100, "cached_input_tokens": 40, "output_tokens": 9}}}})
+        .to_string()
+            + "\n"
+    };
+    let prompt =
+        json!({"type": "event_msg", "payload": {"type": "user_message"}}).to_string() + "\n";
+    let stop =
+        json!({"hook_event_name": "Stop", "session_id": "session-1", "transcript_path": null});
+    append(&rollout, &[prompt.clone(), count(10)].concat())?;
+    assert!(home.hook("codex", &stop)?.status.success());
+    let cursors: Vec<_> = fs::read_dir(home.path.join(".gentrail/guard-controls/tasks"))?
+        .filter_map(|entry| Some(entry.ok()?.path()))
+        .filter(|path| fs::read_to_string(path).is_ok_and(|text| text.contains("\"offset\"")))
+        .collect();
+    assert_eq!(cursors.len(), 1, "{cursors:?}");
+    let mut cursor: Value = serde_json::from_slice(&fs::read(&cursors[0])?)?;
+    let fields = cursor.as_object_mut().ok_or("no cursor")?;
+    fields.remove("codex");
+    fields.insert("codex_total".into(), json!(10));
+    fields.insert("codex_model".into(), json!("gpt-6"));
+    fs::write(&cursors[0], cursor.to_string())?;
+    append(&rollout, &[prompt, count(10), count(20)].concat())?;
+    assert!(home.hook("codex", &stop)?.status.success());
+    let served = home.server.served();
+    let last = &served.tasks.last().ok_or("no task")?["usage"][0];
+    assert_eq!(
+        (&last["Model"], &last["Calls"]),
+        (&json!("gpt-6"), &json!(1))
+    );
+    Ok(())
+}
+
 #[test]
 fn a_task_is_not_read_without_the_alert_or_a_server() -> TestResult {
     let home = Home::new(alert("off"))?;

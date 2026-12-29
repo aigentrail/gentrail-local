@@ -978,6 +978,8 @@ impl RecordState {
             has_directory: self.has_directory,
             root: self.root.clone(),
             sequence: self.sequence.after_unreadable(),
+            // The totals go on, and the event of a counted response can still come.
+            rollout: self.rollout.clone(),
             ..Self::default()
         }
     }
@@ -1515,10 +1517,12 @@ impl RecordState {
             .payload
             .as_ref()
             .and_then(|payload| payload.kind.as_deref());
-        if !matches!(
-            (entry.kind.as_deref(), kind),
-            (Some("turn_context"), _) | (Some("event_msg"), Some("token_count"))
-        ) {
+        let kinds = crate::codex_rollout::USAGE_KINDS;
+        if ![entry.kind.as_deref(), kind]
+            .iter()
+            .flatten()
+            .any(|kind| kinds.contains(kind))
+        {
             return;
         }
         let Ok(record) = serde_json::from_slice::<Value>(raw) else {
@@ -1533,6 +1537,10 @@ impl RecordState {
         let Some(message) = self.rollout.message(&record, in_window, false) else {
             return;
         };
+        // The record of this response counted already, or belongs to another file.
+        if message[crate::codex_rollout::RECORDED] == true {
+            return;
+        }
         let count = |key: &str| message["usage"][key].as_u64().unwrap_or_default();
         let tokens = Tokens {
             // Codex counts cache writes as input too.
@@ -1547,7 +1555,8 @@ impl RecordState {
                 model: model_name(message["model"].as_str()),
                 tokens,
                 // Only the difference of two totals is left then.
-                several_calls: !record["payload"]["info"]["last_token_usage"].is_object(),
+                several_calls: kind == Some("token_count")
+                    && !record["payload"]["info"]["last_token_usage"].is_object(),
                 ..Response::default()
             });
         }
