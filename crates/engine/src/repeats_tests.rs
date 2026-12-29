@@ -246,7 +246,8 @@ fn only_a_message_about_background_work_asks_nothing() {
     }
 }
 
-/// Each time costs the same, so a file that changes back and forth stays fast.
+// Regression: a file that changes back and forth kept every earlier edit, so each one
+// cost more than the one before. The fixed limit is what the guide names.
 #[test]
 fn an_edit_that_is_taken_back_very_often_has_a_limit() {
     let mut tracker = Tracker::default();
@@ -267,6 +268,8 @@ fn an_edit_that_is_taken_back_very_often_has_a_limit() {
     assert_eq!(log.again.len(), EARLIER_KEPT + 1);
 }
 
+// Regression: edits of a project in a temporary folder were ignored. macOS names the
+// same folder with and without `/private`.
 #[test]
 fn a_project_in_a_temporary_folder_is_no_scratch() {
     let project = "/private/tmp/shop";

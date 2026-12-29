@@ -318,14 +318,16 @@ fn segments(command: &str, depth: u8, out: &mut Vec<Segment>) {
             Some(token) if !token.operator => {
                 if std::mem::take(&mut redirected) {
                     targets.push(token.text.clone());
-                } else if (!token.quoted || token.text.starts_with('>'))
-                    && let Some((_, target)) = token.text.rsplit_once('>')
-                {
-                    let target = target.trim_start_matches('|');
-                    redirected = target.is_empty();
-                    // `2>&1` and `2>/dev/null` write no file.
-                    if !redirected && !target.starts_with('&') {
-                        targets.push(target.to_owned());
+                } else if let Some(start) = token.target {
+                    let target = token.text[start..].trim_start_matches(['>', '|']);
+                    let file = target.trim_start_matches('&');
+                    redirected = file.is_empty();
+                    // `2>&1` and `2>&-` write no file.
+                    let stream = file
+                        .bytes()
+                        .all(|byte| byte.is_ascii_digit() || byte == b'-');
+                    if !redirected && !(stream && target.starts_with('&')) {
+                        targets.push(file.to_owned());
                     }
                 }
                 words.push(token.text.clone());
@@ -340,6 +342,10 @@ fn segments(command: &str, depth: u8, out: &mut Vec<Segment>) {
             },
             None => "",
         };
+        // Its file is missing, so it is unknown.
+        if redirected {
+            targets.push(String::new());
+        }
         if out.len() >= SEGMENTS_MAX {
             return;
         }
@@ -560,6 +566,42 @@ fn git_shows(mut words: &[String]) -> bool {
     }
 }
 
+/// Whether a program that mostly only reads was told to write a file.
+fn has_writing_flag(program: &str, words: &[String]) -> bool {
+    let args = words.get(1..).unwrap_or_default();
+    let any = |starts: &[&str]| {
+        let mut args = args.iter();
+        args.any(|arg| starts.iter().any(|start| arg.starts_with(start)))
+    };
+    let word = |at: usize| words.get(at).map_or("", String::as_str);
+    any(&["--fix"])
+        || match program {
+            "sort" => {
+                any(&["--o"])
+                    || args.iter().any(|arg| {
+                        arg.starts_with('-') && !arg.starts_with("--") && arg.contains('o')
+                    })
+            }
+            "find" => any(&["-exec", "-delete", "-ok", "-fprint", "-fls"]),
+            // A program for it can print into a file or start a command.
+            "awk" => {
+                any(&["-f", "-i", "--file", "--include"])
+                    || args.iter().any(|arg| {
+                        arg.contains("system(")
+                            || (arg.contains("print") && arg.contains(['>', '|']))
+                    })
+            }
+            "gh" => !matches!(
+                (word(1), word(2)),
+                (
+                    "pr" | "issue" | "run" | "release" | "repo" | "workflow",
+                    "view" | "list" | "status" | "checks" | "diff" | "watch"
+                ) | ("search" | "status" | "api", _)
+            ),
+            _ => false,
+        }
+}
+
 /// Whether nothing in this segment can change a file, as far as its own words show.
 /// Git and the formatters are judged on their own.
 fn is_harmless(segment: &Segment, project: Option<&Root>) -> bool {
@@ -576,6 +618,7 @@ fn is_harmless(segment: &Segment, project: Option<&Root>) -> bool {
             | "set"
             | "export"
             | "sort"
+            | "find"
             | "uniq"
             | "cut"
             | "tr"
@@ -587,6 +630,7 @@ fn is_harmless(segment: &Segment, project: Option<&Root>) -> bool {
     !words
         .iter()
         .any(|word| word.contains("$(") || word.contains('`'))
+        && !has_writing_flag(program, words)
         && (known
             || moves(words) != Moves::Nothing
             || only_reads(words)
@@ -690,7 +734,8 @@ fn shell_act(command: &str, project: Option<&Root>) -> Act {
     for (index, segment) in all.iter().enumerate() {
         let program = behind_xargs(&segment.words);
         rewritten |= rewrites(program, project);
-        if !(shows && only_shows(program)) {
+        let behind = program.len() < segment.words.len();
+        if !((shows || behind) && only_shows(program)) {
             moved = moved.max(moves(program));
         }
         if ships(&segment.words) && !checked {
@@ -1351,6 +1396,8 @@ impl Summary {
 mod tests {
     use super::*;
 
+    // Regression: the tests of a project in a temporary folder didn't count as tests. A
+    // script beside the project still must not.
     #[test]
     fn a_script_in_a_temporary_folder_is_a_test_only_if_the_project_is_there() {
         for (project, command, test) in [

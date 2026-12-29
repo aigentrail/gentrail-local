@@ -493,6 +493,8 @@ pub struct Token {
     pub operator: bool,
     /// Some part of the word was inside quotes.
     pub quoted: bool,
+    /// Where the text after the first `>` outside quotes starts.
+    pub target: Option<usize>,
 }
 
 fn operator(text: &str) -> Token {
@@ -500,6 +502,7 @@ fn operator(text: &str) -> Token {
         text: text.to_owned(),
         operator: true,
         quoted: false,
+        target: None,
     }
 }
 
@@ -560,6 +563,7 @@ pub fn shell_tokens(command: &str, skip_heredocs: bool) -> Vec<Token> {
         }
         let mut word = String::new();
         let mut quoted = false;
+        let mut target = None;
         let mut redirect = false;
         while let Some(&c) = chars.peek() {
             // `2>&1` and `>|` are redirections.
@@ -598,6 +602,9 @@ pub fn shell_tokens(command: &str, skip_heredocs: bool) -> Vec<Token> {
             } else {
                 word.push(c);
                 chars.next();
+                if c == '>' {
+                    target.get_or_insert(word.len());
+                }
                 if skip_heredocs
                     && c == '<'
                     && chars.next_if_eq(&'<').is_some()
@@ -612,6 +619,7 @@ pub fn shell_tokens(command: &str, skip_heredocs: bool) -> Vec<Token> {
                 text: word,
                 operator: false,
                 quoted,
+                target,
             });
         }
     }

@@ -1042,7 +1042,32 @@ fn a_command_that_only_shows_something_is_no_change() {
         ("git -C /work/made-up-shop checkout main", false),
         ("git status && git checkout x", false),
         ("git --no-pager commit -m Text", false),
+        ("git -C . log 2>&1 >&2", true),
+        ("git -C . log &>\"/dev/null\"", true),
+        ("find . -name '*.go' | xargs gofmt -l", true),
+        ("fd -e go | xargs gofmt -l", true),
+        ("git -C . status && find . -name '*.go'", true),
+        ("git -C . log | sort -u | awk '{print $1}'", true),
+        ("git remote -v && gh pr view 5", true),
+        ("npx prettier --check . && npx eslint .", true),
+        ("cargo fmt --check && cargo clippy", true),
         ("gofmt -l . | xargs gofmt -w", false),
+        ("find . -name '*.go' | xargs gofmt -w", false),
+        ("git -C . status && find . -name '*.go' -delete", false),
+        ("git -C . status && find . -execdir ./fix.sh {} +", false),
+        ("npx prettier --check . && npx eslint --fix .", false),
+        ("npx prettier --check . ; ruff check --fix .", false),
+        ("cargo fmt --check && cargo clippy --fix", false),
+        ("git -C . log | sort -o a.yml", false),
+        ("git -C . log | sort -uo a.yml", false),
+        ("git -C . log | awk '{print > \"a.yml\"}'", false),
+        ("git remote -v && gh pr checkout 5", false),
+        ("git remote -v && gh run download 5", false),
+        ("git -C . show 'HEAD:a.yml'>a.yml", false),
+        ("git -C . log 1>\"a.yml\"", false),
+        ("git -C . log &>\"a.yml\"", false),
+        ("git -C . log >& a.yml", false),
+        ("git -C . log >&a.yml", false),
         ("npx prettier -l . | xargs npx prettier --write", false),
         ("git -C . diff --name-only | xargs sed -i s/a/b/", false),
         (
@@ -1220,7 +1245,7 @@ fn no_word_of_a_command_is_kept() {
         session.call("Bash", json!({"command":format!("./up.sh {SECRET}")}));
         session.write(home.path());
     }
-    let output = Command::new(env!("CARGO_BIN_EXE_gentrail"))
+    let output = Command::new(support::gentrail_bin())
         .args(["scan", "--json"])
         .env_clear()
         .env("HOME", home.path())
