@@ -17,7 +17,7 @@
 //! It keeps no text, no ID and no path in plain form.
 
 use crate::history::History;
-use crate::records::{ParsedLine, Place, RecordState, is_uuid, plain};
+use crate::records::{ParsedLine, Place, RecordState, is_user_item, is_uuid, plain};
 use crate::scope::Scope;
 use crate::source::Source;
 use crate::transcript_files::{
@@ -110,6 +110,8 @@ struct Payload<'a> {
     turn_id: Option<&'a RawValue>,
     #[serde(borrow)]
     response_id: Option<&'a RawValue>,
+    #[serde(borrow)]
+    item: Option<&'a RawValue>,
     #[serde(borrow)]
     id: Option<&'a RawValue>,
     #[serde(borrow)]
@@ -214,6 +216,7 @@ impl Reader {
         {
             return Some(hash(&["response", id]));
         }
+        let is_prompt_item = part == "item_completed" && payload.item.is_some_and(is_user_item);
         let named = || {
             plain(payload.turn_id)
                 .filter(|id| is_uuid(id))
@@ -233,9 +236,12 @@ impl Reader {
         }
         let place = self
             .places
-            .entry((turn, hash(&[kind, part])))
+            .entry((turn, hash(&[kind, part, &is_prompt_item.to_string()])))
             .or_insert(0_u32);
         *place += 1;
+        // Codex can rewrite one of two related files with the prompts as items. Each form
+        // has places of its own, so that a file with both names a prompt once.
+        let part = if is_prompt_item { "user_message" } else { part };
         Some(hash(&[
             "place",
             &turn.to_string(),

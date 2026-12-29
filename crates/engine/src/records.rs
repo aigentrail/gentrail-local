@@ -186,6 +186,7 @@ pub struct RecordState {
     session_metrics: crate::report::ProjectMetrics,
     /// Codex reports usage as running totals.
     rollout: crate::codex_rollout::Rollout,
+    prompts: crate::codex_rollout::Prompts,
     /// Antigravity: the calls of the model that the steps name.
     #[serde(default)]
     pub(crate) generations: crate::agy_usage::Generations,
@@ -532,6 +533,47 @@ struct Payload<'a> {
     turn_id: Option<&'a RawValue>,
     #[serde(borrow)]
     cwd: Option<&'a RawValue>,
+    /// What an `item_completed` event of a paginated Codex session is about.
+    #[serde(borrow)]
+    item: Option<&'a RawValue>,
+}
+
+impl<'a> Payload<'a> {
+    /// The text of a person's message, or nothing for another kind of item. Codex joins
+    /// the texts in this way for the event.
+    fn user_item(&self) -> Option<String> {
+        let item = Item::parse(self.item?).filter(Item::is_from_user)?;
+        let parts = item
+            .content
+            .and_then(|raw| serde_json::from_str(raw.get()).ok());
+        let parts: Vec<Value> = parts.unwrap_or_default();
+        let texts = parts.iter().filter(|part| part["type"] == "text");
+        Some(texts.filter_map(|part| part["text"].as_str()).collect())
+    }
+}
+
+#[derive(Default, Deserialize)]
+#[serde(default)]
+struct Item<'a> {
+    #[serde(rename = "type", borrow)]
+    kind: Option<Cow<'a, str>>,
+    #[serde(borrow)]
+    content: Option<&'a RawValue>,
+}
+
+/// Whether this item is a message that was sent to Codex.
+pub(crate) fn is_user_item(raw: &RawValue) -> bool {
+    Item::parse(raw).is_some_and(|item| item.is_from_user())
+}
+
+impl<'a> Item<'a> {
+    fn is_from_user(&self) -> bool {
+        self.kind.as_deref() == Some("UserMessage")
+    }
+
+    fn parse(raw: &'a RawValue) -> Option<Self> {
+        serde_json::from_str(raw.get()).ok()
+    }
 }
 
 #[derive(Default, Deserialize)]
@@ -731,6 +773,23 @@ impl<'a> Entry<'a> {
         Some(self.content.map(Content::parse)?.text().into_owned())
     }
 
+    /// The text that a person sent to Codex, and whether it is in an item. A session
+    /// with paginated history has an item in place of the `user_message` event.
+    fn codex_prompt(&self) -> Option<(Cow<'_, str>, bool)> {
+        if self.kind.as_deref() != Some("event_msg") {
+            return None;
+        }
+        let payload = self.payload.as_ref()?;
+        match payload.kind.as_deref()? {
+            "user_message" => {
+                let text = payload.message.as_deref().unwrap_or_default();
+                Some((Cow::Borrowed(text), false))
+            }
+            "item_completed" => Some((Cow::Owned(payload.user_item()?), true)),
+            _ => None,
+        }
+    }
+
     /// Whether the texts before this record left the context of the model.
     fn starts_over(&self, source: Source) -> bool {
         let kind = self.kind.as_deref();
@@ -748,18 +807,23 @@ impl<'a> Entry<'a> {
             Source::Codex => {
                 let payload = self.payload.as_ref();
                 let part = payload.and_then(|payload| payload.kind.as_deref());
-                matches!(
-                    (kind, part),
-                    (Some("compacted"), _)
-                        | (
-                            Some("event_msg"),
-                            Some("context_compacted" | "thread_rolled_back")
-                        )
-                        | (
-                            Some("response_item"),
-                            Some("compaction" | "compaction_summary" | "context_compaction")
-                        )
-                )
+                let compacts = || {
+                    let item = payload.and_then(|payload| Item::parse(payload.item?));
+                    item.is_some_and(|item| item.kind.as_deref() == Some("ContextCompaction"))
+                };
+                (part == Some("item_completed") && compacts())
+                    || matches!(
+                        (kind, part),
+                        (Some("compacted"), _)
+                            | (
+                                Some("event_msg"),
+                                Some("context_compacted" | "thread_rolled_back")
+                            )
+                            | (
+                                Some("response_item"),
+                                Some("compaction" | "compaction_summary" | "context_compaction")
+                            )
+                    )
             }
             Source::Pi | Source::Omp => matches!(
                 kind,
@@ -980,6 +1044,7 @@ impl RecordState {
             sequence: self.sequence.after_unreadable(),
             // The totals go on, and the event of a counted response can still come.
             rollout: self.rollout.clone(),
+            prompts: self.prompts.clone(),
             ..Self::default()
         }
     }
@@ -1165,6 +1230,10 @@ impl RecordState {
         // Running totals need the records that don't count here as their baseline.
         if source == Source::Codex {
             self.observe_rollout(raw, &entry, counts_here);
+            let kind = entry.payload.as_ref().and_then(|it| it.kind.as_deref());
+            if matches!(kind, Some("task_started" | "turn_started")) {
+                self.prompts = Default::default();
+            }
         }
         if self.is_copy {
             self.follow_copied_calls(&entry);
@@ -1231,6 +1300,11 @@ impl RecordState {
         }
         self.observe_response(&entry, content.as_ref(), source);
         self.observe_context(&entry, content.as_ref(), source, timestamp);
+        let prompt = (source == Source::Codex)
+            .then(|| entry.codex_prompt())
+            .flatten()
+            .filter(|(text, is_item)| self.prompts.is_new(text, *is_item))
+            .map(|(text, _)| text);
         let counts = match source {
             Source::Claude => &mut report.claude,
             Source::Codex => &mut report.codex,
@@ -1239,6 +1313,11 @@ impl RecordState {
             Source::Agy => &mut report.agy,
         };
         self.observe_frustration(&entry, content.as_ref(), source, timestamp, counts);
+        if let Some(text) = &prompt {
+            let person = !self.checks.is_subagent();
+            self.observe_prompt(text, person, timestamp, counts);
+            counts.tasks += u64::from(person);
+        }
         if matches!(source, Source::Pi | Source::Omp) {
             if entry.kind.as_deref() == Some("message")
                 && let Some(message) = entry.message
@@ -1319,12 +1398,6 @@ impl RecordState {
             return Ok(());
         }
         let payload = entry.payload.unwrap_or_default();
-        if entry.kind.as_deref() == Some("event_msg")
-            && payload.kind.as_deref() == Some("user_message")
-        {
-            counts.tasks += u64::from(!self.checks.is_subagent());
-            return Ok(());
-        }
         if entry.kind.as_deref() != Some("response_item") {
             return Ok(());
         }
@@ -1906,19 +1979,9 @@ impl RecordState {
                 }
             }
             Source::Codex if entry.kind.as_deref() == Some("event_msg") => {
-                if let Some(payload) = &entry.payload {
-                    match payload.kind.as_deref() {
-                        Some("user_message") => self.observe_prompt(
-                            payload.message.as_deref().unwrap_or_default(),
-                            !self.checks.is_subagent(),
-                            timestamp,
-                            counts,
-                        ),
-                        Some("turn_aborted") => {
-                            self.frustration.abort(timestamp, &mut counts.frustration)
-                        }
-                        _ => {}
-                    }
+                let payload = entry.payload.as_ref();
+                if payload.and_then(|payload| payload.kind.as_deref()) == Some("turn_aborted") {
+                    self.frustration.abort(timestamp, &mut counts.frustration);
                 }
             }
             _ => {}
