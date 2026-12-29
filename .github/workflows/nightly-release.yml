@@ -40,10 +40,13 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
           FORCE: ${{ github.event_name == 'workflow_dispatch' }}
+          # The list below can lack a run that has just finished, such as the one
+          # that started this one.
+          STARTED_BY: ${{ toJSON(github.event.workflow_run) }}
         run: |
           set -euo pipefail
           run=$(gh api "repos/$GITHUB_REPOSITORY/actions/workflows/ci.yml/runs?branch=main&event=push&status=success&per_page=50" \
-            --jq '.workflow_runs | max_by(.run_number) // {} | "\(.head_sha // "") \(.html_url // "")"')
+            --jq '.workflow_runs + [env.STARTED_BY | fromjson | values] | max_by(.run_number) // {} | "\(.head_sha // "") \(.html_url // "")"')
           SHA=${run%% *}
           if [[ -z $SHA ]]; then
             echo "::error::No nightly. No main CI run passed."

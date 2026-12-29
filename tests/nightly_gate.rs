@@ -47,7 +47,12 @@ fn a_nightly_is_the_newest_commit_that_passed_ci() -> Result<(), Box<dyn std::er
     let (_, step) = WORKFLOW
         .split_once("- name: Pick the newest commit on main that passed CI\n")
         .ok_or("the workflow has no CI gate step")?;
-    assert!(step.contains("--jq '.workflow_runs | max_by(.run_number) // {} "));
+    // The list can lack the run that started this one. Without it the gate saw
+    // the published commit as the newest and skipped the nightly.
+    assert!(step.contains("STARTED_BY: ${{ toJSON(github.event.workflow_run) }}\n"));
+    assert!(step.contains(
+        "--jq '.workflow_runs + [env.STARTED_BY | fromjson | values] | max_by(.run_number) // {} "
+    ));
     let (_, body) = step
         .split_once("run: |\n")
         .ok_or("the gate has no script")?;
