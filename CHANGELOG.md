@@ -35,6 +35,17 @@ and this project adheres to
   the command that worked was the same one with another description. A
   comparison for such a suggestion says that the numbers from before the change
   were counted in another way, unless this version counted both.
+- The table of a scan could count retry loops that the suggestion about them
+  missed, or the other way round. Both now come from one count. Another call, a
+  success, or a result that doesn't say how the call ended still ends a run of
+  failures. A line that can't be read or has no date doesn't, and neither does a
+  request that another session file has too. So a retry loop can count that
+  wasn't counted before.
+- `gentrail scan --json` now also stores its numbers for the suggestions and
+  their comparisons, as `gentrail scan` does, and the terminal UI shows them. It
+  prints its counts even if they can't be stored, and stores none for a future
+  `--as-of`. After an update, a suggestion about repeated calls for which
+  nothing was found before says `Not known yet: run a new scan`.
 - A tool call that a workspace allows was blocked with "Gentrail could not
   confirm authorization for this attempt" if somebody changed a rule of the
   workspace while the call was checked. The hook now asks for one new decision,

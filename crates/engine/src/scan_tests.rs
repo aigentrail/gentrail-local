@@ -521,3 +521,116 @@ fn developer_histories_admit_large_outputs_and_long_sessions()
     assert_eq!(report.pi.potential_pii_outputs, 8);
     Ok(())
 }
+
+/// A session of Claude Code with calls that fail, and with what can stand between
+/// them. `kinds` and `parts` choose the lines.
+fn mixed_session(tc: &hegel::TestCase, name: &str, shared: &mut Vec<String>) -> Vec<String> {
+    use hegel::generators as gs;
+    use serde_json::json;
+    let mut lines = Vec::new();
+    let mut has_oversized = false;
+    // Near the first or the last moment of the window, or inside.
+    let start = match tc.draw(gs::integers::<u8>().max_value(2)) {
+        0 => end() - Duration::days(30) - Duration::seconds(8),
+        1 => end() - Duration::seconds(8),
+        _ => end() - Duration::days(3),
+    };
+    let dated = |lines: &mut Vec<String>, mut value: serde_json::Value| {
+        let number = lines.len() as i64;
+        value["timestamp"] = json!(start + Duration::seconds(number));
+        value["uuid"] = json!(format!("00000000-0000-4000-8000-{name}{number:08}"));
+        value["sessionId"] = json!(name);
+        lines.push(value.to_string());
+    };
+    for index in 0..tc.draw(gs::integers::<u8>().max_value(24)) {
+        let id = format!("{name}-{index}");
+        let call = |command: &str| {
+            json!({"type": "assistant", "message": {"role": "assistant", "content": [
+                {"type": "tool_use", "id": id, "name": "Bash", "input": {"command": command}}]}})
+        };
+        let result = |failed: bool| {
+            json!({"type": "user", "message": {"role": "user", "content": [
+                {"type": "tool_result", "tool_use_id": id, "is_error": failed, "content": "x"}]}})
+        };
+        let request = json!({"type": "user", "message": {"role": "user", "content": "Again"}});
+        match tc.draw(gs::integers::<u8>().max_value(26)) {
+            0..=11 => {
+                dated(&mut lines, call("make"));
+                dated(&mut lines, result(true));
+            }
+            12 => {
+                dated(&mut lines, call("make test"));
+                dated(&mut lines, result(true));
+            }
+            13 => {
+                dated(&mut lines, call("make"));
+                dated(&mut lines, result(false));
+            }
+            14 => dated(&mut lines, call("make")),
+            15 => dated(&mut lines, result(true)),
+            16 => dated(&mut lines, request),
+            17 => dated(&mut lines, json!({"type": "attachment", "attachment": {}})),
+            18 => dated(
+                &mut lines,
+                json!({"type": "assistant", "message": {"content": 5}}),
+            ),
+            19 => lines.push(r#"{"type":"summary","summary":"x"}"#.into()),
+            20 => lines.push(request.to_string()),
+            21 => lines.push(r#"{"type":"attachment","attachment":{}}"#.into()),
+            22 => lines.push(r#"{"type":"queue-operation"}"#.into()),
+            23 => lines.push("{broken".into()),
+            24 if !has_oversized => {
+                has_oversized = true;
+                lines.push("x".repeat(RECORD_BYTES_MAX + 1));
+            }
+            // A line that another session has too, with or without a call.
+            _ if !shared.is_empty() => {
+                let index = tc.draw(gs::integers::<usize>().max_value(shared.len() - 1));
+                lines.push(shared[index].clone());
+            }
+            _ => {}
+        }
+    }
+    shared.extend(lines.iter().filter(|line| line.len() < 1000).cloned());
+    lines
+}
+
+// Property: The total of retry loops and the number of the suggestion are the same,
+// whatever stands between the calls and however many scans read the sessions.
+#[hegel::test]
+#[allow(clippy::unwrap_used)]
+fn retry_loops_and_their_suggestion_have_one_number(tc: hegel::TestCase) {
+    use hegel::generators as gs;
+    let home = TempDir::new().unwrap();
+    let mut shared = Vec::new();
+    let sessions = ["aaaa", "bbbb"].map(|name| (name, mixed_session(&tc, name, &mut shared)));
+    // The first scan can see only a part of each session.
+    for is_whole in [false, true] {
+        for (name, lines) in &sessions {
+            let part = if is_whole {
+                lines.len()
+            } else {
+                tc.draw(gs::integers::<usize>().max_value(lines.len()))
+            };
+            let mut text = lines[..part].join("\n");
+            text.push('\n');
+            let path = format!(".claude/projects/app/{name}.jsonl");
+            transcript(home.path(), &path, text.as_bytes()).unwrap();
+        }
+        // The second scan with the same end reads what the first one stored.
+        for _ in 0..2 {
+            let analysis = analyze(home.path(), end(), &Scope::User).unwrap();
+            let id = "claude-unchanged-retries";
+            let history = crate::history::History::open(home.path()).unwrap();
+            let stored = crate::impact::observed(&history, &Scope::User, id).unwrap();
+            assert_eq!(
+                stored.map_or(0, |stored| stored.count),
+                analysis.report.claude.retry_loops
+            );
+            let shown = analysis.recommendations.iter().find(|item| item.id == id);
+            if let Some(shown) = shown {
+                assert_eq!(shown.count, analysis.report.claude.retry_loops);
+            }
+        }
+    }
+}

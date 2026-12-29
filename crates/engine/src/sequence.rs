@@ -8,8 +8,11 @@ pub(crate) struct Sequence {
     failed: Option<FailedRun>,
     failed_tests: Option<([u8; 32], u32, Option<ExactTest>)>,
     large_output: Option<(Operation, [u8; 32], [u8; 32])>,
-    /// Failures in a row of one tool with one input. Another call or a success
-    /// ends the run. A new request does not.
+    /// Failures in a row of one tool with one input. This is the only count of
+    /// them: the total of retry loops and the suggestion both come from it. Another
+    /// call ends the run, and so does a success or a result that says neither. What
+    /// is no proof of another call doesn't: a new request, a note, or a line that
+    /// can't be read or has no date.
     #[serde(default)]
     identical: Option<([u8; 32], u32)>,
     pub(crate) matches: Vec<Pattern>,
@@ -242,15 +245,28 @@ impl Sequence {
         recovered
     }
 
-    /// A new request starts other work. Only the run of identical failures goes on.
-    pub(crate) fn new_request(&mut self) {
-        let identical = self.identical;
-        self.break_chain();
-        self.identical = identical;
+    /// How often the last call failed in a row.
+    pub(crate) fn identical_failures(&self) -> u32 {
+        self.identical.map_or(0, |(_, run)| run)
     }
 
-    pub(crate) fn break_chain(&mut self) {
+    /// There was another call, or a result that is no failure for sure.
+    pub(crate) fn end_run(&mut self) {
         self.identical = None;
+        self.break_chain();
+    }
+
+    /// The state after a line that was too large to read.
+    pub(crate) fn after_unreadable(&self) -> Self {
+        Self {
+            identical: self.identical,
+            ..Self::default()
+        }
+    }
+
+    /// What comes next doesn't follow from what was before. Only the run of
+    /// identical failures goes on.
+    pub(crate) fn break_chain(&mut self) {
         self.workflow = Workflow::Idle;
         self.failed = None;
         self.failed_tests = None;

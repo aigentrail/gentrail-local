@@ -14,8 +14,15 @@ const ERROR: &str = "cannot read or update local recommendation tracking";
 const SNAPSHOT_BYTES_MAX: usize = 262_144;
 /// Goes up when the same sessions can give another count. Stored numbers without
 /// it are from before the words that explain a call to a person were left out.
-const COUNT_RULE: u32 = 1;
-/// The suggestions that compare calls with each other, which that change affects.
+///
+/// Rule 2 counts a run of failures also across a line that can't be read or has no
+/// date, and across a copied request. A scan with such lines is incomplete and never
+/// compared. A copied request between failures of the same call is rare, so numbers
+/// of rules 1 and 2 are still compared.
+const COUNT_RULE: u32 = 2;
+/// Numbers from this rule on compare with each other.
+const COMPARED_RULE: u32 = 1;
+/// The suggestions that compare calls with each other, which the changes affect.
 const RECOUNTED: [&str; 6] = [
     "unchanged-retries",
     "context-repeated-read",
@@ -138,12 +145,9 @@ impl Snapshot {
         })
     }
 
-    /// Keeps the numbers of an earlier scan for the agents that this one left out.
+    /// Keeps the numbers of an earlier scan for the agents that this one left out, or
+    /// that an older version counted here.
     fn keep_earlier(&mut self, last: Self) {
-        // It looked at every agent, so an older number adds nothing.
-        if self.complete {
-            return;
-        }
         let mut known = last.earlier;
         for (agent, mut sample) in last.agents {
             sample.complete = Some(sample.complete.unwrap_or(last.complete));
@@ -153,23 +157,38 @@ impl Snapshot {
                 .filter(|(id, _)| id.split('-').next() == Some(&agent))
                 .map(|(id, &row)| (id.clone(), row))
                 .collect();
-            known.insert(
-                agent,
-                Earlier {
-                    follow_up,
-                    start: last.start,
-                    end: last.end,
-                    sample,
-                },
-            );
+            let row = Earlier {
+                follow_up,
+                start: last.start,
+                end: last.end,
+                sample,
+            };
+            known.insert(agent, row);
         }
         for (agent, row) in known {
-            let is_newer = |have: &Earlier| have.end >= row.end;
-            if !self.agents.contains_key(&agent) && !self.earlier.get(&agent).is_some_and(is_newer)
-            {
+            let is_kept = if let Some(have) = self.agents.get(&agent) {
+                row.is_recount_of(self.end, have.rule)
+            } else if let Some(have) = self.earlier.get(&agent) {
+                row.is_recount_of(have.end, have.sample.rule)
+                    || (row.end >= have.end && !have.is_recount_of(row.end, row.sample.rule))
+            } else {
+                // A complete scan looked at every agent, so an older number adds nothing.
+                !self.complete
+            };
+            if is_kept {
+                self.agents.remove(&agent);
                 self.earlier.insert(agent, row);
             }
         }
+    }
+}
+
+impl Earlier {
+    /// Whether a newer version counted this for about the same time as numbers with
+    /// this end and rule. After an update, that happens in a scan with a fixed end
+    /// just before the end of the last one.
+    fn is_recount_of(&self, end: DateTime<Utc>, rule: u32) -> bool {
+        self.sample.rule > rule && end - self.end <= Duration::days(1)
     }
 }
 
@@ -382,6 +401,8 @@ pub struct Observed {
     pub complete: bool,
     /// Whether the agent had any session in this time.
     pub has_sessions: bool,
+    /// An earlier version counted, and it can have missed matches.
+    pub is_outdated: bool,
     pub count: u64,
     pub sessions: Option<u32>,
 }
@@ -396,6 +417,8 @@ pub fn observed(history: &History, scope: &Scope, id: &str) -> Result<Option<Obs
         start: seen.start,
         end: seen.end,
         complete: seen.complete,
+        is_outdated: (is_affected(id) || id.ends_with("-unchanged-retries"))
+            && seen.sample.is_some_and(|sample| sample.rule != COUNT_RULE),
         has_sessions: seen.sample.is_some_and(|sample| sample.sessions > 0),
         count: seen
             .sample
@@ -497,16 +520,20 @@ pub fn comparison(
 
 /// Whether the last scan counted this suggestion in another way than `rule`.
 fn is_recounted(history: &History, scope: &Scope, id: &str, rule: u32) -> Result<bool, String> {
-    let kind = id.split_once('-').map_or("", |(_, kind)| kind);
-    let is_affected = matches!(agent_of(id), "claude" | "codex" | "omp");
-    if !is_affected || !RECOUNTED.contains(&kind) {
+    if !is_affected(id) {
         return Ok(false);
     }
     let last = snapshot(&history.connection, scope)?;
     let seen = last.as_ref().and_then(|last| last.seen(agent_of(id)));
     Ok(seen
         .and_then(|seen| seen.sample)
-        .is_some_and(|sample| sample.rule != rule))
+        .is_some_and(|sample| (sample.rule < COMPARED_RULE) != (rule < COMPARED_RULE)))
+}
+
+/// Whether versions with another rule can count this suggestion in another way.
+fn is_affected(id: &str) -> bool {
+    let kind = id.split_once('-').map_or("", |(_, kind)| kind);
+    matches!(agent_of(id), "claude" | "codex" | "omp") && RECOUNTED.contains(&kind)
 }
 
 /// The numbers from before the change, with the rule that counted them.
@@ -973,11 +1000,14 @@ mod tests {
     // command is left out. Numbers from before that must not look like a change.
     #[test]
     fn numbers_that_were_counted_in_another_way_are_not_compared() {
-        for (id, is_comparable) in [
-            ("claude-unchanged-retries", false),
-            ("codex-recovery-build", false),
-            ("claude-corrections-tests", true),
-            ("pi-unchanged-retries", true),
+        for (id, rule, is_comparable) in [
+            ("claude-unchanged-retries", "", false),
+            ("codex-recovery-build", "", false),
+            ("claude-corrections-tests", "", true),
+            ("pi-unchanged-retries", "", true),
+            // A baseline of rule 1 stays useful.
+            ("claude-unchanged-retries", ",\"rule\":1", true),
+            ("claude-unchanged-retries", ",\"rule\":2", true),
         ] {
             let home = tempfile::tempdir().unwrap();
             let (home, scope) = (home.path(), &Scope::User);
@@ -1017,8 +1047,8 @@ mod tests {
             history
                 .connection
                 .execute(
-                    "UPDATE recommendation_observations SET snapshot=replace(snapshot,',\"rule\":1','')",
-                    [],
+                    "UPDATE recommendation_observations SET snapshot=replace(snapshot,',\"rule\":2',?)",
+                    [rule],
                 )
                 .unwrap();
             drop(history);
@@ -1037,6 +1067,124 @@ mod tests {
                 );
             }
         }
+    }
+
+    // Regression: After an update, a scan with a fixed end just before the end of the
+    // last one stored nothing, so the number of the old version stayed.
+    #[test]
+    fn a_new_count_replaces_one_of_an_older_version_for_about_the_same_time() {
+        let id = "claude-unchanged-retries";
+        for (hours, expected) in [(0, 3), (1, 3), (24, 3), (25, 0)] {
+            let home = tempfile::tempdir().unwrap();
+            let (home, scope) = (home.path(), &Scope::User);
+            let store = |end, samples: &[Sample]| {
+                let report = crate::scan::scan(home, end).unwrap();
+                let mut history = History::open(home).unwrap();
+                record(
+                    &mut history,
+                    scope,
+                    &report,
+                    samples,
+                    BTreeMap::new(),
+                    false,
+                )
+                .unwrap();
+            };
+            let look = || {
+                let seen = observed(&History::open(home).unwrap(), scope, id).unwrap();
+                seen.map(|seen| (seen.end, seen.count, seen.is_outdated))
+                    .unwrap()
+            };
+            store(end(), &[sample(Source::Claude, false, 0)]);
+            History::open(home)
+                .unwrap()
+                .connection
+                .execute(
+                    "UPDATE recommendation_observations SET snapshot=replace(snapshot,',\"rule\":2',',\"rule\":1')",
+                    [],
+                )
+                .unwrap();
+            assert_eq!(look(), (end(), 0, true));
+            let earlier = end() - Duration::hours(hours);
+            store(earlier, &[sample(Source::Claude, false, 3)]);
+            let is_new = expected == 3;
+            let kept = if is_new { earlier } else { end() };
+            assert_eq!(look(), (kept, expected, !is_new), "{hours}");
+            // The same scan again replaces its own numbers. A scan of another agent
+            // keeps them.
+            if is_new {
+                store(earlier, &[sample(Source::Claude, false, 4)]);
+                store(earlier, &[sample(Source::Codex, true, 1)]);
+                assert_eq!(look(), (earlier, 4, false), "{hours}");
+            }
+        }
+    }
+
+    // Regression: The number of an old version that an agent-only scan kept stayed
+    // after a new count, and a new count of one agent made another one incomplete.
+    #[test]
+    fn a_new_count_replaces_only_the_old_numbers_of_its_agent() {
+        let id = "claude-unchanged-retries";
+        let home = tempfile::tempdir().unwrap();
+        let (home, scope) = (home.path(), &Scope::User);
+        let store = |hours, samples: &[Sample], complete| {
+            let end = end() - Duration::hours(hours);
+            let report = crate::scan::scan(home, end).unwrap();
+            let mut history = History::open(home).unwrap();
+            let none = BTreeMap::new();
+            record(&mut history, scope, &report, samples, none, complete).unwrap();
+        };
+        // As an earlier version stored it.
+        let make_old = || {
+            let history = History::open(home).unwrap();
+            let sql = "UPDATE recommendation_observations SET snapshot=
+                replace(replace(snapshot,',\"rule\":2',''),'\"complete\":true}','\"complete\":null}')";
+            history.connection.execute(sql, []).unwrap();
+        };
+        let look = |id| {
+            observed(&History::open(home).unwrap(), scope, id)
+                .unwrap()
+                .unwrap()
+        };
+        let both = [
+            sample(Source::Claude, true, 0),
+            sample(Source::Codex, true, 0),
+        ];
+        store(1, &both, true);
+        make_old();
+        store(2, &[sample(Source::Claude, true, 3)], false);
+        assert_eq!(look(id).count, 3);
+        let codex = look("codex-unchanged-retries");
+        assert!(codex.complete && codex.is_outdated);
+        // It isn't on this computer, and a complete scan said so.
+        assert!(look("pi-unchanged-retries").complete);
+
+        // Now the old number is one that a scan of another agent kept.
+        let home = tempfile::tempdir().unwrap();
+        let home = home.path();
+        let store = |hours, samples: &[Sample], complete| {
+            let end = end() - Duration::hours(hours);
+            let report = crate::scan::scan(home, end).unwrap();
+            let mut history = History::open(home).unwrap();
+            let none = BTreeMap::new();
+            record(&mut history, scope, &report, samples, none, complete).unwrap();
+        };
+        store(1, &both, true);
+        let history = History::open(home).unwrap();
+        let sql =
+            "UPDATE recommendation_observations SET snapshot=replace(snapshot,',\"rule\":2','')";
+        history.connection.execute(sql, []).unwrap();
+        drop(history);
+        store(0, &[sample(Source::Codex, true, 0)], false);
+        let look = || {
+            observed(&History::open(home).unwrap(), scope, id)
+                .unwrap()
+                .unwrap()
+        };
+        assert!(look().is_outdated);
+        store(2, &[sample(Source::Claude, true, 3)], false);
+        assert_eq!((look().count, look().is_outdated), (3, false));
+        assert_eq!(look().end, end() - Duration::hours(2));
     }
 
     // Regression: Snapshots of earlier versions have one flag for all agents. They

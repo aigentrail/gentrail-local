@@ -219,7 +219,23 @@ pub(crate) fn run_scan(
             write_json(&val)
         }
         ScanFormat::Json => {
-            let report = scan::scan_cached_sources(&home, end, &scope, sources)?;
+            // The suggestions get the numbers of this scan too. Numbers of a future
+            // date would keep out those of the scans before it.
+            let stored =
+                if end <= chrono::DateTime::<chrono::Utc>::from(std::time::SystemTime::now()) {
+                    scan::analyze_sources(&home, end, &scope, sources).map(|result| result.report)
+                } else {
+                    scan::scan_cached_sources(&home, end, &scope, sources)
+                };
+            // The output needs only the counts, not the state of the suggestions.
+            let report = match stored {
+                Ok(report) => report,
+                Err(error) => {
+                    let report = scan::scan_cached_sources(&home, end, &scope, sources)?;
+                    eprintln!("warning: not all numbers could be stored: {error}");
+                    report
+                }
+            };
             write_json(&report.with_usage())
         }
     }

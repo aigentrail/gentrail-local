@@ -149,7 +149,7 @@ impl Evidence {
         };
         let Some(count) = self.count else {
             return match self.reason.as_deref() {
-                Some("not_scanned") if dates.is_empty() => "Not scanned yet".into(),
+                Some("not_scanned") if dates.is_empty() => "Not known yet: run a new scan".into(),
                 Some("not_scanned") => format!("Not known: the scan found no sessions{dates}"),
                 Some("incomplete_data") => {
                     format!(
@@ -718,6 +718,10 @@ impl Store {
         let Some(observed) = impact::observed(&self.history, SCOPE, id)? else {
             return Ok((unscanned(), None));
         };
+        // After an update, nothing found says nothing until the next scan.
+        if observed.is_outdated && observed.count == 0 {
+            return Ok((unscanned(), None));
+        }
         // A scan that found nothing can say so only if it read everything, and
         // there was something to read.
         let is_proof = observed.complete && observed.has_sessions;
