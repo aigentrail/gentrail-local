@@ -24,8 +24,8 @@ and this project adheres to
   scan and the suggestion about repeated failures. It also counted a tool that
   failed three times in a row with different input. It now shows the same number
   of retry loops as they do.
-- The history import gave each model call of an OMP advisor a request of its own.
-  The number of that request came from the path of the file, so a moved or
+- The history import gave each model call of an OMP advisor a request of its
+  own. The number of that request came from the path of the file, so a moved or
   copied session could count the calls again in a workspace. The calls of one
   review have one number again, as in 0.8.16, and a copy that this version sends
   has the same. The IDs of the calls don't change.
