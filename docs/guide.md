@@ -134,6 +134,11 @@ covers a subset of records and is available only in user-wide scans. The scan
 also reads the conversations of the Antigravity IDE, which an import leaves out.
 Check coverage before drawing conclusions.
 
+Antigravity keeps token counts only in its databases. The time of a model call
+is that of its first step. If that has none, the time of the last change of the
+file stands for it, as in an import. A database that misses the counts of a call
+shows its total with a `+`, and a JSONL conversation has none.
+
 ## AI reviewers
 
 **Inline discussion uses your installed CLI.** Sign in as usual with Claude Code

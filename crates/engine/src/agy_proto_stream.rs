@@ -6,7 +6,7 @@
 
 use std::io;
 
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub(crate) struct AgyModelUsage {
     pub model: String,
     pub input_tokens: i64,
@@ -397,10 +397,11 @@ impl<'a, S: BlobSource + ?Sized> WireReader<'a, S> {
 }
 
 /// Stream-decode a `gen_metadata.data` protobuf row in O(1) memory, skipping
-/// arbitrarily large prompt/context fields on disk without reading them.
+/// arbitrarily large prompt/context fields on disk without reading them. Returns the
+/// ID of the generation, and its counts if the row has them.
 pub(crate) fn decode_gen_metadata_stream<S: BlobSource + ?Sized>(
     source: &S,
-) -> Result<Option<(String, AgyModelUsage)>, WireError> {
+) -> Result<(String, Option<AgyModelUsage>), WireError> {
     let mut reader = WireReader::new(source);
     let limit = source.len();
     let mut generation_id = String::new();
@@ -434,7 +435,7 @@ pub(crate) fn decode_gen_metadata_stream<S: BlobSource + ?Sized>(
     }
 
     if !has_usage {
-        return Ok(None);
+        return Ok((generation_id, None));
     }
     let model = model.trim().to_owned();
     let input_tokens = input_tokens.max(0);
@@ -443,18 +444,14 @@ pub(crate) fn decode_gen_metadata_stream<S: BlobSource + ?Sized>(
     let total = input_tokens
         .checked_add(output_tokens)
         .and_then(|n| n.checked_add(cache_read_tokens));
-    if model.is_empty() || !total.is_some_and(|n| n > 0) {
-        return Ok(None);
-    }
-    Ok(Some((
-        generation_id,
-        AgyModelUsage {
-            model,
-            input_tokens,
-            output_tokens,
-            cache_read_tokens,
-        },
-    )))
+    let usage = AgyModelUsage {
+        model,
+        input_tokens,
+        output_tokens,
+        cache_read_tokens,
+    };
+    let counted = !usage.model.is_empty() && total.is_some_and(|n| n > 0);
+    Ok((generation_id, counted.then_some(usage)))
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1085,16 +1082,16 @@ mod tests {
             gap_len,
             suffix,
         };
-        let decoded = decode_gen_metadata_stream(&blob).unwrap().unwrap();
+        let decoded = decode_gen_metadata_stream(&blob).unwrap();
         assert_eq!(decoded.0, "gen-giant-2gib");
         assert_eq!(
             decoded.1,
-            AgyModelUsage {
+            Some(AgyModelUsage {
                 model: "gemini-2.5-pro".into(),
                 input_tokens: 42_000,
                 output_tokens: 1_337,
                 cache_read_tokens: 99_000,
-            }
+            })
         );
     }
 
@@ -1129,8 +1126,9 @@ mod tests {
         wire.extend_from_slice(&msg.encode_to_vec());
 
         let expected = crate::agy::decode_gen_metadata_row(&wire);
-        let actual = decode_gen_metadata_stream(wire.as_slice()).unwrap();
-        assert_eq!(actual, expected);
+        let (id, usage) = decode_gen_metadata_stream(wire.as_slice()).unwrap();
+        assert_eq!(id, msg.generation_id);
+        assert_eq!(usage.map(|usage| (id, usage)), expected);
     }
 
     #[hegel::test]

@@ -144,6 +144,11 @@ and this project adheres to
   28 gave other IDs to the calls below some lines, also in sessions of Codex:
   below a line with half an emoji or with the same field twice, for example. If
   you imported with one, the next import can count them again.
+- `gentrail scan` showed no tokens and no cost for Antigravity, although a
+  history import sent them. It now reads the same table of a conversation with
+  the same prices, and counts a model call that a fork copied once. A `+` marks
+  a total if a conversation misses the counts of a call. The first scan after
+  the update reads all session files again.
 
 ## [0.8.16] - 2026-12-27
 

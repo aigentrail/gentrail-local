@@ -5,21 +5,25 @@
 //! streaming 64 KiB on-disk WAL overlay for orphan WALs or read-only dirs) and
 //! streams every protobuf blob incrementally via `sqlite3_blob_open`.
 
-use crate::agy::AgyImportAccumulator;
-use crate::agy_proto_stream::{decode_gen_metadata_stream, decode_step_stream};
+use crate::agy::{AgyImportAccumulator, StepIdentity};
+use crate::agy_proto_stream::{AgyModelUsage, decode_gen_metadata_stream, decode_step_stream};
+use crate::agy_usage::{Generations, UsageRow, UsageRows};
 use crate::records::RecordState;
-use crate::report::Report;
+use crate::report::{ProjectMetrics, Report};
+use crate::usage::{Response, Tokens};
+use chrono::{DateTime, Utc};
 use rusqlite::config::DbConfig;
 use rusqlite::limits::Limit;
 use rusqlite::{Connection, MAIN_DB, OpenFlags};
 use sha2::{Digest, Sha256};
+use std::collections::{BTreeMap, BTreeSet};
 use std::ffi::OsString;
 use std::fs::{self, File};
 use std::io::{self, Read as _, Seek as _, SeekFrom};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU32, Ordering};
-use std::time::Duration;
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use tempfile::{NamedTempFile, TempDir};
 
 /// Per-row SQLite VM opcode watchdog (`10_000 * 1000 = 10M` ops without
@@ -175,7 +179,7 @@ fn has_open_journal(path: &Path) -> Result<bool, String> {
 }
 
 /// The size, the time and the place of a file, to see whether it changed.
-fn file_state(file: &File) -> Result<(u64, std::time::SystemTime, u64), String> {
+fn file_state(file: &File) -> Result<(u64, SystemTime, u64), String> {
     let meta = file
         .metadata()
         .map_err(|_| "cannot inspect conversation database")?;
@@ -456,14 +460,30 @@ pub(crate) fn scan_path(
     scan_path_incremental(path, report, history, detector, None, is_copy).map(|_| ())
 }
 
+/// Where the places of the rows with tokens start, after those of all steps.
+const USAGE_PLACES: u64 = 1 << 63;
+
+fn usage_place(row: &UsageRow) -> u64 {
+    USAGE_PLACES + row.place as u64
+}
+
+/// What tells whether two conversations have the same call of the model.
+pub(crate) struct CallIdentity {
+    pub(crate) place: u64,
+    /// The time of its step.
+    pub(crate) at: Option<DateTime<Utc>>,
+    pub(crate) usage: AgyModelUsage,
+}
+
 /// Calls `visit` with the place of each step and with what identifies it, until it
-/// returns false. Returns whether the conversation belongs to a subagent. Fails for
+/// returns false. Returns whether the conversation belongs to a subagent, and the
+/// calls of the model if it was read to the end. Fails for
 /// every order of steps that `scan_connection` rejects: a conversation that isn't
 /// counted must not own a step, or a copy would leave it out and nothing counts it.
 pub(crate) fn each_step(
     path: &Path,
-    mut visit: impl FnMut(u64, crate::agy::StepIdentity) -> bool,
-) -> Result<bool, String> {
+    mut visit: impl FnMut(u64, StepIdentity) -> bool,
+) -> Result<(bool, Vec<CallIdentity>), String> {
     let OpenedDatabase {
         connection,
         watchdog,
@@ -481,13 +501,14 @@ pub(crate) fn each_step(
         .query([])
         .map_err(|_| "cannot query conversation database")?;
     let mut previous = None;
+    let mut generations = Generations::default();
     loop {
         watchdog.store(0, Ordering::Relaxed);
         let row = rows
             .next()
             .map_err(|_| "cannot read conversation database row")?;
         let Some(row) = row else {
-            return Ok(subagent);
+            break;
         };
         let rowid: i64 = row.get(0).map_err(|_| "invalid conversation step rowid")?;
         let index: i64 = row.get(1).map_err(|_| "invalid conversation step index")?;
@@ -501,12 +522,23 @@ pub(crate) fn each_step(
             .blob_open(MAIN_DB, "steps", "step_payload", rowid, true)
             .ok()
             .and_then(|blob| decode_step_stream(&blob, true).ok());
-        if let Some(step) = step.as_ref().and_then(crate::agy::StepIdentity::of)
+        let Some(step) = step else {
+            continue;
+        };
+        generations.add(&step, false, None);
+        if let Some(step) = StepIdentity::of(&step)
             && !visit(place, step)
         {
-            return Ok(subagent);
+            return Ok((subagent, Vec::new()));
         }
     }
+    let rows = read_usage(connection, watchdog).unwrap_or_default().counted;
+    let calls = rows.into_iter().map(|row| CallIdentity {
+        place: usage_place(&row),
+        at: generations.at(&row.generation_id),
+        usage: row.usage,
+    });
+    Ok((subagent, calls.collect()))
 }
 
 /// Stream rows from an on-disk SQLite conversation database, resuming from
@@ -519,10 +551,11 @@ pub(crate) fn scan_path_incremental(
     resume: Option<SqliteResume>,
     is_copy: &dyn Fn(u64) -> bool,
 ) -> Result<SqliteScanOutcome, String> {
+    let changed = modified(path).unwrap_or(UNIX_EPOCH);
     let opened = open_database(path)?;
     scan_connection(
-        &opened.connection,
-        &opened.watchdog,
+        &opened,
+        changed.into(),
         report,
         history,
         detector,
@@ -532,14 +565,15 @@ pub(crate) fn scan_path_incremental(
 }
 
 fn scan_connection(
-    connection: &Connection,
-    watchdog: &AtomicU32,
+    opened: &OpenedDatabase,
+    changed: DateTime<Utc>,
     report: &mut Report,
     history: &mut Option<Vec<crate::events::Event>>,
     detector: Option<crate::records::ScanDetector>,
     resume: Option<SqliteResume>,
     is_copy: &dyn Fn(u64) -> bool,
 ) -> Result<SqliteScanOutcome, String> {
+    let (connection, watchdog) = (&opened.connection, &*opened.watchdog);
     if !has_regular_table(connection, watchdog, "steps")? {
         report.coverage.unsupported_files += 1;
         return Ok(SqliteScanOutcome {
@@ -646,7 +680,12 @@ fn scan_connection(
         prefix_payload_bytes += blob.len() as i64;
         last_new_row = Some((rowid, true));
         match decode_step_stream(&blob, true) {
-            Ok(step) => crate::agy::record_stream_step(&blob, step, &mut state, report)?,
+            Ok(step) => {
+                let at = StepIdentity::of(&step).map(|step| step.at);
+                let counted = !state.is_copy && at.is_some_and(|at| report.covers(at));
+                state.generations.add(&step, counted, None);
+                crate::agy::record_stream_step(&blob, step, &mut state, report)?;
+            }
             Err(_) => report.coverage.invalid_records += 1,
         }
     }
@@ -663,6 +702,9 @@ fn scan_connection(
     *history = state.history.take();
     let modified_history_indices = std::mem::take(&mut state.modified_history_indices);
     let pre_finish_coverage = report.coverage.clone();
+    // A row can come or change after its step, so each scan reads all of them.
+    let usage = read_usage(connection, watchdog).unwrap_or_default();
+    count_usage(&usage, changed, &mut state, report, is_copy);
     state.finish(report);
     let tail_state = match (previous, last_row_hash) {
         (Some(last_idx), Some(last_row_hash)) if report.coverage.bounded.is_none() => {
@@ -683,6 +725,127 @@ fn scan_connection(
         modified_history_indices,
         tail_state,
     })
+}
+
+/// Counts the calls of the model as an import sends them.
+fn count_usage(
+    rows: &UsageRows,
+    changed: DateTime<Utc>,
+    state: &mut RecordState,
+    report: &Report,
+    is_copy: &dyn Fn(u64) -> bool,
+) {
+    let mut missing = state.generations.miss_usage(rows);
+    let mut metrics = ProjectMetrics::default();
+    // Rows with the same time, model and counts are one call, as in the web app. With
+    // other counts, the time is not that of a single call, and all of them count.
+    let mut same_time = BTreeMap::<_, BTreeSet<_>>::new();
+    for row in &rows.counted {
+        if let Some(at) = state.generations.at(&row.generation_id) {
+            let place = (at, row.usage.model.as_str());
+            same_time.entry(place).or_default().insert(&row.usage);
+        }
+    }
+    let mut seen = BTreeSet::new();
+    for row in rows.counted.iter().filter(|row| !is_copy(usage_place(row))) {
+        let step = state.generations.at(&row.generation_id);
+        if let Some(at) = step {
+            let place = (at, row.usage.model.as_str());
+            let single = same_time.get(&place).is_some_and(|usage| usage.len() == 1);
+            if single && !seen.insert(place) {
+                continue;
+            }
+        }
+        let at = step.unwrap_or(changed);
+        if !report.covers(at) {
+            // The call was before the file changed, but nothing says when.
+            missing |= step.is_none() && at >= report.window_end_exclusive;
+            continue;
+        }
+        let tokens = |count: i64| u64::try_from(count).unwrap_or(0);
+        metrics.add_model(&row.usage.model);
+        metrics.usage_span = crate::report::join_spans(metrics.usage_span, Some((at, at)));
+        Response {
+            model: Some(row.usage.model.clone()),
+            tokens: Tokens {
+                input: tokens(row.usage.input_tokens),
+                output: tokens(row.usage.output_tokens),
+                cache_read: tokens(row.usage.cache_read_tokens),
+                ..Tokens::default()
+            },
+            ..Response::default()
+        }
+        .add_to(&mut metrics);
+    }
+    metrics.sessions_without_usage = u32::from(missing);
+    state.usage = (missing || !rows.counted.is_empty()).then_some(metrics);
+}
+
+/// Reads the table with the tokens of each call of the model.
+fn read_usage(connection: &Connection, watchdog: &AtomicU32) -> Result<UsageRows, String> {
+    let mut usage = UsageRows {
+        complete: true,
+        ..UsageRows::default()
+    };
+    if !has_regular_table(connection, watchdog, "gen_metadata")? {
+        return Ok(usage);
+    }
+    watchdog.store(0, Ordering::Relaxed);
+    let query =
+        connection.prepare("SELECT rowid, idx, typeof(data) FROM gen_metadata ORDER BY idx");
+    let Ok(mut query) = query else {
+        usage.complete = false;
+        return Ok(usage);
+    };
+    let Ok(mut rows) = query.query([]) else {
+        usage.complete = false;
+        return Ok(usage);
+    };
+    for place in 0.. {
+        watchdog.store(0, Ordering::Relaxed);
+        let row = match rows.next() {
+            Ok(Some(row)) => row,
+            Ok(None) => break,
+            Err(_) => {
+                usage.complete = false;
+                break;
+            }
+        };
+        let kind = row.get_ref(2).ok().and_then(|v| v.as_str().ok());
+        if kind == Some("null") {
+            continue;
+        }
+        let decoded = row
+            .get::<_, i64>(0)
+            .ok()
+            .filter(|_| kind == Some("blob"))
+            .and_then(|rowid| {
+                let table = "gen_metadata";
+                connection
+                    .blob_open(MAIN_DB, table, "data", rowid, true)
+                    .ok()
+            })
+            .and_then(|blob| decode_gen_metadata_stream(&blob).ok());
+        match decoded {
+            Some((generation_id, Some(counts))) => usage.counted.push(UsageRow {
+                place,
+                generation_id,
+                usage: counts,
+            }),
+            Some((generation_id, None)) => usage.without_usage.push(generation_id),
+            None => usage.complete = false,
+        }
+    }
+    Ok(usage)
+}
+
+/// When a conversation last changed, also if that is only in its write-ahead log.
+/// It stands for the time of a call of the model if its steps have none.
+pub fn modified(path: &Path) -> Option<SystemTime> {
+    let time = |path: &Path| fs::metadata(path).and_then(|meta| meta.modified()).ok();
+    let extension = path.extension().and_then(|extension| extension.to_str());
+    let log = matches!(extension, Some("db" | "sqlite" | "sqlite3"));
+    time(path).max(log.then(|| time(&sibling_path(path, "-wal"))).flatten())
 }
 
 /// Extract tool-call observations and model usage records from a native
@@ -720,62 +883,8 @@ fn extract_session_from_connection(
     let (session_id, cascade_id) = read_trajectory_ids(connection, watchdog, fallback_session)?;
     let has_parent_refs = has_parent_references(connection, watchdog);
 
-    let mut complete = true;
-    let mut gen_rows = Vec::new();
-    if has_regular_table(connection, watchdog, "gen_metadata")? {
-        watchdog.store(0, Ordering::Relaxed);
-        match connection.prepare("SELECT rowid, idx, typeof(data) FROM gen_metadata ORDER BY idx") {
-            Ok(mut query) => match query.query([]) {
-                Ok(mut rows) => {
-                    let mut seq = 0_usize;
-                    loop {
-                        watchdog.store(0, Ordering::Relaxed);
-                        match rows.next() {
-                            Ok(Some(row)) => {
-                                let rowid = row.get::<_, i64>(0).ok();
-                                let kind = row
-                                    .get_ref(2)
-                                    .ok()
-                                    .and_then(|v| v.as_str().ok())
-                                    .unwrap_or("");
-                                if let Some(rowid) = rowid
-                                    && kind == "blob"
-                                {
-                                    match connection.blob_open(
-                                        MAIN_DB,
-                                        "gen_metadata",
-                                        "data",
-                                        rowid,
-                                        true,
-                                    ) {
-                                        Ok(blob) => match decode_gen_metadata_stream(&blob) {
-                                            Ok(Some((gen_id, usage))) => {
-                                                gen_rows.push((seq, gen_id, usage));
-                                            }
-                                            Ok(None) => {}
-                                            Err(_) => complete = false,
-                                        },
-                                        Err(_) => complete = false,
-                                    }
-                                } else if kind != "null" {
-                                    complete = false;
-                                }
-                                seq += 1;
-                            }
-                            Ok(None) => break,
-                            Err(_) => {
-                                complete = false;
-                                break;
-                            }
-                        }
-                    }
-                }
-                Err(_) => complete = false,
-            },
-            Err(_) => complete = false,
-        }
-    }
-
+    let usage = read_usage(connection, watchdog)?;
+    let mut complete = usage.complete;
     let mut acc = AgyImportAccumulator::new(fallback_ns, parse_args, client_name);
     if has_regular_table(connection, watchdog, "steps")? {
         watchdog.store(0, Ordering::Relaxed);
@@ -837,7 +946,7 @@ fn extract_session_from_connection(
         }
     }
 
-    let (tool_calls, usage_records) = acc.finish(gen_rows);
+    let (tool_calls, usage_records) = acc.finish(usage.counted);
     Ok(crate::agy::AgyExtractedSession {
         session_id,
         cascade_id,

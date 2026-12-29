@@ -6,7 +6,7 @@
 use crate::comparison::{Comparison, Reason, Window, compare};
 use crate::findings::{Facts, Problem, plain_name};
 use crate::history::History;
-use crate::report::{CallOutcomes, Report};
+use crate::report::{CallOutcomes, Report, Source};
 use crate::scope::{Scope, scope_key};
 use chrono::{DateTime, Duration, Utc};
 use rusqlite::{Connection, TransactionBehavior, params};
@@ -40,7 +40,13 @@ struct Row {
 }
 
 /// What the problem is measured by, in the sessions that started in this time.
-fn count(facts: &Facts, problem: &Problem, start: DateTime<Utc>, end: DateTime<Utc>) -> Counted {
+/// `before` is what it is compared with.
+fn count(
+    facts: &Facts,
+    problem: &Problem,
+    (start, end): (DateTime<Utc>, DateTime<Utc>),
+    before: Option<&Counted>,
+) -> Counted {
     let mut window = Window::new(start, end);
     let agents = problem.agents();
     let sessions = || {
@@ -89,8 +95,13 @@ fn count(facts: &Facts, problem: &Problem, start: DateTime<Utc>, end: DateTime<U
             }
         }
         Problem::SessionCosts { .. } => {
+            // The costs of more agents would look like the result of the change.
+            let old = before
+                .is_some_and(|before| matches!(before, Ok(before) if !before.reads_antigravity));
+            window.reads_antigravity = !old;
             for (session, _) in sessions() {
-                match session.cost_micros {
+                let known = !(old && session.agent == Source::Agy);
+                match session.cost_micros.filter(|_| known) {
                     Some(cost) => {
                         window.add_cost(cost);
                         window.prices.extend(session.prices());
@@ -205,7 +216,12 @@ pub(crate) fn record(
         });
         row.end = end;
         row.counted = if complete {
-            count(&report.facts, &row.problem, start, end)
+            count(
+                &report.facts,
+                &row.problem,
+                (start, end),
+                row.before.as_ref(),
+            )
         } else {
             Err(Reason::IncompleteScan)
         };
@@ -329,4 +345,58 @@ pub fn list(
             ))
         })
         .collect())
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used)]
+mod tests {
+    use super::*;
+    use crate::report::{ProjectMetrics, Projects};
+    use crate::usage::{Response, Tokens};
+
+    // Regression: numbers from before that a version without the costs of Antigravity
+    // saved would show its cheap sessions as the result of the change.
+    #[test]
+    fn numbers_from_before_are_compared_with_the_same_agents() {
+        let start = DateTime::UNIX_EPOCH;
+        let mut facts = Facts::default();
+        for agent in [Source::Claude, Source::Agy] {
+            let mut metrics = ProjectMetrics {
+                sessions: 1,
+                span: Some((start, start)),
+                ..ProjectMetrics::default()
+            };
+            Response {
+                model: Some("claude-sonnet-5-6".into()),
+                tokens: Tokens {
+                    input: 1_000,
+                    ..Tokens::default()
+                },
+                ..Response::default()
+            }
+            .add_to(&mut metrics);
+            facts.add(agent, &Projects::from([("other".to_owned(), metrics)]));
+        }
+        let problem = Problem::SessionCosts {
+            priced: 0,
+            unknown: 0,
+            total_micros: 0,
+            top_sessions: 0,
+            top_micros: 0,
+            sessions: Vec::new(),
+        };
+        let count = |before: Option<&Counted>| {
+            let window = count(&facts, &problem, (start, start), before).unwrap();
+            (window.of, window.unknown, window.reads_antigravity)
+        };
+        assert_eq!(count(None), (2, 0, true));
+        let new = Window::new(start, start);
+        let mut old = serde_json::to_value(&new).unwrap();
+        old.as_object_mut().unwrap().remove("reads_antigravity");
+        assert_eq!(count(Some(&Ok(new))), (2, 0, true));
+        assert_eq!(
+            count(Some(&Ok(serde_json::from_value(old).unwrap()))),
+            (1, 1, false)
+        );
+    }
 }

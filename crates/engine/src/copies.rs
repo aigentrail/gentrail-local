@@ -629,10 +629,10 @@ fn read_steps(home_path: &Path, file: &File, head_only: bool) -> Result<(Head, C
     let mut contents = Contents::default();
     let mut calls = HashMap::<u64, (u64, bool)>::new();
     let mut steps = 0;
-    let subagent = crate::agy_database::each_step(&home_path.join(&file.path), |place, step| {
+    let path = home_path.join(&file.path);
+    let (subagent, model_calls) = crate::agy_database::each_step(&path, |place, step| {
         let time = step.at.timestamp_millis();
-        let (first, last) = contents.span.unwrap_or((time, time));
-        contents.span = Some((first.min(time), last.max(time)));
+        contents.extend_span(time);
         head.start = head.start.or(Some(time));
         let mut name = vec![step.kind.to_string(), step.at.to_rfc3339()];
         name.extend(step.calls.iter().map(|(call, _)| call.to_string()));
@@ -668,6 +668,19 @@ fn read_steps(home_path: &Path, file: &File, head_only: bool) -> Result<(Head, C
         });
         !(head_only && steps >= CALL_LINKS_MAX)
     })?;
+    let changed = crate::agy_database::modified(&path).unwrap_or(std::time::UNIX_EPOCH);
+    let changed = DateTime::<Utc>::from(changed).timestamp_millis();
+    for call in model_calls {
+        contents.extend_span(call.at.map_or(changed, |at| at.timestamp_millis()));
+        contents.records.push(Record {
+            place: call.place..call.place + 1,
+            keys: [model_call_key(&call), None],
+            counts: true,
+            subagent: false,
+            response: None,
+            open_calls: 0,
+        });
+    }
     for record in &mut contents.records {
         record.subagent = subagent;
     }
@@ -675,7 +688,37 @@ fn read_steps(home_path: &Path, file: &File, head_only: bool) -> Result<(Head, C
     Ok((head, contents))
 }
 
+/// A copy keeps the time of the step, the model and the counts of a call. Without an
+/// exact time or without a count, two equal calls can be different ones.
+fn model_call_key(call: &crate::agy_database::CallIdentity) -> Option<u64> {
+    let at = call.at.filter(|at| at.timestamp_subsec_nanos() != 0)?;
+    let usage = &call.usage;
+    let counts = [
+        usage.input_tokens,
+        usage.output_tokens,
+        usage.cache_read_tokens,
+    ];
+    if counts[1] == 0 || counts[0] == 0 && counts[2] == 0 {
+        return None;
+    }
+    let [input, output, cached] = counts.map(|count| count.to_string());
+    let at = at.to_rfc3339();
+    Some(hash(&[
+        "model",
+        &at,
+        &usage.model,
+        &input,
+        &output,
+        &cached,
+    ]))
+}
+
 impl Contents {
+    fn extend_span(&mut self, time: i64) {
+        let (first, last) = self.span.unwrap_or((time, time));
+        self.span = Some((first.min(time), last.max(time)));
+    }
+
     fn count_open(&mut self, calls: &HashMap<u64, (u64, bool)>) {
         let mut open = HashMap::<u64, usize>::new();
         for (response, _) in calls.values().filter(|(_, open)| *open) {
@@ -733,8 +776,7 @@ fn read_contents(home: &Dir, file: &File, source: Source, scope: &Scope) -> io::
                 .as_ref()
                 .is_some_and(|entry| state.is_subagent_record(entry, source));
             if let Some(time) = line.timestamp.map(|time| time.timestamp_millis()) {
-                let (first, last) = contents.span.unwrap_or((time, time));
-                contents.span = Some((first.min(time), last.max(time)));
+                contents.extend_span(time);
             }
             let keys = reader.keys(&line, source);
             if keys != [None, None] {

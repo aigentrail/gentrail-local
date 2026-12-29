@@ -69,6 +69,10 @@ pub struct ProjectMetrics {
     /// Times of the first and last record that these totals include.
     #[serde(default)]
     pub span: Option<(DateTime<Utc>, DateTime<Utc>)>,
+    /// The same for the calls of the model, if they are in a table of their own. The
+    /// time of the file can stand for theirs, so they don't make a session longer.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub usage_span: Option<(DateTime<Utc>, DateTime<Utc>)>,
     /// What each session file in these totals edited and tested. `merge` leaves
     /// it out, so only the totals of one file hold it, and `Facts` reads it.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -288,10 +292,25 @@ impl ProjectMetrics {
         for limit in other.plan_limits.values() {
             self.record_limit(limit.clone());
         }
-        self.span = match (self.span, other.span) {
-            (Some(a), Some(b)) => Some((a.0.min(b.0), a.1.max(b.1))),
-            (a, b) => a.or(b),
-        };
+        self.span = join_spans(self.span, other.span);
+        self.usage_span = join_spans(self.usage_span, other.usage_span);
+    }
+
+    /// Adds a model to the names, which are only shown as examples.
+    pub(crate) fn add_model(&mut self, model: &str) {
+        if self.models.len() < 8 {
+            let name = crate::model_prices::untagged(model);
+            self.models.insert(name.to_owned());
+        }
+    }
+}
+
+type Span = Option<(DateTime<Utc>, DateTime<Utc>)>;
+
+pub(crate) fn join_spans(a: Span, b: Span) -> Span {
+    match (a, b) {
+        (Some(a), Some(b)) => Some((a.0.min(b.0), a.1.max(b.1))),
+        (a, b) => a.or(b),
     }
 }
 
@@ -580,6 +599,11 @@ fn trim_top_u32<K: Ord>(map: &mut std::collections::BTreeMap<K, u32>, limit: usi
 }
 
 impl Report {
+    /// Whether a record of this time is in the report window.
+    pub(crate) fn covers(&self, at: DateTime<Utc>) -> bool {
+        self.window_start <= at && at < self.window_end_exclusive
+    }
+
     pub(crate) fn merge(&mut self, other: &Self) {
         self.claude.merge(&other.claude);
         self.codex.merge(&other.codex);

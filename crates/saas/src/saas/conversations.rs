@@ -18,8 +18,10 @@ use std::{
     fs,
     io::{BufRead, BufReader},
     path::{Path, PathBuf},
-    time::{SystemTime, UNIX_EPOCH},
+    time::UNIX_EPOCH,
 };
+
+pub(super) use agy_database::modified;
 
 const META_FILE_BYTES_MAX: u64 = 1 << 20;
 const BRAIN_DIRS_MAX: usize = 4096;
@@ -142,11 +144,6 @@ fn with_suffix(path: &Path, suffix: &str) -> PathBuf {
 /// either file must invalidate the checkpoint.
 fn wal(path: &Path) -> Option<fs::Metadata> {
     fs::metadata(wal_path(path)?).ok()
-}
-
-pub(super) fn modified(path: &Path) -> Option<SystemTime> {
-    let base = fs::metadata(path).and_then(|m| m.modified()).ok();
-    base.max(wal(path).and_then(|m| m.modified().ok()))
 }
 
 fn fingerprint(path: &Path) -> Option<FileFingerprint> {

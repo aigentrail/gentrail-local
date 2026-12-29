@@ -536,7 +536,11 @@ impl SessionFile<'_> {
         scope: &Scope,
     ) -> Result<(), String> {
         let window = report.window_start..report.window_end_exclusive;
-        let spans = || projects.values().filter_map(|metrics| metrics.span);
+        let spans = || {
+            let spans =
+                |metrics: &crate::report::ProjectMetrics| [metrics.span, metrics.usage_span];
+            projects.values().flat_map(spans).flatten()
+        };
         if spans().all(|(first, last)| window.contains(&first) && window.contains(&last)) {
             source_counts_mut(report, source).merge_enrichments(counts);
             report.merge_projects(projects);
