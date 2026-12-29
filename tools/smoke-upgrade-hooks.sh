@@ -33,19 +33,44 @@ install_hooks() {
   done
 }
 
+# Send one call to the hook command that is in the settings of an agent.
+run_installed() {
+  local home=$1 agent=$2 tool=$3 file query call command
+  query='.hooks.PreToolUse[0].hooks[0].command'
+  call='{"hook_event_name":"PreToolUse","session_id":"smoke","tool_name":"%s","tool_input":{"command":"x"}}'
+  case "$agent" in
+    claude) file=.claude/settings.json ;;
+    codex) file=.codex/hooks.json ;;
+    agy)
+      file=.gemini/config/hooks.json
+      query='.[].PreToolUse[0].hooks[0].command'
+      call='{"hookEventName":"PreToolUse","conversationId":"smoke","toolCall":{"name":"%s","args":{"command":"x"}}}'
+      ;;
+  esac
+  command=$(jq -er "$query" "$home/$file")
+  # shellcheck disable=SC2059 # the format is one of the two lines above
+  printf "$call" "$tool" | in_home "$home" sh -c "$command"
+}
+
 check_hooks() {
-  local home=$1 bin=$2 agent status
+  local home=$1 bin=$2 agent
   for agent in "${agents[@]}"; do
     in_home "$home" "$bin" hooks status --agent "$agent" --scope user |
       jq -e 'length == 1 and .[0].state == "configured" and .[0].mode == "enforce"' >/dev/null ||
       { echo "$agent: hooks are not configured" >&2; return 1; }
   done
-  status=0
-  printf '%s' '{"hook_event_name":"PreToolUse","tool_name":"DangerousTool","tool_input":{"command":"x"}}' |
-    in_home "$home" "$bin" hook --scope user --mode enforce >/dev/null 2>&1 || status=$?
-  test "$status" = 2 || { echo "hook: expected exit 2, got $status" >&2; return 1; }
-  printf '%s' '{"hook_event_name":"PreToolUse","tool_name":"Read","tool_input":{"file_path":"x"}}' |
-    in_home "$home" "$bin" hook --scope user --mode enforce >/dev/null
+  # Claude Code, Codex and Antigravity run the command in their own settings.
+  for agent in claude codex agy; do
+    run_installed "$home" "$agent" DangerousTool > "$home/out" 2>&1 || true
+    grep -Fq 'Stopped.' "$home/out" ||
+      { echo "$agent: the installed hook did not stop the call" >&2; cat "$home/out" >&2; return 1; }
+    run_installed "$home" "$agent" SafeTool > "$home/out" 2>&1 ||
+      { echo "$agent: the installed hook failed for a safe call" >&2; cat "$home/out" >&2; return 1; }
+    if grep -Eq 'Stopped\.|"(deny|ask|block)"' "$home/out"; then
+      echo "$agent: the installed hook stopped a safe call" >&2
+      return 1
+    fi
+  done
   # pi and omp load a JavaScript extension that starts the installed program.
   for agent in pi omp; do
     in_home "$home" node --input-type=module -e '
