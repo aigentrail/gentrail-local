@@ -20,6 +20,10 @@ and this project adheres to
 
 ### Fixed
 
+- The overview of `gentrail tui` could show more retry loops than the table of a
+  scan and the suggestion about repeated failures. It also counted a tool that
+  failed three times in a row with different input. It now shows the same number
+  of retry loops as they do.
 - Codex sessions with paginated history showed 0 tasks. Codex uses it for new
   sessions of the terminal since 0.147, of `codex exec` since 0.148 and of the
   app since 0.151, and records your prompts there in another form. The scan now
