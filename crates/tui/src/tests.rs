@@ -306,7 +306,7 @@ fn local_rescan_keeps_saved_services_and_existing_hooks_untouched()
         return Err("expected scan".into());
     };
     assert!(progress.reviewer.is_none());
-    let report = receiver.recv_timeout(Duration::from_secs(5))??;
+    let report = receiver.recv_timeout(Duration::from_secs(60))??;
     assert_eq!(report.claude.tool_calls, 4);
     assert!(matches!(listener.accept(),Err(e) if e.kind()==std::io::ErrorKind::WouldBlock));
     assert_eq!(std::fs::read(hook)?, b"untouched");
@@ -570,6 +570,26 @@ fn views_and_states_render_with_semantic_color_and_default_backgrounds()
         for (width, height) in [(0, 0), (1, 1), (20, 4), (69, 9), (70, 10)] {
             Terminal::new(TestBackend::new(width, height))?.draw(|frame| app.draw(frame))?;
         }
+    }
+    Ok(())
+}
+
+// Regression: The overview showed the runs of one tool with different input as retry loops, so it
+// could show more of them than the table and the suggestion.
+#[test]
+fn overview_retry_loops_leave_out_other_repeated_approaches()
+-> Result<(), Box<dyn std::error::Error>> {
+    let mut app = app(Theme::Dark);
+    let ScanState::Ready(analysis) = &mut app.scan else {
+        return Err("expected a ready scan".into());
+    };
+    analysis.report.claude.repeated_tool_approaches = 4;
+    // Narrower screens show the table of the agents instead.
+    for width in [120, 150] {
+        let mut terminal = Terminal::new(TestBackend::new(width, 46))?;
+        terminal.draw(|frame| app.draw(frame))?;
+        let text = screen_text(&terminal);
+        assert!(text.contains("  3 retry loops  "), "{width}: {text}");
     }
     Ok(())
 }

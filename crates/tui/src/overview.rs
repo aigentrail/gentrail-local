@@ -426,11 +426,8 @@ pub(super) fn draw_overview_dashboard(
         ),
         Span::styled(" failure streaks  ·  ", muted),
         Span::styled(
-            format_count(total.repeated_tool_approaches.max(total.retry_loops)),
-            count_style(
-                total.repeated_tool_approaches.max(total.retry_loops),
-                warning,
-            ),
+            format_count(total.retry_loops),
+            count_style(total.retry_loops, warning),
         ),
         Span::styled(" retry loops  ·  ", muted),
         Span::styled(

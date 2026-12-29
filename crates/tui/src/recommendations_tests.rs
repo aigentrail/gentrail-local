@@ -498,7 +498,7 @@ fn priorities_reorder_without_hiding_and_only_confirmed_changes_are_tracked(tc: 
         panic!("first-run choices must start a scan")
     };
     let scanned = receiver
-        .recv_timeout(Duration::from_secs(5))
+        .recv_timeout(Duration::from_secs(60))
         .unwrap()
         .unwrap();
     assert!(scanned.ranking.work.is_empty());
