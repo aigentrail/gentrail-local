@@ -21,6 +21,10 @@ and this project adheres to
   have in `~/.config` for temporary paths and debug builds. It looks only at the
   commands of the hooks, so a permission rule with such a path is no longer
   reported.
+- A suggestion from your workspace shows the version of its rule, the confidence
+  of your computer and of the workspace, and its impact in money, in the
+  terminal UI and in `gentrail recommendations --workspace`. What is not known
+  says so.
 
 ### Changed
 

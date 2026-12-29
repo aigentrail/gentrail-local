@@ -235,8 +235,13 @@ impl Panel {
             return;
         };
         let Some((id, item, counts)) = self.entry().and_then(|entry| {
-            let here = &entry.counts()[0].1;
-            Some((entry.id.clone(), entry.recommendation()?, here.clone()))
+            let counts = format!(
+                "{} (rule version {}, confidence {})",
+                entry.evidence().text(),
+                entry.evidence().rule_version,
+                entry.confidence().unwrap_or("not known")
+            );
+            Some((entry.id.clone(), entry.recommendation()?, counts))
         }) else {
             return;
         };
@@ -394,7 +399,7 @@ fn detail(
     lines.push(Line::styled(title(entry), bold));
     lines.push(Line::raw(item.action));
     lines.push(Line::default());
-    for (label, count) in entry.counts() {
+    for (label, count) in entry.counts().into_iter().chain(entry.details()) {
         lines.push(Line::from(vec![
             Span::styled(format!("{label:<16}"), muted),
             Span::raw(count),

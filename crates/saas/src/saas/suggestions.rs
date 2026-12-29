@@ -11,7 +11,9 @@ use engine::{
     agent::Agent,
     analysis::SharedKind,
     report::Source,
-    workspace_suggestions::{Entry, Event, Evidence, Listed, Report, Request, RequestState, Store},
+    workspace_suggestions::{
+        Entry, Event, Evidence, Listed, Report, Request, RequestState, Store, Theirs,
+    },
 };
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -126,6 +128,10 @@ struct Item {
     #[serde(default)]
     evidence: Value,
     #[serde(default)]
+    confidence: Value,
+    #[serde(default)]
+    impact: Value,
+    #[serde(default)]
     reports: Vec<Value>,
 }
 
@@ -201,7 +207,18 @@ fn listed(value: Value) -> Option<(Listed, i64)> {
                 state,
                 at: item.request.at,
             },
-            theirs: counted(item.evidence),
+            theirs: counted(item.evidence).map(|evidence| Theirs {
+                evidence,
+                // Only known words and a real price.
+                confidence: item
+                    .confidence
+                    .as_str()
+                    .filter(|word| matches!(*word, "high" | "medium" | "low"))
+                    .map(str::to_owned),
+                usd_per_month: item.impact["usd_per_month"]
+                    .as_f64()
+                    .filter(|usd| *usd > 0.0 && *usd < 1e9),
+            }),
             reported: own.and_then(|report| serde_json::from_value(report).ok()),
         },
         seq,
@@ -409,7 +426,25 @@ mod tests {
         assert_eq!(item.agent, Some(Source::Claude));
         assert!(item.reported.is_none());
         let theirs = item.theirs.unwrap();
-        assert_eq!((theirs.count, theirs.to), (Some(9), None));
+        assert_eq!((theirs.evidence.count, theirs.evidence.to), (Some(9), None));
+        assert_eq!(theirs.confidence.as_deref(), Some("high"));
+        assert_eq!(theirs.usd_per_month, None);
+        // A word or a price that makes no sense is not known.
+        for (confidence, usd, known) in [
+            (json!("low"), json!(12.5), (Some("low"), Some(12.5))),
+            (json!("<anything>"), json!(0), (None, None)),
+            (json!(1), json!(-3), (None, None)),
+            (json!(null), json!("12"), (None, None)),
+        ] {
+            let (item, _) = listed(json!({"id": "claude-unchanged-retries",
+                "kind": "unchanged-retries", "agent": "claude",
+                "request": {"state": "sent", "at": "2026-12-26T17:00:00Z"},
+                "evidence": {"rule_version": 1}, "confidence": confidence,
+                "impact": {"usd_per_month": usd}}))
+            .unwrap();
+            let theirs = item.theirs.unwrap();
+            assert_eq!((theirs.confidence.as_deref(), theirs.usd_per_month), known);
+        }
         // Only known words say why a number is missing.
         for (reason, text) in [
             ("no_report", "Not known: no report yet"),

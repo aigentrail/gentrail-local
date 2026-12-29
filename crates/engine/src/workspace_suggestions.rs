@@ -37,14 +37,14 @@ pub struct Request {
 
 /// What a list from the workspace says about one suggestion. There is no place
 /// for a title, a text or a command.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq)]
 pub struct Listed {
     pub id: String,
     pub agent: Option<Source>,
     pub kind: Option<SharedKind>,
     pub request: Request,
-    /// What the workspace counted itself.
-    pub theirs: Option<Evidence>,
+    /// What the workspace says about it.
+    pub theirs: Option<Theirs>,
     /// The last report that the workspace keeps for this login.
     pub reported: Option<Report>,
 }
@@ -58,6 +58,17 @@ pub struct Evidence {
     pub sessions: Option<u64>,
     pub covers: Option<String>,
     pub reason: Option<String>,
+}
+
+/// What the workspace counted itself, how sure it is and what it costs.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct Theirs {
+    #[serde(flatten)]
+    pub evidence: Evidence,
+    #[serde(default)]
+    pub confidence: Option<String>,
+    #[serde(default)]
+    pub usd_per_month: Option<f64>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -218,10 +229,10 @@ pub struct Entry {
     pub agent: Option<Source>,
     pub kind: Option<SharedKind>,
     pub request: Request,
-    /// What the workspace counted itself.
-    pub theirs: Option<Evidence>,
-    /// What the last local scan counted.
-    pub here: Evidence,
+    /// What the workspace says about it.
+    pub theirs: Option<Theirs>,
+    /// What the last local scan counted, and how sure that is.
+    pub here: (Evidence, Option<String>),
     pub report: Option<Report>,
     pub seq: i64,
     /// The workspace has the report.
@@ -315,28 +326,60 @@ impl Entry {
         Some(text.into())
     }
 
+    /// The count of this computer that the workspace has or would get.
+    pub fn evidence(&self) -> &Evidence {
+        self.report
+            .as_ref()
+            .map_or(&self.here.0, |report| &report.evidence)
+    }
+
+    /// How sure this computer is about its count. Only a full scan is.
+    pub fn confidence(&self) -> Option<&str> {
+        match &self.report {
+            Some(report) => report.confidence.as_deref(),
+            None => self.here.1.as_deref(),
+        }
+    }
+
     /// Both counts with what they cover. They are never compared.
     pub fn counts(&self) -> [(&'static str, String); 2] {
-        let here = self
-            .report
-            .as_ref()
-            .map_or(&self.here, |report| &report.evidence);
-        let mut theirs = self
-            .theirs
-            .as_ref()
-            .map_or_else(|| "Not known".to_owned(), Evidence::text);
-        if self
-            .theirs
-            .as_ref()
-            .is_some_and(|evidence| evidence.rule_version != here.rule_version)
-        {
-            theirs.push_str(&format!(
+        let here = self.evidence();
+        let theirs = self.theirs.as_ref().map(|theirs| &theirs.evidence);
+        let mut text = theirs.map_or_else(|| "Not known".to_owned(), Evidence::text);
+        if let Some(theirs) = theirs.filter(|theirs| theirs.rule_version != here.rule_version) {
+            text.push_str(&format!(
                 ". It counts with rule version {}, this computer with {}. Do not compare.",
-                self.theirs.as_ref().map_or(0, |e| e.rule_version),
-                here.rule_version
+                theirs.rule_version, here.rule_version
             ));
         }
-        [("This computer", here.text()), ("Your workspace", theirs)]
+        [("This computer", here.text()), ("Your workspace", text)]
+    }
+
+    /// The rule, the confidence and the money. What is not known says so.
+    pub fn details(&self) -> [(&'static str, String); 3] {
+        let here = self.evidence().rule_version;
+        let theirs = self.theirs.as_ref();
+        let rule = match theirs.map(|theirs| theirs.evidence.rule_version) {
+            Some(theirs) if theirs != here => {
+                format!("{here} on this computer, {theirs} in your workspace")
+            }
+            _ => here.to_string(),
+        };
+        let known = |confidence: Option<&str>| confidence.unwrap_or("not known").to_owned();
+        let confidence = format!(
+            "{} on this computer, {} in your workspace",
+            known(self.confidence()),
+            known(theirs.and_then(|theirs| theirs.confidence.as_deref()))
+        );
+        let impact = theirs.and_then(|theirs| theirs.usd_per_month).map_or_else(
+            || "Not known: this has no price".to_owned(),
+            |usd| format!("${usd:.2} a month"),
+        );
+        [
+            ("Rule version", rule),
+            ("Confidence", confidence),
+            ("Impact", impact),
+        ]
     }
 
     /// The suggestion with the program's own text.
@@ -503,7 +546,7 @@ impl Store {
                     .get::<_, Option<String>>(9)
                     .map_err(|_| ERROR)?
                     .and_then(|text| serde_json::from_str(&text).ok()),
-                here: unscanned(),
+                here: (unscanned(), None),
                 report: report.and_then(|text| serde_json::from_str(&text).ok()),
                 seq: row.get(7).map_err(|_| ERROR)?,
                 sent: row.get(8).map_err(|_| ERROR)?,
@@ -512,9 +555,9 @@ impl Store {
         Ok(entries)
     }
 
-    /// What the last scan counted for this ID.
-    pub fn counted(&self, id: &str) -> Result<Evidence, String> {
-        Ok(self.evidence(id)?.0)
+    /// What the last scan counted for this ID, and how sure that is.
+    pub fn counted(&self, id: &str) -> Result<(Evidence, Option<String>), String> {
+        self.evidence(id)
     }
 
     /// Brings every row of this ID up to date: the event, the file as it is now

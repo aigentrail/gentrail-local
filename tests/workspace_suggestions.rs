@@ -103,6 +103,9 @@ fn the_list_and_the_state_can_be_read_but_nothing_approved() {
         "claude-unchanged-retries  Claude Code · Avoid repeating failed commands",
         "Waiting for your review",
         "Your workspace: 9 matches, sessions not counted, 2026-11-26 to 2026-12-26, all agents together",
+        "Rule version: 1\n",
+        "Confidence: not known on this computer, high in your workspace\n",
+        "Impact: Not known: this has no price\n",
     ] {
         assert!(text.contains(words), "{text}");
     }
@@ -112,6 +115,15 @@ fn the_list_and_the_state_can_be_read_but_nothing_approved() {
     let value: Value = serde_json::from_slice(&json.stdout).unwrap();
     assert_eq!(value["suggestions"][0]["status"], "waiting");
     assert_eq!(value["suggestions"][0]["id"], "claude-unchanged-retries");
+    assert_eq!(
+        value["suggestions"][0]["rule_version"],
+        json!({"this_computer": 1, "workspace": 1})
+    );
+    assert_eq!(
+        value["suggestions"][0]["confidence"],
+        json!({"this_computer": null, "workspace": "high"})
+    );
+    assert_eq!(value["suggestions"][0]["usd_per_month"], Value::Null);
 
     for flag in ["--approve", "--apply", "--yes"] {
         assert!(
