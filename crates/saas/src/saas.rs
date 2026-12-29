@@ -67,7 +67,7 @@ use decide::{decide_prepared, unreachable_response};
 use engine::{SESSION_FOLDERS_MAX, agent::Agent, compressed, scope::Scope};
 use jsonl::{process_custom_jsonl_file, process_jsonl_file};
 use login::unix_now_secs;
-use retry::{ThrottleState, backoff_delay, batch_encoder, send_batch_with_retry};
+use retry::{Sent, ThrottleState, backoff_delay, batch_encoder, send_batch_with_retry};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use spans::{
@@ -173,6 +173,12 @@ pub struct HistoryImportReport {
     pub spans_submitted: usize,
     pub spans_accepted: usize,
     pub spans_rejected: usize,
+    /// Rejected spans that the server has from another person, or as another call.
+    #[serde(skip_serializing_if = "is_zero")]
+    pub spans_in_conflict: usize,
+    /// Session files with such spans. The next import sends them again.
+    #[serde(skip_serializing_if = "is_zero")]
+    pub sessions_in_conflict: usize,
     /// Submitted spans for which the collector supplied no persistence receipt.
     pub spans_unverified: usize,
     /// Present as a pair only when every batch has an exact write breakdown.
@@ -214,6 +220,16 @@ impl HistoryImportReport {
             summary.push_str(&format!(", {} incomplete", self.sessions_incomplete));
         }
         summary
+    }
+
+    /// Says which records the server refused, and what happened to the others.
+    pub fn conflict_summary(&self) -> Option<String> {
+        (self.spans_in_conflict > 0).then(|| {
+            format!(
+                "The server refused {} span(s) from {} session file(s) ({}), because it has them from another account or as another call. All other spans were sent. The next import sends these files again.",
+                self.spans_in_conflict, self.sessions_in_conflict, self.agent
+            )
+        })
     }
 
     /// Ingest acknowledgements describe storage, not dashboard freshness.

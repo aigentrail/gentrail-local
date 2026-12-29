@@ -2,13 +2,13 @@
 //! in-flight batches and tiny per-file checkpoints need to stay in memory.
 use super::{
     CHECKPOINT_FLUSH_EVERY_SESSIONS, CollectContext, CollectedImport, Connection, HistoryCoverage,
-    HistoryImportReport, HistoryImportState, ImportOptions, ImportProgress, SessionMeta,
+    HistoryImportReport, HistoryImportState, ImportOptions, ImportProgress, Sent, SessionMeta,
     ThrottleState, batch_encoder, bulk_http_agent, collect, epoch_scope_key, otlp_proto,
     progress::{SILENT_MS, Speed},
     receipts, save_import_state, send_batch_with_retry,
 };
 use std::{
-    collections::HashMap,
+    collections::{HashMap, HashSet},
     path::Path,
     sync::{
         Arc, Mutex, MutexGuard,
@@ -20,6 +20,10 @@ use std::{
 
 /// Keeps the clock running while the server is slow or files hold no usage.
 const PROGRESS_EVERY: Duration = Duration::from_millis(250);
+
+/// After so many refused records an import stops. Probably the whole history belongs
+/// to another account then, and looking for each record takes several requests.
+const REFUSED_MAX: usize = 100;
 
 struct Session {
     meta: SessionMeta,
@@ -36,6 +40,43 @@ struct Batch {
     span_count: usize,
     sessions: Vec<(Arc<Session>, usize)>,
     span_bytes: usize,
+}
+
+impl Batch {
+    /// Two halves in the same order, or `None` for a single record.
+    fn split(&mut self) -> Option<(Self, Self)> {
+        // The spans of one record share a trace ID and stay together.
+        let starts: Vec<_> = (0..self.spans.len())
+            .filter(|&at| at == 0 || self.spans[at - 1].trace_id != self.spans[at].trace_id)
+            .collect();
+        if starts.len() < 2 {
+            return None;
+        }
+        let at = starts[starts.len() / 2];
+        let second = self.spans.split_off(at);
+        let (mut left, mut sessions) = (at, [Vec::new(), Vec::new()]);
+        for (session, count) in std::mem::take(&mut self.sessions) {
+            let before = count.min(left);
+            left -= before;
+            for (part, count) in sessions.iter_mut().zip([before, count - before]) {
+                if count > 0 {
+                    part.push((Arc::clone(&session), count));
+                }
+            }
+        }
+        let half = |spans: Vec<otlp_proto::Span>, sessions| Self {
+            index: self.index,
+            span_count: spans.len(),
+            spans,
+            sessions,
+            span_bytes: 0,
+        };
+        let [first, last] = sessions;
+        Some((
+            half(std::mem::take(&mut self.spans), first),
+            half(second, last),
+        ))
+    }
 }
 
 #[derive(Default)]
@@ -79,6 +120,8 @@ pub(super) struct Writer {
     max_spans: usize,
     max_bytes: usize,
     batch: Batch,
+    /// The traces in `batch`.
+    traces: HashSet<Vec<u8>>,
     totals: Arc<Totals>,
     refusal: Option<String>,
 }
@@ -128,12 +171,17 @@ impl Writer {
             emitted += unit.len();
             // Never split an observation root from its tool span.
             let bytes: usize = unit.iter().map(|s| s.estimated_json_bytes() + 1).sum();
+            // A fork can copy the files of its subagents. Older servers take the two
+            // copies of a call for one only if they come in separate requests.
+            let copied = self.traces.contains(&unit[0].trace_id);
             if !self.batch.spans.is_empty()
-                && (self.batch.spans.len() + unit.len() > self.max_spans
+                && (copied
+                    || self.batch.spans.len() + unit.len() > self.max_spans
                     || self.batch.span_bytes + bytes > self.max_bytes)
             {
                 self.flush()?;
             }
+            self.traces.insert(unit[0].trace_id.clone());
             if let Some((current, n)) = self.batch.sessions.last_mut()
                 && Arc::ptr_eq(current, &session)
             {
@@ -153,6 +201,7 @@ impl Writer {
         if self.batch.spans.is_empty() {
             return Ok(());
         }
+        self.traces.clear();
         let mut batch = std::mem::take(&mut self.batch);
         batch.index = self.totals.batches.fetch_add(1, Ordering::AcqRel);
         self.sender
@@ -182,7 +231,20 @@ struct State {
     waiting_since: Option<Instant>,
     active_epoch: Option<u64>,
     epoch_reset: bool,
+    refused: usize,
+    /// Files with refused records, by path key.
+    refused_files: HashSet<String>,
     error: Option<String>,
+}
+
+impl State {
+    fn answer(&mut self, batch: &Batch) {
+        for (session, count) in &batch.sessions {
+            if session.unanswered.fetch_sub(*count, Ordering::AcqRel) == *count {
+                self.files_answered += 1;
+            }
+        }
+    }
 }
 
 pub(super) struct Upload<'a> {
@@ -283,15 +345,31 @@ impl Upload<'_> {
         Ok(())
     }
 
+    /// The server refused this record alone. Its file stays pending.
+    fn refuse(state: &mut State, batch: &Batch) -> Result<(), String> {
+        state.report.spans_submitted += batch.span_count;
+        state.report.spans_rejected += batch.span_count;
+        state.report.spans_in_conflict += batch.span_count;
+        state.answer(batch);
+        for (session, _) in &batch.sessions {
+            state.refused_files.insert(session.meta.path_key.clone());
+        }
+        state.report.sessions_in_conflict = state.refused_files.len();
+        state.refused += 1;
+        if state.refused >= REFUSED_MAX {
+            return Err(format!(
+                "The server refused {REFUSED_MAX} records, because it has them from another account or as other calls. Another account probably sent this history before"
+            ));
+        }
+        Ok(())
+    }
+
     fn record(
         &self,
         state: &mut State,
         batch: Batch,
         receipt: receipts::Receipt,
-        bytes: usize,
     ) -> Result<(), String> {
-        state.open_requests -= 1;
-        state.waiting_since = (state.open_requests > 0).then(Instant::now);
         // Detect server-side history resets mid-import before counting or
         // checkpointing the batch. Never persist a cursor without a verified
         // server trace epoch.
@@ -318,13 +396,13 @@ impl Upload<'_> {
             (Some(_), Some(_)) | (None, None) => {}
         }
         let report = &mut state.report;
+        let first = report.spans_accepted + report.spans_unverified == 0;
         report.spans_submitted += batch.span_count;
         report.spans_accepted += receipt.accepted;
         report.spans_rejected += receipt.rejected;
         report.spans_unverified += receipt.unverified;
-        report.compressed_bytes_sent += bytes;
         if let Some((created, replayed)) = receipt.writes
-            && (report.batches_sent == 0 || report.spans_created.is_some())
+            && (first || report.spans_created.is_some())
         {
             *report.spans_created.get_or_insert(0) += created;
             *report.spans_replayed.get_or_insert(0) += replayed;
@@ -332,12 +410,7 @@ impl Upload<'_> {
             report.spans_created = None;
             report.spans_replayed = None;
         }
-        report.batches_sent += 1;
-        for (session, count) in &batch.sessions {
-            if session.unanswered.fetch_sub(*count, Ordering::AcqRel) == *count {
-                state.files_answered += 1;
-            }
-        }
+        state.answer(&batch);
         // Partial success does not say *which* spans landed. Leave every
         // affected session pending, including any spanning multiple batches.
         if receipt.accepted != batch.span_count {
@@ -405,6 +478,7 @@ impl Upload<'_> {
             max_spans: self.options.batch_spans.clamp(1, 1000),
             max_bytes: max_bytes.saturating_sub(encoder.overhead_bytes()),
             batch: Batch::default(),
+            traces: HashSet::new(),
             totals: Arc::clone(&totals),
             refusal: self.refusal.clone(),
         };
@@ -413,31 +487,50 @@ impl Upload<'_> {
             let http = bulk_http_agent();
             while !throttle.abort.load(Ordering::Acquire) {
                 let next = receiver.lock().unwrap_or_else(|e| e.into_inner()).recv();
-                let Ok(mut batch) = next else { break };
-                let body = encoder.gzip(std::mem::take(&mut batch.spans))?;
-                {
-                    let mut state = lock();
-                    state.open_requests += 1;
-                    state.waiting_since.get_or_insert_with(Instant::now);
+                let Ok(batch) = next else { break };
+                // One refused record must not keep the others out, so a refused batch
+                // is sent again in halves until only that record is left.
+                let mut parts = vec![batch];
+                while let Some(mut batch) = parts.pop() {
+                    let body = encoder.gzip(&mut batch.spans)?;
+                    {
+                        let mut state = lock();
+                        state.open_requests += 1;
+                        state.waiting_since.get_or_insert_with(Instant::now);
+                    }
+                    let sent = send_batch_with_retry(
+                        &http,
+                        &trace_url,
+                        &auth,
+                        encoder.format(),
+                        &body,
+                        batch.span_count,
+                        batch.index,
+                        self.options,
+                        &throttle,
+                        || self.progress(&mut lock(), &totals, &throttle, true),
+                    )?;
+                    let mut guard = lock();
+                    let state = &mut *guard;
+                    if matches!(sent, Sent::Stopped) {
+                        return Ok(());
+                    }
+                    state.open_requests -= 1;
+                    state.waiting_since = (state.open_requests > 0).then(Instant::now);
+                    state.report.compressed_bytes_sent += body.len();
+                    match sent {
+                        Sent::Stopped => {}
+                        Sent::Answered(receipt) => self.record(state, batch, receipt)?,
+                        Sent::Conflict => match batch.split() {
+                            Some((first, second)) => parts.extend([second, first]),
+                            None => Self::refuse(state, &batch)?,
+                        },
+                    }
+                    if parts.is_empty() {
+                        state.report.batches_sent += 1;
+                    }
+                    self.progress(state, &totals, &throttle, throttle.is_throttled());
                 }
-                let Some(receipt) = send_batch_with_retry(
-                    &http,
-                    &trace_url,
-                    &auth,
-                    encoder.format(),
-                    &body,
-                    batch.span_count,
-                    batch.index,
-                    self.options,
-                    &throttle,
-                    || self.progress(&mut lock(), &totals, &throttle, true),
-                )?
-                else {
-                    break;
-                };
-                let mut guard = lock();
-                self.record(&mut guard, batch, receipt, body.len())?;
-                self.progress(&mut guard, &totals, &throttle, throttle.is_throttled());
             }
             Ok(())
         };
@@ -488,7 +581,9 @@ impl Upload<'_> {
                         "{error}. Import interrupted. Re-run to import cleanly."
                     ));
                 }
-                let retry = if self.options.resume && !self.options.reset_cursor {
+                let retry = if state.refused >= REFUSED_MAX {
+                    "Import with the account that sent it first."
+                } else if self.options.resume && !self.options.reset_cursor {
                     "Retry with the same options to resume."
                 } else {
                     "Retry without --reset-cursor or --no-resume to use saved progress."

@@ -452,7 +452,8 @@ impl BatchEncoder {
     }
 
     /// Encode and gzip typed spans directly without an intermediate JSON DOM.
-    pub(super) fn gzip(&self, spans: Vec<Span>) -> Result<Vec<u8>, String> {
+    /// Leaves the spans as they were, because the server can ask for smaller batches.
+    pub(super) fn gzip(&self, spans: &mut Vec<Span>) -> Result<Vec<u8>, String> {
         let payload = match self {
             Self::Json { prefix, suffix } => {
                 // Serialize into a single contiguous buffer before compressing so
@@ -461,22 +462,24 @@ impl BatchEncoder {
                     prefix.len() + suffix.len() + spans.len().saturating_mul(640),
                 );
                 buf.extend_from_slice(prefix);
-                serde_json::to_writer(&mut buf, &spans)
+                serde_json::to_writer(&mut buf, spans)
                     .map_err(|e| format!("encode OTLP spans: {e}"))?;
                 buf.extend_from_slice(suffix);
                 buf
             }
             Self::Protobuf { resource, scope } => {
-                let request = ExportTraceServiceRequest {
+                let mut request = ExportTraceServiceRequest {
                     resource_spans: vec![ResourceSpans {
                         resource: Some(resource.clone()),
                         scope_spans: vec![ScopeSpans {
                             scope: Some(scope.clone()),
-                            spans,
+                            spans: std::mem::take(spans),
                         }],
                     }],
                 };
-                prost::Message::encode_to_vec(&request)
+                let payload = prost::Message::encode_to_vec(&request);
+                *spans = std::mem::take(&mut request.resource_spans[0].scope_spans[0].spans);
+                payload
             }
         };
         let mut encoder = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::fast());

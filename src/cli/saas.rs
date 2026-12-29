@@ -488,6 +488,9 @@ fn sync_text(report: &gentrail_local::saas::HistoryImportReport) -> String {
 
 /// Accounts for every history file, and after a resume for every span.
 fn write_file_totals(report: &gentrail_local::saas::HistoryImportReport) -> Result<(), String> {
+    if let Some(line) = report.conflict_summary() {
+        write_output(format!("{line}\n").as_bytes())?;
+    }
     if let Some(line) = report.coverage.summary(&report.agent, report.dry_run) {
         write_output(format!("{line}\n").as_bytes())?;
     }

@@ -145,6 +145,18 @@ pub(super) fn batch_encoder(
     otlp_proto::BatchEncoder::new(format, resource, scope)
 }
 
+/// What the server says about a request with a record that it has from another
+/// person, or as another call. It stores none of the request then.
+const CONFLICT: &[u8] = b"trace identity conflict";
+
+pub(super) enum Sent {
+    Answered(receipts::Receipt),
+    /// The server refused the whole batch for one of its records.
+    Conflict,
+    /// Another request ended the import.
+    Stopped,
+}
+
 #[allow(clippy::too_many_arguments)]
 pub(super) fn send_batch_with_retry(
     http: &ureq::Agent,
@@ -157,10 +169,10 @@ pub(super) fn send_batch_with_retry(
     options: &ImportOptions,
     throttle: &ThrottleState,
     on_throttle: impl Fn(),
-) -> Result<Option<receipts::Receipt>, String> {
+) -> Result<Sent, String> {
     for attempt in 0..=options.max_retries {
         if !throttle.wait_if_paused() {
-            return Ok(None);
+            return Ok(Sent::Stopped);
         }
         let result = http
             .post(trace_url)
@@ -172,7 +184,7 @@ pub(super) fn send_batch_with_retry(
             Ok(mut resp) => {
                 let status = resp.status().as_u16();
                 if (200..300).contains(&status) {
-                    return receipts::read(&mut resp, span_count).map(Some);
+                    return receipts::read(&mut resp, span_count).map(Sent::Answered);
                 }
                 if status == 429 {
                     let retry_after = resp
@@ -203,7 +215,10 @@ pub(super) fn send_batch_with_retry(
                     on_throttle();
                     continue;
                 }
-                let _ = resp.body_mut().with_config().limit(16 * 1024).read_to_vec();
+                let body = resp.body_mut().with_config().limit(16 * 1024).read_to_vec();
+                if status == 409 && body.is_ok_and(|body| body.trim_ascii() == CONFLICT) {
+                    return Ok(Sent::Conflict);
+                }
                 if matches!(status, 408 | 500 | 502 | 503 | 504) {
                     if attempt >= options.max_retries {
                         return Err(format!(
@@ -214,7 +229,7 @@ pub(super) fn send_batch_with_retry(
                     throttle.retries.fetch_add(1, Ordering::AcqRel);
                     let delay = backoff_delay(options.retry_base_ms, attempt, batch_idx);
                     if !throttle.sleep_interruptible(delay) {
-                        return Ok(None);
+                        return Ok(Sent::Stopped);
                     }
                     continue;
                 }
@@ -230,7 +245,7 @@ pub(super) fn send_batch_with_retry(
                 throttle.retries.fetch_add(1, Ordering::AcqRel);
                 let delay = backoff_delay(options.retry_base_ms, attempt, batch_idx);
                 if !throttle.sleep_interruptible(delay) {
-                    return Ok(None);
+                    return Ok(Sent::Stopped);
                 }
             }
         }
