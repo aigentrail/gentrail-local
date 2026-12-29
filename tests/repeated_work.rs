@@ -794,6 +794,523 @@ fn the_same_task_for_the_same_subagent_is_found() {
     assert!(!finds(Omp, "repeated_delegation", batch("Other context")));
 }
 
+/// Newer versions of Claude Code can put the message about the end of a subagent
+/// into a reminder, below a note.
+#[test]
+fn a_subagent_of_claude_code_that_ends_in_the_background_is_found() {
+    const ASKS: &str = "Please do it again, I changed the file";
+    let notice = |id: &str, status: &str, result: &str| {
+        format!(
+            "<task-notification>\n<task-id>a1</task-id>\n<tool-use-id>{id}</tool-use-id>\n\
+             <status>{status}</status>\n<result>{result}</result>\n</task-notification>"
+        )
+    };
+    let frame = |text: &str| {
+        format!(
+            "[SYSTEM NOTIFICATION - NOT USER INPUT]\nThis is an automated background-task event, \
+             NOT a message from the user.\n\n{text}"
+        )
+    };
+    let reminder = |text: &str| format!("<system-reminder>\n{text}\n</system-reminder>");
+    let found = |status: &str, result: &str, message: &dyn Fn(String) -> String| {
+        finds(Claude, "repeated_delegation", |session| {
+            for _ in 0..2 {
+                let (name, input) = session.task_input("Explore", "Find the callers");
+                let id = session.call(name, input);
+                session.result(&id, false, "", json!({"status":"async_launched"}));
+                session.subagent(|session| session.other());
+                session.person(&message(notice(&id, status, result)));
+            }
+        })
+    };
+    let quotes = "It parses </task-notification> tags.";
+    let output = "\nRead the output file to retrieve the result: /made/up.output";
+    let transcript = "\nFull transcript available at: /made/up.output";
+    for result in ["Two callers.", quotes] {
+        for more in ["", output, transcript] {
+            assert!(found("completed", result, &|text| text + more));
+            assert!(found("completed", result, &|text| frame(&(text + more))));
+            assert!(found("completed", result, &|text| {
+                reminder(&frame(&(text + more)))
+            }));
+        }
+    }
+    for status in ["failed", "killed"] {
+        assert!(!found(status, "", &|text| reminder(&frame(&text))));
+    }
+    // The person wrote something in the same message.
+    for message in [
+        &|text: String| format!("{}\n{ASKS}", reminder(&frame(&text))) as String,
+        &|text: String| frame(&format!("{text}\n{ASKS}")),
+        &|text: String| frame(&format!("{ASKS}\n{text}")),
+        &|text: String| format!("[SYSTEM NOTIFICATION\n{ASKS}\n{text}"),
+    ] as [&dyn Fn(String) -> String; 4]
+    {
+        assert!(!found("completed", "", message));
+    }
+}
+
+/// The only call of a subagent can be the one that hands its report back. The
+/// report comes as a message of its own then.
+#[test]
+fn a_report_that_a_subagent_hands_back_is_no_new_request() {
+    const REPORT: &str = "[Subagent hand-back] The text below is the final report of a subagent \
+                          this session delegated to. The report follows:\n  Two callers.";
+    let text = |report: &str| {
+        format!(
+            "Another Claude session sent a message:\n<agent-message from=\"a1\">\n{report}\n\
+             </agent-message>"
+        )
+    };
+    let origin = json!({"kind":"peer","from":"a1","senderTaskId":"a1","body":REPORT});
+    let person = json!({"type":"user","message":{"role":"user","content":text(REPORT)}});
+    let mut hidden = person.clone();
+    hidden["isMeta"] = json!(true);
+    hidden["origin"] = origin.clone();
+    let queued = json!({"type":"attachment","attachment":{"type":"queued_command",
+        "commandMode":"prompt","isMeta":true,"origin":origin,"prompt":text(REPORT)}});
+    for (message, counts) in [
+        (None, true),
+        (Some(queued), true),
+        (Some(hidden), true),
+        // The person can paste such a text.
+        (Some(person), false),
+    ] {
+        for answered in [true, false] {
+            let found = finds(Claude, "repeated_delegation", |session| {
+                for _ in 0..2 {
+                    session.task_ended("Explore", "Find the callers", End::Done, |session| {
+                        let input = json!({"message":"Two callers."});
+                        let id = session.call("SubagentHandback", input);
+                        if answered {
+                            let output = "{\"success\":true}";
+                            session.result(&id, false, output, json!({"success":true}));
+                        }
+                    });
+                    if let Some(message) = &message {
+                        session.add(message.clone());
+                    }
+                }
+            });
+            assert_eq!(found, counts, "{answered} {message:?}");
+        }
+    }
+}
+
+/// Tools of the agents themselves, of a server and unknown ones aren't known to
+/// change a file of the project.
+#[test]
+fn a_tool_that_is_no_edit_is_no_change() {
+    let input = json!({"message":"a","file":"src/a.rs","path":"src/a.rs","content":"a"});
+    let claude = [
+        "Artifact",
+        "AskUserQuestion",
+        "CronCreate",
+        "CronDelete",
+        "CronList",
+        "EnterPlanMode",
+        "ExitPlanMode",
+        "Glob",
+        "Grep",
+        "LSP",
+        "ListAgents",
+        "ListMcpResourcesTool",
+        "Monitor",
+        "Read",
+        "ReadMcpResourceTool",
+        "ReportFindings",
+        "ScheduleWakeup",
+        "SendMessage",
+        "Skill",
+        "SubagentHandback",
+        "TaskCreate",
+        "TaskGet",
+        "TaskList",
+        "TaskOutput",
+        "TaskStop",
+        "TaskUpdate",
+        "TodoWrite",
+        "ToolSearch",
+        "WebFetch",
+        "WebSearch",
+        "mcp__made__up",
+        "SomethingNew",
+    ];
+    let omp = [
+        "ask",
+        "browser",
+        "fetch",
+        "find",
+        "grep",
+        "job",
+        "ls",
+        "lsp",
+        "read",
+        "recipe",
+        "todo",
+        "todo_write",
+        "web_search",
+        "yield",
+        "mcp__made__up",
+        "something_new",
+    ];
+    let edits = [
+        (Claude, "Edit"),
+        (Claude, "Write"),
+        (Claude, "MultiEdit"),
+        (Omp, "edit"),
+    ];
+    let harmless = claude.map(|name| (Claude, name)).into_iter();
+    let harmless = harmless.chain(omp.map(|name| (Omp, name)));
+    for ((agent, name), counts) in harmless
+        .map(|tool| (tool, true))
+        .chain(edits.map(|tool| (tool, false)))
+    {
+        let found = finds(agent, "repeated_delegation", |session| {
+            for _ in 0..2 {
+                session.task_ended("Explore", "Find the callers", End::Done, |session| {
+                    session.tool(name, input.clone(), "");
+                });
+            }
+        });
+        assert_eq!(found, counts, "{agent:?} {name}");
+    }
+}
+
+/// An edit shortly before and one shortly after say nothing about the time between.
+#[test]
+fn only_a_change_between_two_tasks_is_a_reason() {
+    for agent in [Claude, Omp] {
+        for (between, counts) in [(false, true), (true, false)] {
+            let found = finds(agent, "repeated_delegation", |session| {
+                session.edit(FILE, "let a = 1;", "let a = 2;");
+                session.task("Explore", "Find the callers");
+                if between {
+                    session.edit(FILE, "let c = 1;", "let c = 2;");
+                }
+                session.task("Explore", "Find the callers");
+                session.edit(FILE, "let b = 1;", "let b = 2;");
+            });
+            assert_eq!(found, counts, "{agent:?} {between}");
+        }
+    }
+}
+
+/// The main agent or the subagent runs a command.
+#[test]
+fn a_command_that_only_shows_something_is_no_change() {
+    const TASK: &str = "Find the callers";
+    for (command, counts) in [
+        ("git status", true),
+        ("git -C /work/made-up-shop log -5", true),
+        ("git --no-pager diff", true),
+        ("git --git-dir=/work/made-up-shop/.git log", true),
+        ("git -C . log 2>/dev/null | head -5", true),
+        ("git -C . log --format='%h <%ae>'", true),
+        ("git -C . log --format='%h > %ae' 2>&1", true),
+        ("git -C . log > /tmp/log.txt", true),
+        ("git -C . ls-files | xargs wc -l", true),
+        ("cd src && git -C . status && cargo test", true),
+        ("npx prettier -l .", true),
+        ("git log --format='%h <%ae>'", true),
+        ("git log --format='%h <%ae>' -5 | head", true),
+        ("git diff --output=f", true),
+        ("git remote -v", true),
+        ("git remote show origin", true),
+        ("git branch --show-current", true),
+        ("git tag -l", true),
+        ("git stash list", true),
+        ("git worktree list", true),
+        ("git reflog", true),
+        ("git name-rev HEAD", true),
+        ("git config --get user.name", true),
+        ("git config --global --list", true),
+        ("gofmt -l .", true),
+        ("cargo fmt --check", true),
+        ("prettier --check src", true),
+        ("echo '=> done'", true),
+        ("jq '.[]|select(.a > 5)' a.json", true),
+        ("cp src/a.py /private/tmp/a.py", true),
+        ("rg -n 'fn x() -> Result' src", true),
+        ("cd src && grep -n '=>' a.js", true),
+        ("git remote update", false),
+        ("git remote prune origin", false),
+        ("git remote -v update", false),
+        ("git config --unset x", false),
+        ("git config user.name Sam", false),
+        ("git fetch", false),
+        ("git -C /work/made-up-shop checkout main", false),
+        ("git status && git checkout x", false),
+        ("git --no-pager commit -m Text", false),
+        ("git -C . log 2>&1 >&2", true),
+        ("git -C . log &>\"/dev/null\"", true),
+        ("find . -name '*.go' | xargs gofmt -l", true),
+        ("fd -e go | xargs gofmt -l", true),
+        ("git -C . status && find . -name '*.go'", true),
+        ("git -C . log | sort -u | awk '{print $1}'", true),
+        ("git remote -v && gh pr view 5", true),
+        ("npx prettier --check . && npx eslint .", true),
+        ("cargo fmt --check && cargo clippy", true),
+        ("gofmt -l . | xargs gofmt -w", false),
+        ("find . -name '*.go' | xargs gofmt -w", false),
+        ("git -C . status && find . -name '*.go' -delete", false),
+        ("git -C . status && find . -execdir ./fix.sh {} +", false),
+        ("npx prettier --check . && npx eslint --fix .", false),
+        ("npx prettier --check . ; ruff check --fix .", false),
+        ("cargo fmt --check && cargo clippy --fix", false),
+        ("git -C . log | sort -o a.yml", false),
+        ("git -C . log | sort -uo a.yml", false),
+        ("git -C . log | awk '{print > \"a.yml\"}'", false),
+        ("git remote -v && gh pr checkout 5", false),
+        ("git remote -v && gh run download 5", false),
+        ("git -C . show 'HEAD:a.yml'>a.yml", false),
+        ("git -C . log 1>\"a.yml\"", false),
+        ("git -C . log &>\"a.yml\"", false),
+        ("git -C . log >& a.yml", false),
+        ("git -C . log >&a.yml", false),
+        ("npx prettier -l . | xargs npx prettier --write", false),
+        ("git -C . diff --name-only | xargs sed -i s/a/b/", false),
+        (
+            "git -C . diff --name-only | xargs -n 1 -P4 sed -i s/a/b/",
+            false,
+        ),
+        ("git ls-files | xargs sed -i s/a/b/", false),
+        ("git -C . diff --name-only | xargs ./fix.sh", false),
+        ("git -C . show HEAD:a.yml > a.yml", false),
+        ("git -C . show HEAD:a.yml >a.yml", false),
+        ("git -C . show HEAD:a.yml > \"a b.yml\"", false),
+        ("git -C . show HEAD:a.yml | tee a.yml", false),
+        ("bash -c 'git -C . show HEAD:a.yml' > a.yml", false),
+        ("git -C . diff --output=x", false),
+        ("git -C . log $(./make.sh)", false),
+        ("prettier a.json > b.json", false),
+        ("prettier -lw src", false),
+        ("git -c color.ui=never diff", false),
+        ("git -c alias.x='!sed -i s/a/b/ q' x", false),
+        ("git branch other", false),
+        ("git branch -d other", false),
+        ("git tag v1", false),
+        ("git stash", false),
+        ("git stash pop", false),
+        ("git reflog expire --all", false),
+        ("git worktree add ../other", false),
+        ("git unknown", false),
+        ("gofmt -w .", false),
+        ("gofmt -l -w .", false),
+        ("gofmt -w=true .", false),
+        ("cargo fmt", false),
+        ("prettier --write src", false),
+        ("sed -i s/a/b/ x.sql", false),
+    ] {
+        for agent in [Claude, Omp] {
+            for inside in [true, false] {
+                let found = finds(agent, "repeated_delegation", |session| {
+                    for _ in 0..2 {
+                        session.task_ended("Explore", TASK, End::Done, |session| {
+                            if inside {
+                                session.command(command, "");
+                            }
+                        });
+                        if !inside {
+                            session.command(command, "");
+                        }
+                    }
+                });
+                assert_eq!(found, counts, "{agent:?} {inside} {command}");
+            }
+        }
+    }
+}
+
+/// Only a command that is known to write a file is a reason to read it again.
+#[test]
+fn a_command_between_two_reads_is_rarely_a_reason() {
+    const PATH: &str = "/work/made-up-shop/db/view.sql";
+    let long = |file: &str, words: usize| {
+        let lines: String = (0..words).map(|word| format!("col_{word}\n")).collect();
+        format!("cat > {file} <<'EOF'\n{lines}EOF")
+    };
+    let large = text(LARGE);
+    let again = |agent: Agent, kind: &str, work: &dyn Fn(&mut Session)| {
+        finds(agent, kind, |session| {
+            for _ in 0..2 {
+                match kind {
+                    "later_reread" => session.read(PATH, &large),
+                    _ => session.search("total", &large),
+                }
+                session.other();
+                work(session);
+            }
+        })
+    };
+    let to_temporary = long("/private/tmp/n.txt", 600);
+    for agent in [Claude, Codex, Omp, Pi] {
+        for kind in ["later_reread", "later_repeated_search"] {
+            // The history of pi doesn't show which search it was.
+            if !again(agent, kind, &|_| {}) {
+                assert_eq!((agent, kind), (Pi, "later_repeated_search"));
+                continue;
+            }
+            for (command, counts) in [
+                ("curl 'http://localhost:3000/api?x=1'", true),
+                ("kubectl get pods --selector 'a=*'", true),
+                ("sed -n '1,9p' db/view.sql | head", true),
+                ("set -e; wc -l db/view.sql", true),
+                ("export A=1 && wc -l db/view.sql", true),
+                (&to_temporary, true),
+                ("echo '=> done'", true),
+                ("git log --format='%h <%ae>'", true),
+                ("jq '.[]|select(.a > 5)' a.json", true),
+                ("python3 -c 'print(1 > 0)'", true),
+                ("cp db/view.sql /private/tmp/view.sql", true),
+                ("git -C /work/made-up-shop log", true),
+                ("cat a.sql > db/view.sql", false),
+                ("bash -c 'cat a > db/view.sql'", false),
+                ("sed -i s/a/b/ db/view.sql", false),
+                ("perl -pi -e s/a/b/ db/view.sql", false),
+                ("git checkout -- db/view.sql", false),
+            ] {
+                let found = again(agent, kind, &|session| session.command(command, ""));
+                assert_eq!(found, counts, "{agent:?} {kind} {command}");
+            }
+        }
+    }
+    // What a subagent wrote is in its own file and isn't compared.
+    for agent in [Claude, Omp] {
+        assert!(again(agent, "later_reread", &|session| {
+            let prompt = format!("Write it {}", session.calls);
+            session.task_ended("Explore", &prompt, End::Done, |session| {
+                for file in 0..5 {
+                    session.command(&long(&format!("db/g{file}.txt"), 480), "");
+                }
+            });
+        }));
+    }
+}
+
+/// An edit of a file beside the project is a reason to read that file again, but
+/// not one in the project with the same name.
+#[test]
+fn an_edit_in_a_temporary_folder_changes_only_that_file() {
+    let large = text(LARGE);
+    for agent in [Claude, Codex, Omp, Pi] {
+        for (path, counts) in [
+            ("/tmp/view.sql", false),
+            ("/private/tmp/view.sql", false),
+            ("db/view.sql", true),
+        ] {
+            let found = finds(agent, "later_reread", |session| {
+                session.read(path, &large);
+                session.other();
+                session.edit("/tmp/view.sql", "let a = 1;", "let a = 2;");
+                session.read(path, &large);
+            });
+            assert_eq!(found, counts, "{agent:?} {path}");
+        }
+    }
+}
+
+/// An edit of omp can name its file in a header.
+#[test]
+fn a_header_names_a_file_in_a_temporary_folder() {
+    let large = text(LARGE);
+    for (file, counts) in [("/tmp/view.sql", false), ("/tmp/other.sql", true)] {
+        let found = finds(Omp, "later_reread", |session| {
+            session.read("/private/tmp/view.sql", &large);
+            session.other();
+            session.tool("edit", json!({"input":format!("[{file}#A1B2]\n1:x\n")}), "");
+            session.read("/private/tmp/view.sql", &large);
+        });
+        assert_eq!(found, counts, "{file}");
+    }
+}
+
+/// A password can be an argument. Not even a hash of a word may stay.
+#[test]
+fn no_word_of_a_command_is_kept() {
+    use sha2::{Digest, Sha256};
+    const SECRET: &str = "hunter2MadeUpSecret";
+    let home = tempfile::tempdir().unwrap();
+    for day in 0..2 {
+        let mut session = Session::new(Claude, &format!("s{day}"), day);
+        for command in [
+            format!("python3 up.py --password {SECRET}"),
+            format!("./up.sh {SECRET} > out.txt"),
+            format!("TOKEN={SECRET} make"),
+        ] {
+            session.command(&command, "");
+            session.subagent(|session| session.command(&command, ""));
+        }
+        // The last call has no result yet.
+        session.call("Bash", json!({"command":format!("./up.sh {SECRET}")}));
+        session.write(home.path());
+    }
+    let output = Command::new(support::gentrail_bin())
+        .args(["scan", "--json"])
+        .env_clear()
+        .env("HOME", home.path())
+        .env("PATH", "/usr/bin:/bin")
+        .env("GENTRAIL_CREDSTORE", "file")
+        .output()
+        .unwrap();
+    assert!(output.status.success());
+    let mut needles = vec![SECRET.as_bytes().to_vec()];
+    for input in [SECRET.to_owned(), format!("{SECRET}\0")] {
+        let digest = Sha256::digest(input.as_bytes());
+        let start: [u8; 8] = std::array::from_fn(|at| digest[at]);
+        needles.push(digest.to_vec());
+        for number in [u64::from_le_bytes(start), u64::from_be_bytes(start)] {
+            needles.push(number.to_string().into_bytes());
+        }
+    }
+    let (mut folders, mut files) = (vec![home.path().join(".gentrail")], 0);
+    while let Some(folder) = folders.pop() {
+        for entry in fs::read_dir(folder).unwrap() {
+            let path = entry.unwrap().path();
+            if path.is_dir() {
+                folders.push(path);
+                continue;
+            }
+            files += 1;
+            let bytes = fs::read(&path).unwrap();
+            for needle in &needles {
+                let found = bytes.windows(needle.len()).any(|part| part == needle);
+                assert!(!found, "{}", path.display());
+            }
+        }
+    }
+    assert!(files > 0);
+}
+
+/// People try things out in a temporary folder. Its files are the project then.
+#[test]
+fn a_project_in_a_temporary_folder_is_like_any_other() {
+    for agent in [Claude, Codex, Omp, Pi] {
+        let start = |session: &mut Session| {
+            session.project = "/private/tmp/shop";
+            session.records.clear();
+            session.header(&session.id.clone());
+            session.person("start");
+        };
+        for file in ["/private/tmp/shop/a.rs", "/tmp/shop/a.rs"] {
+            assert!(finds(agent, "edits_taken_back", |session| {
+                start(session);
+                session.edit(file, "let a = 1;", "let a = 2;");
+                session.edit(file, "let a = 2;", "let a = 1;");
+            }));
+        }
+        // Notes beside the project are still none of its files, but the file changed.
+        let large = text(LARGE);
+        assert!(!finds(agent, "edits_taken_back", |session| {
+            start(session);
+            session.read("/tmp/notes.txt", &large);
+            session.edit("/tmp/notes.txt", "let a = 1;", "let a = 2;");
+            session.edit("/tmp/notes.txt", "let a = 2;", "let a = 1;");
+            session.read("/tmp/notes.txt", &large);
+        }));
+    }
+}
+
 #[test]
 fn a_task_given_again_for_a_reason_is_not_counted() {
     const TASK: &str = "Find the callers";
@@ -977,6 +1494,27 @@ fn an_edit_that_puts_the_old_text_back_is_found() {
                 "",
             );
         }
+    }));
+}
+
+/// The same change, made and taken back twice in one session, counts twice.
+#[test]
+fn an_edit_can_be_taken_back_more_than_once() {
+    let found = sessions(Claude, 2, |session| {
+        for _ in 0..2 {
+            session.edit(FILE, "let a = 1;", "let a = 2;");
+            session.edit(FILE, "let a = 2;", "let a = 1;");
+        }
+    });
+    assert_eq!(found.len(), 1);
+    assert_eq!(found[0]["agents"][0]["times"], 4);
+    // The change stands at the end.
+    assert!(!finds(Claude, "edits_taken_back", |session| {
+        for _ in 0..2 {
+            session.edit(FILE, "let a = 1;", "let a = 2;");
+            session.edit(FILE, "let a = 2;", "let a = 1;");
+        }
+        session.edit(FILE, "let a = 1;", "let a = 2;");
     }));
 }
 

@@ -1,5 +1,5 @@
 use super::*;
-use crate::taxonomy::{CHANGE_GAP_MS, CHANGES_KEPT};
+use crate::taxonomy::CHANGES_KEPT;
 use serde_json::json;
 
 fn log(changes: impl IntoIterator<Item = i64>) -> Log {
@@ -21,11 +21,7 @@ fn no_change_is_lost(tc: hegel::TestCase) {
         .collect();
     let log = log(times.iter().copied());
     assert!(log.changes.len() <= CHANGES_KEPT);
-    assert!(
-        log.changes
-            .windows(2)
-            .all(|two| two[0].1 + CHANGE_GAP_MS < two[1].0)
-    );
+    assert!(log.changes.windows(2).all(|two| two[0].1 < two[1].0));
     for at in times {
         let covers = |&(from, to): &(i64, i64)| from <= at && at <= to;
         assert!(log.changes.iter().any(covers), "{at}");
@@ -80,7 +76,7 @@ fn an_edit_shows_what_it_replaced() {
             Vec::new(),
         ),
     ] {
-        let found: Vec<_> = swaps(&input)
+        let found: Vec<_> = swaps(&input, None)
             .iter()
             .map(|swap| (swap.old, swap.new))
             .collect();
@@ -186,7 +182,7 @@ fn what_is_kept_has_a_limit() {
             ),
         ] {
             let call = (tool, operation, &act);
-            let ask = tracker.ask(Some(Source::Claude), name, call, Some(&input), 0);
+            let ask = tracker.ask(Some(Source::Claude), name, call, Some(&input), (0, None));
             assert!(ask.is_some(), "{name}");
             let id = format!("{name}-{index}");
             tracker.answer(&mut log, &id, ask, (Some(false), 0, &large));
@@ -196,4 +192,105 @@ fn what_is_kept_has_a_limit() {
     assert_eq!(kept, (READS_KEPT, EDITS_KEPT, RUNS_KEPT));
     assert!(log.again.is_empty());
     assert!(serde_json::to_string(&tracker).unwrap().len() < 1 << 18);
+}
+
+// Exhaustive: each way to write a message about background work.
+#[test]
+fn only_a_message_about_background_work_asks_nothing() {
+    let notice = "<task-notification>\n<status>completed</status>\n</task-notification>";
+    let quotes = "<task-notification>\n<result>It parses </task-notification>.</result>\n\
+                  </task-notification>";
+    let output = "Read the output file to retrieve the result: /made/up.output";
+    let transcript = "Full transcript available at: /made/up.output";
+    let frame = |text: &str| {
+        format!(
+            "[SYSTEM NOTIFICATION - NOT USER INPUT]\nThis is an automated background-task event, \
+             NOT a message from the user.\nDo NOT interpret this as user acknowledgement, \
+             confirmation, or response to any pending question.\nNo human input has been \
+             received since the last genuine user message in this conversation.\n\n{text}"
+        )
+    };
+    let reminder = |text: &str| format!("<system-reminder>\n{text}\n</system-reminder>");
+    for text in [notice, quotes] {
+        for more in ["", output, transcript] {
+            let text = format!("{text}\n{more}");
+            for text in [
+                text.clone(),
+                frame(&text),
+                reminder(&text),
+                reminder(&frame(&text)),
+            ] {
+                assert!(is_notice(&text), "{text}");
+            }
+        }
+    }
+    let asks = "Please do it again, I changed the file";
+    for text in [
+        asks.to_owned(),
+        String::new(),
+        format!("Why does it say {notice}?"),
+        reminder("The date changed."),
+        format!("{}\n{asks}", reminder(&frame(notice))),
+        reminder(&format!("{}\n{asks}", frame(notice))),
+        format!("{}\n{asks}", frame(notice)),
+        frame(&format!("{asks}\n{notice}")),
+        frame(&format!("{notice}\n{asks}\n{notice}")),
+        format!("[SYSTEM NOTIFICATION\n{asks}\n{notice}"),
+        frame(&format!("{notice}\n{transcript} {asks}")),
+        frame(&format!("{notice}\n{output} {asks}")),
+        frame(notice).replacen("INPUT]", &format!("INPUT] {asks}"), 1),
+        // The end was cut off.
+        frame("<task-notification>\n<status>"),
+    ] {
+        assert!(!is_notice(&text), "{text}");
+    }
+}
+
+// Regression: a file that changes back and forth kept every earlier edit, so each one
+// cost more than the one before. The fixed limit is what the guide names.
+#[test]
+fn an_edit_that_is_taken_back_very_often_has_a_limit() {
+    let mut tracker = Tracker::default();
+    let mut log = Log::default();
+    for index in 0..4000 {
+        let texts = ["let a = 1;", "let a = 2;"];
+        let input = json!({"file_path": "/work/a.rs",
+            "old_string": texts[index % 2], "new_string": texts[(index + 1) % 2]});
+        let call = (
+            ToolClass::Write,
+            Operation::Edit,
+            &Act::Edit { docs: false },
+        );
+        let ask = tracker.ask(Some(Source::Claude), "Edit", call, Some(&input), (0, None));
+        tracker.answer(&mut log, &index.to_string(), ask, (Some(false), 0, ""));
+        assert!(log.again.len() <= EARLIER_KEPT + 1);
+    }
+    assert_eq!(log.again.len(), EARLIER_KEPT + 1);
+}
+
+// Regression: edits of a project in a temporary folder were ignored. macOS names the
+// same folder with and without `/private`.
+#[test]
+fn a_project_in_a_temporary_folder_is_no_scratch() {
+    let project = "/private/tmp/shop";
+    for (path, project, scratch) in [
+        ("/private/tmp/shop/a.rs", Some(project), false),
+        ("/tmp/shop/a.rs", Some(project), false),
+        ("/private/tmp/shop/a.rs", Some("/tmp/shop/"), false),
+        ("/private/tmp/shopping/a.rs", Some(project), true),
+        ("/tmp/note.md", Some(project), true),
+        ("/tmp/note.md", Some("/work/shop"), true),
+        ("/tmp/note.md", Some("/tmp"), false),
+        ("/tmp/note.md", Some("/private/tmp"), false),
+        ("/tmp/note.md", Some("/"), true),
+        ("/tmp/note.md", None, true),
+        ("/work/shop/a.rs", None, false),
+    ] {
+        let root = project.and_then(Root::of);
+        assert_eq!(
+            is_scratch(path, root.as_ref()),
+            scratch,
+            "{path} {project:?}"
+        );
+    }
 }

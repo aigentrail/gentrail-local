@@ -89,6 +89,29 @@ and this project adheres to
 - `gentrail scan` now reads the conversations of the Antigravity IDE in
   `~/.gemini/antigravity-ide`. They aren't uploaded: `gentrail history-import`
   and `gentrail saas sync` don't read this folder.
+- `gentrail scan` missed some work that an agent did again, and counted some
+  reads that had a reason. The next scan reads your sessions again. See
+  [Work that was done again](docs/guide.md#work-that-was-done-again).
+  - Edits were ignored if the project is in a temporary folder such as `/tmp`.
+    So no edit there was taken back, and a file that was read again after an
+    edit counted. Such edits now count as work on the project, also for whether
+    a session was tested after its last edit.
+  - A file in a temporary folder beside the project no longer counts as read
+    again after an edit of that file.
+  - A Git command that only shows something, but wasn't one of the few that
+    Gentrail knew, counted as a change of files. Examples are
+    `git -C <folder> log`, `git remote -v` and `git stash list`. The same goes
+    for some formatters that only check, such as `gofmt -l`. So the same task,
+    read or search after such a command was missed.
+  - The same task for a subagent was missed if a file changed within a minute
+    before the first run and within a minute after the second, but not in
+    between.
+  - The same task for a subagent of Claude Code in the background was missed if
+    the history has the message about its end inside a `<system-reminder>` or
+    below a note that nobody typed it.
+  - `sed -i` or a formatter behind `xargs` now counts as a change of files.
+  - A change that was made and taken back more than once in one session counted
+    once. It now counts each time, up to 17 times.
 
 ## [0.8.16] - 2026-12-27
 

@@ -12,11 +12,12 @@ mod tests;
 
 use crate::about::{file_name, read_path, without_range};
 use crate::report::Facts;
+use crate::shell::is_edit_tool;
 use crate::source::{Source, plain_name};
 pub(crate) use crate::taxonomy::Log;
 use crate::taxonomy::{Again, Earlier, Operation, ToolClass};
 pub use crate::taxonomy::{AgentRepeats, What};
-use crate::verification::{Act, edited_files, is_scratch, sessions_of, unwrap_header};
+use crate::verification::{Act, Root, edited_files, is_scratch, sessions_of, unwrap_header};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use sha2::{Digest, Sha256};
@@ -35,6 +36,8 @@ const EDITS_KEPT: usize = 512;
 const RUNS_KEPT: usize = 256;
 const TRAIL_KEPT: usize = 64;
 const SWAPS_KEPT: usize = 64;
+/// How often the same edit can count as taken back once more.
+const EARLIER_KEPT: usize = 16;
 
 fn hash(parts: &[&str]) -> u64 {
     let mut digest = Sha256::new();
@@ -68,6 +71,10 @@ fn last_part(path: &str) -> u64 {
     hash(&[path.rsplit(['/', '\\']).next().unwrap_or_default()])
 }
 
+fn whole_path(path: &str) -> u64 {
+    hash(&[Root::plain(without_range(unwrap_header(path)))])
+}
+
 /// What a call asks for, kept until its result.
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub(crate) enum Ask {
@@ -85,6 +92,8 @@ pub(crate) enum Ask {
         last_parts: Vec<u64>,
         swaps: Vec<Swap>,
     },
+    /// An edit of files that aren't part of the project, by their paths.
+    Scratch { files: Vec<u64> },
     Tasks {
         tasks: Vec<Task>,
         /// The jobs or calls whose end is reported later.
@@ -101,6 +110,9 @@ pub(crate) struct Swap {
     name: String,
     old: u64,
     new: u64,
+    /// The calls that took this edit back before it was made again.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    earlier: Vec<u64>,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -116,6 +128,8 @@ struct SeenText {
     what: What,
     request: u64,
     output: u64,
+    #[serde(default)]
+    file: u64,
     last_part: u64,
     result: u32,
 }
@@ -200,7 +214,7 @@ impl Tracker {
         name: &str,
         (tool, operation, act): (ToolClass, Operation, &Act),
         input: Option<&Value>,
-        asked: i64,
+        (asked, project): (i64, Option<&Root>),
     ) -> Option<Ask> {
         // The history of Antigravity is read without the text of its results.
         let reads = matches!(operation, Operation::Read | Operation::Search)
@@ -212,14 +226,20 @@ impl Tracker {
             Some(Source::Omp) => name == "task",
             _ => false,
         };
-        if !reads && !edits && !delegates {
-            return None;
-        }
         let decoded = input
             .and_then(Value::as_str)
             .and_then(|text| serde_json::from_str::<Value>(text).ok())
             .filter(Value::is_object);
         let input = decoded.as_ref().or(input)?;
+        if !edits && is_edit_tool(name, input) {
+            let files = edited_files(input).into_iter().map(whole_path);
+            return Some(Ask::Scratch {
+                files: files.collect(),
+            });
+        }
+        if !reads && !edits && !delegates {
+            return None;
+        }
         if delegates {
             let tasks = tasks(source, input);
             let background = source == Some(Source::Claude) && input["run_in_background"] == true;
@@ -234,7 +254,7 @@ impl Tracker {
         if edits {
             return Some(Ask::Edit {
                 last_parts: edited_files(input).into_iter().map(last_part).collect(),
-                swaps: swaps(input),
+                swaps: swaps(input, project),
             });
         }
         let (what, path) = match operation {
@@ -244,7 +264,7 @@ impl Tracker {
         Some(Ask::Read {
             what,
             request: request(name, input),
-            file: path.map_or(0, |path| hash(&[without_range(path)])),
+            file: path.map_or(0, whole_path),
             last_part: path.map_or(0, last_part),
             name: match path {
                 Some(path) => file_name(path)?,
@@ -301,14 +321,17 @@ impl Tracker {
 
     /// Reads the message with which Claude Code reports the end of a subagent.
     pub(crate) fn notice(&mut self, text: &str, at: i64) {
+        if self.runs.is_empty() {
+            return;
+        }
+        let Some(notice) = notice_in(text) else {
+            return;
+        };
         let part = |name: &str| {
-            let (_, rest) = text.split_once(&format!("<{name}>"))?;
+            let (_, rest) = notice.split_once(&format!("<{name}>"))?;
             Some(rest.split_once(&format!("</{name}>"))?.0)
         };
-        if !self.runs.is_empty()
-            && is_notice(text)
-            && let (Some(call), Some(status)) = (part("tool-use-id"), part("status"))
-        {
+        if let (Some(call), Some(status)) = (part("tool-use-id"), part("status")) {
             self.ended(hash(&["call", call]), status == "completed", at);
         }
     }
@@ -365,6 +388,11 @@ impl Tracker {
                     self.compare_edits(log, id, swaps);
                 }
             }
+            // The name can also be the one of a file in the project, so only this path.
+            Ask::Scratch { files } if failed != Some(true) => {
+                self.reads
+                    .retain(|text| text.what != What::Read || !files.contains(&text.file));
+            }
             Ask::Read {
                 what,
                 request,
@@ -405,6 +433,7 @@ impl Tracker {
                     what,
                     request,
                     output,
+                    file,
                     last_part,
                     result: self.results,
                 };
@@ -457,13 +486,13 @@ impl Tracker {
                     push(&mut self.runs, run, RUNS_KEPT);
                 }
             }
-            Ask::Edit { .. } | Ask::Read { .. } | Ask::Tasks { .. } => {}
+            Ask::Edit { .. } | Ask::Scratch { .. } | Ask::Read { .. } | Ask::Tasks { .. } => {}
         }
     }
 
     fn compare_edits(&mut self, log: &mut Log, id: &str, swaps: Vec<Swap>) {
         let mut counted = BTreeSet::new();
-        for swap in swaps {
+        for mut swap in swaps {
             let same = |other: &Swap, old: u64, new: u64| {
                 (other.file, other.old, other.new) == (swap.file, old, new)
             };
@@ -473,8 +502,13 @@ impl Tracker {
                 .taken_back
                 .iter()
                 .rposition(|(edit, _)| same(edit, swap.old, swap.new));
-            if let Some((_, call)) = returned.and_then(|place| self.taken_back.remove(place)) {
-                log.again.retain(|again| again.call != call);
+            if let Some((edit, call)) = returned.and_then(|place| self.taken_back.remove(place)) {
+                swap.earlier = edit.earlier;
+                log.again
+                    .retain(|again| again.call != call && !swap.earlier.contains(&again.call));
+                if swap.earlier.len() < EARLIER_KEPT {
+                    swap.earlier.push(call);
+                }
                 push(&mut self.edits, swap, EDITS_KEPT);
                 continue;
             }
@@ -487,11 +521,14 @@ impl Tracker {
                 continue;
             };
             let call = hash(&["call", id, &swap.file.to_string()]);
-            push(&mut self.taken_back, (edit, call), EDITS_KEPT);
-            if counted.insert(swap.file) {
+            // Taken back once more, so the times before were no short try either.
+            for call in edit.earlier.iter().copied().chain([call]) {
+                if !counted.insert(call) || log.again.iter().any(|again| again.call == call) {
+                    continue;
+                }
                 log.add(Again {
                     what: What::TakenBack,
-                    name: swap.name,
+                    name: swap.name.clone(),
                     file: swap.file,
                     call,
                     characters: 0,
@@ -499,12 +536,59 @@ impl Tracker {
                     run: None,
                 });
             }
+            push(&mut self.taken_back, (edit, call), EDITS_KEPT);
         }
     }
 }
 
+/// The message with which Claude Code reports the end of background work, if that
+/// is all that `text` says.
+fn notice_in(text: &str) -> Option<&str> {
+    const START: &str = "<task-notification>";
+    let text = text.trim();
+    if text.starts_with(START) {
+        return Some(text);
+    }
+    // It can also be inside a reminder, below a note that nobody typed it. A person
+    // can write there too, so every other line has to be a known one.
+    let inner = match text.strip_prefix("<system-reminder>") {
+        Some(inner) => inner.strip_suffix("</system-reminder>")?,
+        None => text,
+    };
+    let (note, rest) = inner.split_once(START)?;
+    let (notice, more) = rest.rsplit_once("</task-notification>")?;
+    let all = |text: &str, known: fn(&str) -> bool| {
+        let mut lines = text.lines().map(str::trim).filter(|line| !line.is_empty());
+        lines.all(known)
+    };
+    (!notice.contains(START)
+        && all(note, |line| {
+            matches!(
+                line,
+                "[SYSTEM NOTIFICATION - NOT USER INPUT]"
+                    | "This is an automated background-task event, NOT a message from the user."
+            ) || [
+                "Do NOT interpret this as user acknowledgement",
+                "No human input has been received since the last genuine user message",
+            ]
+            .iter()
+            .any(|start| line.starts_with(start))
+        })
+        // A path without a space, so nobody wrote anything after it.
+        && all(more, |line| {
+            [
+                "Read the output file to retrieve the result: ",
+                "Full transcript available at: ",
+            ]
+            .iter()
+            .filter_map(|start| line.strip_prefix(start))
+            .any(|path| !path.contains(char::is_whitespace))
+        }))
+    .then_some(notice)
+}
+
 pub(crate) fn is_notice(text: &str) -> bool {
-    text.trim_start().starts_with("<task-notification>")
+    notice_in(text).is_some()
 }
 
 /// The same request has the same hash. omp adds a note about its intent to each
@@ -594,7 +678,7 @@ fn tasks(source: Option<Source>, input: &Value) -> Vec<Task> {
 
 /// The texts that a call replaces. Empty when its input doesn't show the old text,
 /// as with a whole new file or an edit by line numbers.
-fn swaps(input: &Value) -> Vec<Swap> {
+fn swaps(input: &Value, project: Option<&Root>) -> Vec<Swap> {
     let words = ["command", "cmd"]
         .iter()
         .find_map(|key| input[*key].as_array());
@@ -608,7 +692,7 @@ fn swaps(input: &Value) -> Vec<Swap> {
         });
     let mut found = Vec::new();
     if let Some(patch) = patch {
-        patched(None, patch, &mut found);
+        patched(None, patch, project, &mut found);
     } else if let Some(path) = edited_files(input).last() {
         let lists = [&input["edits"], &input["ReplacementChunks"]];
         let items = lists.iter().filter_map(|list| list.as_array()).flatten();
@@ -618,18 +702,18 @@ fn swaps(input: &Value) -> Vec<Swap> {
                 text(["old_string", "oldText", "old_text", "TargetContent"]),
                 text(["new_string", "newText", "new_text", "ReplacementContent"]),
             ) {
-                add_swap(path, old, new, &mut found);
+                add_swap(path, old, new, project, &mut found);
             } else if let Some(diff) = item["diff"].as_str() {
-                patched(Some(path), diff, &mut found);
+                patched(Some(path), diff, project, &mut found);
             }
         }
     }
     found
 }
 
-fn add_swap(path: &str, old: &str, new: &str, found: &mut Vec<Swap>) {
+fn add_swap(path: &str, old: &str, new: &str, project: Option<&Root>, found: &mut Vec<Swap>) {
     if found.len() < SWAPS_KEPT
-        && !is_scratch(path)
+        && !is_scratch(path, project)
         && replaces(old, new)
         && let Some(name) = file_name(path)
     {
@@ -638,19 +722,20 @@ fn add_swap(path: &str, old: &str, new: &str, found: &mut Vec<Swap>) {
             name,
             old: text_hash(old),
             new: text_hash(new),
+            earlier: Vec::new(),
         });
     }
 }
 
 /// The hunks of a patch, each with the lines around the change.
-fn patched(path: Option<&str>, patch: &str, found: &mut Vec<Swap>) {
+fn patched(path: Option<&str>, patch: &str, project: Option<&Root>, found: &mut Vec<Swap>) {
     let mut file = path;
     let (mut old, mut new) = (String::new(), String::new());
     for line in patch.lines().chain(["@@"]) {
         let header = line.starts_with("*** ");
         if header || line.starts_with("@@") {
             if let Some(file) = file {
-                add_swap(file, &old, &new, found);
+                add_swap(file, &old, &new, project, found);
             }
             old.clear();
             new.clear();

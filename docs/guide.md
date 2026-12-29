@@ -408,9 +408,12 @@ What doesn't count, because there can be a good reason:
 - A read or search after the agent summarized the conversation or you went back
   to an earlier point, because the model no longer had the text. The same large
   read twice in a row is only in the suggestion about it.
+- Taking back an edit of a file in a temporary folder, unless the project itself
+  is there.
 - An edit that only added lines, such as a debug message, and one that was taken
   back for a while and then made again, such as to see a test fail. If the edit
   isn't made again, Gentrail can't tell a test from a change of mind.
+- More than 17 times that the same edit was taken back in one session.
 
 What Gentrail can't see:
 
@@ -421,6 +424,8 @@ What Gentrail can't see:
 - An edit of a whole file, by line numbers or by a shell command doesn't show
   the old text. This includes omp's edits by line tags.
 - A program that the agent ran can change files without a trace in the history.
+- A subagent's edits, and commands such as `cp` or `tee`, don't count as a
+  reason to read a file again, so the count of these reads can be too high.
 - omp empties older results of the same read in its history, and newer versions
   of Claude Code answer a second read of an unchanged file with a short note.
   The counts for these can be too low. Claude Code can also remove old results
