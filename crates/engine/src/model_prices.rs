@@ -62,6 +62,8 @@ fn parse_row(line: &'static str) -> Option<(&'static str, ModelPrice)> {
 }
 
 const HAIKU: &str = "claude-haiku-5-5";
+/// How OpenRouter writes [`HAIKU`].
+const HAIKU_DOTTED: &str = "claude-haiku-5.5";
 /// Marks a call as one with a long prompt in the name of its model.
 const LONG_PROMPT_TAG: &str = ":long-prompt";
 /// The key for the calls of [`HAIKU`] with more prompt tokens than
@@ -77,13 +79,50 @@ const HAIKU_LONG_PROMPT_PRICE: ModelPrice = ModelPrice {
     cache_write: 0.625,
 };
 
+/// Prices that models.dev doesn't have. Workspaces have the same ones.
+const EXTRA_PRICES: &[(&str, ModelPrice)] = &[
+    // <https://platform.claude.com/docs/en/about-claude/pricing> (read 2026-12-29).
+    (
+        "claude-mythos-5-1",
+        ModelPrice {
+            input: 10.0,
+            output: 50.0,
+            cache_read: 0.25,
+            cache_write: 12.5,
+        },
+    ),
+    (
+        "claude-mythos-5-2",
+        ModelPrice {
+            input: 8.0,
+            output: 40.0,
+            cache_read: 0.2,
+            cache_write: 10.0,
+        },
+    ),
+    // Grok 4.7 Fast costs twice the rates of Grok 4.7 and is only sold in Grok
+    // Build: <https://docs.x.ai/developers/pricing> (read 2026-12-29). As for
+    // `grok-4.7`, the page's higher rates for prompts of 200K tokens and more
+    // (6, 18 and 1.50) are not applied, so such calls are priced low.
+    (
+        "grok-4.7-fast",
+        ModelPrice {
+            input: 4.0,
+            output: 12.0,
+            cache_read: 1.0,
+            cache_write: 0.0,
+        },
+    ),
+];
+
 pub fn as_of() -> &'static str {
     table().as_of
 }
 
 /// A route puts these around a model name. What is left after removing them must
 /// be in the table exactly. Never list a part that changes the model or its
-/// price, such as `:free`, `-fast` or `:thinking`.
+/// price, such as `:free`, `-fast` or `:thinking`. A thinking level stays in the
+/// name and is only left out to find the price (see [`THINKING_LEVELS`]).
 const ROUTE_PREFIXES: &[&str] = &[
     // Routes and coding-agent providers.
     "openrouter/",
@@ -149,9 +188,9 @@ pub fn normalize(raw: &str) -> String {
     name.to_owned()
 }
 
-/// Whether a name without routes is [`HAIKU`], which OpenRouter writes with a dot.
+/// Whether a name without routes is [`HAIKU`].
 fn is_haiku(name: &str) -> bool {
-    name == HAIKU || name == "claude-haiku-5.5"
+    name == HAIKU || name == HAIKU_DOTTED
 }
 
 /// The model without the mark for a long prompt, which is no model of its own.
@@ -189,12 +228,49 @@ fn strip_date(name: &str) -> Option<&str> {
     })
 }
 
-/// Old model names and the ones their vendor serves them as now. Add a name only
-/// when the vendor says so.
+/// Other names of a model and the ones their vendor serves it as now. Add a name
+/// only when the vendor says so, or with the evidence as it is.
 const RENAMED: &[(&str, &str)] = &[
     // https://ai.google.dev/gemini-api/docs/changelog, March 9, 2026.
     ("gemini-3-pro-preview", "gemini-3.1-pro-preview"),
+    // Google has not said this. Its pages only have gemini-helium, the one Helium
+    // model, and count it as a Gemini 4 model
+    // (https://ai.google.dev/gemini-api/docs/caching). Two hosts on
+    // https://models.dev call it gemini-4-helium, with Google's release date: ofox,
+    // as another name of google/gemini-helium, and nano-gpt, at Google's price.
+    // Read 2026-12-29.
+    ("gemini-4-helium", "gemini-helium"),
 ];
+
+/// The ends of a model name that only say how much the model thinks, by the start
+/// of the name. More thinking is more output tokens, each at the same price. Add a
+/// vendor only when a public page says that these are levels, never `-fast` or
+/// `-tiered`. Read 2026-12-29:
+/// - <https://antigravity.google/docs/models> has `gemini-helium-xhigh`, and
+///   <https://antigravity.google/docs/business/models> has
+///   `claude-opus-5-5-<level>` with low, medium, high and max.
+/// - <https://ai.google.dev/gemini-api/docs/thinking> adds minimal for Gemini, and
+///   <https://platform.claude.com/docs/en/build-with-claude/effort> xhigh for Claude.
+const THINKING_LEVELS: &[(&str, &[&str])] = &[
+    (
+        "gemini-",
+        &["-minimal", "-low", "-medium", "-high", "-xhigh"],
+    ),
+    ("claude-", &["-low", "-medium", "-high", "-xhigh", "-max"]),
+];
+
+/// The name without its thinking level, or `None` for a name without one. Haiku 5.5
+/// is left out: its price depends on the prompt, which is only looked at under its
+/// own name, and no page has it with a level.
+fn without_thinking_level(name: &str) -> Option<&str> {
+    let (_, levels) = THINKING_LEVELS
+        .iter()
+        .find(|(vendor, _)| name.starts_with(vendor))?;
+    levels
+        .iter()
+        .find_map(|level| name.strip_suffix(level))
+        .filter(|model| !model.starts_with(HAIKU) && !model.starts_with(HAIKU_DOTTED))
+}
 
 /// Whether a model bills image or audio output at another rate than text output.
 /// `Tokens` has one output count and the table only the text rate, which can be
@@ -211,6 +287,9 @@ fn find_exact(key: &str) -> Option<ModelPrice> {
     if key == HAIKU_LONG_PROMPT {
         return Some(HAIKU_LONG_PROMPT_PRICE);
     }
+    if let Some((_, price)) = EXTRA_PRICES.iter().find(|(name, _)| *name == key) {
+        return Some(*price);
+    }
     let prices = &table().prices;
     prices
         .binary_search_by_key(&key, |(k, _)| *k)
@@ -223,16 +302,20 @@ fn find_exact(key: &str) -> Option<ModelPrice> {
 
 /// Look up list pricing for `model`, trying exact normalized key first and then
 /// dot/dash version alternates (e.g. `claude-sonnet-4.6` <-> `claude-sonnet-4-6`).
-/// `None` for a model whose output has several rates.
+/// `None` for a model whose output has several rates. A name that ends in a thinking
+/// level has the price of the model, unless the whole name has a price of its own.
 pub fn lookup(model: &str) -> Option<ModelPrice> {
-    let mut norm = normalize(model);
-    if has_mixed_output(&norm) {
+    let name = normalize(model);
+    if has_mixed_output(&name) {
         return None;
     }
-    if let Some((_, name)) = RENAMED.iter().find(|(old, _)| *old == norm) {
-        norm = (*name).to_owned();
-    }
-    if let Some(p) = find_exact(&norm) {
+    find_name(&name).or_else(|| find_name(without_thinking_level(&name)?))
+}
+
+fn find_name(name: &str) -> Option<ModelPrice> {
+    let renamed = RENAMED.iter().find(|(other, _)| *other == name);
+    let norm = renamed.map_or(name, |(_, now)| now);
+    if let Some(p) = find_exact(norm) {
         return Some(p);
     }
     if norm.contains('.')
@@ -474,6 +557,31 @@ mod tests {
             "azure/claude-fable-5-2-fast",
             "us.anthropic.claude-opus-5-6-fast",
             "openai/gpt-5.6-sol-pro",
+            // Faster versions, also with a thinking level.
+            "grok-4.6-fast",
+            "claude-opus-5-5-high-fast",
+            "claude-opus-5-5-fast-high",
+            "gemini-helium-fast",
+            // No public page says what this is.
+            "gemini-4-hydrogen-tiered",
+            "gemini-4-hydrogen-tiered-high",
+            "gemini-4-hydrogen-tiered-xhigh",
+            // Not a level of that vendor, or a vendor whose names have none.
+            "claude-opus-5-5-minimal",
+            "claude-opus-5-5-high-high",
+            "gemini-helium-max",
+            "grok-4.7-high",
+            "gpt-5.1-codex-max",
+            "qwen3-max-high",
+            "kimi-k3.1-high",
+            // The price depends on the prompt.
+            "claude-haiku-5-5-high",
+            "anthropic/claude-haiku-5.5-low",
+            // The level doesn't change what the output is.
+            "gemini-3-pro-image-high",
+            // Nothing is left without the level.
+            "claude-high",
+            "gemini-high",
             // Aliases that a route points at a model of its choice.
             "~google/gemini-pro-latest",
             "global.moonshotai.kimi-k3.1",
@@ -527,5 +635,83 @@ mod tests {
         // One kind of output has one rate, so audio alone keeps its price.
         assert!(lookup("gemini-3.5-live-translate-preview").is_some());
         assert!(lookup("gemini-3.1-flash-tts-preview").is_some());
+    }
+
+    // Regression: Names that agents write for a model had no price.
+    #[test]
+    fn other_names_of_a_model_have_its_price() {
+        for (name, input, output, cache_read) in [
+            ("gemini-4-helium", 1.5, 7.5, 0.075),
+            ("google/gemini-4-helium", 1.5, 7.5, 0.075),
+            ("gemini-helium-xhigh", 1.5, 7.5, 0.075),
+            ("gemini-4-helium-low", 1.5, 7.5, 0.075),
+            ("gemini-helium-minimal", 1.5, 7.5, 0.075),
+            ("claude-opus-5-5-high", 4.0, 20.0, 0.2),
+            ("anthropic/claude-opus-5.5-max", 4.0, 20.0, 0.2),
+            ("claude-opus-5-5-xhigh@default", 4.0, 20.0, 0.2),
+            ("claude-opus-4-5-20251101-high", 5.0, 25.0, 0.5),
+            ("claude-sonnet-5-5-medium", 2.0, 10.0, 0.1),
+            ("gemini-4-hydrogen-medium", 1.5, 7.5, 0.075),
+            ("grok-4.7-fast", 4.0, 12.0, 1.0),
+            ("xai/grok-4.7-fast", 4.0, 12.0, 1.0),
+            ("claude-mythos-5-2", 8.0, 40.0, 0.2),
+            ("claude-mythos-5.1", 10.0, 50.0, 0.25),
+            ("kimi-k3.2-flash", 0.3, 1.2, 0.006),
+            ("mindlab/macaron-v1.1-venti-max", 4.0, 20.0, 0.2),
+            ("mindlab/macaron-v1.1-venti-ultra", 4.0, 20.0, 0.2),
+        ] {
+            let price = lookup(name).map(|price| (price.input, price.output, price.cache_read));
+            assert_eq!(price, Some((input, output, cache_read)), "{name}");
+        }
+        // The level stays in the name.
+        assert_eq!(normalize("claude-opus-5-5-high"), "claude-opus-5-5-high");
+    }
+
+    // Regression: An ending must not give a listed name the price of another model.
+    #[test]
+    fn an_ending_never_gives_the_price_of_another_model() {
+        let endings = [
+            "-minimal",
+            "-low",
+            "-medium",
+            "-high",
+            "-xhigh",
+            "-max",
+            "-none",
+            "-ultra",
+            "-pro",
+            "-fast",
+            "-highspeed",
+            "-thinking",
+            "-tiered",
+            "-tiered-high",
+            "-high-fast",
+            "-fast-high",
+        ];
+        let listed = table().prices.iter().map(|(name, _)| *name);
+        let extra = EXTRA_PRICES.iter().map(|(name, _)| *name);
+        for name in listed.chain(extra) {
+            for end in endings {
+                let full = format!("{name}{end}");
+                let level = match end {
+                    "-low" | "-medium" | "-high" | "-xhigh" => {
+                        name.starts_with("claude-") || name.starts_with("gemini-")
+                    }
+                    "-max" => name.starts_with("claude-"),
+                    "-minimal" => name.starts_with("gemini-"),
+                    _ => false,
+                };
+                let expected = if has_mixed_output(&full) {
+                    None
+                } else if let Some(own) = find_exact(&full) {
+                    Some(own)
+                } else if level && name != HAIKU {
+                    lookup(name)
+                } else {
+                    None
+                };
+                assert_eq!(lookup(&full), expected, "{full}");
+            }
+        }
     }
 }

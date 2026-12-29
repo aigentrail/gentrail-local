@@ -3,12 +3,13 @@
 set -euo pipefail
 
 # Syncs first-party model list prices from https://models.dev/api.json into
-# src/model_prices.tsv, which src/model_prices.rs embeds and parses once.
+# crates/engine/src/model_prices.tsv, which model_prices.rs beside it embeds and
+# parses once.
 # Rows are `model<TAB>input<TAB>output<TAB>cache_read<TAB>cache_write` in USD
 # per 1M tokens.
 
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
-OUT="$ROOT/src/model_prices.tsv"
+OUT="$ROOT/crates/engine/src/model_prices.tsv"
 URL="${MODELS_DEV_URL:-https://models.dev/api.json}"
 
 raw="$(curl -fsSL --retry 3 "$URL")"
