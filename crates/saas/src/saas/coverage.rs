@@ -17,13 +17,14 @@ pub struct HistoryCoverage {
     /// No model usage or tool calls in the selected window and scope, or a
     /// duplicate of another file.
     pub excluded: usize,
-    /// Compressed, or a format that the importer doesn't know.
+    /// Compressed, or a format or file name that the importer doesn't know.
     pub unsupported: usize,
     /// Could not be opened, or held nothing readable.
     pub failed: usize,
     /// Damaged lines inside files that count above.
     pub lines_not_read: usize,
-    /// Folders without permission, too deep, or linked outside the home folder.
+    /// Folders without permission, too deep, or linked. The root itself can be a
+    /// link inside the home folder.
     /// The files inside them are unknown, so `found` can't include them.
     pub folders_not_read: usize,
 }

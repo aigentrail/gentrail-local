@@ -1,0 +1,25 @@
+{"type":15,"status":3,"metadata":{"createdAt":"2026-12-24T00:05:15Z"},"plannerResponse":{"response":"x","toolCalls":[{"id":"call-1","name":"tool-agy-json-1","argumentsJson":"{}"}]}}
+{"type":14,"status":3,"metadata":{"createdAt":"2026-12-24T00:05:11Z"},"userInput":{"query":"x"},"note":"cut \ud83d"}
+{"type":15,"status":3,"metadata":{"createdAt":"2026-12-24T00:05:16Z"},"plannerResponse":{"response":"x","toolCalls":[{"id":"call-2","name":"tool-agy-json-2","argumentsJson":"{}"}]}}
+{"type":14,"status":3,"metadata":{"createdAt":"2026-12-24T00:05:12Z"},"userInput":{"query":"x"},"note":"ÿ"}
+{"type":15,"status":3,"metadata":{"createdAt":"2026-12-24T00:05:17Z"},"plannerResponse":{"response":"x","toolCalls":[{"id":"call-3","name":"tool-agy-json-3","argumentsJson":"{}"}]}}
+{"type":14,"status":3,"metadata":{"createdAt":"2026-12-24T00:05:13Z"},"userInput":{"query":"x"},"note":[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]}
+{"type":15,"status":3,"metadata":{"createdAt":"2026-12-24T00:05:18Z"},"plannerResponse":{"response":"x","toolCalls":[{"id":"call-4","name":"tool-agy-json-4","argumentsJson":"{}"}]}}
+{"type":14,"status":3,"metadata":{"createdAt":"2026-12-24T00:05:14Z"},"userInput":{"query":"x"},"note":1e999}
+{"type":15,"status":3,"metadata":{"createdAt":"2026-12-24T00:05:19Z"},"plannerResponse":{"response":"x","toolCalls":[{"id":"call-5","name":"tool-agy-json-5","argumentsJson":"{}"}]}}
+not json
+{"type":15,"status":3,"metadata":{"createdAt":"2026-12-24T00:05:20Z"},"plannerResponse":{"response":"x","toolCalls":[{"id":"call-6","name":"tool-agy-json-6","argumentsJson":"{}"}]}}
+null
+{"type":15,"status":3,"metadata":{"createdAt":"2026-12-24T00:05:21Z"},"plannerResponse":{"response":"x","toolCalls":[{"id":"call-7","name":"tool-agy-json-7","argumentsJson":"{}"}]}}
+5
+{"type":15,"status":3,"metadata":{"createdAt":"2026-12-24T00:05:22Z"},"plannerResponse":{"response":"x","toolCalls":[{"id":"call-8","name":"tool-agy-json-8","argumentsJson":"{}"}]}}
+"text"
+{"type":15,"status":3,"metadata":{"createdAt":"2026-12-24T00:05:23Z"},"plannerResponse":{"response":"x","toolCalls":[{"id":"call-9","name":"tool-agy-json-9","argumentsJson":"{}"}]}}
+[]
+{"type":15,"status":3,"metadata":{"createdAt":"2026-12-24T00:05:24Z"},"plannerResponse":{"response":"x","toolCalls":[{"id":"call-10","name":"tool-agy-json-10","argumentsJson":"{}"}]}}
+{}
+{"type":15,"status":3,"metadata":{"createdAt":"2026-12-24T00:05:25Z"},"plannerResponse":{"response":"x","toolCalls":[{"id":"call-11","name":"tool-agy-json-11","argumentsJson":"{}"}]}}
+"\ud83d"
+{"type":15,"status":3,"metadata":{"createdAt":"2026-12-24T00:05:26Z"},"plannerResponse":{"response":"x","toolCalls":[{"id":"call-12","name":"tool-agy-json-12","argumentsJson":"{}"}]}}
+{}{}
+{"type":15,"status":3,"metadata":{"createdAt":"2026-12-24T00:05:27Z"},"plannerResponse":{"response":"x","toolCalls":[{"id":"call-13","name":"tool-agy-json-13","argumentsJson":"{}"}]}}

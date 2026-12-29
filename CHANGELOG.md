@@ -112,6 +112,25 @@ and this project adheres to
   - `sed -i` or a formatter behind `xargs` now counts as a change of files.
   - A change that was made and taken back more than once in one session counted
     once. It now counts each time, up to 17 times.
+- `gentrail history-import` and `gentrail saas sync` left out the subagents of
+  Claude Code that have their files more than one folder below `subagents`, as
+  those of a workflow do. A file one folder below was read, but its calls had
+  that folder as their session. Both now belong to the session that started
+  them, as in live reports. Calls that were uploaded before keep the session
+  that they have, and aren't counted again. An import now looks 32 folders deep
+  for every agent, like a scan.
+- An import said nothing about a linked folder or a file that ends in `.JSONL`
+  among the sessions. It still doesn't read them, but now counts them in the
+  line about the history files.
+- An import left out a model call of Claude Code, pi or omp if `cache_creation`
+  was a number, if `metadata` was a text, or if a text in its line was cut in
+  the middle of an emoji. Such calls now count. The other calls of a session
+  keep the IDs that they had in version 0.8.16, so importing them again doesn't
+  count them twice. Only a few kinds of damaged lines that no agent is known to
+  write can still change the IDs below them. A nightly build of December 27 or
+  28 gave other IDs to the calls below some lines, also in sessions of Codex:
+  below a line with half an emoji or with the same field twice, for example. If
+  you imported with one, the next import can count them again.
 
 ## [0.8.16] - 2026-12-27
 

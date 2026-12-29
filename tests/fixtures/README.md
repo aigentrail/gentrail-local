@@ -65,6 +65,11 @@ research or fixture creation.
   commit b658e85 wrote during `gentrail setup` against a loopback server.
   `{HOME}` and `{EXECUTABLE}` replace the two paths. Add a release here, never
   edit one.
+- `record_ids.json` holds the session and the number or ID by which the official
+  v0.8.16 binary named each call in the `record_ids_*` files, which have a good
+  call after each odd line. The IDs that workspaces know come from them. Calls
+  that a later release reads as well don't belong here. Never change an entry to
+  make a test pass: every call below it would count twice after an update.
 - `scan_extended.json` preserves the original Go fixture's Claude/Codex counters
   and adds zero new-agent counters, new coverage fields, and five extra missing
   roots. The original `scan.json` remains unchanged as the Go reference.

@@ -7,10 +7,14 @@
 use super::TokenCounts;
 use engine::result_size::result_characters;
 use serde::Deserialize;
-use serde::de::{Deserializer, IgnoredAny, MapAccess, SeqAccess, Visitor};
+use serde::de::{
+    DeserializeSeed, Deserializer, IgnoredAny, IntoDeserializer, MapAccess, SeqAccess, Visitor,
+    value::{MapAccessDeserializer, SeqAccessDeserializer},
+};
 use serde_json::value::RawValue;
 use std::borrow::Cow;
 use std::fmt;
+use std::marker::PhantomData;
 
 #[derive(Default)]
 pub(super) enum OptStr<'a> {
@@ -355,7 +359,7 @@ pub(super) struct FastMessage<'a> {
     #[serde(rename = "exitCode", default, deserialize_with = "de_opt_i64")]
     pub exit_code_camel: Option<i64>,
     #[serde(default)]
-    pub metadata: Option<FastOutcomeMeta>,
+    pub metadata: Object<FastOutcomeMeta>,
     #[serde(default)]
     pub error: FastErrorPresent,
     #[serde(default)]
@@ -377,12 +381,6 @@ pub(super) struct FastMessage<'a> {
     pub content: Option<&'a RawValue>,
 }
 
-pub(super) enum RawContentKind {
-    Text,
-    Array,
-    Other,
-}
-
 impl<'a> FastMessage<'a> {
     /// Whether a message with the user role is not from a person.
     pub fn is_from_agent(&self) -> bool {
@@ -396,28 +394,34 @@ impl<'a> FastMessage<'a> {
             .or(self.tool_call_id_snake.as_deref())
     }
 
-    /// Cheap first-byte check on raw `message.content` so string prompts and
-    /// non-array payloads never trigger a second JSON parse.
-    pub fn raw_content_kind(&self) -> RawContentKind {
-        match self
-            .content
-            .and_then(|raw| raw.get().trim_ascii_start().as_bytes().first())
-        {
-            Some(b'"') => RawContentKind::Text,
-            Some(b'[') => RawContentKind::Array,
-            _ => RawContentKind::Other,
+    /// Reads the tool blocks of `message.content`. A first-byte check keeps text and
+    /// other values from a second JSON parse.
+    pub fn parse_content(&self) -> FastContent<'a> {
+        let Some(raw) = self.content else {
+            return FastContent::Other;
+        };
+        let text = raw.get().trim_ascii_start();
+        match text.as_bytes().first() {
+            Some(b'"') => FastContent::Text {
+                odd: replace_half_characters(text.as_bytes()).is_some(),
+            },
+            Some(b'[') => serde_json::from_str(text).unwrap_or(FastContent::Unreadable),
+            _ => FastContent::Other,
         }
     }
 
-    /// Parse array `message.content` into tool blocks lazily, skipping strings
-    /// and scalar/object payloads completely.
-    pub fn parse_content(&self) -> Option<FastContent<'a>> {
-        let raw = self.content?;
-        let text = raw.get().trim_ascii_start();
-        if text.as_bytes().first() != Some(&b'[') {
-            return None;
-        }
-        serde_json::from_str::<FastContent<'a>>(text).ok()
+    /// Whether releases up to 0.8.16 couldn't read a line with this message.
+    pub fn is_odd(&self, content: &FastContent<'_>) -> bool {
+        self.metadata.is_odd()
+            || self
+                .usage
+                .as_ref()
+                .is_some_and(|usage| usage.cache_creation.is_odd())
+            || match content {
+                FastContent::Text { odd } | FastContent::Blocks { odd, .. } => *odd,
+                FastContent::Unreadable => true,
+                FastContent::Other => false,
+            }
     }
 
     /// Characters of text, for the content of a tool result.
@@ -433,10 +437,159 @@ impl<'a> FastMessage<'a> {
             self.status.as_deref(),
             self.exit_code,
             self.exit_code_camel,
-            self.metadata.as_ref(),
+            self.metadata.read(),
             self.error.0,
         )
     }
+}
+
+/// An object that isn't always one: some apps write a number or a text in its place.
+/// The rest of the line is still good.
+#[derive(Default)]
+pub(super) enum Object<T> {
+    #[default]
+    Missing,
+    Read(T),
+    /// Releases up to 0.8.16 couldn't read a line with such a value.
+    Odd,
+}
+
+impl<T> Object<T> {
+    pub fn read(&self) -> Option<&T> {
+        match self {
+            Self::Read(object) => Some(object),
+            Self::Missing | Self::Odd => None,
+        }
+    }
+
+    pub fn is_odd(&self) -> bool {
+        matches!(self, Self::Odd)
+    }
+}
+
+/// With `arbitrary_precision`, `serde_json` hands over a number that doesn't fit into 64
+/// bits, or has a fraction, as an object with this one key.
+const NUMBER_KEY: &str = "$serde_json::private::Number";
+
+/// An object whose first key is already read.
+struct WithFirst<'de, M> {
+    first: Option<Cow<'de, str>>,
+    map: M,
+}
+
+impl<'de, M: MapAccess<'de>> MapAccess<'de> for WithFirst<'de, M> {
+    type Error = M::Error;
+    fn next_key_seed<K: DeserializeSeed<'de>>(
+        &mut self,
+        seed: K,
+    ) -> Result<Option<K::Value>, M::Error> {
+        match self.first.take() {
+            Some(first) => seed.deserialize(first.into_deserializer()).map(Some),
+            None => self.map.next_key_seed(seed),
+        }
+    }
+    fn next_value_seed<V: DeserializeSeed<'de>>(&mut self, seed: V) -> Result<V::Value, M::Error> {
+        self.map.next_value_seed(seed)
+    }
+}
+
+impl<'de, T: Deserialize<'de>> Deserialize<'de> for Object<T> {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        struct ObjectVisitor<T>(PhantomData<T>);
+        impl<'de, T: Deserialize<'de>> Visitor<'de> for ObjectVisitor<T> {
+            type Value = Object<T>;
+            fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+                f.write_str("an object")
+            }
+            fn visit_map<M: MapAccess<'de>>(self, mut map: M) -> Result<Self::Value, M::Error> {
+                let first = map.next_key::<Cow<'de, str>>()?;
+                if first.as_deref() == Some(NUMBER_KEY) {
+                    map.next_value::<IgnoredAny>()?;
+                    return Ok(Object::Odd);
+                }
+                T::deserialize(MapAccessDeserializer::new(WithFirst { first, map }))
+                    .map(Object::Read)
+            }
+            fn visit_unit<E: serde::de::Error>(self) -> Result<Self::Value, E> {
+                Ok(Object::Missing)
+            }
+            fn visit_none<E: serde::de::Error>(self) -> Result<Self::Value, E> {
+                Ok(Object::Missing)
+            }
+            // Those releases took a list for the fields in their order.
+            fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> Result<Self::Value, A::Error> {
+                let object = T::deserialize(SeqAccessDeserializer::new(&mut seq))?;
+                let mut is_longer = false;
+                while seq.next_element::<IgnoredAny>()?.is_some() {
+                    is_longer = true;
+                }
+                Ok(if is_longer {
+                    Object::Odd
+                } else {
+                    Object::Read(object)
+                })
+            }
+            ignore_json_values!(Object::Odd; visit_bool(bool), visit_i64(i64), visit_u64(u64), visit_f64(f64), visit_str(&str));
+        }
+        deserializer.deserialize_any(ObjectVisitor(PhantomData))
+    }
+}
+
+/// Replaces each half of a character that JSON writes as two `\u` escapes, such as an
+/// emoji in a text that was cut in the middle. Without the other half it has no
+/// meaning, and the parser refuses the whole line. `None` if there is no such half.
+pub(super) fn replace_half_characters(json: &[u8]) -> Option<Vec<u8>> {
+    let escape = |at: usize| {
+        let hex = json.get(at..at + 6)?.strip_prefix(b"\\u")?;
+        u16::from_str_radix(std::str::from_utf8(hex).ok()?, 16).ok()
+    };
+    let mut replaced = None;
+    let mut at = 0;
+    while let Some(next) = json.get(at..)?.iter().position(|byte| *byte == b'\\') {
+        at += next;
+        at += match escape(at) {
+            Some(0xD800..=0xDBFF) if matches!(escape(at + 6), Some(0xDC00..=0xDFFF)) => 12,
+            Some(0xD800..=0xDFFF) => {
+                replaced.get_or_insert_with(|| json.to_vec())[at..at + 6]
+                    .copy_from_slice(b"\\ufffd");
+                6
+            }
+            // The backslash and what it escapes.
+            _ => 2,
+        };
+    }
+    replaced
+}
+
+/// Whether `serde_json::Value` could read all of `json`. `IgnoredAny` doesn't tell: it
+/// also passes over half characters, invalid UTF-8 and lists of any depth.
+pub(super) fn is_whole_value(json: &[u8]) -> bool {
+    struct Whole;
+    impl<'de> Deserialize<'de> for Whole {
+        fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+            deserializer.deserialize_any(WholeVisitor)
+        }
+    }
+    struct WholeVisitor;
+    impl<'de> Visitor<'de> for WholeVisitor {
+        type Value = Whole;
+        fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+            f.write_str("any value")
+        }
+        fn visit_unit<E: serde::de::Error>(self) -> Result<Self::Value, E> {
+            Ok(Whole)
+        }
+        fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> Result<Self::Value, A::Error> {
+            while seq.next_element::<Whole>()?.is_some() {}
+            Ok(Whole)
+        }
+        fn visit_map<M: MapAccess<'de>>(self, mut map: M) -> Result<Self::Value, M::Error> {
+            while map.next_entry::<Whole, Whole>()?.is_some() {}
+            Ok(Whole)
+        }
+        ignore_json_values!(Whole; visit_bool(bool), visit_i64(i64), visit_u64(u64), visit_f64(f64), visit_str(&str));
+    }
+    serde_json::from_slice::<Whole>(json).is_ok()
 }
 
 #[derive(Default, Deserialize)]
@@ -474,7 +627,7 @@ pub(super) struct FastUsage {
     #[serde(default, deserialize_with = "de_opt_i64")]
     pub cache_creation_input_tokens: Option<i64>,
     #[serde(default)]
-    pub cache_creation: Option<FastCacheCreation>,
+    pub cache_creation: Object<FastCacheCreation>,
     /// What the agent itself recorded for the call, in USD.
     #[serde(default, deserialize_with = "de_recorded_cost")]
     pub cost: Option<f64>,
@@ -538,7 +691,7 @@ fn de_recorded_cost<'de, D: Deserializer<'de>>(deserializer: D) -> Result<Option
 impl FastUsage {
     pub fn counts(&self) -> TokenCounts {
         let known = |count: Option<i64>| count.map(|n| n.max(0));
-        let (cache_write_5m, cache_write_1h) = match &self.cache_creation {
+        let (cache_write_5m, cache_write_1h) = match self.cache_creation.read() {
             Some(split) => (
                 known(split.ephemeral_5m_input_tokens),
                 known(split.ephemeral_1h_input_tokens),
@@ -607,7 +760,7 @@ pub(super) struct FastBlock<'a> {
     #[serde(rename = "exitCode", default, deserialize_with = "de_opt_i64")]
     pub exit_code_camel: Option<i64>,
     #[serde(default)]
-    pub metadata: Option<FastOutcomeMeta>,
+    pub metadata: Object<FastOutcomeMeta>,
     #[serde(default)]
     pub error: FastErrorPresent,
 }
@@ -621,7 +774,7 @@ impl<'a> FastBlock<'a> {
             self.status.as_deref(),
             self.exit_code,
             self.exit_code_camel,
-            self.metadata.as_ref(),
+            self.metadata.read(),
             self.error.0,
         )
     }
@@ -634,36 +787,57 @@ impl<'a> FastBlock<'a> {
 }
 
 pub(super) enum FastContent<'a> {
+    Text {
+        odd: bool,
+    },
     Blocks {
         has_text: bool,
+        odd: bool,
         blocks: Vec<(usize, FastBlock<'a>)>,
     },
+    Unreadable,
     Other,
+}
+
+impl FastContent<'_> {
+    pub fn has_text(&self) -> bool {
+        matches!(
+            self,
+            Self::Text { .. } | Self::Blocks { has_text: true, .. }
+        )
+    }
 }
 
 impl<'de: 'a, 'a> Deserialize<'de> for FastContent<'a> {
     fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
-        struct ContentVisitor<'a>(std::marker::PhantomData<&'a ()>);
+        struct ContentVisitor<'a>(PhantomData<&'a ()>);
         impl<'de: 'a, 'a> Visitor<'de> for ContentVisitor<'a> {
             type Value = FastContent<'a>;
             fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
                 f.write_str("message content")
             }
             fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> Result<Self::Value, A::Error> {
-                let mut has_text = false;
+                let (mut has_text, mut odd) = (false, false);
                 let mut blocks = Vec::new();
                 let mut idx = 0usize;
-                while let Some(block) = seq.next_element::<FastBlock<'de>>()? {
-                    match block.kind.as_deref() {
-                        Some("text") => has_text = true,
-                        Some("tool_use" | "toolCall" | "tool_result") => {
-                            blocks.push((idx, block));
+                while let Some(block) = seq.next_element::<Object<FastBlock<'de>>>()? {
+                    odd |= !matches!(&block, Object::Read(block) if !block.metadata.is_odd());
+                    if let Object::Read(block) = block {
+                        match block.kind.as_deref() {
+                            Some("text") => has_text = true,
+                            Some("tool_use" | "toolCall" | "tool_result") => {
+                                blocks.push((idx, block));
+                            }
+                            _ => {}
                         }
-                        _ => {}
                     }
                     idx += 1;
                 }
-                Ok(FastContent::Blocks { has_text, blocks })
+                Ok(FastContent::Blocks {
+                    has_text,
+                    odd,
+                    blocks,
+                })
             }
             fn visit_unit<E: serde::de::Error>(self) -> Result<Self::Value, E> {
                 Ok(FastContent::Other)
@@ -677,7 +851,7 @@ impl<'de: 'a, 'a> Deserialize<'de> for FastContent<'a> {
             }
             ignore_json_values!(FastContent::Other; visit_bool(bool), visit_i64(i64), visit_u64(u64), visit_f64(f64), visit_str(&str));
         }
-        deserializer.deserialize_any(ContentVisitor(std::marker::PhantomData))
+        deserializer.deserialize_any(ContentVisitor(PhantomData))
     }
 }
 
@@ -718,7 +892,7 @@ fn scale_epoch(epoch: u64) -> Option<u64> {
 
 impl<'de: 'a, 'a> Deserialize<'de> for FastTimestamp<'a> {
     fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
-        struct TsVisitor<'a>(std::marker::PhantomData<&'a ()>);
+        struct TsVisitor<'a>(PhantomData<&'a ()>);
         impl<'de: 'a, 'a> Visitor<'de> for TsVisitor<'a> {
             type Value = FastTimestamp<'a>;
             fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
@@ -745,7 +919,7 @@ impl<'de: 'a, 'a> Deserialize<'de> for FastTimestamp<'a> {
             ignore_json_values!(FastTimestamp::Other; visit_f64(f64), visit_bool(bool));
             ignore_json_containers!(FastTimestamp::Other);
         }
-        deserializer.deserialize_any(TsVisitor(std::marker::PhantomData))
+        deserializer.deserialize_any(TsVisitor(PhantomData))
     }
 }
 

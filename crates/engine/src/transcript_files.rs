@@ -9,7 +9,9 @@ use std::path::Path;
 use std::time::SystemTime;
 
 pub(crate) const ANALYSIS_VERSION: &str = "analysis-v46";
-pub(crate) const DEPTH_MAX: u32 = 32;
+/// How many folders below its session root an agent's file can be, in a scan and in
+/// an import.
+pub const DEPTH_MAX: u32 = 32;
 pub(crate) const READ_FAILED: &str = "local scan transcript read failed";
 
 pub(crate) const ROOTS: &[(&[&str], Source)] = &[

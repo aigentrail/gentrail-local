@@ -6,6 +6,7 @@ use super::{
 };
 use chrono::{DateTime, Utc};
 use engine::{
+    SESSION_FOLDERS_MAX,
     agent::Agent,
     compressed,
     harness::{HarnessRegistry, SessionFormat},
@@ -242,9 +243,9 @@ fn count_session_files(
     agent: Agent,
     format: &SessionFormat,
     cutoff: Option<SystemTime>,
-    depth: u8,
+    depth: u32,
 ) -> usize {
-    if depth > 4 {
+    if depth > SESSION_FOLDERS_MAX {
         return 0;
     }
     let Ok(entries) = fs::read_dir(dir) else {

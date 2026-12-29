@@ -7,11 +7,12 @@
 //! move or rewrite a session file, and that changes the ID an import would give.
 //! Each trace ID is therefore written down before it is sent, for imports to use.
 use super::{
-    CollectContext, CollectTarget, CollectedImport, Connection, ProjectNames, SESSION_FOLDERS_MAX,
+    CollectContext, CollectTarget, CollectedImport, Connection, ProjectNames,
     fast_jsonl::{FastMessage, FastTimestamp},
     hex_id, otlp_proto, process_jsonl_file, send_live_spans,
 };
 use engine::{
+    SESSION_FOLDERS_MAX,
     agent::Agent,
     harness::{HarnessRegistry, SessionFormat},
     scope::Scope,
@@ -235,7 +236,7 @@ pub(super) fn as_listed(home: &Path, agent: Agent, file: &Path) -> Option<(PathB
         .find_map(|(root, resolved)| {
             let inside = file.strip_prefix(resolved).ok()?;
             let folders = inside.components().count().checked_sub(1)?;
-            (folders <= usize::from(SESSION_FOLDERS_MAX)).then(|| (root.clone(), root.join(inside)))
+            (folders <= SESSION_FOLDERS_MAX as usize).then(|| (root.clone(), root.join(inside)))
         })
 }
 

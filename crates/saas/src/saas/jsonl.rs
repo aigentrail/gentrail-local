@@ -19,8 +19,8 @@ use serde::Deserialize;
 use serde_json::{Value, json, value::RawValue};
 use std::{
     borrow::Cow,
-    collections::{BTreeMap, BTreeSet},
-    fs,
+    collections::{BTreeMap, BTreeSet, btree_map::Entry},
+    fmt, fs,
     io::{BufRead, BufReader, Read},
     path::{Path, PathBuf},
     sync::Mutex,
@@ -333,6 +333,22 @@ impl ParsedSession {
     }
 }
 
+/// Names a record in its file. Usage records are known by it, so a line must keep its
+/// number in every release.
+#[derive(Clone, Copy)]
+struct RecordNumber {
+    line: usize,
+    /// Set for a line that releases up to 0.8.16 couldn't read and didn't count.
+    odd: Option<usize>,
+}
+
+impl fmt::Display for RecordNumber {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "{}", self.line)?;
+        self.odd.map_or(Ok(()), |odd| write!(f, "+{odd}"))
+    }
+}
+
 enum ScopeDecision {
     Include,
     SkipRecord,
@@ -364,8 +380,11 @@ struct JsonlSessionCollector<'a> {
     admitted: bool,
     codex: rollout::Rollout,
     turn: Option<String>,
-    assistant_ids: BTreeSet<String>,
+    /// Each message, with the place of its record in `usage_units` while only an odd
+    /// line had it.
+    assistant_ids: BTreeMap<String, Option<usize>>,
     turn_idx: usize,
+    odd_lines: usize,
     lines_not_read: usize,
     noted: live_usage::Noted,
     call_outcomes: call_outcomes::CallOutcomes,
@@ -412,8 +431,9 @@ impl<'a> JsonlSessionCollector<'a> {
             admitted: matches!(ctx.scope, Scope::User),
             codex: rollout::Rollout::default(),
             turn: None,
-            assistant_ids: BTreeSet::new(),
+            assistant_ids: BTreeMap::new(),
             turn_idx: 0,
+            odd_lines: 0,
             lines_not_read: 0,
             noted: live_usage::Noted::default(),
             call_outcomes: call_outcomes::CallOutcomes::default(),
@@ -532,9 +552,22 @@ impl<'a> JsonlSessionCollector<'a> {
         }
     }
 
+    fn number_record(&mut self, is_odd: bool) -> RecordNumber {
+        let line = self.turn_idx;
+        if is_odd {
+            self.odd_lines += 1;
+        } else {
+            self.turn_idx += 1;
+        }
+        RecordNumber {
+            line,
+            odd: is_odd.then_some(self.odd_lines),
+        }
+    }
+
     fn build_usage_span(
         &self,
-        record_idx: usize,
+        record_idx: impl fmt::Display,
         model: &str,
         tokens: TokenCounts,
         at_ns: u64,
@@ -561,7 +594,7 @@ impl<'a> JsonlSessionCollector<'a> {
     /// can only match itself.
     fn note_omp_request(
         &mut self,
-        record_idx: usize,
+        record_idx: RecordNumber,
         record_id: Option<&str>,
         at_ns: u64,
         usage: &fast_jsonl::FastUsage,
@@ -585,18 +618,41 @@ impl<'a> JsonlSessionCollector<'a> {
     }
 
     fn observe_fast_line(&mut self, line_buf: &[u8]) -> LineDecision {
-        let Ok(rec) = serde_json::from_slice::<fast_jsonl::FastLine<'_>>(line_buf) else {
+        let first = serde_json::from_slice::<fast_jsonl::FastLine<'_>>(line_buf).ok();
+        let mut is_odd = first.is_none();
+        let replaced = is_odd
+            .then(|| fast_jsonl::replace_half_characters(line_buf))
+            .flatten();
+        let rec = first.or_else(|| {
+            let repaired = serde_json::from_slice(replaced.as_deref()?).ok();
+            // The folder and ID in a repaired header would move the whole session.
+            repaired.filter(|rec: &fast_jsonl::FastLine<'_>| !rec.is_session_header())
+        });
+        let Some(rec) = rec else {
             self.lines_not_read += 1;
             return LineDecision::Continue;
         };
-        let record_idx = self.turn_idx;
-        self.turn_idx += 1;
-        match self.check_fast_scope(&rec) {
-            ScopeDecision::Include => {}
-            ScopeDecision::SkipRecord => return LineDecision::Continue,
-            ScopeDecision::ExcludeFile => return LineDecision::ExcludeFile,
+        let content = rec
+            .message
+            .as_ref()
+            .map_or(fast_jsonl::FastContent::Other, |msg| msg.parse_content());
+        is_odd |= rec.message.as_ref().is_some_and(|msg| msg.is_odd(&content));
+        let record_idx = self.number_record(is_odd);
+        // An odd line adds its own call. What the other calls are named after, and
+        // whether the file belongs to the project, is up to the other lines.
+        let admitted = self.admitted;
+        let scope = self.check_fast_scope(&rec);
+        if is_odd {
+            self.admitted = admitted;
         }
-        self.latch_project(rec.cwd.as_deref());
+        match scope {
+            ScopeDecision::Include if admitted || !is_odd => {}
+            ScopeDecision::ExcludeFile if !is_odd => return LineDecision::ExcludeFile,
+            _ => return LineDecision::Continue,
+        }
+        if !is_odd {
+            self.latch_project(rec.cwd.as_deref());
+        }
         let rec_parent = rec.parent_session().and_then(clean_session_ref);
         let rec_parent_call = rec.parent_tool_call_id().and_then(clean_session_ref);
         // Forks, rewinds and clones also name a parent session. Only a
@@ -619,32 +675,18 @@ impl<'a> JsonlSessionCollector<'a> {
         if rec_parent.is_some() {
             self.forked_from = rec_parent;
         }
-        let subagent = self.update_identity(rec.record_session_id(), rec_subagent, rec_parent_call);
+        let record_id = rec.record_session_id().filter(|_| !is_odd);
+        let subagent = self.update_identity(record_id, rec_subagent, rec_parent_call);
         // Only a person starts a task. Messages that the app adds, or that
         // the main agent sends to a subagent, belong to the current one.
-        let mut parsed_content = None;
         if !rec.is_meta
             && (self.file_is_subagent || !rec_subagent)
             && let Some(msg) = rec.message.as_ref()
             && msg.role.as_deref() == Some("user")
             && (self.file_is_subagent || !msg.is_from_agent())
+            && content.has_text()
         {
-            let has_prompt = match msg.raw_content_kind() {
-                fast_jsonl::RawContentKind::Text => true,
-                fast_jsonl::RawContentKind::Array => {
-                    let parsed = msg.parse_content();
-                    let has_text = matches!(
-                        parsed,
-                        Some(fast_jsonl::FastContent::Blocks { has_text: true, .. })
-                    );
-                    parsed_content = parsed;
-                    has_text
-                }
-                fast_jsonl::RawContentKind::Other => false,
-            };
-            if has_prompt {
-                self.turn = Some(format!("prompt:{record_idx}"));
-            }
+            self.turn = Some(format!("prompt:{record_idx}"));
         }
         if self.agent == Agent::Omp && rec.is_sent_request() {
             self.turn = Some(format!("prompt:{record_idx}"));
@@ -666,7 +708,7 @@ impl<'a> JsonlSessionCollector<'a> {
         self.observe_fast_message(
             &rec,
             msg,
-            parsed_content,
+            content,
             record_idx,
             at_ns,
             &subagent,
@@ -679,8 +721,8 @@ impl<'a> JsonlSessionCollector<'a> {
         &mut self,
         rec: &fast_jsonl::FastLine<'_>,
         msg: &fast_jsonl::FastMessage<'_>,
-        parsed_content: Option<fast_jsonl::FastContent<'_>>,
-        record_idx: usize,
+        content: fast_jsonl::FastContent<'_>,
+        record_idx: RecordNumber,
         at_ns: u64,
         subagent: &SubagentMeta,
         extra_attrs: Vec<KeyValue>,
@@ -691,9 +733,7 @@ impl<'a> JsonlSessionCollector<'a> {
                 self.session
                     .record_result(cid, ToolResult::new(msg.failed(), characters));
             }
-        } else if let Some(fast_jsonl::FastContent::Blocks { blocks, .. }) =
-            parsed_content.or_else(|| msg.parse_content())
-        {
+        } else if let fast_jsonl::FastContent::Blocks { blocks, .. } = content {
             self.observe_fast_blocks(&blocks, record_idx, at_ns, subagent);
         }
         let Some(usage) = &msg.usage else {
@@ -704,11 +744,27 @@ impl<'a> JsonlSessionCollector<'a> {
         if model.is_empty() || !tokens.total().is_some_and(|n| n > 0) {
             return LineDecision::Continue;
         }
+        // Claude Code repeats the usage on each line of a message, and the first one
+        // counts. A line that every release reads takes the place of an odd one, since
+        // an earlier import may have sent it.
+        let mut replaces = None;
         if self.agent == Agent::Claude
             && let Some(id) = msg.id.as_deref().filter(|id| !id.is_empty())
-            && !self.assistant_ids.insert(id.to_owned())
         {
-            return LineDecision::Continue;
+            let odd_at = record_idx.odd.map(|_| self.session.usage_units.len());
+            match self.assistant_ids.entry(id.to_owned()) {
+                Entry::Vacant(entry) => {
+                    entry.insert(odd_at);
+                }
+                Entry::Occupied(mut entry) => {
+                    if record_idx.odd.is_none() {
+                        replaces = entry.get_mut().take();
+                    }
+                    if replaces.is_none() {
+                        return LineDecision::Continue;
+                    }
+                }
+            }
         }
         if self.ctx.wanted.is_some_and(|wanted| !wanted.is(msg)) {
             return LineDecision::Continue;
@@ -734,7 +790,14 @@ impl<'a> JsonlSessionCollector<'a> {
                     return LineDecision::Continue;
                 }
             }
+            if let Some(unit) = replaces.and_then(|at| self.session.usage_units.get_mut(at)) {
+                *unit = vec![span];
+                return LineDecision::Continue;
+            }
             self.session.usage_units.push(vec![span]);
+        }
+        if replaces.is_some() {
+            return LineDecision::Continue;
         }
         self.note_omp_request(record_idx, rec.id.as_deref(), at_ns, usage, false);
         self.session.usage_count += 1;
@@ -744,7 +807,7 @@ impl<'a> JsonlSessionCollector<'a> {
     fn observe_fast_blocks(
         &mut self,
         blocks: &[(usize, fast_jsonl::FastBlock<'_>)],
-        record_idx: usize,
+        record_idx: RecordNumber,
         at_ns: u64,
         subagent: &SubagentMeta,
     ) {
@@ -786,34 +849,29 @@ impl<'a> JsonlSessionCollector<'a> {
     }
 
     fn observe_codex_line(&mut self, line_buf: &[u8]) -> LineDecision {
-        let Ok(probe) = serde_json::from_slice::<FastCodexProbe<'_>>(line_buf) else {
-            self.lines_not_read += 1;
-            return LineDecision::Continue;
-        };
-        let record_idx = self.turn_idx;
-        self.turn_idx += 1;
-        if !matches!(self.ctx.scope, Scope::User) && probe.kind.checked().is_err() {
-            return LineDecision::ExcludeFile;
-        }
-        if probe.can_skip_dom() {
-            if !self.admitted {
-                return LineDecision::Continue;
-            }
+        let probe = serde_json::from_slice::<FastCodexProbe<'_>>(line_buf).ok();
+        if let Some(probe) = &probe {
             let at_ns = probe
                 .timestamp
                 .as_ref()
                 .and_then(fast_jsonl::FastTimestamp::to_ns)
                 .unwrap_or(self.fallback_ns);
             let selected = self.window.contains(&at_ns);
-            if probe.skip_without_dom(selected) {
-                self.session.contains_future |= at_ns > *self.window.end();
+            if probe.can_skip_dom() && (!self.admitted || probe.skip_without_dom(selected)) {
+                self.session.contains_future |= self.admitted && at_ns > *self.window.end();
+                // The number has to be the same as for a line that is read in full.
+                self.turn_idx += usize::from(fast_jsonl::is_whole_value(line_buf));
                 return LineDecision::Continue;
             }
         }
+        // Codex writes no half characters, so such a line isn't repaired. Its model and
+        // totals would change the records of the calls after it.
         let Ok(val) = serde_json::from_slice::<Value>(line_buf) else {
             self.lines_not_read += 1;
             return LineDecision::Continue;
         };
+        let record_idx = self.turn_idx;
+        self.turn_idx += 1;
         match self.check_codex_scope(&val) {
             ScopeDecision::Include => {}
             ScopeDecision::SkipRecord => return LineDecision::Continue,
