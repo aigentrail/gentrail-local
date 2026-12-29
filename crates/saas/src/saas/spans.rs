@@ -303,6 +303,9 @@ impl TokenCounts {
 
 /// Build a model usage record span matching `product/cli/internal/guard/usage.go`
 /// and `product/ingestion/lambda-authproxy/extract.go` (`gentrail.usage.record = "true"`).
+///
+/// The ID has `id_model` in it, which is almost always `model`. Codex can name another
+/// model for a response than for its turn, and releases up to 0.8.16 knew only the latter.
 #[allow(clippy::too_many_arguments)]
 pub(super) fn build_usage_record_span(
     agent_id: &str,
@@ -310,6 +313,7 @@ pub(super) fn build_usage_record_span(
     session_id: &str,
     record_key: &str,
     turn_id: &str,
+    id_model: &str,
     model: &str,
     tokens: TokenCounts,
     at_ns: u64,
@@ -324,7 +328,7 @@ pub(super) fn build_usage_record_span(
     };
     let writer = subagent.writer(session_id);
     let trace_key = format!(
-        "usage\0{client_name}\0history-import\0{agent_id}\0{writer}\0{record_key}\0{model}"
+        "usage\0{client_name}\0history-import\0{agent_id}\0{writer}\0{record_key}\0{id_model}"
     );
     let trace_id = id_bytes(&trace_key, 16);
     let span_id = usage_span_id_bytes(&hex_encode(&trace_id));

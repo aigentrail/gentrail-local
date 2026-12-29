@@ -20,6 +20,21 @@ and this project adheres to
 
 ### Fixed
 
+- Token use and spend of Codex 0.153 and later were wrong, mostly too low. Codex
+  records the tokens of each response in a line of its own, and Gentrail read
+  only the session totals that can follow it. No total follows a remote
+  compaction, and often none follows a call that you interrupted, so their
+  tokens were missing, or `unknown` for a session without any total. An
+  incomplete response counted with the tokens of the one before. The scan, the
+  history import and the cost warning for a running task now count each response
+  once, from either line. The next scan reads your Codex sessions again, and its
+  tokens and spend can change with no new activity. The next import adds the
+  missing calls of the last 30 days. Calls that a workspace already has keep
+  their IDs and their numbers. For older calls, run
+  `gentrail history-import --agent codex --all --no-resume`. If a session stops
+  before the total of its last response, the import waits for it for up to 7
+  days, so an import with fewer `--days` can miss that response. A fork doesn't
+  send the copy of a response without a total.
 - A suggestion from a workspace could say `Not known` for this computer although
   the last scan of the agent had matches. A scan of another agent, or a file of
   another agent that could not be read, no longer changes the number. It keeps

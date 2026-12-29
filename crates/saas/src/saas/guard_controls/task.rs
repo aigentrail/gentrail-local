@@ -8,7 +8,10 @@ use super::{
     Connection, Mode, available, directory, eprint_line, http_with_timeout, lock, read_limited,
     replace, settings, url,
 };
-use crate::saas::hex_id;
+use crate::saas::{
+    Rollout, hex_id,
+    rollout::{RECORDED, USAGE_KINDS},
+};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::collections::{BTreeMap, HashSet};
@@ -91,9 +94,12 @@ fn add(totals: &mut Totals, usage: Usage) {
 #[serde(default)]
 struct Cursor {
     offset: u64,
-    /// The session's token count at `offset`, so that a repeated Codex event
-    /// isn't counted twice.
+    /// What Codex counted up to `offset`, so that a repeated event isn't counted twice.
+    codex: Option<Rollout>,
+    /// The same in a cursor of 0.8.16 and before.
+    #[serde(skip_serializing)]
     codex_total: u64,
+    #[serde(skip_serializing)]
     codex_model: String,
     /// Claude messages already counted. A resumed session writes them again.
     seen: Vec<String>,
@@ -280,7 +286,6 @@ fn read_new(format: Format, cursors: &Path, path: &Path, has_prompts: bool) -> O
         cursor = Cursor::default();
     }
     let start = cursor.offset;
-    let before = (cursor.offset, cursor.codex_total);
     let mut reader = BufReader::with_capacity(64 * 1024, file);
     reader.seek(SeekFrom::Start(start)).ok()?;
     let mut seen: HashSet<String> = cursor.seen.iter().cloned().collect();
@@ -343,7 +348,7 @@ fn read_new(format: Format, cursors: &Path, path: &Path, has_prompts: bool) -> O
     end_turn(&mut turn, &mut last, &mut turns);
     let extra = cursor.seen.len().saturating_sub(SEEN_MAX);
     cursor.seen.drain(..extra);
-    ((cursor.offset, cursor.codex_total) != before).then(|| Batch {
+    (cursor.offset != start).then(|| Batch {
         path: path.to_owned(),
         start,
         all,
@@ -443,39 +448,30 @@ fn claude_usage(line: &[u8], seen: &mut HashSet<String>, order: &mut Vec<String>
     Some(total)
 }
 
-/// Codex names the model for a turn, then counts each call. Its input count
-/// includes the cached input.
+/// Codex names the model for a turn, then counts each call.
 fn codex_usage(line: &[u8], cursor: &mut Cursor) -> Option<Usage> {
-    if !contains(line, r#""turn_context""#) && !contains(line, r#""token_count""#) {
+    if !USAGE_KINDS.iter().any(|kind| contains(line, kind)) {
         return None;
     }
     let value: Value = serde_json::from_slice(line).ok()?;
-    let payload = &value["payload"];
-    if value["type"] == "turn_context" {
-        if let Some(model) = payload["model"].as_str().filter(|model| !model.is_empty()) {
-            model.clone_into(&mut cursor.codex_model);
-        }
+    let (total, model) = (cursor.codex_total, &cursor.codex_model);
+    let rollout = cursor
+        .codex
+        .get_or_insert_with(|| Rollout::after(model, total));
+    let message = rollout.message(&value, true, false)?;
+    // The record of this call counted already.
+    if message[RECORDED] == true {
         return None;
     }
-    if value["type"] != "event_msg" || payload["type"] != "token_count" {
-        return None;
-    }
-    let total = count(&payload["info"]["total_token_usage"]["total_tokens"]);
-    // The same count again.
-    if total <= cursor.codex_total {
-        return None;
-    }
-    cursor.codex_total = total;
-    let last = &payload["info"]["last_token_usage"];
-    let cached = count(&last["cached_input_tokens"]);
-    let model = cursor.codex_model.as_str();
+    let usage = message.get("usage")?;
+    let model = message["model"].as_str().unwrap_or_default();
     Some(Usage {
         model: if model.is_empty() { "unknown" } else { model }.to_owned(),
         calls: 1,
-        input: count(&last["input_tokens"]).saturating_sub(cached),
-        output: count(&last["output_tokens"]),
-        cache_read: cached,
-        cache_write_5m: count(&last["cache_write_input_tokens"]),
+        input: count(&usage["input"]),
+        output: count(&usage["output"]),
+        cache_read: count(&usage["cacheRead"]),
+        cache_write_5m: count(&usage["cacheWrite"]),
         cache_write_1h: 0,
     })
 }

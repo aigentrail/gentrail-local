@@ -109,6 +109,8 @@ struct Payload<'a> {
     #[serde(borrow)]
     turn_id: Option<&'a RawValue>,
     #[serde(borrow)]
+    response_id: Option<&'a RawValue>,
+    #[serde(borrow)]
     id: Option<&'a RawValue>,
     #[serde(borrow)]
     forked_from_id: Option<&'a RawValue>,
@@ -200,12 +202,18 @@ impl Reader {
         }
     }
 
-    /// Codex gives a copied record a new time, and most records have no ID. Their
-    /// turn has one, and a copy keeps its place among the records of its kind.
+    /// Codex gives a copied record a new time. The usage of a response names the
+    /// response, but most records have no ID. Their turn has one, and a copy keeps its
+    /// place among the records of its kind.
     fn codex_key(&mut self, line: &Line) -> Option<u64> {
         let payload = line.payload.as_ref()?;
         let kind = line.kind.as_deref()?;
         let part = payload.kind.as_deref().unwrap_or_default();
+        if kind == "token_usage_record"
+            && let Some(id) = plain(payload.response_id)
+        {
+            return Some(hash(&["response", id]));
+        }
         let named = || {
             plain(payload.turn_id)
                 .filter(|id| is_uuid(id))

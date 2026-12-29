@@ -211,6 +211,8 @@ struct ParsedSession {
     results: BTreeMap<String, ToolResult>,
     requests: Vec<coverage::Request>,
     contains_future: bool,
+    /// Whether a response was left for the next import.
+    is_unfinished: bool,
 }
 
 impl ParsedSession {
@@ -224,6 +226,7 @@ impl ParsedSession {
             results: BTreeMap::new(),
             requests: Vec::new(),
             contains_future: false,
+            is_unfinished: false,
         }
     }
 
@@ -316,7 +319,7 @@ impl ParsedSession {
             guard.add_session_iter(
                 SessionMeta {
                     path_key: meta.path_key,
-                    fingerprint: if self.contains_future {
+                    fingerprint: if self.contains_future || self.is_unfinished {
                         None
                     } else {
                         meta.fingerprint.map(|fp| FileFingerprint {
@@ -361,6 +364,18 @@ enum LineDecision {
     Failed,
 }
 
+/// The usage in a `token_usage_record` line. Releases up to 0.8.16 read only the
+/// `token_count` event of the same response, so that line names the response if there
+/// is one. Until Codex can't write it any more, nothing says which ID is right.
+struct HeldUsage {
+    at_ns: u64,
+    /// Empty if only the number of calls is asked for.
+    unit: Vec<Span>,
+}
+
+/// Codex itself takes a session file for finished after this time without a change.
+const HELD_NS_MAX: u64 = 7 * 24 * 60 * 60 * 1_000_000_000;
+
 struct JsonlSessionCollector<'a> {
     ctx: &'a CollectContext<'a>,
     agent: Agent,
@@ -379,6 +394,10 @@ struct JsonlSessionCollector<'a> {
     raw_session_id: String,
     admitted: bool,
     codex: rollout::Rollout,
+    /// The session that a Codex file names first. A fork copies the others.
+    own_thread: Option<String>,
+    has_copies: bool,
+    held: Option<HeldUsage>,
     turn: Option<String>,
     /// Each message, with the place of its record in `usage_units` while only an odd
     /// line had it.
@@ -430,6 +449,9 @@ impl<'a> JsonlSessionCollector<'a> {
             raw_session_id: meta.fallback_session.clone(),
             admitted: matches!(ctx.scope, Scope::User),
             codex: rollout::Rollout::default(),
+            own_thread: None,
+            has_copies: false,
+            held: None,
             turn: None,
             assistant_ids: BTreeMap::new(),
             turn_idx: 0,
@@ -568,6 +590,7 @@ impl<'a> JsonlSessionCollector<'a> {
     fn build_usage_span(
         &self,
         record_idx: impl fmt::Display,
+        id_model: &str,
         model: &str,
         tokens: TokenCounts,
         at_ns: u64,
@@ -582,6 +605,7 @@ impl<'a> JsonlSessionCollector<'a> {
             &self.session.session_id,
             &key,
             &turn_id,
+            id_model,
             model,
             tokens,
             at_ns,
@@ -770,7 +794,7 @@ impl<'a> JsonlSessionCollector<'a> {
             return LineDecision::Continue;
         }
         if self.ctx.collect_spans {
-            let mut span = self.build_usage_span(record_idx, model, tokens, at_ns, subagent);
+            let mut span = self.build_usage_span(record_idx, model, model, tokens, at_ns, subagent);
             span.attributes.extend(extra_attrs);
             if live_usage::supports(self.agent)
                 && let Some(entry) = rec.id.as_deref().filter(|id| !id.is_empty())
@@ -901,7 +925,27 @@ impl<'a> JsonlSessionCollector<'a> {
         let at_ns = parse_timestamp_ns(&val, val.get("message"), self.fallback_ns);
         let selected = self.window.contains(&at_ns);
         self.session.contains_future |= at_ns > *self.window.end();
+        if val["type"] == "session_meta"
+            && let Some(id) = val["payload"]["id"].as_str()
+        {
+            let own = self.own_thread.get_or_insert_with(|| id.to_owned());
+            self.has_copies |= own != id || val["payload"]["forked_from_id"].is_string();
+        }
+        let was_open = self.codex.is_open();
         let native = self.codex.message(&val, selected, self.parse_args);
+        let event_came = was_open
+            && !self.codex.is_open()
+            && val["payload"]["type"] == "token_count"
+            && native
+                .as_ref()
+                .is_none_or(|message| message[rollout::RECORDED] == true);
+        if event_came {
+            // The event names the response, also if its time is for a later import.
+            self.held = None;
+        } else if !self.codex.is_open() || (native.is_some() && val["type"] == "token_usage_record")
+        {
+            self.send_held();
+        }
         if !selected {
             return LineDecision::Continue;
         }
@@ -946,11 +990,57 @@ impl<'a> JsonlSessionCollector<'a> {
         if model.is_empty() || !tokens.total().is_some_and(|n| n > 0) {
             return;
         }
+        let turn_model = msg[rollout::TURN_MODEL]
+            .as_str()
+            .map(str::trim)
+            .filter(|name| !name.is_empty());
+        let mut unit = Vec::new();
         if self.ctx.collect_spans {
-            let span = self.build_usage_span(record_idx, model, tokens, at_ns, subagent);
-            self.session.usage_units.push(vec![span]);
+            unit.push(self.build_usage_span(
+                record_idx,
+                turn_model.unwrap_or(model),
+                model,
+                tokens,
+                at_ns,
+                subagent,
+            ));
+        }
+        if val["type"] != "token_usage_record" {
+            self.add_usage(unit);
+        } else if !self.has_copies
+            || val["payload"]["thread_id"].as_str() == self.own_thread.as_deref()
+        {
+            // A fork leaves a copied response to the session that asked for it.
+            self.held = Some(HeldUsage { at_ns, unit });
+        }
+    }
+
+    fn add_usage(&mut self, unit: Vec<Span>) {
+        if !unit.is_empty() {
+            self.session.usage_units.push(unit);
         }
         self.session.usage_count += 1;
+    }
+
+    /// Adds the last recorded response under the line of its record.
+    fn send_held(&mut self) {
+        if let Some(held) = self.held.take() {
+            self.add_usage(held.unit);
+        }
+    }
+
+    /// Decides at the end of the file about a response whose event can still come.
+    fn finish_held(&mut self) {
+        let Some(held) = &self.held else {
+            return;
+        };
+        if self.window.end().saturating_sub(held.at_ns) >= HELD_NS_MAX {
+            self.send_held();
+        } else {
+            // The next import has to read the file again, also without a change.
+            self.held = None;
+            self.session.is_unfinished = true;
+        }
     }
 
     fn observe_codex_blocks(
@@ -1067,8 +1157,8 @@ impl FastCodexProbe<'_> {
             (
                 Some("event_msg"),
                 Some(
-                    "token_count" | "task_complete" | "turn_aborted" | "task_started"
-                    | "user_message",
+                    "token_count" | "task_complete" | "turn_complete" | "turn_aborted"
+                    | "task_started" | "turn_started" | "user_message",
                 ),
             ) => false,
             (
@@ -1161,6 +1251,7 @@ pub(super) fn process_jsonl_file(
     if ctx.wanted.is_some() {
         return Ok(Outcome::Excluded);
     }
+    collector.finish_held();
     if ctx.collect_spans {
         collector
             .session
@@ -1310,6 +1401,7 @@ pub(super) fn process_custom_jsonl_file(
                 &session.session_id,
                 &key,
                 &turn_id,
+                model,
                 model,
                 TokenCounts {
                     input: Some(input),

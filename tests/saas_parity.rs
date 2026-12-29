@@ -8905,6 +8905,219 @@ fn every_call_keeps_the_id_that_release_0_8_16_gave_it() {
     }
 }
 
+const CODEX_TOKENS: u64 = 1100;
+
+fn codex_line(at: chrono::DateTime<chrono::Utc>, kind: &str, payload: Value) -> Value {
+    json!({"timestamp": at.to_rfc3339(), "type": kind, "payload": payload})
+}
+
+fn codex_usage(count: u64) -> Value {
+    json!({"input_tokens": 1000 * count, "cached_input_tokens": 400 * count,
+        "cache_write_input_tokens": 0, "output_tokens": 100 * count,
+        "reasoning_output_tokens": 0, "total_tokens": CODEX_TOKENS * count})
+}
+
+fn codex_response(at: chrono::DateTime<chrono::Utc>, thread: &str, id: &str) -> Value {
+    codex_line(
+        at,
+        "token_usage_record",
+        json!({"thread_id": thread, "turn_id": "turn", "response_id": id, "model": "gpt-5.5",
+            "usage": codex_usage(1), "thread_token_usage": codex_usage(1)}),
+    )
+}
+
+/// The event that Codex writes when the tool calls of a response are done.
+fn codex_event(at: chrono::DateTime<chrono::Utc>, count: u64) -> Value {
+    let info = json!({"total_token_usage": codex_usage(count), "last_token_usage": codex_usage(1)});
+    codex_line(
+        at,
+        "event_msg",
+        json!({"type": "token_count", "info": info}),
+    )
+}
+
+fn codex_start(at: chrono::DateTime<chrono::Utc>, thread: &str) -> Vec<Value> {
+    vec![
+        codex_line(
+            at,
+            "session_meta",
+            json!({"id": thread, "cwd": "/work/shop"}),
+        ),
+        codex_line(
+            at,
+            "turn_context",
+            json!({"turn_id": "turn", "model": "gpt-5.4"}),
+        ),
+    ]
+}
+
+/// Imports a Codex file with these lines. Returns the lines (from 0) that name the sent
+/// calls, with the model that the ID has.
+fn import_codex(
+    home: &std::path::Path,
+    server: &MockServer,
+    session: &str,
+    lines: &[Value],
+    end: chrono::DateTime<chrono::Utc>,
+    resume: bool,
+) -> Vec<(usize, &'static str)> {
+    use sha2::Digest as _;
+    let path = home.join(".codex/sessions/2026/12/20/rollout-file.jsonl");
+    fs::create_dir_all(path.parent().unwrap()).unwrap();
+    let text: String = lines.iter().map(|line| format!("{line}\n")).collect();
+    if fs::read_to_string(&path).ok().as_deref() != Some(text.as_str()) {
+        fs::write(&path, text).unwrap();
+    }
+    gentrail_local::saas::import_history_in_scope(
+        home,
+        Agent::Codex,
+        &ImportOptions {
+            resume,
+            ..whole_history()
+        },
+        None,
+        end.into(),
+        &Scope::User,
+    )
+    .unwrap();
+    let id = |line: usize, model: &str| {
+        let seed = format!(
+            "usage\0codex\0history-import\0gentrail-codex\0{session}\0import:{}#{line}\0{model}",
+            path.display()
+        );
+        format!("{:x}", sha2::Sha256::digest(seed.as_bytes()))[..32].to_owned()
+    };
+    uploaded_spans(server)
+        .iter()
+        .filter(|span| span_text(span, "gentrail.usage.record") == Some("true"))
+        .map(|span| {
+            let sent = span["traceId"].as_str().unwrap();
+            (0..lines.len())
+                .flat_map(|line| [(line, "gpt-5.4"), (line, "gpt-5.5")])
+                .find(|(line, model)| id(*line, model) == sent)
+                .unwrap()
+        })
+        .collect()
+}
+
+// Regression: a response with only a `token_usage_record` was not sent. One that also
+// has an event must keep the ID of the event, or the server counts it a second time.
+#[test]
+fn a_codex_response_keeps_the_id_of_its_event_and_a_lone_record_has_its_own() {
+    let server = MockServer::start("codex-records", "allow");
+    let temp = tempfile::tempdir().unwrap();
+    let home = temp.path().canonicalize().unwrap();
+    connect(&server, &home, Agent::Codex, "codex-records");
+    let now = chrono::DateTime::<chrono::Utc>::from(std::time::SystemTime::now());
+    let at = now - chrono::Duration::hours(2);
+    let mut lines = codex_start(at, "main");
+    lines.extend([
+        codex_response(at, "main", "r1"),
+        codex_event(at, 1),
+        // A remote compaction.
+        codex_response(at, "main", "r2"),
+        codex_response(at, "main", "r3"),
+        codex_event(at, 2),
+        // The same response again.
+        codex_response(at, "main", "r1"),
+        codex_line(
+            at,
+            "event_msg",
+            json!({"type": "task_complete", "turn_id": "turn"}),
+        ),
+    ]);
+    let sent = import_codex(&home, &server, "main", &lines, now, true);
+    // The event has the model of the turn in its ID, as in 0.8.16.
+    assert_eq!(sent, [(3, "gpt-5.4"), (4, "gpt-5.5"), (6, "gpt-5.4")]);
+    // The file is known now.
+    let again = import_codex(&home, &server, "main", &lines, now, true);
+    assert_eq!(again, []);
+}
+
+// Regression: an import between a record and its event gave the response the ID of its
+// record, and the next import sent it again with the ID of the event.
+#[test]
+fn a_codex_response_waits_for_its_event_for_seven_days() {
+    let start = chrono::DateTime::<chrono::Utc>::from(std::time::SystemTime::now())
+        - chrono::Duration::days(20);
+    let week = chrono::Duration::days(7);
+    let second = chrono::Duration::seconds(1);
+    let mut open = codex_start(start, "main");
+    open.push(codex_response(start, "main", "r1"));
+    let mut done = open.clone();
+    done.push(codex_event(start + second, 1));
+    let end = |kind: &str| {
+        codex_line(
+            start + second,
+            "event_msg",
+            json!({"type": kind, "turn_id": "turn"}),
+        )
+    };
+    let left = [open.clone(), vec![end("task_complete")]].concat();
+    let left_newer = [open.clone(), vec![end("turn_complete")]].concat();
+    // Codex can write the event of an interrupted turn in the next one.
+    let aborted = [open.clone(), vec![end("turn_aborted")]].concat();
+    let next = codex_line(
+        start + second,
+        "turn_context",
+        json!({"turn_id": "next", "model": "gpt-5.4"}),
+    );
+    let mut late = aborted.clone();
+    late.extend([end("task_started"), next, codex_event(start + second, 1)]);
+    let (event, record, late_event) = ((3, "gpt-5.4"), (2, "gpt-5.5"), (6, "gpt-5.4"));
+    for (name, lines, later, expected) in [
+        ("the event comes", &done, second * 2, vec![event]),
+        ("the turn ends", &left, second * 2, vec![record]),
+        ("another name for it", &left_newer, second * 2, vec![record]),
+        ("an interrupt", &aborted, week - second, vec![]),
+        ("a week after an interrupt", &aborted, week, vec![record]),
+        ("a late event", &late, second * 2, vec![late_event]),
+        ("almost a week", &open, week - second, vec![]),
+        ("a week", &open, week, vec![record]),
+        ("more than a week", &open, week + second, vec![record]),
+    ] {
+        let server = MockServer::start("codex-wait", "allow");
+        let temp = tempfile::tempdir().unwrap();
+        let home = temp.path().canonicalize().unwrap();
+        connect(&server, &home, Agent::Codex, "codex-wait");
+        let first = import_codex(&home, &server, "main", &open, start + second, true);
+        assert_eq!(first, [], "{name}");
+        // The second import also reads a file that didn't change.
+        let sent = import_codex(&home, &server, "main", lines, start + later, true);
+        assert_eq!(sent, expected, "{name}");
+    }
+}
+
+// Regression: a fork copies the records of the first session. Only that session sends a
+// response that has no event.
+#[test]
+fn a_fork_does_not_send_the_lone_records_that_it_copied() {
+    let server = MockServer::start("codex-fork", "allow");
+    let temp = tempfile::tempdir().unwrap();
+    let home = temp.path().canonicalize().unwrap();
+    connect(&server, &home, Agent::Codex, "codex-fork");
+    let now = chrono::DateTime::<chrono::Utc>::from(std::time::SystemTime::now());
+    let at = now - chrono::Duration::hours(2);
+    let end = || {
+        codex_line(
+            at,
+            "event_msg",
+            json!({"type": "task_complete", "turn_id": "turn"}),
+        )
+    };
+    let mut lines = vec![codex_line(
+        at,
+        "session_meta",
+        json!({"id": "fork", "forked_from_id": "main", "cwd": "/work/shop"}),
+    )];
+    lines.extend(codex_start(at, "main"));
+    lines.extend([codex_response(at, "main", "r1"), end()]);
+    lines.extend([codex_response(at, "fork", "r2"), end()]);
+    // As in 0.8.16, the ID has the session that the file names last.
+    let sent = import_codex(&home, &server, "main", &lines, now, true);
+    assert_eq!(sent, [(5, "gpt-5.5")]);
+}
+
 // Regression: the folder in a line that 0.8.16 couldn't read left out a file of the
 // project. Such a folder must not bring in a file either.
 #[test]

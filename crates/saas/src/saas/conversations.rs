@@ -393,6 +393,7 @@ pub(super) fn collect(
                                 &key,
                                 &hex_id(&format!("{}\0{group}", session.session_id), 16),
                                 &usage.model,
+                                &usage.model,
                                 TokenCounts {
                                     input: Some(usage.input_tokens),
                                     output: Some(usage.output_tokens),
