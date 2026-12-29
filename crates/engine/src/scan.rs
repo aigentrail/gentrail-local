@@ -19,6 +19,7 @@ use std::ffi::OsString;
 use std::io::{self, BufRead, BufReader, Read, Seek, SeekFrom};
 use std::path::Path;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::SystemTime;
 
 const PREFIX_HASH_WINDOW: usize = 4096;
@@ -63,6 +64,13 @@ pub fn scan_cached_sources(
     Ok(scan_impl(home, end, scope, ScanMode::Cached(sources))?.report)
 }
 
+/// Live progress emitted while scanning local session files.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ScanProgress {
+    pub source: Source,
+    pub files_scanned: u64,
+}
+
 pub fn analyze(home: &Path, end: DateTime<Utc>, scope: &Scope) -> Result<Analysis, String> {
     analyze_sources(home, end, scope, None)
 }
@@ -73,7 +81,22 @@ pub fn analyze_sources(
     scope: &Scope,
     sources: Option<&[Source]>,
 ) -> Result<Analysis, String> {
-    scan_impl(home, end, scope, ScanMode::Analyze(None, sources, &|_| {}))
+    analyze_sources_with_progress(home, end, scope, sources, &|_| {})
+}
+
+pub fn analyze_sources_with_progress(
+    home: &Path,
+    end: DateTime<Utc>,
+    scope: &Scope,
+    sources: Option<&[Source]>,
+    on_progress: &(dyn Fn(ScanProgress) + Sync),
+) -> Result<Analysis, String> {
+    scan_impl(
+        home,
+        end,
+        scope,
+        ScanMode::Analyze(None, sources, on_progress),
+    )
 }
 
 /// One approved scan. The scope and source set cannot change independently.
@@ -108,12 +131,17 @@ impl Selection {
         &self.scope
     }
 
-    pub fn analyze(self, home: &Path, reading: &dyn Fn(Source)) -> Result<Analysis, String> {
+    pub fn analyze(
+        self,
+        home: &Path,
+        reading: &(dyn Fn(Source) + Sync),
+    ) -> Result<Analysis, String> {
+        let on_progress = |progress: ScanProgress| reading(progress.source);
         scan_impl(
             home,
             self.end,
             &self.scope,
-            ScanMode::Analyze(Some(&self), None, reading),
+            ScanMode::Analyze(Some(&self), None, &on_progress),
         )
     }
 }
@@ -146,7 +174,7 @@ enum ScanMode<'a> {
     Analyze(
         Option<&'a Selection>,
         Option<&'a [Source]>,
-        &'a dyn Fn(Source),
+        &'a (dyn Fn(ScanProgress) + Sync),
     ),
 }
 
@@ -200,13 +228,16 @@ fn scan_impl(
         outside_window: 0,
         copies: Copies::default(),
     };
-    let (selection, allowed_sources) = match mode {
-        ScanMode::ReadOnly => (None, None),
-        ScanMode::Cached(sources) => (None, sources),
-        ScanMode::Analyze(plan, sources, _) => {
-            (plan, plan.map(|p| p.sources.as_slice()).or(sources))
-        }
+    let (selection, allowed_sources, on_progress) = match mode {
+        ScanMode::ReadOnly => (None, None, None),
+        ScanMode::Cached(sources) => (None, sources, None),
+        ScanMode::Analyze(plan, sources, progress) => (
+            plan,
+            plan.map(|p| p.sources.as_slice()).or(sources),
+            Some(progress),
+        ),
     };
+    let files_scanned = AtomicU64::new(0);
     if selection.is_none_or(|plan| plan.presidio_origin.is_some()) {
         let settings = match &cache.history {
             Some(history) => crate::presidio::Settings::load(&history.connection)?,
@@ -274,8 +305,11 @@ fn scan_impl(
             match open_root(&home, components) {
                 Ok(root) => {
                     roots_found += 1;
-                    if let ScanMode::Analyze(_, _, reading) = mode {
-                        reading(source);
+                    if let Some(progress) = on_progress {
+                        progress(ScanProgress {
+                            source,
+                            files_scanned: files_scanned.load(Ordering::Relaxed),
+                        });
                     }
                     cache.relative = components.iter().collect();
                     let root_path = canonical_home.join(&cache.relative);
@@ -288,6 +322,8 @@ fn scan_impl(
                         &mut budget,
                         scope,
                         &mut cache,
+                        on_progress,
+                        &files_scanned,
                     )?;
                 }
                 Err(error) if error.kind() == io::ErrorKind::NotFound => {
@@ -829,6 +865,8 @@ fn scan_directory(
     budget: &mut Budget,
     scope: &Scope,
     cache: &mut ScanCache,
+    on_progress: Option<&(dyn Fn(ScanProgress) + Sync)>,
+    files_scanned: &AtomicU64,
 ) -> Result<(), String> {
     let entries = match directory.entries() {
         Ok(entries) => entries,
@@ -883,6 +921,8 @@ fn scan_directory(
                         budget,
                         scope,
                         cache,
+                        on_progress,
+                        files_scanned,
                     );
                     cache.relative.pop();
                     result?;
@@ -969,6 +1009,13 @@ fn scan_directory(
                             source,
                             scope,
                         )?;
+                        let count = files_scanned.fetch_add(1, Ordering::Relaxed) + 1;
+                        if let Some(progress) = on_progress {
+                            progress(ScanProgress {
+                                source,
+                                files_scanned: count,
+                            });
+                        }
                         continue;
                     }
                 } else if let Some((coverage, events, enriched)) = history.load_with_enrichments(
@@ -995,6 +1042,13 @@ fn scan_directory(
                         source,
                         scope,
                     )?;
+                    let count = files_scanned.fetch_add(1, Ordering::Relaxed) + 1;
+                    if let Some(progress) = on_progress {
+                        progress(ScanProgress {
+                            source,
+                            files_scanned: count,
+                        });
+                    }
                     continue;
                 }
             }
@@ -1221,6 +1275,13 @@ fn scan_directory(
             } else {
                 *report = file_report;
             }
+            let count = files_scanned.fetch_add(1, Ordering::Relaxed) + 1;
+            if let Some(progress) = on_progress {
+                progress(ScanProgress {
+                    source,
+                    files_scanned: count,
+                });
+            }
         }
     }
     if !pending.is_empty() {
@@ -1232,7 +1293,17 @@ fn scan_directory(
         let results: Vec<ScannedTranscript> = if workers <= 1 {
             pending
                 .into_iter()
-                .map(|item| process_pending_transcript(item, &template, source, scope, cached))
+                .map(|item| {
+                    let res = process_pending_transcript(item, &template, source, scope, cached);
+                    let count = files_scanned.fetch_add(1, Ordering::Relaxed) + 1;
+                    if let Some(progress) = on_progress {
+                        progress(ScanProgress {
+                            source,
+                            files_scanned: count,
+                        });
+                    }
+                    res
+                })
                 .collect()
         } else {
             let total_items = pending.len();
@@ -1268,6 +1339,13 @@ fn scan_directory(
                                 scope,
                                 cached,
                             );
+                            let count = files_scanned.fetch_add(1, Ordering::Relaxed) + 1;
+                            if let Some(progress) = on_progress {
+                                progress(ScanProgress {
+                                    source,
+                                    files_scanned: count,
+                                });
+                            }
                             if let Ok(mut slot) = out_ref[idx].lock() {
                                 *slot = Some(res);
                             }

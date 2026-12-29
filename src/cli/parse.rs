@@ -209,6 +209,8 @@ struct CoreOptions {
     agent: Option<fix::Agent>,
     recommendation: Option<String>,
     recommendations: bool,
+    reviewer: Option<fix::ReviewerChoice>,
+    progress: bool,
     mode: Option<Mode>,
     theme: Option<tui::Theme>,
     format: Option<ScanFormat>,
@@ -320,6 +322,9 @@ fn apply_core_flag(
         ("scan", "--recommendations") if !opts.recommendations && inline.is_none() => {
             keep(ignored, &mut opts.recommendations, true);
         }
+        ("scan", "--progress") if !opts.progress && inline.is_none() => {
+            keep(ignored, &mut opts.progress, true);
+        }
         ("hooks", "--ask" | "--tokenize") if inline.is_none() => {
             if !ignored {
                 if opts.protection_mode.is_some() {
@@ -390,6 +395,12 @@ fn apply_core_value(
             opts.selection = Some(match text("--agent must be UTF-8")? {
                 "all" => hooks::Selection::All,
                 name => hooks::Selection::One(hooks::Agent::parse(name)?),
+            });
+        }
+        ("scan", "--reviewer") if opts.reviewer.is_none() => {
+            opts.reviewer = Some(match text("--reviewer must be UTF-8")? {
+                "none" | "off" => fix::ReviewerChoice::None,
+                name => fix::ReviewerChoice::Explicit(fix::Agent::parse(name)?),
             });
         }
         ("tui", "--theme") if opts.theme.is_none() => {
@@ -573,7 +584,10 @@ fn build_core_command(
             scope: resolve_scope()?,
             selection: opts.selection,
             format: opts.format,
-            recommendations: opts.recommendations,
+            recommendations: opts.recommendations
+                || matches!(opts.reviewer, Some(fix::ReviewerChoice::Explicit(_))),
+            reviewer: opts.reviewer.unwrap_or(fix::ReviewerChoice::Saved),
+            progress: opts.progress,
         }),
         _ => Ok(Command::Evaluate {
             rule: opts

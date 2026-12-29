@@ -59,7 +59,7 @@ Usage:
   gentrail detokenize --map FILE [FILE|-]
   gentrail recommendations --workspace [--json] [--home DIRECTORY]
   gentrail fix [--recommendation ID] [--agent claude|codex|pi|omp|agy] [--dry-run] [--scope repo|dir|user] [--home DIRECTORY] [--as-of RFC3339]
-  gentrail scan [--agent claude|claude-code|codex|pi|omp|agy|all] [--scope repo|dir|user] [--mode observe] [--home DIRECTORY] [--as-of RFC3339] [--text|--json] [--recommendations]
+  gentrail scan [--agent claude|claude-code|codex|pi|omp|agy|all] [--reviewer claude|codex|pi|omp|agy|none] [--scope repo|dir|user] [--mode observe] [--home DIRECTORY] [--as-of RFC3339] [--text|--json] [--recommendations] [--progress]
   gentrail eval --condition FILE --event FILE [--mode observe|enforce]
   gentrail eval --expression CEL --event FILE [--mode observe|enforce]
   gentrail status [--scope repo|dir|user] [--mode observe|enforce]
@@ -71,7 +71,9 @@ Usage:
 
 scan reads the last 30 days of local Claude Code, Codex, pi, omp and Antigravity sessions.
 scan shows recommendations and activity in terminals. Pipes default to aggregate JSON.
---recommendations includes ranked suggestions and hashed session references in JSON.
+--recommendations includes ranked suggestions, diagnostics, and reviewer status in JSON.
+--reviewer runs the same harness review as the TUI (defaults to your saved TUI reviewer, or `none` for local pre-scan only).
+--progress writes ongoing scan status to stderr even when stderr is redirected. Scans over 2s report progress automatically.
 recommendations --workspace lists what your workspace sent to this computer and the state of each. It approves nothing.
 fix --recommendation ID reviews one open suggestion. --dry-run prints the exact prompt without launching an agent.
 PII counters cover normalized email, SSNs, cards, IBANs, phones and typed placeholders.
@@ -169,7 +171,18 @@ fn run(arguments: impl Iterator<Item = OsString>) -> Result<ExitCode, String> {
             selection,
             format,
             recommendations,
-        } => cli::scan::run_scan(home, end, scope, selection, format, recommendations)?,
+            reviewer,
+            progress,
+        } => cli::scan::run_scan(
+            home,
+            end,
+            scope,
+            selection,
+            format,
+            recommendations,
+            reviewer,
+            progress,
+        )?,
         Command::Fix {
             home,
             end,

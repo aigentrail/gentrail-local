@@ -2,7 +2,6 @@ use super::navigation::widgets::{hit_test, printable, render_block, wrap_step};
 use super::*;
 use engine::report::Source;
 use engine::{analysis::Goal, history::History, preferences};
-use rusqlite::OptionalExtension;
 
 const ERROR: &str = "Could not load or save local settings.";
 
@@ -19,25 +18,7 @@ impl Profile {
     pub fn load(history: &History) -> Result<Option<Self>, String> {
         let work = preferences::load_work(history)?;
         let goals = preferences::load(history)?;
-        let db = &history.connection;
-        db.execute_batch(
-            "CREATE TABLE IF NOT EXISTS local_setup (
-                id INTEGER PRIMARY KEY CHECK(id=1), context INTEGER, agent TEXT
-            );
-            CREATE TABLE IF NOT EXISTS local_review_consent (
-                id INTEGER PRIMARY KEY CHECK(id=1)
-            )",
-        )
-        .map_err(|_| ERROR)?;
-        // Older setup choices could be auto-selected from recent sessions.
-        // Only choices saved after the provider disclosure authorize review.
-        let row: Option<Option<String>> = db
-            .query_row("SELECT CASE WHEN EXISTS(SELECT 1 FROM local_review_consent WHERE id=1) THEN agent END FROM local_setup WHERE id=1", [], |row| {
-                row.get(0)
-            })
-            .optional()
-            .map_err(|_| ERROR)?;
-        let Some(agent) = row else {
+        let Some(agent) = preferences::load_reviewer_row(history)? else {
             return Ok(goals.map(|goals| Self {
                 goals,
                 work,
@@ -47,11 +28,9 @@ impl Profile {
         Ok(Some(Self {
             work,
             goals: goals.unwrap_or_default(),
-            presidio: engine::presidio::Settings::load(db)?,
+            presidio: engine::presidio::Settings::load(&history.connection)?,
             protection: guard::protection::Mode::Off,
-            agent: agent
-                .as_deref()
-                .and_then(|name| fix::Agent::parse(name).ok()),
+            agent,
         }))
     }
 
@@ -70,21 +49,7 @@ impl Profile {
             self.presidio.save(&tx)?;
             preferences::save_work(&tx, &self.work)?;
             preferences::save_goals(&tx, &self.goals)?;
-            tx.execute(
-                "INSERT INTO local_setup(id,agent) VALUES(1,?) ON CONFLICT(id) DO UPDATE SET agent=excluded.agent",
-                [self.agent.map(fix::Agent::name)],
-            )
-            .map_err(|_| ERROR)?;
-            if self.agent.is_some() {
-                tx.execute(
-                    "INSERT OR IGNORE INTO local_review_consent(id) VALUES(1)",
-                    [],
-                )
-                .map_err(|_| ERROR)?;
-            } else {
-                tx.execute("DELETE FROM local_review_consent", [])
-                    .map_err(|_| ERROR)?;
-            }
+            preferences::save_reviewer(&tx, self.agent)?;
             tx.commit().map_err(|_| ERROR.into())
         };
         if write_protection {

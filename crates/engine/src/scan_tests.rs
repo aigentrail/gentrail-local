@@ -457,6 +457,8 @@ fn missing_roots_and_graceful_filesystem_bounds() -> Result<(), Box<dyn std::err
         &mut Budget::default(),
         &Scope::User,
         &mut ScanCache::default(),
+        None,
+        &AtomicU64::new(0),
     )?;
     assert!(
         report

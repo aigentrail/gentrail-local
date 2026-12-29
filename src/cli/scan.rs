@@ -2,6 +2,113 @@ use super::{ScanFormat, scan_inputs, write_json, write_output};
 use gentrail_local::{analysis, connect, fix, hooks, scan, scope::Scope};
 use std::io::{IsTerminal, Write};
 use std::path::{Path, PathBuf};
+use std::sync::Mutex;
+use std::sync::atomic::AtomicBool;
+use std::time::{Duration, Instant};
+
+struct ProgressState {
+    emitted_any: bool,
+    last_emit: Instant,
+    last_source: Option<gentrail_local::report::Source>,
+}
+
+struct ScanProgressReporter {
+    started: Instant,
+    immediate: bool,
+    state: Mutex<ProgressState>,
+}
+
+impl ScanProgressReporter {
+    fn new(force_progress: bool) -> Self {
+        let now = Instant::now();
+        Self {
+            started: now,
+            immediate: force_progress || std::io::stderr().is_terminal(),
+            state: Mutex::new(ProgressState {
+                emitted_any: false,
+                last_emit: now,
+                last_source: None,
+            }),
+        }
+    }
+
+    fn emit_line(state: &mut ProgressState, line: &str) {
+        let mut stderr = std::io::stderr().lock();
+        let _ = writeln!(stderr, "{line}");
+        let _ = stderr.flush();
+        state.emitted_any = true;
+        state.last_emit = Instant::now();
+    }
+
+    fn start(&self, scope: &Scope) {
+        if !self.immediate {
+            return;
+        }
+        if let Ok(mut state) = self.state.lock() {
+            Self::emit_line(
+                &mut state,
+                &format!("gentrail: scanning {} scope...", scope.name()),
+            );
+        }
+    }
+
+    fn on_scan(&self, update: scan::ScanProgress) {
+        let elapsed = self.started.elapsed();
+        let Ok(mut state) = self.state.lock() else {
+            return;
+        };
+        if !self.immediate && !state.emitted_any && elapsed < Duration::from_secs(2) {
+            return;
+        }
+        let source_changed = state.last_source != Some(update.source);
+        let interval = Duration::from_secs(if self.immediate { 2 } else { 5 });
+        let should_emit = !state.emitted_any
+            || (source_changed
+                && (self.immediate || state.last_emit.elapsed() >= Duration::from_secs(1)))
+            || state.last_emit.elapsed() >= interval;
+        if !should_emit {
+            return;
+        }
+        state.last_source = Some(update.source);
+        let source_name = update.source.identity().0;
+        Self::emit_line(
+            &mut state,
+            &format!(
+                "gentrail: reading {source_name} ({} files, {:.1}s)...",
+                update.files_scanned,
+                elapsed.as_secs_f64()
+            ),
+        );
+    }
+
+    fn reviewing(&self, agent: &str) {
+        if let Ok(mut state) = self.state.lock()
+            && (self.immediate || state.emitted_any)
+        {
+            Self::emit_line(&mut state, &format!("gentrail: reviewing with {agent}..."));
+        }
+    }
+
+    fn warn(&self, message: &str) {
+        if let Ok(mut state) = self.state.lock() {
+            Self::emit_line(&mut state, &format!("gentrail: {message}"));
+        }
+    }
+
+    fn finish(&self, files: u32, skipped: u32) {
+        if let Ok(mut state) = self.state.lock()
+            && (self.immediate || state.emitted_any)
+        {
+            Self::emit_line(
+                &mut state,
+                &format!(
+                    "gentrail: scanned {files} files in {:.1}s ({skipped} skipped)",
+                    self.started.elapsed().as_secs_f64()
+                ),
+            );
+        }
+    }
+}
 
 pub(crate) fn run_doctor(
     scope: Scope,
@@ -47,6 +154,7 @@ pub(crate) fn run_feedback(
     Ok(())
 }
 
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn run_scan(
     home: Option<PathBuf>,
     end: Option<String>,
@@ -54,6 +162,8 @@ pub(crate) fn run_scan(
     selection: Option<hooks::Selection>,
     format: Option<ScanFormat>,
     recommendations: bool,
+    reviewer: fix::ReviewerChoice,
+    progress: bool,
 ) -> Result<(), String> {
     let (home, end) = scan_inputs(home, end)?;
     let end = scan::window_end(end)?;
@@ -71,7 +181,8 @@ pub(crate) fn run_scan(
     });
     match format {
         ScanFormat::Text => {
-            let mut text = scan::analyze_sources(&home, end, &scope, sources)?.plain_text(&scope);
+            let (result, _) = run_analyzed_scan(&home, end, &scope, sources, reviewer, progress)?;
+            let mut text = result.plain_text(&scope);
             let any_saas = gentrail_local::saas::Connection::list(&home)
                 .map(|list| !list.is_empty())
                 .unwrap_or(false);
@@ -83,25 +194,9 @@ pub(crate) fn run_scan(
             write_output(text.as_bytes())
         }
         ScanFormat::Json if recommendations => {
-            let started = std::time::Instant::now();
-            if std::io::stderr().is_terminal() {
-                let _ = writeln!(
-                    std::io::stderr().lock(),
-                    "gentrail: scanning {} scope...",
-                    scope.name()
-                );
-            }
-            let result = scan::analyze_sources(&home, end, &scope, sources)?;
+            let (result, review_outcome) =
+                run_analyzed_scan(&home, end, &scope, sources, reviewer, progress)?;
             let summary = result.summary_json();
-            if std::io::stderr().is_terminal() {
-                let _ = writeln!(
-                    std::io::stderr().lock(),
-                    "gentrail: scanned {} files in {:.1}s ({} skipped)",
-                    result.report.coverage.files,
-                    started.elapsed().as_secs_f64(),
-                    summary["skipped_files"].as_u64().unwrap_or(0),
-                );
-            }
             let mut val = serde_json::to_value(&result)
                 .map_err(|e| format!("serialize scan analysis: {e}"))?;
             if let Some(obj) = val.as_object_mut() {
@@ -114,6 +209,10 @@ pub(crate) fn run_scan(
                     ))
                     .unwrap_or_else(|_| serde_json::json!({})),
                 );
+                obj.insert(
+                    "reviewer".to_owned(),
+                    serde_json::to_value(&review_outcome).unwrap_or_else(|_| serde_json::json!({})),
+                );
             }
             result.report.add_local_counts(&mut val);
             result.add_about_json(&mut val);
@@ -124,6 +223,64 @@ pub(crate) fn run_scan(
             write_json(&report.with_usage())
         }
     }
+}
+
+fn run_analyzed_scan(
+    home: &Path,
+    end: chrono::DateTime<chrono::Utc>,
+    scope: &Scope,
+    sources: Option<&[gentrail_local::report::Source]>,
+    reviewer: fix::ReviewerChoice,
+    progress: bool,
+) -> Result<(analysis::Analysis, fix::ReviewOutcome), String> {
+    let explicit = matches!(reviewer, fix::ReviewerChoice::Explicit(_));
+    let resolved = match fix::resolve_reviewer(home, reviewer) {
+        Ok(installed) => Ok(installed),
+        Err(err) if explicit => return Err(err),
+        Err(err) => Err(err),
+    };
+
+    let reporter = ScanProgressReporter::new(progress);
+    reporter.start(scope);
+    let mut result = scan::analyze_sources_with_progress(home, end, scope, sources, &|update| {
+        reporter.on_scan(update);
+    })?;
+    let cancelled = AtomicBool::new(false);
+    let review_outcome = match (reviewer, resolved) {
+        (fix::ReviewerChoice::None, _) => fix::ReviewOutcome::Disabled,
+        (_, Ok(Some(installed))) => {
+            reporter.reviewing(installed.agent.name());
+            let outcome = fix::enrich_analysis(&mut result, home, &installed, &cancelled);
+            if let fix::ReviewOutcome::Failed { agent, error } = &outcome {
+                if explicit {
+                    return Err(format!("reviewer {agent} failed: {error}"));
+                }
+                reporter.warn(&format!("reviewer {agent} failed ({error})"));
+            }
+            outcome
+        }
+        (_, Ok(None)) => fix::ReviewOutcome::NotConfigured,
+        (_, Err(error)) => {
+            let saved = gentrail_local::preferences::load_saved_reviewer(home)
+                .ok()
+                .flatten()
+                .map_or_else(|| "saved".to_owned(), |agent| agent.name().to_owned());
+            result.recommendations.clear();
+            reporter.warn(&format!("reviewer {saved} unavailable ({error})"));
+            fix::ReviewOutcome::Failed {
+                agent: saved,
+                error,
+            }
+        }
+    };
+    let skipped = result
+        .report
+        .coverage
+        .bounded
+        .as_ref()
+        .map_or(0, |limits| limits.skipped_files);
+    reporter.finish(result.report.coverage.files, skipped);
+    Ok((result, review_outcome))
 }
 
 pub(crate) fn run_fix(

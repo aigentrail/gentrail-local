@@ -1,8 +1,8 @@
 //! Local offline agent transcript scanner, guardrails, SaaS sync, and TUI.
 
 pub use ::engine::{
-    VERSION, analysis, diagnostics, dst, error_classifier, factory, frustration, harness, history,
-    model_prices, presidio, report, scan, scope, structures, usage, workspace_suggestions,
+    VERSION, analysis, diagnostics, dst, factory, frustration, harness, history, model_prices,
+    preferences, presidio, report, scan, scope, structures, usage, workspace_suggestions,
 };
 pub use ::guard::{
     activity, backup, connect, doctor, feedback, fix, guard, hook, hooks, legacy, mcp, protection,

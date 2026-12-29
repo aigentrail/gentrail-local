@@ -73,6 +73,8 @@ pub(crate) enum Command {
         selection: Option<guard_hooks::Selection>,
         format: Option<ScanFormat>,
         recommendations: bool,
+        reviewer: gentrail_local::fix::ReviewerChoice,
+        progress: bool,
     },
     Guard {
         agent: guard_hooks::Agent,

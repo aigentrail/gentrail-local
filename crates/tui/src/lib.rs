@@ -734,24 +734,19 @@ impl App {
             .as_ref()
             .and_then(|res| res.as_ref().ok().cloned());
         let cancel_flag = selection.cancelled.clone();
+        let reading = std::sync::Mutex::new(reading);
         let worker = std::thread::Builder::new()
             .name("gentrail-scan".into())
             .spawn(move || {
                 let mut result = selection.analyze(&home, &|source| {
-                    let _ = reading.send(source);
+                    if let Ok(sender) = reading.lock() {
+                        let _ = sender.send(source);
+                    }
                 });
                 if let Ok(analysis) = &mut result
                     && let Some(installed) = &harness
-                    && analysis.sessions_by_agent.values().copied().sum::<u32>() > 0
-                    && engine::llm_scan::enrich_with_harness(
-                        analysis,
-                        installed,
-                        &home,
-                        &cancel_flag,
-                    )
-                    .is_err()
                 {
-                    analysis.recommendations.clear();
+                    let _ = fix::enrich_analysis(analysis, &home, installed, &cancel_flag);
                 }
                 // Quitting may discard the UI result. Redacted history remains local.
                 let _ = sender.send(result);

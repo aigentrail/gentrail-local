@@ -196,3 +196,77 @@ pub fn save_goals(db: &rusqlite::Connection, goals: &[Goal]) -> Result<(), Strin
     .map_err(|_| ERROR)?;
     Ok(())
 }
+
+/// Load the raw `local_setup` row gated by explicit `local_review_consent`:
+/// - `Ok(None)`: setup has not been saved yet.
+/// - `Ok(Some(None))`: setup saved as local-only (or without consent).
+/// - `Ok(Some(Some(agent)))`: consented AI reviewer agent.
+pub fn load_reviewer_row(history: &History) -> Result<Option<Option<crate::agent::Agent>>, String> {
+    let db = &history.connection;
+    db.execute_batch(
+        "CREATE TABLE IF NOT EXISTS local_setup (
+            id INTEGER PRIMARY KEY CHECK(id=1), context INTEGER, agent TEXT
+        );
+        CREATE TABLE IF NOT EXISTS local_review_consent (
+            id INTEGER PRIMARY KEY CHECK(id=1)
+        )",
+    )
+    .map_err(|_| ERROR)?;
+    // Older setup choices could be auto-selected from recent sessions.
+    // Only choices saved after the provider disclosure authorize review.
+    let row: Option<Option<String>> = db
+        .query_row(
+            "SELECT CASE WHEN EXISTS(SELECT 1 FROM local_review_consent WHERE id=1) THEN agent END FROM local_setup WHERE id=1",
+            [],
+            |row| row.get(0),
+        )
+        .optional()
+        .map_err(|_| ERROR)?;
+    Ok(row.map(|agent| {
+        agent
+            .as_deref()
+            .and_then(|name| crate::agent::Agent::parse(name).ok())
+    }))
+}
+
+/// Load the saved consented reviewer for `home` without creating a database
+/// if the user has never configured local history yet.
+pub fn load_saved_reviewer(home: &Path) -> Result<Option<crate::agent::Agent>, String> {
+    if !home.join(".gentrail").join("history.db").is_file() {
+        return Ok(None);
+    }
+    let history = History::open(home)?;
+    Ok(load_reviewer_row(&history)?.flatten())
+}
+
+/// Persist the chosen reviewer and consent marker inside an active transaction.
+pub fn save_reviewer(
+    tx: &rusqlite::Transaction<'_>,
+    agent: Option<crate::agent::Agent>,
+) -> Result<(), String> {
+    tx.execute_batch(
+        "CREATE TABLE IF NOT EXISTS local_setup (
+            id INTEGER PRIMARY KEY CHECK(id=1), context INTEGER, agent TEXT
+        );
+        CREATE TABLE IF NOT EXISTS local_review_consent (
+            id INTEGER PRIMARY KEY CHECK(id=1)
+        )",
+    )
+    .map_err(|_| ERROR)?;
+    tx.execute(
+        "INSERT INTO local_setup(id,agent) VALUES(1,?) ON CONFLICT(id) DO UPDATE SET agent=excluded.agent",
+        [agent.map(crate::agent::Agent::name)],
+    )
+    .map_err(|_| ERROR)?;
+    if agent.is_some() {
+        tx.execute(
+            "INSERT OR IGNORE INTO local_review_consent(id) VALUES(1)",
+            [],
+        )
+        .map_err(|_| ERROR)?;
+    } else {
+        tx.execute("DELETE FROM local_review_consent", [])
+            .map_err(|_| ERROR)?;
+    }
+    Ok(())
+}

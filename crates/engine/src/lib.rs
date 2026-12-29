@@ -19,7 +19,6 @@ pub mod compressed;
 mod copies;
 pub mod diagnostics;
 pub mod dst;
-pub mod error_classifier;
 mod events;
 pub mod factory;
 pub mod findings;

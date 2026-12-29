@@ -547,11 +547,19 @@ pub fn run(home: &Path, scope: &Scope, online: bool) -> DoctorReport {
         });
     } else {
         let count = diag.hook_anomalies.len();
+        let mut locations = Vec::new();
+        for anomaly in &diag.hook_anomalies {
+            let entry = format!("{} ({})", anomaly.harness, anomaly.path);
+            if !locations.contains(&entry) {
+                locations.push(entry);
+            }
+        }
         checks.push(DoctorCheck {
             id: "hooks",
             status: CheckStatus::Warn,
             summary: format!(
-                "{count} hook anomaly(ies) detected (stale /tmp, debug binary, or missing target)"
+                "{count} hook anomaly(ies) detected in {}",
+                locations.join(", ")
             ),
             fix_command: Some("gentrail hooks status --scope user".to_owned()),
         });
