@@ -230,6 +230,10 @@ impl Fixture {
         self.server.lock().unwrap().reports.last().unwrap().clone()
     }
 
+    fn requests(&self) -> usize {
+        self.server.lock().unwrap().requests.len()
+    }
+
     fn reports(&self) -> usize {
         self.server.lock().unwrap().reports.len()
     }
@@ -556,6 +560,78 @@ fn an_edit_or_removal_by_hand_is_reported() {
         fixture.last_report()["implementation"]["reason"],
         "removed_by_hand"
     );
+}
+
+// Regression: Opening a review of a file that Gentrail cannot change told the workspace that it failed.
+#[test]
+fn a_review_that_cannot_start_sends_nothing() {
+    for before in [None, Some("dismissed"), Some("rolled back")] {
+        let mut fixture = Fixture::new(sent(), 6, 150);
+        fixture.press(KeyCode::Char('w'));
+        match before {
+            Some("dismissed") => fixture.press(KeyCode::Char('d')),
+            Some(_) => {
+                fixture.approve();
+                fixture.press(KeyCode::Char('u'));
+                fixture.read_to_end();
+                fixture.press(KeyCode::Enter);
+            }
+            None => {}
+        }
+        let (reports, requests) = (fixture.reports(), fixture.requests());
+        let notes = fixture.home.path().join("notes.md");
+        std::fs::write(&notes, "My own notes.\n").unwrap();
+        std::fs::create_dir_all(fixture.home.path().join(".claude")).unwrap();
+        let path = fixture.home.path().join(".claude/CLAUDE.md");
+        std::os::unix::fs::symlink(&notes, &path).unwrap();
+
+        fixture.press(KeyCode::Enter);
+        // The path is long, so the lines break in different places.
+        let screen = fixture.draw();
+        let screen = screen.split_whitespace().collect::<Vec<_>>().join(" ");
+        assert!(
+            screen.contains("It is a link, or it cannot be read."),
+            "{screen}"
+        );
+        assert!(
+            screen.contains("Nothing was changed, and your workspace was not told."),
+            "{screen}"
+        );
+        assert!(!screen.contains("draft"), "{screen}");
+        assert_eq!(fixture.requests(), requests, "{before:?}");
+        // Nor does it wait to be sent later.
+        fixture.press(KeyCode::Char('r'));
+        assert_eq!(fixture.reports(), reports, "{before:?}");
+        assert!(!fixture.draw().contains("Could not check"));
+        assert_eq!(std::fs::read_to_string(&notes).unwrap(), "My own notes.\n");
+
+        // With a regular file the same suggestion can still be approved.
+        std::fs::remove_file(&path).unwrap();
+        fixture.press(KeyCode::Enter);
+        assert_eq!(fixture.reports(), reports, "{before:?}");
+        fixture.read_to_end();
+        fixture.press(KeyCode::Enter);
+        assert_eq!(fixture.reports(), reports + 1, "{before:?}");
+        assert_eq!(fixture.last_report()["implementation"]["state"], "applied");
+    }
+}
+
+// Integration: Leaving a review without an answer sends nothing.
+#[test]
+fn a_review_without_an_answer_sends_nothing() {
+    for keys in [vec![KeyCode::Esc], vec![KeyCode::BackTab, KeyCode::Enter]] {
+        let mut fixture = Fixture::new(sent(), 6, 150);
+        fixture.press(KeyCode::Char('w'));
+        fixture.press(KeyCode::Enter);
+        for key in keys {
+            fixture.press(key);
+        }
+        fixture.press(KeyCode::Char('r'));
+        assert_eq!(fixture.reports(), 0);
+        assert_eq!(fixture.file(), None);
+        let screen = fixture.draw();
+        assert!(screen.contains("Waiting for your review"), "{screen}");
+    }
 }
 
 // Integration: Send a dismissal to the server and surface a newer server request again.

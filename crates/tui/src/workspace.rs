@@ -133,8 +133,16 @@ impl Panel {
         let Some(review) = self.review.take() else {
             return;
         };
+        if let (false, Some(reason)) = (review.undo, review.session.unavailable()) {
+            // There was nothing to approve, so there is no answer to send.
+            self.message = Some(format!(
+                "{}. Nothing was changed, and your workspace was not told.",
+                reason.trim_end_matches('.')
+            ));
+            return;
+        }
         let (event, message) = review.session.shared_result(review.undo);
-        self.message = message;
+        self.message = message.or_else(|| review.session.unavailable().map(str::to_owned));
         self.start(home, Job::Record(vec![review.id], event));
     }
 

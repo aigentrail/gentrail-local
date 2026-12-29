@@ -205,8 +205,6 @@ pub enum Event {
     Restored,
     /// The file could not be changed.
     WriteFailed,
-    /// The change could not be shown for review.
-    CheckFailed,
 }
 
 /// The one word for what a suggestion waits for.
@@ -729,22 +727,15 @@ impl Store {
                 report.approval = None;
             }
             Some(Event::Restored) => report.dismissal = None,
-            Some(failure @ (Event::WriteFailed | Event::CheckFailed))
-                if !ours && next.state != Change::Changed =>
-            {
-                let reason = if failure == Event::WriteFailed {
-                    report.approval = Some(At { at: now });
-                    "write_failed"
-                } else {
-                    "check_failed"
-                };
+            Some(Event::WriteFailed) if !ours && next.state != Change::Changed => {
+                report.approval = Some(At { at: now });
                 report.dismissal = None;
                 report.rollback = None;
                 next = Implementation {
                     state: Change::Failed,
                     method: Some(method(&item)),
                     checked_at: Some(answered),
-                    reason: Some(reason.into()),
+                    reason: Some("write_failed".into()),
                     ..Implementation::default()
                 };
             }
