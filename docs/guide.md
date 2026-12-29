@@ -770,6 +770,14 @@ spans unverified and exit normally if there are no rejections. Unverified or
 rejected spans prevent checkpointing their sessions. Accepted spans may include
 replays of earlier data. Dashboard summaries can update later.
 
+A server refuses a whole request if it has one of its records from another
+account, or as another call. The import then sends smaller requests until only
+that record is left out, and all the others are stored. The report says how many
+spans were refused and from how many session files. The JSON report has them as
+`spans_in_conflict` and `sessions_in_conflict`, and they are also part of
+`spans_rejected`. After 100 refused records the import stops, because the whole
+history probably belongs to another account.
+
 For live reporting, first check that `gentrail setup --help` lists `--import`
 and `--mode`. To enable reporting for this repository without reading history,
 run

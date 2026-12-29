@@ -20,6 +20,14 @@ and this project adheres to
 
 ### Fixed
 
+- An import stopped with `HTTP 409` and stored nothing if a session and its fork
+  had the same subagent files, as omp makes them for a fork. Each call of the
+  subagent now counts once, and the rest of the history is imported too. This
+  goes for omp, pi, Claude Code and custom agents, and for `gentrail saas sync`.
+- One record that a server refuses, because it has it from another account or as
+  another call, no longer keeps the rest of the history out. The report says how
+  many spans were refused and from how many session files, and the command exits
+  with code `2`. After 100 refused records the import stops.
 - A local rule or a synced workspace rule that compared a field with a text,
   such as `{"eq": "make clean"}`, never matched that text and matched every
   number instead. `eq` now compares the whole value, where case and spaces
