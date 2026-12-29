@@ -26,7 +26,7 @@ jobs:
           GH_TOKEN: ${{ github.token }}
         run: |
           set -euo pipefail
-          if git diff --quiet src/model_prices.tsv; then
+          if git diff --quiet crates/engine/src/model_prices.tsv; then
             echo "Model prices are up to date."
             exit 0
           fi
@@ -34,7 +34,7 @@ jobs:
           git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
           branch="chore/sync-model-prices"
           git checkout -B "$branch"
-          git add src/model_prices.tsv
+          git add crates/engine/src/model_prices.tsv
           git commit -m "chore: sync model prices from models.dev"
           git push -f origin "$branch"
           if ! gh pr list --head "$branch" --state open --json number --jq '.[0].number' | grep -q .; then

@@ -286,6 +286,148 @@ fn approvals_and_expensive_sessions_have_their_own_numbers() {
     );
 }
 
+/// Makes the stored numbers from before look as an older version, or one without a
+/// price for `model`, left them. `None` for the older one.
+fn stored_without(home: &Path, model: Option<&str>) {
+    let history = History::open(home).unwrap();
+    let db = &history.connection;
+    for (table, column) in [("problem_changes", "state"), ("side_baselines", "data")] {
+        let mut query = db
+            .prepare(&format!("SELECT id,{column} FROM {table}"))
+            .unwrap();
+        let rows = query.query_map([], |row| Ok((row.get(0)?, row.get(1)?)));
+        let rows: Vec<(String, String)> = rows.unwrap().map(Result::unwrap).collect();
+        for (id, text) in rows {
+            let mut stored: Value = serde_json::from_str(&text).unwrap();
+            if let Some(places) = stored.get_mut("prices").and_then(Value::as_array_mut) {
+                for price in places.iter_mut().filter(|price| price[1] == "") {
+                    price[0] = json!(model.unwrap_or("not kept"));
+                }
+            }
+            let window = stored.pointer_mut("/before/Ok");
+            if let Some(window) = window.and_then(Value::as_object_mut) {
+                let prices = window["prices"].as_object_mut().unwrap();
+                let left_out = prices.len();
+                prices.retain(|_, price| price != "");
+                if let Some(model) = model.filter(|_| prices.len() < left_out) {
+                    prices.insert(model.into(), json!(""));
+                }
+                if model.is_none() {
+                    window.remove("names_unpriced");
+                }
+            }
+            if model.is_none() {
+                if let Some(sample) = stored.as_object_mut() {
+                    sample.remove("names_unpriced");
+                }
+                let rows = stored.get_mut("rows").and_then(Value::as_array_mut);
+                for row in rows.into_iter().flatten() {
+                    if row[3].is_null() {
+                        row[6] = json!([]);
+                    }
+                }
+            }
+            let update = format!("UPDATE {table} SET {column}=? WHERE id=?");
+            db.execute(&update, [stored.to_string(), id]).unwrap();
+        }
+    }
+}
+
+// Regression: a model that got its price after a change was only in the costs after
+// it, so the same work looked ten times as expensive.
+#[test]
+fn costs_are_not_compared_when_a_model_got_its_price() {
+    const LEVEL: &str = "claude-opus-5-5-high";
+    const FAST: &str = "grok-4.7-fast";
+    const NEVER: &str = "gemini-4-hydrogen-tiered-high";
+    const CHANGED: [&str; 2] = [
+        "Unknown: the list price of a model changed",
+        "Cost: unknown. The list price of a model changed.",
+    ];
+    const SAME: [&str; 2] = [
+        "No clear change: $8.00 → $8.00 per session (median)",
+        "Cost: no clear change, $8.00 → $8.00 per session (median)",
+    ];
+    const WITHOUT: [&str; 2] = [
+        "No clear change: $0.80 → $0.80 per session (median)",
+        "Cost: no clear change, $0.80 → $0.80 per session (median). Left out without a \
+         known cost: 40 and 40",
+    ];
+    // The same work before and after the change: 24 sessions of $0.80, 4 of $160,
+    // and 40 of $8 with the model.
+    let work = |home: &Path, days: std::ops::Range<i64>, model: Option<&str>| {
+        for index in 0..40 {
+            let day = days.start + index % (days.end - days.start);
+            if index < 28 {
+                let usd = if index < 4 { 160.0 } else { 0.8 };
+                let mut records = calls(4);
+                records.push(answer("made-up-large", usd - 0.06, false));
+                session(home, &format!("own-{index}"), day, 0, &records);
+            }
+            if let Some(model) = model {
+                let usage = json!({"input": 2_000_000, "output": 0});
+                let call = json!({"type":"message","message":{"role":"assistant",
+                    "model":model,"content":[],"usage":usage,"stopReason":"stop"}});
+                session(home, &format!("other-{index}"), day, 0, &[call]);
+            }
+        }
+    };
+    /// How the numbers from before were stored.
+    #[derive(Clone, Copy, PartialEq)]
+    enum Mark {
+        Old,
+        New,
+        /// Before a later version added the price.
+        Unpriced,
+    }
+    for (mark, before, after, expected) in [
+        (Mark::Old, LEVEL, Some(LEVEL), CHANGED),
+        (Mark::Old, FAST, Some(FAST), CHANGED),
+        // Used only before the change.
+        (Mark::Old, FAST, None, CHANGED),
+        (Mark::Unpriced, FAST, Some(FAST), CHANGED),
+        (Mark::Unpriced, FAST, None, CHANGED),
+        // Another price that is newer than the numbers from before.
+        (Mark::Old, "kimi-k3.2-flash", Some(LEVEL), CHANGED),
+        (Mark::Old, NEVER, Some(NEVER), WITHOUT),
+        (Mark::New, NEVER, Some(NEVER), WITHOUT),
+        (Mark::Old, "claude-opus-5-5", Some("claude-opus-5-5"), SAME),
+        // The model is new, but nothing was left out before.
+        (Mark::Old, "claude-opus-5-5", Some(LEVEL), SAME),
+        (Mark::New, LEVEL, Some(LEVEL), SAME),
+    ] {
+        let home = tempfile::tempdir().unwrap();
+        let home = home.path();
+        // An older version had no price for the model, as for this one now.
+        let had_price = mark == Mark::New || before == "claude-opus-5-5";
+        work(home, -20..0, Some(if had_price { before } else { NEVER }));
+        for problem in &scan(home, day(0)).report.problems {
+            problem_changes::mark(home, USER, problem, day(0), day(0)).unwrap();
+        }
+        match mark {
+            Mark::Old => stored_without(home, None),
+            Mark::Unpriced => stored_without(home, Some(before)),
+            Mark::New => {}
+        }
+        work(home, -20..0, Some(before));
+        work(home, 0..20, after);
+        // While some of the sessions from before are still there, and later.
+        scan(home, day(9));
+        let changes = scan(home, day(30)).ranking.changes;
+        let texts: Vec<_> = changes.values().map(|c| c.comparison.text()).collect();
+        let case = format!("{before} {after:?}: {texts:#?}");
+        let costs = texts.iter().any(|text| text.starts_with(expected[0]));
+        let side = |text: &&String| text.lines().any(|line| line == expected[1]);
+        assert!(costs, "{case}");
+        let failing = texts.iter().find(side);
+        // What isn't about costs is compared all the same.
+        assert!(
+            failing.is_some_and(|text| text.starts_with("No clear change: 3")),
+            "{case}"
+        );
+    }
+}
+
 #[test]
 fn an_incomplete_scan_and_an_old_database_give_no_numbers() {
     let home = tempfile::tempdir().unwrap();

@@ -46,6 +46,18 @@ and this project adheres to
   copied session could count the calls again in a workspace. The calls of one
   review have one number again, as in 0.8.16, and a copy that this version sends
   has the same. The IDs of the calls don't change.
+- Some model names had no price, so their usage was missing from the spend. A
+  name that ends in a thinking level, such as `claude-opus-5-5-high` or
+  `gemini-helium-xhigh`, now has the price of the model. The level changes how
+  much a model thinks, not what a token costs. `gemini-4-helium` has the price
+  of `gemini-helium`. Prices are also new for Grok 4.7 Fast, Kimi K3.2 Flash,
+  Claude Mythos 5, 5.1 and 5.2, and Macaron V1.1 Venti Max and Ultra. Each name
+  stays on a row of its own. A name with `-tiered`, such as
+  `gemini-4-hydrogen-tiered-high`, has no price, because Google doesn't say what
+  it means. The next scan reads your sessions again, so older usage gets its
+  price too. A comparison of costs before and after a change says that it is
+  unknown when a model that you used got its price in between. After an update
+  with other list prices, a scan now reads all sessions again.
 - Codex sessions with paginated history showed 0 tasks. Codex uses it for new
   sessions of the terminal since 0.147, of `codex exec` since 0.148 and of the
   app since 0.151, and records your prompts there in another form. The scan now

@@ -9,7 +9,7 @@ use crate::pii::RECORD_BYTES_MAX;
 use crate::report::{Counts, Coverage, Projects, Report, Source};
 use crate::scope::Scope;
 use crate::transcript_files::{
-    ANALYSIS_VERSION, Budget, DEPTH_MAX, READ_FAILED, ROOTS, TranscriptFormat, excluded_entry,
+    Budget, DEPTH_MAX, READ_FAILED, ROOTS, TranscriptFormat, analysis_version, excluded_entry,
     fingerprint, open_transcript, roots, transcript_format,
 };
 use cap_fs_ext::DirExt;
@@ -742,7 +742,7 @@ fn process_pending_transcript(
                 {
                     next_cursor = Some(crate::history::TailCursor {
                         schema_version: crate::history::TAIL_CURSOR_SCHEMA_VERSION,
-                        analysis_version: ANALYSIS_VERSION.to_owned(),
+                        analysis_version: analysis_version().to_owned(),
                         kind: crate::history::TailKind::JsonLines {
                             dev,
                             ino,
@@ -804,7 +804,7 @@ fn process_pending_transcript(
                     {
                         next_cursor = Some(crate::history::TailCursor {
                             schema_version: crate::history::TAIL_CURSOR_SCHEMA_VERSION,
-                            analysis_version: ANALYSIS_VERSION.to_owned(),
+                            analysis_version: analysis_version().to_owned(),
                             kind: crate::history::TailKind::SqliteAgy {
                                 dev,
                                 ino,
@@ -1521,7 +1521,7 @@ fn prepare_resume(
     copied: &Copied,
 ) -> Option<PendingResume> {
     let (dev, ino) = identity?;
-    let cursor = history.load_tail_cursor(key, ANALYSIS_VERSION)?;
+    let cursor = history.load_tail_cursor(key, analysis_version())?;
     if !cursor.attribution_selected {
         return None;
     }

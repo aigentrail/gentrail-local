@@ -6,6 +6,7 @@
 use crate::comparison::{Comparison, Reason, Window, compare};
 use crate::findings::{Facts, Problem, plain_name};
 use crate::history::History;
+use crate::priced_late::priced_late;
 use crate::report::{CallOutcomes, Report, Source};
 use crate::scope::{Scope, scope_key};
 use chrono::{DateTime, Duration, Utc};
@@ -102,11 +103,11 @@ fn count(
             for (session, _) in sessions() {
                 let known = !(old && session.agent == Source::Agy);
                 match session.cost_micros.filter(|_| known) {
-                    Some(cost) => {
-                        window.add_cost(cost);
-                        window.prices.extend(session.prices());
-                    }
+                    Some(cost) => window.add_cost(cost),
                     None => window.unknown += 1,
+                }
+                if known {
+                    window.prices.extend(session.compared_prices());
                 }
             }
             window.use_median();
@@ -138,6 +139,27 @@ fn count(
         }
     }
     Ok(window)
+}
+
+/// Adds to costs from before, which an older version saved without the names of the
+/// models that had no price, those that have one since. The sessions of this scan
+/// tell which: some are still from before, and some are the ones to compare with.
+fn name_unpriced(facts: &Facts, row: &mut Row) {
+    let Some(Ok(before)) = &mut row.before else {
+        return;
+    };
+    let costs = matches!(row.problem, Problem::SessionCosts { .. });
+    if !costs || before.names_unpriced || before.unknown == 0 {
+        return;
+    }
+    for session in &facts.sessions {
+        // Without the costs of Antigravity, both numbers leave its sessions out.
+        if before.reads_antigravity || session.agent != Source::Agy {
+            let late = session.models.iter().filter(|model| priced_late(model));
+            let late = late.map(|model| (model.clone(), String::new()));
+            before.prices.extend(late);
+        }
+    }
 }
 
 fn load(db: &Connection, scope: &Scope) -> Result<BTreeMap<String, Row>, String> {
@@ -214,6 +236,7 @@ pub(crate) fn record(
         let start = row.started.map_or(report.window_start, |started| {
             started.max(report.window_start)
         });
+        name_unpriced(&report.facts, &mut row);
         row.end = end;
         row.counted = if complete {
             count(

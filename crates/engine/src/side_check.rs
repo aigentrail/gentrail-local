@@ -11,8 +11,9 @@
 #[path = "side_check_tests.rs"]
 mod tests;
 
-use crate::comparison::{Comparison, Measure, State, Trend, Window, cost, trend};
+use crate::comparison::{Comparison, Measure, State, Trend, Window, cost, repriced, trend};
 use crate::history::History;
+use crate::priced_late::priced_late;
 use crate::report::{Report, Source, format_count};
 use crate::scope::{Scope, scope_key};
 use crate::verification;
@@ -55,8 +56,15 @@ struct Row(
 /// The sessions that one scan saw.
 #[derive(Default, Serialize, Deserialize)]
 struct Sample {
-    /// Models with their list prices.
+    /// Models with their list prices, empty for a model without one.
     prices: Vec<(String, String)>,
+    /// Whether `prices` has the models without one that left a session out of the
+    /// costs. Older versions didn't keep them.
+    #[serde(default)]
+    names_unpriced: bool,
+    /// Without the names: a model that was used has a price since.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    priced_late: bool,
     /// `None` when there were too many to keep.
     rows: Option<Vec<Row>>,
 }
@@ -87,7 +95,8 @@ fn sample(report: &Report) -> Sample {
             continue;
         };
         let models = session
-            .prices()
+            .compared_prices()
+            .into_iter()
             .filter_map(|price| {
                 let place = *places.entry(price.0.clone()).or_insert_with(|| {
                     prices.push(price);
@@ -108,8 +117,43 @@ fn sample(report: &Report) -> Sample {
     }
     Sample {
         prices,
+        names_unpriced: true,
+        priced_late: false,
         rows: Some(rows),
     }
+}
+
+/// Notes on the sessions that an older version kept without the names that a model
+/// of this scan has a price since.
+fn note_late_price(db: &Connection, scope: &str, report: &Report) -> Result<(), String> {
+    let mut models = report.facts.sessions.iter().flat_map(|row| &row.models);
+    if !models.any(|model| priced_late(model)) {
+        return Ok(());
+    }
+    let mut query = db
+        .prepare("SELECT id,data FROM side_baselines WHERE scope=?")
+        .map_err(|_| ERROR)?;
+    let rows = query
+        .query_map([scope], |row| Ok((row.get(0)?, row.get(1)?)))
+        .map_err(|_| ERROR)?;
+    let rows: Vec<(String, String)> = rows.collect::<Result<_, _>>().map_err(|_| ERROR)?;
+    for (id, data) in rows {
+        let Ok(mut sample) = serde_json::from_str::<Sample>(&data) else {
+            continue;
+        };
+        if sample.names_unpriced || sample.priced_late || sample.rows.is_none() {
+            continue;
+        }
+        sample.priced_late = true;
+        // Only a few bytes more than before, so no check of the size.
+        let data = serde_json::to_string(&sample).map_err(|_| ERROR)?;
+        db.execute(
+            "UPDATE side_baselines SET data=? WHERE scope=? AND id=?",
+            params![data, scope, id],
+        )
+        .map_err(|_| ERROR)?;
+    }
+    Ok(())
 }
 
 /// Keeps the sessions of a complete scan. An older scan changes nothing.
@@ -120,6 +164,7 @@ pub(crate) fn record(history: &History, scope: &Scope, report: &Report) -> Resul
     if data.len() > STORE_BYTES_MAX {
         data = serde_json::to_string(&Sample::default()).map_err(|_| ERROR)?;
     }
+    note_late_price(db, &scope_key(scope), report)?;
     db.execute(
         "INSERT INTO side_scans VALUES(?,?,?) ON CONFLICT(scope) DO UPDATE SET
          ended=excluded.ended,data=excluded.data WHERE excluded.ended>=ended",
@@ -191,6 +236,8 @@ impl Comparison {
 /// The sessions of one window that are compared.
 struct Side<'a> {
     prices: &'a [(String, String)],
+    /// As in [`Sample`].
+    priced_late: bool,
     rows: Vec<&'a Row>,
 }
 
@@ -219,17 +266,18 @@ impl Side<'_> {
         window
     }
 
-    /// The prices of the models in the sessions with a known cost.
+    /// The prices of the models in the sessions with a known cost, and the models
+    /// without a price in the others.
     fn used_prices(&self) -> BTreeMap<&str, &str> {
-        let used: BTreeSet<u16> = self
+        let used: BTreeSet<(u16, bool)> = self
             .rows
             .iter()
-            .filter(|row| row.3.is_some())
-            .flat_map(|row| row.6.iter().copied())
+            .flat_map(|row| row.6.iter().map(|&place| (place, row.3.is_some())))
             .collect();
         used.into_iter()
-            .filter_map(|place| self.prices.get(usize::from(place)))
-            .map(|(model, price)| (model.as_str(), price.as_str()))
+            .filter_map(|(place, known)| Some((self.prices.get(usize::from(place))?, known)))
+            .filter(|((_, price), known)| *known || price.is_empty())
+            .map(|((model, price), _)| (model.as_str(), price.as_str()))
             .collect()
     }
 }
@@ -300,11 +348,9 @@ fn cost_line(comparison: &Comparison, before: &Side, after: &Side) -> String {
     let later = after.median(start, |row| row.3);
     let left_out = |side: &Side, window: &Window| side.sessions() - window.of;
     let (first, second) = (left_out(before, &earlier), left_out(after, &later));
-    let repriced = {
-        let now = after.used_prices();
-        let mut then = before.used_prices().into_iter();
-        then.any(|(model, price)| now.get(model).is_some_and(|&now| now != price))
-    };
+    let now = after.used_prices();
+    let repriced = before.priced_late && first > 0
+        || repriced(before.used_prices(), |model| now.get(model).copied());
     let mut line = match too_few(earlier.of, later.of, SESSIONS_MIN) {
         Some(why) => format!("Cost: {why}"),
         None if repriced => return "Cost: unknown. The list price of a model changed.".into(),
@@ -422,10 +468,12 @@ fn lines(
     let started = comparison.started.timestamp_millis();
     let mut before = Side {
         prices: &before.prices,
+        priced_late: before.priced_late,
         rows: earlier.iter().filter(ours).collect(),
     };
     let mut after = Side {
         prices: &after.prices,
+        priced_late: false,
         rows: later
             .iter()
             .filter(ours)

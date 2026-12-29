@@ -135,8 +135,13 @@ pub struct Window {
     /// Whether the costs of Antigravity are known. Older versions didn't read them.
     #[serde(default)]
     pub(crate) reads_antigravity: bool,
-    /// The list prices behind the amount, by model.
+    /// The list prices behind the amount, by model. A model without one that left a
+    /// session out has an empty price.
     pub(crate) prices: BTreeMap<String, String>,
+    /// Whether `prices` has those models. Older versions only counted the sessions
+    /// that were left out.
+    #[serde(default)]
+    pub(crate) names_unpriced: bool,
     /// Values for the rank test, each with how often it was seen.
     samples: BTreeMap<u64, u64>,
 }
@@ -152,6 +157,7 @@ impl Window {
             top_percent: None,
             reads_antigravity: true,
             prices: BTreeMap::new(),
+            names_unpriced: true,
             samples: BTreeMap::new(),
         }
     }
@@ -264,6 +270,22 @@ pub struct Comparison {
     pub side: Vec<String>,
 }
 
+/// Whether costs from before count other models, or at other prices, than those of
+/// now. A model without a price then has an empty one: the sessions that it left out
+/// would count now, whether it was used since or not.
+pub(crate) fn repriced<'a>(
+    before: impl IntoIterator<Item = (&'a str, &'a str)>,
+    now: impl Fn(&str) -> Option<&'a str>,
+) -> bool {
+    before.into_iter().any(|(model, price)| {
+        if price.is_empty() {
+            crate::model_prices::lookup(model).is_some()
+        } else {
+            now(model).is_some_and(|now| now != price)
+        }
+    })
+}
+
 pub(crate) fn compare(
     measure: Measure,
     started: DateTime<Utc>,
@@ -274,8 +296,11 @@ pub(crate) fn compare(
     let days = end.signed_duration_since(started).num_days();
     let few = |window: &Window| window.of < measure.minimum();
     let repriced = |before: &Window, after: &Window| {
-        let mut prices = before.prices.iter();
-        prices.any(|(model, price)| after.prices.get(model).is_some_and(|now| now != price))
+        let prices = before.prices.iter();
+        repriced(
+            prices.map(|(model, price)| (model.as_str(), price.as_str())),
+            |model| after.prices.get(model).map(String::as_str),
+        )
     };
     let (state, reason) = match (&before, &after) {
         (Err(reason), _) => (State::Unknown, Some(*reason)),
