@@ -95,6 +95,8 @@ pub enum Reason {
     IncompleteScan,
     /// The scan before the change kept no complete numbers.
     NoBaseline,
+    /// An older version counted the numbers from before the change in another way.
+    CountedDifferently,
     TooFewBefore,
     TooFewAfter,
     CostUnknown,
@@ -388,6 +390,9 @@ impl Comparison {
             }
             (_, Some(Reason::IncompleteScan), ..) => "the last scan was incomplete".to_owned(),
             (_, Some(Reason::NoBaseline), ..) => "no numbers from before the change".into(),
+            (_, Some(Reason::CountedDifferently), ..) => {
+                "an older version counted the numbers before the change in another way".into()
+            }
             (_, Some(Reason::CostUnknown), ..) => "some requests have no list price".into(),
             (_, Some(Reason::PriceChanged), ..) => "the list price of a model changed".into(),
             _ => "no scan since the change".into(),

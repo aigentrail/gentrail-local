@@ -20,6 +20,21 @@ and this project adheres to
 
 ### Fixed
 
+- A suggestion from a workspace could say `Not known` for this computer although
+  the last scan of the agent had matches. A scan of another agent, or a file of
+  another agent that could not be read, no longer changes the number. It keeps
+  the dates of the scan that counted it. If a number isn't known, the text now
+  says why, for example that some records could not be checked.
+- The suggestion about repeated failures missed some of them. A line without a
+  date that Claude Code writes for itself, such as the title of a session, no
+  longer ends the run, and it no longer counts as a record without a date. A
+  command is also the same if only its description changed, or in Codex the
+  reason for it, and an omp call if only its intent changed. The next scan reads
+  your sessions again. Its retry loops, suggestions and streaks can be higher
+  than before, with no new failures. A suggestion to keep a fix can disappear if
+  the command that worked was the same one with another description. A
+  comparison for such a suggestion says that the numbers from before the change
+  were counted in another way, unless this version counted both.
 - A tool call that a workspace allows was blocked with "Gentrail could not
   confirm authorization for this attempt" if somebody changed a rule of the
   workspace while the call was checked. The hook now asks for one new decision,

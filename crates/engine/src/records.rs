@@ -615,6 +615,20 @@ pub(crate) struct Entry<'a> {
 }
 
 impl<'a> Entry<'a> {
+    /// Whether this is a line that Claude Code keeps for itself, such as the title
+    /// of a session or a list of saved files. Most of them have no date, and nothing
+    /// is missing without one. The kinds below can hold a message or an event.
+    fn is_note(&self, source: Source) -> bool {
+        source == Source::Claude
+            && self.message.is_none()
+            && self.kind.as_deref().is_some_and(|kind| {
+                !matches!(
+                    kind,
+                    "user" | "assistant" | "system" | "attachment" | "queue-operation"
+                )
+            })
+    }
+
     /// Extract the session scope directory without re-parsing the record JSON.
     /// Rejects non-string `payload.cwd` values to match `Scope::includes_session`.
     pub(crate) fn scope_directory(&self, source: Source) -> Result<Option<Cow<'a, str>>, String> {
@@ -1129,6 +1143,9 @@ impl RecordState {
         let Some(timestamp) = entry.timestamp.filter(|date| {
             date.timestamp() != -62_135_596_800 || date.timestamp_subsec_nanos() != 0
         }) else {
+            if entry.is_note(source) {
+                return Ok(());
+            }
             report.coverage.undated_records += 1;
             self.frustration = Default::default();
             self.sequence.break_chain();
@@ -2054,7 +2071,10 @@ impl RecordState {
                 return Ok(false);
             }
         }
-        let (normalized, raw_serialized) = normalize_and_raw_input(input)?;
+        let (mut normalized, raw_serialized) = normalize_and_raw_input(input)?;
+        if let Some(input) = without_labels(self.source, name, input) {
+            normalized = normalize_and_raw_input(Some(&input))?.0;
+        }
         let mut fingerprint = Sha256::new();
         fingerprint.update(name.as_bytes());
         fingerprint.update([0]);
@@ -2473,6 +2493,36 @@ fn html_escape_json(text: String) -> String {
         .replace('\u{2029}', "\\u2029")
 }
 
+/// The input without the words that only explain the call to a person, if it has
+/// any: the description that Claude Code adds to a command, the reason that Codex
+/// gives for one, and the intent that omp adds to every call. An agent often
+/// writes other words when it repeats the same call. An upload leaves out the
+/// first two as well.
+fn without_labels(source: Option<Source>, name: &str, input: Option<&Value>) -> Option<Value> {
+    let is_command = ToolClass::from_name(name) == ToolClass::Shell;
+    let is_label = |key: &String, value: &Value| match key.as_str() {
+        "description" | "justification" => is_command,
+        "i" | "_i" => source == Some(Source::Omp) && value.is_string(),
+        _ => false,
+    };
+    // Codex writes the input as a text.
+    let decoded: Value;
+    let fields = match input? {
+        Value::Object(fields) => fields,
+        Value::String(text) => {
+            decoded = serde_json::from_str(text).ok()?;
+            decoded.as_object()?
+        }
+        _ => return None,
+    };
+    if !fields.iter().any(|(key, value)| is_label(key, value)) {
+        return None;
+    }
+    let mut kept = fields.clone();
+    kept.retain(|key, value| !is_label(key, value));
+    Some(Value::Object(kept))
+}
+
 /// Returns `(normalized_for_fingerprint, raw_json_for_pii)` while serializing
 /// non-string JSON inputs only once.
 fn normalize_and_raw_input(input: Option<&Value>) -> Result<(String, Option<String>), String> {
@@ -2686,6 +2736,75 @@ mod tests {
             }
             assert_eq!(counts.tool_calls, 8);
             assert_eq!(counts.failed_tool_calls, u64::from(mask.count_ones()));
+        }
+    }
+
+    // Regression: Agents write another description when they repeat a command, and
+    // omp another intent for every call, so the same call never looked the same.
+    #[test]
+    fn words_for_a_person_do_not_make_another_call() {
+        let text = |value: Value| Value::String(value.to_string());
+        let (claude, codex, omp) = (Source::Claude, Source::Codex, Source::Omp);
+        for (source, tool, first, second, is_same) in [
+            (
+                claude,
+                "Bash",
+                json!({"command": "make", "description": "Build"}),
+                json!({"command": "make"}),
+                true,
+            ),
+            (
+                codex,
+                "exec_command",
+                text(json!({"cmd": "make", "justification": "a"})),
+                text(json!({"cmd": "make", "justification": "b"})),
+                true,
+            ),
+            (
+                omp,
+                "read",
+                json!({"path": "a", "_i": "Look"}),
+                json!({"path": "a", "_i": "Look again"}),
+                true,
+            ),
+            // These can change what the call does.
+            (
+                omp,
+                "mcp__list__get",
+                json!({"i": 1}),
+                json!({"i": 2}),
+                false,
+            ),
+            (
+                claude,
+                "Bash",
+                json!({"command": "make", "timeout": 1}),
+                json!({"command": "make", "timeout": 2}),
+                false,
+            ),
+            (
+                claude,
+                "mcp__tracker__create",
+                json!({"description": "a"}),
+                json!({"description": "b"}),
+                false,
+            ),
+        ] {
+            let mut state = RecordState {
+                source: Some(source),
+                ..RecordState::default()
+            };
+            let (mut counts, mut coverage) = (Counts::default(), Coverage::default());
+            for (index, input) in [&first, &second, &first].into_iter().enumerate() {
+                let id = index.to_string();
+                state
+                    .call(&id, tool, Some(input), CallPhase::Requested, &mut counts)
+                    .unwrap();
+                state.result(&id, Some(true), "", &mut counts, &mut coverage);
+            }
+            let found = state.sequence.matches.contains(&Pattern::UnchangedRetries);
+            assert_eq!(found, is_same, "{first}");
+            assert_eq!(counts.retry_loops, u64::from(is_same), "{first}");
         }
     }
 

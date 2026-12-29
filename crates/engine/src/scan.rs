@@ -268,6 +268,8 @@ fn scan_impl(
     let mut total = Coverage::default();
     let mut diagnostics = crate::agent::Diagnostics::default();
     let mut all_sources = true;
+    // The agents that this scan reads, and whether it could read all of each.
+    let mut covered = std::collections::BTreeMap::new();
     for source in Source::ALL {
         if allowed_sources.is_some_and(|s| !s.contains(&source)) {
             // Missing optional agents don't invalidate every comparison.
@@ -339,6 +341,7 @@ fn scan_impl(
             }
         }
         let c = std::mem::take(&mut report.coverage);
+        covered.insert(source, !c.uncertain());
         crate::history::merge_coverage(&mut total, &c);
         report.by_agent.insert(
             source,
@@ -406,7 +409,7 @@ fn scan_impl(
             &mut history,
             scope,
             &analysis.report,
-            &samples,
+            &crate::impact::Sample::of_covered(samples, &covered),
             observations.follow_up(),
             complete,
         )?;

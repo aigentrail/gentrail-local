@@ -1280,6 +1280,7 @@ fn progress_app(home: &std::path::Path, theme: Theme) -> Result<App, String> {
                     codex as u32,
                 )])),
                 sessions: 10,
+                complete: true,
                 matches: std::collections::BTreeMap::from([(
                     "codex-missing-command".into(),
                     codex,
@@ -1292,6 +1293,7 @@ fn progress_app(home: &std::path::Path, theme: Theme) -> Result<App, String> {
                     pi as u32,
                 )])),
                 sessions: 10,
+                complete: true,
                 matches: std::collections::BTreeMap::from([("pi-corrections-context".into(), pi)]),
             },
         ]

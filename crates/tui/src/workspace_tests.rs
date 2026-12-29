@@ -137,6 +137,7 @@ impl Fixture {
             &report,
             &[Sample {
                 source: Source::Claude,
+                complete: true,
                 sessions: 12,
                 matches: BTreeMap::from([(ID.into(), loops)]),
                 matched_sessions: Some(BTreeMap::from([(ID.into(), loops.min(4) as u32)])),
@@ -402,6 +403,7 @@ fn the_workspace_gets_numbers_only_from_a_finished_comparison() {
         let counts = BTreeMap::from([(ID.into(), matched)]);
         let sample = Sample {
             source: Source::Claude,
+            complete,
             sessions,
             matches: BTreeMap::from([(ID.into(), u64::from(matched))]),
             matched_sessions: Some(counts),
