@@ -8630,3 +8630,60 @@ fn every_call_keeps_the_id_that_release_0_8_16_gave_it() {
         assert_eq!(sent, expected, "{client}");
     }
 }
+
+// Regression: the folder in a line that 0.8.16 couldn't read left out a file of the
+// project. Such a folder must not bring in a file either.
+#[test]
+fn the_folder_of_an_odd_line_does_not_decide_the_project_of_a_file() {
+    let server = MockServer::start("odd-folder", "allow");
+    let temp = tempfile::tempdir().unwrap();
+    let home = temp.path();
+    connect(&server, home, Agent::Claude, "odd-folder");
+    let folder = home.join(".claude/projects/-work-demo");
+    fs::create_dir_all(&folder).unwrap();
+    let call = |id: &str, cwd: Option<&str>| {
+        let mut line = claude_call("main", id);
+        line["cwd"] = json!(cwd);
+        line
+    };
+    let odd = |cwd: &str| {
+        let mut line = call("odd", Some(cwd));
+        line["message"]["metadata"] = json!("text");
+        line
+    };
+    let import = |lines: &[Value]| {
+        let text: String = lines.iter().map(|line| format!("{line}\n")).collect();
+        fs::write(folder.join("main.jsonl"), text).unwrap();
+        let scope = Scope::Dir("/work/demo".into());
+        let end = std::time::SystemTime::now() + std::time::Duration::from_secs(1 << 30);
+        gentrail_local::saas::import_history_in_scope(
+            home,
+            Agent::Claude,
+            &whole_history(),
+            None,
+            end,
+            &scope,
+        )
+        .unwrap();
+        usage_trace_ids(&server).into_keys().collect::<Vec<_>>()
+    };
+    let (inside, outside) = ("/work/demo", "/work/other");
+    let known = |cwd| [call("a", cwd), call("b", cwd)];
+    let [a, b] = known(Some(inside));
+    // A call that ran elsewhere isn't sent.
+    for lines in [
+        [a.clone(), odd(outside), b.clone()],
+        [a.clone(), b.clone(), odd(outside)],
+        [odd(outside), a.clone(), b.clone()],
+    ] {
+        assert_eq!(import(&lines), ["claude-a", "claude-b"]);
+    }
+    assert_eq!(
+        import(&[a, odd(inside), b]),
+        ["claude-a", "claude-b", "claude-odd"]
+    );
+    for cwd in [None, Some(outside)] {
+        let [a, b] = known(cwd);
+        assert!(import(&[odd(inside), a, b]).is_empty(), "{cwd:?}");
+    }
+}

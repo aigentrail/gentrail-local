@@ -625,7 +625,8 @@ impl<'a> JsonlSessionCollector<'a> {
             .flatten();
         let rec = first.or_else(|| {
             let repaired = serde_json::from_slice(replaced.as_deref()?).ok();
-            repaired.filter(|rec: &fast_jsonl::FastLine<'_>| !rec.changes_session())
+            // The folder and ID in a repaired header would move the whole session.
+            repaired.filter(|rec: &fast_jsonl::FastLine<'_>| !rec.is_session_header())
         });
         let Some(rec) = rec else {
             self.lines_not_read += 1;
@@ -637,12 +638,21 @@ impl<'a> JsonlSessionCollector<'a> {
             .map_or(fast_jsonl::FastContent::Other, |msg| msg.parse_content());
         is_odd |= rec.message.as_ref().is_some_and(|msg| msg.is_odd(&content));
         let record_idx = self.number_record(is_odd);
-        match self.check_fast_scope(&rec) {
-            ScopeDecision::Include => {}
-            ScopeDecision::SkipRecord => return LineDecision::Continue,
-            ScopeDecision::ExcludeFile => return LineDecision::ExcludeFile,
+        // An odd line adds its own call. What the other calls are named after, and
+        // whether the file belongs to the project, is up to the other lines.
+        let admitted = self.admitted;
+        let scope = self.check_fast_scope(&rec);
+        if is_odd {
+            self.admitted = admitted;
         }
-        self.latch_project(rec.cwd.as_deref());
+        match scope {
+            ScopeDecision::Include if admitted || !is_odd => {}
+            ScopeDecision::ExcludeFile if !is_odd => return LineDecision::ExcludeFile,
+            _ => return LineDecision::Continue,
+        }
+        if !is_odd {
+            self.latch_project(rec.cwd.as_deref());
+        }
         let rec_parent = rec.parent_session().and_then(clean_session_ref);
         let rec_parent_call = rec.parent_tool_call_id().and_then(clean_session_ref);
         // Forks, rewinds and clones also name a parent session. Only a
@@ -665,7 +675,8 @@ impl<'a> JsonlSessionCollector<'a> {
         if rec_parent.is_some() {
             self.forked_from = rec_parent;
         }
-        let subagent = self.update_identity(rec.record_session_id(), rec_subagent, rec_parent_call);
+        let record_id = rec.record_session_id().filter(|_| !is_odd);
+        let subagent = self.update_identity(record_id, rec_subagent, rec_parent_call);
         // Only a person starts a task. Messages that the app adds, or that
         // the main agent sends to a subagent, belong to the current one.
         if !rec.is_meta

@@ -27,14 +27,12 @@ and this project adheres to
   and two fields can be equal as numbers, texts or booleans. Stored rules with
   `eq` and a text, `true`, `false` or a number change what they match.
   Comparisons that still cannot work, such as `{"gt": "5"}`, match as before.
-
 - `gentrail scan` counted every message that omp, Codex or Antigravity sent to a
   subagent as a task, so one request with four such messages counted as five
   tasks. These messages, and those that omp writes itself, are no longer counted
   as tasks, corrections or repeated prompts. A message that you write to an omp
   subagent yourself still counts. Workspaces also no longer start a new task for
   a message that omp writes itself.
-
 - `gentrail scan` counted work again when an agent copied it into a new session
   file, as omp, pi, Codex and Claude Code do for a fork. A copied record now
   counts once in tasks, tool calls, model calls, tokens, costs, repeated prompts
@@ -44,27 +42,22 @@ and this project adheres to
   of Codex. To find copies, the local store keeps hashes of some record and
   session IDs. The next scan reads your sessions again. Workspaces still count
   the token use of the copies again.
-
 - A Codex fork of a session with a subagent's header counted none of your
   requests in it. The first header in the file now decides whose session it is.
-
 - `gentrail scan --scope repo` and `--scope dir` stopped with an error when a
   Codex or Claude Code fork in the project had copied records from another
   directory. The fork now belongs to the project by its own directory, and its
   records from elsewhere are left out. If Gentrail can't tell whether a record
   is a copy from elsewhere or your work in the fork, the coverage shows it.
-
 - The list price of a Claude Haiku 5.5 call with more than 100,000 prompt tokens
   was too low, because the scan used the price for short prompts. Such calls now
   cost what they cost in workspaces. The same goes for the cost that omp's
   uploaded reports give for requests beside the conversation. A custom agent
   doesn't say how many calls a count is for, so it keeps the price for short
   prompts.
-
 - A request that starts with `/skill:<name>` in omp was not counted as a task,
   and neither was one from a guest of a shared session or from a side question.
   Each now counts as one task, in the scan and in workspaces.
-
 - Workspaces counted a tool call of Antigravity twice if its live report and
   `gentrail history-import` both sent it, because they named the session in
   different ways. The live report now uses the ID that the history has. It names
@@ -73,41 +66,32 @@ and this project adheres to
   allowed doesn't change. If the conversation can't be read at once, the report
   names the session as before. Reports that were sent before this version keep
   their old ID, so importing the same calls can count them twice.
-
 - The live report of a tool call that a Codex subagent made now names the
   subagent's own session, as `gentrail history-import` does. Workspaces counted
   such a call twice if both sent it.
-
 - One tool call without an ID or a name stopped `gentrail scan`, or left out the
   whole conversation of Antigravity. The scan now leaves out only this call and
   says how many there are, as `left_out_calls` under `coverage` in the JSON
   report. An Antigravity call with arguments that can't be read counts, and a
   damaged file beside a conversation leaves out only this conversation.
-
 - `gentrail scan` left out an Antigravity conversation if one text in it wasn't
   valid UTF-8. A conversation that the scan does leave out no longer adds some
   of its calls to the totals.
-
 - An enforcing Antigravity hook skipped the check of the workspace if the ID of
   the conversation or call above wasn't a text. It now ignores such an ID.
-
 - `gentrail scan` left out an Antigravity conversation with a rollback journal.
   The scan and the import now read it as it was before the open transaction, in
   a private copy, and change none of Antigravity's files.
-
 - `gentrail scan` counted the work of an Antigravity fork again, and that of a
   conversation that is in the folders of two apps. A step with the same calls
   and the same time now counts once. A result that is written twice no longer
   adds a call.
-
 - `gentrail scan` now reads the conversations of the Antigravity IDE in
   `~/.gemini/antigravity-ide`. They aren't uploaded: `gentrail history-import`
   and `gentrail saas sync` don't read this folder.
-
 - `gentrail scan` missed some work that an agent did again, and counted some
   reads that had a reason. The next scan reads your sessions again. See
   [Work that was done again](docs/guide.md#work-that-was-done-again).
-
   - Edits were ignored if the project is in a temporary folder such as `/tmp`.
     So no edit there was taken back, and a file that was read again after an
     edit counted. Such edits now count as work on the project, also for whether
@@ -128,7 +112,6 @@ and this project adheres to
   - `sed -i` or a formatter behind `xargs` now counts as a change of files.
   - A change that was made and taken back more than once in one session counted
     once. It now counts each time, up to 17 times.
-
 - `gentrail history-import` and `gentrail saas sync` left out the subagents of
   Claude Code that have their files more than one folder below `subagents`, as
   those of a workflow do. A file one folder below was read, but its calls had
@@ -136,19 +119,18 @@ and this project adheres to
   them, as in live reports. Calls that were uploaded before keep the session
   that they have, and aren't counted again. An import now looks 32 folders deep
   for every agent, like a scan.
-
 - An import said nothing about a linked folder or a file that ends in `.JSONL`
   among the sessions. It still doesn't read them, but now counts them in the
   line about the history files.
-
 - An import left out a model call of Claude Code, pi or omp if `cache_creation`
   was a number, if `metadata` was a text, or if a text in its line was cut in
-  the middle of an emoji. Such calls now count. All other calls of every agent
+  the middle of an emoji. Such calls now count. The other calls of a session
   keep the IDs that they had in version 0.8.16, so importing them again doesn't
-  count them twice. A nightly build of December 27 or 28 gave other IDs to the
-  calls below some lines, also in sessions of Codex: below a line with half an
-  emoji or with the same field twice, for example. If you imported with one, the
-  next import can count them again.
+  count them twice. Only a few kinds of damaged lines that no agent is known to
+  write can still change the IDs below them. A nightly build of December 27 or
+  28 gave other IDs to the calls below some lines, also in sessions of Codex:
+  below a line with half an emoji or with the same field twice, for example. If
+  you imported with one, the next import can count them again.
 
 ## [0.8.16] - 2026-12-27
 

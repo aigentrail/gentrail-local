@@ -8,7 +8,8 @@ use super::TokenCounts;
 use engine::result_size::result_characters;
 use serde::Deserialize;
 use serde::de::{
-    Deserializer, IgnoredAny, MapAccess, SeqAccess, Visitor, value::MapAccessDeserializer,
+    DeserializeSeed, Deserializer, IgnoredAny, IntoDeserializer, MapAccess, SeqAccess, Visitor,
+    value::{MapAccessDeserializer, SeqAccessDeserializer},
 };
 use serde_json::value::RawValue;
 use std::borrow::Cow;
@@ -218,15 +219,6 @@ impl<'a> FastLine<'a> {
 
     pub fn is_session_header(&self) -> bool {
         matches!(self.kind.as_deref(), Some("session" | "session_meta"))
-    }
-
-    /// Whether a repaired line would give the calls after it to another session than
-    /// releases up to 0.8.16 did. They would then count twice.
-    pub fn changes_session(&self) -> bool {
-        self.is_session_header()
-            || self
-                .record_session_id()
-                .is_some_and(|id| id.contains('\u{fffd}'))
     }
 
     pub fn parent_session(&self) -> Option<&str> {
@@ -475,6 +467,32 @@ impl<T> Object<T> {
     }
 }
 
+/// With `arbitrary_precision`, `serde_json` hands over a number that doesn't fit into 64
+/// bits, or has a fraction, as an object with this one key.
+const NUMBER_KEY: &str = "$serde_json::private::Number";
+
+/// An object whose first key is already read.
+struct WithFirst<'de, M> {
+    first: Option<Cow<'de, str>>,
+    map: M,
+}
+
+impl<'de, M: MapAccess<'de>> MapAccess<'de> for WithFirst<'de, M> {
+    type Error = M::Error;
+    fn next_key_seed<K: DeserializeSeed<'de>>(
+        &mut self,
+        seed: K,
+    ) -> Result<Option<K::Value>, M::Error> {
+        match self.first.take() {
+            Some(first) => seed.deserialize(first.into_deserializer()).map(Some),
+            None => self.map.next_key_seed(seed),
+        }
+    }
+    fn next_value_seed<V: DeserializeSeed<'de>>(&mut self, seed: V) -> Result<V::Value, M::Error> {
+        self.map.next_value_seed(seed)
+    }
+}
+
 impl<'de, T: Deserialize<'de>> Deserialize<'de> for Object<T> {
     fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
         struct ObjectVisitor<T>(PhantomData<T>);
@@ -483,8 +501,14 @@ impl<'de, T: Deserialize<'de>> Deserialize<'de> for Object<T> {
             fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
                 f.write_str("an object")
             }
-            fn visit_map<M: MapAccess<'de>>(self, map: M) -> Result<Self::Value, M::Error> {
-                T::deserialize(MapAccessDeserializer::new(map)).map(Object::Read)
+            fn visit_map<M: MapAccess<'de>>(self, mut map: M) -> Result<Self::Value, M::Error> {
+                let first = map.next_key::<Cow<'de, str>>()?;
+                if first.as_deref() == Some(NUMBER_KEY) {
+                    map.next_value::<IgnoredAny>()?;
+                    return Ok(Object::Odd);
+                }
+                T::deserialize(MapAccessDeserializer::new(WithFirst { first, map }))
+                    .map(Object::Read)
             }
             fn visit_unit<E: serde::de::Error>(self) -> Result<Self::Value, E> {
                 Ok(Object::Missing)
@@ -492,16 +516,17 @@ impl<'de, T: Deserialize<'de>> Deserialize<'de> for Object<T> {
             fn visit_none<E: serde::de::Error>(self) -> Result<Self::Value, E> {
                 Ok(Object::Missing)
             }
+            // Those releases took a list for the fields in their order.
             fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> Result<Self::Value, A::Error> {
-                let mut len = 0;
+                let object = T::deserialize(SeqAccessDeserializer::new(&mut seq))?;
+                let mut is_longer = false;
                 while seq.next_element::<IgnoredAny>()?.is_some() {
-                    len += 1;
+                    is_longer = true;
                 }
-                // Those releases took a short list for the fields in their order.
-                Ok(if len <= 2 {
-                    Object::Missing
-                } else {
+                Ok(if is_longer {
                     Object::Odd
+                } else {
+                    Object::Read(object)
                 })
             }
             ignore_json_values!(Object::Odd; visit_bool(bool), visit_i64(i64), visit_u64(u64), visit_f64(f64), visit_str(&str));
