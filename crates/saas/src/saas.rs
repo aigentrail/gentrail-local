@@ -64,7 +64,7 @@ use connection::{
 };
 use coverage::Outcome;
 use decide::{decide_prepared, unreachable_response};
-use engine::{agent::Agent, compressed, scope::Scope};
+use engine::{SESSION_FOLDERS_MAX, agent::Agent, compressed, scope::Scope};
 use jsonl::{process_custom_jsonl_file, process_jsonl_file};
 use login::unix_now_secs;
 use retry::{ThrottleState, backoff_delay, batch_encoder, send_batch_with_retry};
@@ -862,13 +862,10 @@ impl CollectContext<'_> {
     }
 }
 
-/// How many folders below its session root an agent's file can be.
-const SESSION_FOLDERS_MAX: u8 = 4;
-
 fn collect_jsonl_paths(
     dir: &Path,
     target: CollectTarget<'_>,
-    depth: u8,
+    depth: u32,
     out: &mut Vec<PathBuf>,
     coverage: &mut HistoryCoverage,
 ) {
@@ -888,8 +885,12 @@ fn collect_jsonl_paths(
             .find_map(|ext| name.strip_suffix(ext))
             .filter(|plain| plain.ends_with(".jsonl"));
         if path.is_symlink() {
+            // A link can lead out of the history folder, or back into it. The scan
+            // doesn't follow links either.
             if name.ends_with(".jsonl") {
                 coverage.add(Outcome::Excluded);
+            } else if path.is_dir() {
+                coverage.folders_not_read += 1;
             }
         } else if path.is_dir() {
             collect_jsonl_paths(&path, target, depth + 1, out, coverage);
@@ -906,6 +907,9 @@ fn collect_jsonl_paths(
             } else {
                 coverage.add(Outcome::Unsupported);
             }
+        } else if name.to_ascii_lowercase().ends_with(".jsonl") {
+            // No agent writes such a name, and a record is known by its file name.
+            coverage.add(Outcome::Unsupported);
         }
     }
 }
@@ -914,7 +918,7 @@ fn collect_session_records(
     dir: &Path,
     ctx: &CollectContext<'_>,
     out: &mut CollectedImport,
-    depth: u8,
+    depth: u32,
 ) -> Result<(), String> {
     let mut paths = Vec::new();
     collect_jsonl_paths(dir, ctx.target, depth, &mut paths, &mut out.coverage);

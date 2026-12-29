@@ -6554,6 +6554,237 @@ fn import_coverage_accounts_for_every_history_file_once() {
     );
 }
 
+/// A model call of Claude Code. The message has one tool call, named after it.
+fn claude_call(session: &str, id: &str) -> Value {
+    json!({"type": "assistant", "sessionId": session, "cwd": "/work/demo", "isSidechain": true,
+        "timestamp": "2026-12-28T10:00:00Z",
+        "message": {"id": id, "role": "assistant", "model": format!("claude-{id}"),
+            "content": [{"type": "tool_use", "id": id, "name": "Bash", "input": {}}],
+            "usage": {"input_tokens": 5, "output_tokens": 2, "cache_creation_input_tokens": 7}}})
+}
+
+// Regression: a helper file in a folder of its own named that folder as its session, and one in
+// two folders wasn't read. The live report of its calls names the real session.
+#[test]
+fn helper_files_belong_to_the_session_above_them_at_any_depth() {
+    let server = MockServer::start("helper-key", "allow");
+    let temp = tempfile::tempdir().unwrap();
+    let home = temp.path();
+    connect(&server, home, Agent::Claude, "helper-key");
+    let project = home.join(".claude/projects/-work-demo");
+    let write = |file: std::path::PathBuf, id: &str| {
+        fs::create_dir_all(file.parent().unwrap()).unwrap();
+        fs::write(file, format!("{}\n", claude_call("main", id))).unwrap();
+    };
+    write(project.join("main.jsonl"), "main");
+    // The history folder has 32 levels at most: the project, the session, `subagents` and 29.
+    let deepest = (0..29).fold(std::path::PathBuf::new(), |path, level| {
+        path.join(format!("{level}"))
+    });
+    for (folder, id) in [
+        ("".into(), "flat"),
+        ("x".into(), "one"),
+        ("workflows/wf_1".into(), "two"),
+        // Only the first folder with this name is below the session.
+        ("x/subagents".into(), "nested"),
+        (deepest.clone(), "deepest"),
+        (deepest.join("more"), "too-deep"),
+    ] as [(std::path::PathBuf, &str); 6]
+    {
+        let folder = project.join("main/subagents").join(folder);
+        write(folder.join(format!("agent-{id}.jsonl")), id);
+    }
+    for id in ["flat", "one", "two", "nested", "deepest"] {
+        let event = json!({"hook_event_name": "PostToolUse", "session_id": "main",
+            "agent_id": id, "tool_name": "Bash", "tool_use_id": id, "tool_input": {},
+            "tool_response": "ok"});
+        run_for_agent(
+            &Scope::User,
+            Some(home),
+            Mode::Observe,
+            Some(Agent::Claude),
+            &mut event.to_string().as_bytes(),
+        );
+    }
+    let live = observation_names(&observed_tools(&server));
+    assert_eq!(live.len(), 5);
+
+    let report = import_history_with_options(home, Agent::Claude, &whole_history(), None).unwrap();
+    assert_eq!(report.coverage.imported, 6);
+    assert_eq!(report.coverage.folders_not_read, 1);
+    let spans = uploaded_spans(&server);
+    assert!(
+        spans
+            .iter()
+            .all(|span| span_text(span, "session.id") == Some("main"))
+    );
+    let calls: BTreeMap<_, _> = spans
+        .iter()
+        .filter(|span| span_text(span, "gentrail.usage.record") == Some("true"))
+        .map(|span| {
+            let model = span_text(span, "gen_ai.request.model").unwrap();
+            (model, span_text(span, "gentrail.usage.subagent"))
+        })
+        .collect();
+    assert_eq!(calls.len(), 6);
+    assert!(calls.values().all(|subagent| *subagent == Some("true")));
+    assert!(live.is_subset(&observation_names(&spans)));
+    assert_eq!(
+        discover_local_session_counts(home, None),
+        [(Agent::Claude, 6)]
+    );
+}
+
+// Regression: a linked folder and a file name in capitals were left out without a word.
+#[cfg(unix)]
+#[test]
+fn history_behind_a_link_or_another_file_name_is_counted_and_never_read() {
+    let temp = tempfile::tempdir().unwrap();
+    let home = temp.path().join("home");
+    let outside = temp.path().join("outside");
+    let project = home.join(".claude/projects/-work-demo");
+    fs::create_dir_all(project.join("main/subagents")).unwrap();
+    fs::create_dir_all(project.join("other")).unwrap();
+    fs::create_dir_all(&outside).unwrap();
+    let line = |id: &str| format!("{}\n", claude_call("main", id));
+    fs::write(project.join("main.jsonl"), line("main")).unwrap();
+    fs::write(outside.join("agent-1.jsonl"), line("outside")).unwrap();
+    fs::write(outside.join("notes.txt"), "text").unwrap();
+    let import = || {
+        let options = ImportOptions {
+            dry_run: true,
+            ..whole_history()
+        };
+        let report = import_history_with_options(&home, Agent::Claude, &options, None).unwrap();
+        assert_eq!(report.usage_records_found, 1, "only the session itself");
+        report.coverage
+    };
+    let link = |target: &std::path::Path, at: &str| {
+        std::os::unix::fs::symlink(target, project.join(at)).unwrap();
+    };
+    // These hold no history.
+    link(&outside.join("notes.txt"), "main/notes.txt");
+    link(&outside.join("missing"), "main/missing");
+    assert_eq!(
+        import().summary("claude", true).unwrap(),
+        "History files (claude): 1 found, 1 ready to import."
+    );
+
+    link(&outside, "other/subagents");
+    link(&project, "main/subagents/loop");
+    fs::write(
+        project.join("main/subagents/agent-2.JSONL"),
+        line("capitals"),
+    )
+    .unwrap();
+    let coverage = import();
+    assert_eq!(
+        (coverage.found, coverage.imported, coverage.unsupported),
+        (2, 1, 1)
+    );
+    assert_eq!(coverage.folders_not_read, 2);
+    assert!(
+        coverage
+            .summary("claude", true)
+            .unwrap()
+            .ends_with("2 folder(s) could not be read.")
+    );
+}
+
+// Regression: a line that releases up to 0.8.16 couldn't read changed the IDs of the calls
+// below it once a release read it, so a workspace counted those calls again.
+#[test]
+fn a_line_that_became_readable_keeps_the_ids_of_all_other_calls() {
+    let server = MockServer::start("odd-key", "allow");
+    let temp = tempfile::tempdir().unwrap();
+    let home = temp.path();
+    connect(&server, home, Agent::Claude, "odd-key");
+    let folder = home.join(".claude/projects/-work-demo");
+    fs::create_dir_all(&folder).unwrap();
+    let import = |odd: &[&str]| {
+        let call = |id: &str| claude_call("main", id).to_string();
+        let (before, after, last) = (call("before"), call("after"), call("last"));
+        let mut lines = vec![before.as_str()];
+        lines.extend(odd);
+        lines.extend([after.as_str(), last.as_str()]);
+        fs::write(folder.join("main.jsonl"), lines.join("\n") + "\n").unwrap();
+        let report =
+            import_history_with_options(home, Agent::Claude, &whole_history(), None).unwrap();
+        (usage_trace_ids(&server), report.coverage.lines_not_read)
+    };
+    // The old releases numbered such a line like one that nobody can read.
+    let (known, unread) = import(&["not json"]);
+    assert_eq!((known.len(), unread), (3, 1));
+    let good = claude_call("main", "odd");
+    let (all, _) = import(&["not json", &good.to_string()]);
+
+    let with = |pointer: &str, value: Value| {
+        let mut line = good.clone();
+        *line.pointer_mut(pointer).unwrap() = value;
+        line
+    };
+    let with_metadata = |pointer: &str| {
+        let mut line = good.clone();
+        line.pointer_mut(pointer).unwrap()["metadata"] = json!("text");
+        line.to_string()
+    };
+    let half = |line: Value| line.to_string().replace("HALF", r"cut \uD83D");
+    let odd_lines = [
+        with("/message/content", json!(["text"])).to_string(),
+        with("/message/content", json!([null, 5, {"type": "text"}])).to_string(),
+        with_metadata("/message/content/0"),
+        with_metadata("/message"),
+        {
+            let mut line = good.clone();
+            line["message"]["usage"]["cache_creation"] = json!(7);
+            line.to_string()
+        },
+        half(with("/cwd", json!("/work/HALF"))),
+        half(with("/cwd", json!("/work/HALF"))).replace("D83D", "de00"),
+        half(with("/message/content", json!("HALF"))),
+    ];
+    for line in &odd_lines {
+        let (ids, unread) = import(&[line]);
+        assert_eq!((ids.len(), unread), (4, 0), "{line}");
+        assert!(
+            known.iter().all(|call| ids.get(call.0) == Some(call.1)),
+            "{line}"
+        );
+        assert!(
+            ids["claude-odd"] != all["claude-odd"],
+            "its number is its own: {line}"
+        );
+        assert_eq!(import(&[line]).0, ids, "every import gives the same ID");
+        // Claude Code repeats a message on several lines. The old releases sent the first
+        // one that they could read.
+        assert_eq!(import(&[line, &good.to_string()]).0, all, "{line}");
+        assert_eq!(import(&[&good.to_string(), line]).0, all, "{line}");
+    }
+
+    // Two odd calls with nothing counted between them have IDs of their own.
+    let second = odd_lines[0].replace(r#""id":"odd""#, r#""id":"odd-2""#);
+    let lines = [odd_lines[0].as_str(), &second].join("\n") + "\n";
+    fs::write(folder.join("main.jsonl"), lines).unwrap();
+    import_history_with_options(home, Agent::Claude, &whole_history(), None).unwrap();
+    let spans = uploaded_spans(&server);
+    let ids: BTreeSet<_> = spans
+        .iter()
+        .map(|span| span["traceId"].as_str().unwrap())
+        .collect();
+    assert_eq!((spans.len(), ids.len()), (2, 2));
+
+    // These are as unreadable as before.
+    let twice = good.to_string().replacen('{', r#"{"cwd":"/work/demo","#, 1);
+    for line in [twice, format!("{good}{good}")] {
+        assert_eq!(import(&[&line]), (known.clone(), 1), "{line}");
+    }
+    // A whole emoji and an escaped backslash are no half characters.
+    for cwd in [r"/work/\ud83d\ude00", r"/work/\\ud83d"] {
+        let line = good.to_string().replace("/work/demo", cwd);
+        assert_eq!(import(&[&line]).0, all, "{line}");
+    }
+}
+
 /// Span IDs that the server holds, whatever run sent them.
 fn stored_spans(server: &MockServer) -> BTreeSet<String> {
     otlp_spans(&server.received_otlp.lock().unwrap())

@@ -76,3 +76,5 @@ pub const VERSION: &str = env!("GENTRAIL_VERSION");
 pub use hook_files::test_home;
 pub use pii;
 pub use predicate as cel;
+#[doc(hidden)]
+pub use transcript_files::DEPTH_MAX as SESSION_FOLDERS_MAX;

@@ -35,17 +35,12 @@ impl Lineage {
             return Self::default();
         };
         let parts: Vec<_> = rel.iter().filter_map(|part| part.to_str()).collect();
-        // <session>/subagents/<id>.jsonl
-        if parts.contains(&"subagents") {
+        // <session>/subagents/**/<id>.jsonl. A workflow adds folders of its own.
+        if let Some(at) = parts.iter().position(|part| *part == "subagents") {
             return Self {
                 is_subagent: true,
                 is_advisor: false,
-                parent: path
-                    .parent()
-                    .and_then(Path::parent)
-                    .and_then(Path::file_name)
-                    .and_then(|name| name.to_str())
-                    .and_then(clean_session_ref),
+                parent: parts[..at].last().and_then(|name| clean_session_ref(name)),
                 cwd: None,
             };
         }
