@@ -774,6 +774,12 @@ how many of these calls there were and how many failed, by model. Calls after
 the last answer are sent once the session goes on. The error itself is never
 sent.
 
+A usage record also says who asked for the work: a person, an agent that gave it
+to a subagent, or nobody, if the agent went to work before the first request.
+Home counts the requests of a person as tasks, as a scan does. Nothing of the
+request itself is sent. Codex and custom harnesses don't record who asked, so
+their records leave it out.
+
 A tool call also says how many characters of text its output had, but never the
 text. The number is left out if the history doesn't show the whole text, for
 example because the output is an image or was cut off.

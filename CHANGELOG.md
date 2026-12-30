@@ -41,6 +41,13 @@ and this project adheres to
 
 ### Fixed
 
+- Home counted other tasks than a scan of the same sessions. Each model call
+  before the first request was a task of its own, and a message that you wrote
+  to an omp subagent was none. An import and a live report now say who asked for
+  a call: a person, an agent or nobody. The text of the request is not sent. The
+  next import also corrects calls that an earlier version sent, for example
+  after a skill that you started in omp, if their files are still there. See
+  [Workspace sync](docs/guide.md#workspace-sync).
 - `--scope repo` and `--scope dir` leave out the sessions of a custom agent in
   other folders. A scan added their tokens and cost to those of your folder.
 - `gentrail doctor --scope repo` and `--scope dir` count only the session files

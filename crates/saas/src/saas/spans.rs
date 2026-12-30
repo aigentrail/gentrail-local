@@ -301,6 +301,26 @@ impl TokenCounts {
     }
 }
 
+/// Who started the request that a model call answers.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum Requester {
+    Person,
+    /// The main agent gave the work to a subagent.
+    Agent,
+    /// The agent went to work before anybody asked for something.
+    Nobody,
+}
+
+impl Requester {
+    const fn name(self) -> &'static str {
+        match self {
+            Self::Person => "person",
+            Self::Agent => "agent",
+            Self::Nobody => "nobody",
+        }
+    }
+}
+
 /// Build a model usage record span matching `product/cli/internal/guard/usage.go`
 /// and `product/ingestion/lambda-authproxy/extract.go` (`gentrail.usage.record = "true"`).
 ///
@@ -313,6 +333,7 @@ pub(super) fn build_usage_record_span(
     session_id: &str,
     record_key: &str,
     turn_id: &str,
+    requested_by: Option<Requester>,
     id_model: &str,
     model: &str,
     tokens: TokenCounts,
@@ -379,6 +400,8 @@ pub(super) fn build_usage_record_span(
         .into_iter()
         .filter_map(|(key, count)| Some(kv_int(key, count?))),
     );
+    // Left out if the session doesn't say it.
+    attrs.extend(requested_by.map(|who| kv_str("gentrail.usage.requested_by", who.name())));
     attrs.extend(subagent.extra_attrs());
     attrs.extend(project);
     Span {

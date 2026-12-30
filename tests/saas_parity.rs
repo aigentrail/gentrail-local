@@ -7894,6 +7894,152 @@ fn one_request_from_a_person_is_one_home_task() {
     assert!(wrong.is_empty(), "{wrong:#?}");
 }
 
+// Regression: calls before the first request each counted as a task on Home, and a
+// request that a person wrote to a subagent as none. The import says who asked.
+#[test]
+fn each_model_call_says_who_asked_for_it() {
+    let omp_said = |who: Value| json!({"type": "message", "message": {"role": "user", "attribution": who, "content": "PRIVATE"}});
+    let omp_call = |model: &str| {
+        json!({"type": "message", "id": model, "message": {"role": "assistant", "model": model,
+            "usage": {"input": 9, "output": 1}, "content": []}})
+    };
+    let omp_start = |id: &str| json!({"type": "session", "id": id});
+    let claude = |kind: &str, extra: Value, message: Value| {
+        let mut line = json!({"type": kind, "sessionId": "s", "message": message});
+        line.as_object_mut()
+            .unwrap()
+            .extend(extra.as_object().unwrap().clone());
+        line
+    };
+    let claude_said =
+        |extra: Value| claude("user", extra, json!({"role": "user", "content": "PRIVATE"}));
+    let claude_call = |model: &str, sidechain: bool| {
+        claude(
+            "assistant",
+            json!({"isSidechain": sidechain}),
+            json!({"id": model, "role": "assistant", "model": model, "content": [],
+                "usage": {"input_tokens": 9, "output_tokens": 1}}),
+        )
+    };
+    let skill = json!({"type": "custom_message", "customType": "skill-prompt", "content": "PRIVATE",
+        "display": true, "attribution": "user"});
+    let at = chrono::DateTime::from_timestamp(1_798_000_000, 0).unwrap();
+    let codex = [
+        codex_start(at, "s"),
+        vec![codex_response(at, "s", "r1"), codex_event(at, 1)],
+    ]
+    .concat();
+    let omp = ".omp/agent/sessions/-demo-";
+    let sessions = [
+        (
+            Agent::Omp,
+            vec![
+                (
+                    format!("{omp}/s.jsonl"),
+                    vec![
+                        omp_start("s"),
+                        omp_call("early-1"),
+                        omp_said(json!("agent")),
+                        omp_call("early-2"),
+                        omp_said(Value::Null),
+                        omp_call("asked-1"),
+                        omp_said(json!("agent")),
+                        omp_call("asked-2"),
+                        skill,
+                        omp_call("skill"),
+                    ],
+                ),
+                (
+                    format!("{omp}/s/Helper.jsonl"),
+                    vec![
+                        omp_start("helper"),
+                        omp_said(Value::Null),
+                        omp_call("delegated"),
+                        omp_said(json!("user")),
+                        omp_call("direct"),
+                        omp_said(json!("agent")),
+                        omp_call("delegated-again"),
+                    ],
+                ),
+                (
+                    format!("{omp}/s/__advisor.jsonl"),
+                    vec![
+                        omp_start("advisor"),
+                        omp_said(Value::Null),
+                        omp_call("review"),
+                    ],
+                ),
+            ],
+            json!({"early-1": "nobody", "early-2": "nobody", "asked-1": "person", "asked-2": "person",
+                "skill": "person", "delegated": "agent", "direct": "person", "delegated-again": "agent",
+                "review": null}),
+        ),
+        (
+            Agent::Claude,
+            vec![(
+                ".claude/projects/-demo-/s.jsonl".to_owned(),
+                vec![
+                    claude_said(json!({"isMeta": true})),
+                    claude_call("early", false),
+                    claude_said(json!({})),
+                    claude_call("asked", false),
+                    claude_said(json!({"isSidechain": true})),
+                    claude_call("delegated", true),
+                    claude_call("asked-again", false),
+                ],
+            )],
+            json!({"early": "nobody", "asked": "person", "delegated": "agent", "asked-again": "person"}),
+        ),
+        // Codex names its turns, but not who started them.
+        (
+            Agent::Codex,
+            vec![(
+                ".codex/sessions/2026/12/20/rollout-file.jsonl".to_owned(),
+                codex,
+            )],
+            json!({"gpt-5.5": null}),
+        ),
+    ];
+    for (agent, files, want) in sessions {
+        let server = MockServer::start("asked-key", "allow");
+        let temp = tempfile::tempdir().unwrap();
+        for (name, lines) in files {
+            let path = temp.path().join(name);
+            fs::create_dir_all(path.parent().unwrap()).unwrap();
+            let text: String = (0..)
+                .zip(lines)
+                .map(|(second, mut line)| {
+                    let at = at + chrono::Duration::seconds(second);
+                    line["timestamp"] = json!(at.to_rfc3339());
+                    format!("{line}\n")
+                })
+                .collect();
+            fs::write(path, text).unwrap();
+        }
+        connect(&server, temp.path(), agent, "asked-key");
+        import_history_with_options(temp.path(), agent, &whole_history(), None).unwrap();
+        let spans = uploaded_spans(&server);
+        let of = |key| {
+            spans
+                .iter()
+                .filter(|span| span_text(span, "gentrail.usage.record").is_some())
+                .map(|span| {
+                    let model = span_text(span, "gen_ai.request.model").unwrap();
+                    (model, span_text(span, key))
+                })
+                .collect::<BTreeMap<_, _>>()
+        };
+        assert_eq!(json!(of("gentrail.usage.requested_by")), want, "{agent:?}");
+        assert!(!format!("{spans:?}").contains("PRIVATE"));
+        let turns = of("gentrail.usage.turn_id");
+        if agent == Agent::Omp {
+            assert_eq!(turns["early-1"], turns["early-2"]);
+            assert_eq!(turns["asked-1"], turns["asked-2"]);
+            assert_ne!(turns["early-1"], turns["asked-1"]);
+        }
+    }
+}
+
 fn string_attribute<'a>(span: &'a Value, key: &str) -> Option<&'a str> {
     span["attributes"]
         .as_array()?

@@ -382,6 +382,11 @@ pub(super) struct FastMessage<'a> {
 }
 
 impl<'a> FastMessage<'a> {
+    /// Whether omp says that a person wrote it.
+    pub fn names_person(&self) -> bool {
+        self.attribution.as_deref() == Some("user") && !self.synthetic
+    }
+
     /// Whether a message with the user role is not from a person.
     pub fn is_from_agent(&self) -> bool {
         self.synthetic || self.attribution.as_deref() == Some("agent")
