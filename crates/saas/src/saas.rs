@@ -1023,6 +1023,11 @@ mod cursor_invariant_tests {
             "1",
             "build.rs collector file list is out of sync with src/"
         );
+        assert_eq!(
+            env!("GENTRAIL_COLLECTOR_UNLISTED"),
+            "",
+            "the import uses these engine modules, so add them to a list in build.rs"
+        );
         assert_eq!(COLLECTOR_HASH.len(), 16);
         assert!(COLLECTOR_HASH.bytes().all(|b| b.is_ascii_hexdigit()));
     }

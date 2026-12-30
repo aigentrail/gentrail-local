@@ -9058,6 +9058,42 @@ fn import_codex(
         .collect()
 }
 
+// Regression: progress that an older version saved belongs to its own readers. After an
+// update an import must read the unchanged file again, or a call that the older version
+// could not read stays missing. The IDs stay the same, so the server adds only that call.
+#[test]
+fn an_import_after_an_update_reads_files_again_that_an_older_version_finished() {
+    let server = MockServer::start("codex-update", "allow");
+    let temp = tempfile::tempdir().unwrap();
+    let home = temp.path().canonicalize().unwrap();
+    connect(&server, &home, Agent::Codex, "codex-update");
+    let now = chrono::DateTime::<chrono::Utc>::from(std::time::SystemTime::now());
+    let at = now - chrono::Duration::days(9);
+    let mut lines = codex_start(at, "main");
+    lines.push(codex_event(at, 1));
+    // Versions up to 0.8.16 could not read this one.
+    lines.push(codex_response(at, "main", "alone"));
+    let import = || import_codex(&home, &server, "main", &lines, now, true);
+    let all = import();
+    assert_eq!(all, [(2, "gpt-5.4"), (3, "gpt-5.5")]);
+    assert_eq!(import(), []);
+
+    let path = home.join(".gentrail/history-import-state.json");
+    let state: BTreeMap<String, Value> = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+    let older: BTreeMap<String, Value> = state
+        .into_iter()
+        .map(|(key, files)| {
+            let (_, epoch) = key.rsplit_once(':').unwrap();
+            (format!("v3:{}:{epoch}", "0".repeat(64)), files)
+        })
+        .collect();
+    assert_eq!(older.len(), 1);
+    fs::write(&path, serde_json::to_vec(&older).unwrap()).unwrap();
+
+    assert_eq!(import(), all);
+    assert_eq!(import(), []);
+}
+
 // Regression: a response with only a `token_usage_record` was not sent. One that also
 // has an event must keep the ID of the event, or the server counts it a second time.
 #[test]

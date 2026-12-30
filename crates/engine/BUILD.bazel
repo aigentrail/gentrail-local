@@ -24,15 +24,22 @@ cargo_build_script(
 filegroup(
     name = "collector_sources",
     srcs = [
+        "src/agent.rs",
         "src/agy.rs",
         "src/agy_database.rs",
+        "src/agy_proto.rs",
         "src/agy_proto_stream.rs",
         "src/agy_usage.rs",
         "src/codex_rollout.rs",
+        "src/compressed.rs",
         "src/harness.rs",
         "src/records.rs",
+        "src/report.rs",
         "src/result_size.rs",
+        "src/risk.rs",
+        "src/scope.rs",
         "src/sqlite_snapshot.rs",
+        "src/usage.rs",
     ],
     visibility = ["//crates/saas:__pkg__"],
 )

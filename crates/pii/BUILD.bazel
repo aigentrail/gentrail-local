@@ -8,9 +8,13 @@ VERSION = module_version()
 filegroup(
     name = "collector_sources",
     srcs = [
+        "src/decision.rs",
         "src/detect.rs",
         "src/gitleaks_rules.json",
+        "src/iban_validator_gen.rs",
         "src/lib.rs",
+        "src/normalize.rs",
+        "src/numbers.rs",
         "src/sanitize.rs",
         "src/secrets.rs",
     ],
