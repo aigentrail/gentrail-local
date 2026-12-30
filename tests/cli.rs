@@ -1,6 +1,7 @@
 mod support;
 use serde_json::Value;
 use std::fs;
+use std::path::Path;
 use std::process::{Command, Output};
 use tempfile::TempDir;
 
@@ -404,6 +405,121 @@ fn scan_json_splits_risky_actions_and_personal_data_matches()
             assert!(!text.contains(private), "{private}");
         }
     }
+    Ok(())
+}
+
+// Regression: A narrower scope counted the sessions of other folders as its own.
+#[test]
+fn a_narrower_scope_leaves_out_other_folders() -> Result<(), Box<dyn std::error::Error>> {
+    let temp = TempDir::new()?;
+    let home = temp.path().canonicalize()?;
+    let write = |path: &str, content: &str| -> std::io::Result<()> {
+        let path = home.join(path);
+        fs::create_dir_all(path.parent().unwrap_or(&home))?;
+        fs::write(path, content)
+    };
+    let work = |name: &str| home.join("work").join(name);
+    for name in ["demo", "empty"] {
+        fs::create_dir_all(work(name))?;
+    }
+    write(
+        ".config/gentrail/harnesses.json",
+        r#"{"custom-agent":{"label":"Custom","executable":"custom-agent","sessions":{"roots":[".custom"],
+"format":"jsonl","field_map":{"cwd":"cwd","model":"model","tokens_in":"tokens"}}}}"#,
+    )?;
+    let custom =
+        |cwd: &Path| serde_json::json!({"cwd": cwd, "model": "claude-opus-4-5", "tokens": 1000});
+    // Names that share a prefix are different folders.
+    for name in ["demo", "demo-two", "other"] {
+        let cwd = work(name);
+        write(
+            &format!(".claude/projects/{name}/session.jsonl"),
+            &format!(
+                "{}\n",
+                serde_json::json!({"type": "user", "timestamp": "2026-01-03T00:00:00Z",
+                    "cwd": cwd, "message": {"content": "hello"}})
+            ),
+        )?;
+        write(
+            &format!(".custom/{name}.jsonl"),
+            &format!("{}\n", custom(&cwd)),
+        )?;
+    }
+    // A session that moves to another folder isn't only of the first one.
+    write(
+        ".custom/moved.jsonl",
+        &format!("{}\n{}\n", custom(&work("demo")), custom(&work("other")),),
+    )?;
+    let run = |directory: &str, args: &[&str]| -> Result<Value, Box<dyn std::error::Error>> {
+        let output = gentrail()
+            .env("GENTRAIL_CREDSTORE", "file")
+            .current_dir(work(directory))
+            .args(args)
+            .arg("--home")
+            .arg(&home)
+            .output()?;
+        Ok(serde_json::from_slice(&succeeded(output))?)
+    };
+    let sessions = |directory: &str, scope: &str| -> Result<Value, Box<dyn std::error::Error>> {
+        let report = run(directory, &["doctor", "--json", "--scope", scope])?;
+        let mut checks = report["checks"].as_array().into_iter().flatten();
+        let check = checks.find(|check| check["id"] == "sessions");
+        Ok(check.cloned().unwrap_or_default())
+    };
+
+    let user = sessions("demo", "user")?;
+    assert_eq!(user["status"], "ok");
+    assert_eq!(
+        user["summary"],
+        "7 session file(s) readable across 6 configured harnesses"
+    );
+    let demo = sessions("demo", "dir")?;
+    assert_eq!(demo["status"], "ok");
+    assert_eq!(
+        demo["summary"],
+        "2 session file(s) readable across 6 configured harnesses. Not in this scope: 5 from other folders"
+    );
+    let empty = sessions("empty", "dir")?;
+    assert_eq!(empty["status"], "info");
+    assert_eq!(
+        empty["summary"],
+        "0 session files found in this scope. Not in this scope: 7 from other folders"
+    );
+
+    // Each file of the custom agent has the same tokens.
+    for (scope, tokens) in [("dir", 1000), ("user", 5000)] {
+        let report = run(
+            "demo",
+            &[
+                "scan",
+                "--json",
+                "--as-of",
+                "2026-02-01T00:00:00Z",
+                "--scope",
+                scope,
+            ],
+        )?;
+        assert_eq!(report["usage"]["input_tokens"], tokens, "{scope}");
+    }
+
+    // Antigravity records no folder, and that isn't a broken file.
+    write(".gemini/antigravity-cli/conversations/one.db", "")?;
+    let demo = sessions("demo", "dir")?;
+    assert_eq!(demo["status"], "ok");
+    assert_eq!(
+        demo["summary"],
+        "2 session file(s) readable across 6 configured harnesses. Not in this scope: 5 from other folders; 1 from Antigravity, which records no folder"
+    );
+    // A session without a folder can't be placed, so the count says so.
+    write(".custom/unplaced.jsonl", "{\"tokens\": 1000}\n")?;
+    let demo = sessions("demo", "dir")?;
+    assert_eq!(demo["status"], "warn");
+    assert!(
+        demo["summary"].as_str().is_some_and(
+            |summary| summary.contains("1 skipped (corrupt, oversized or without a folder)")
+        ),
+        "{demo}"
+    );
     Ok(())
 }
 

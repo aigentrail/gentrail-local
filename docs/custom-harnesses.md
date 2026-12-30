@@ -87,7 +87,9 @@ in `field_map` is optional and uses dot-separated JSON paths:
 Gentrail automatically includes custom JSONL harnesses in `gentrail scan`,
 `gentrail doctor`, `gentrail replay`, and the TUI. Nested session directories
 (such as date trees or `<parent>/subagents/`) are traversed up to four levels
-deep without following symlinks.
+deep without following symlinks. `--scope repo` and `--scope dir` need `cwd` in
+the `field_map`, because they read only sessions whose folders are all in the
+scope.
 
 ## Exporting custom harness history over OTLP
 

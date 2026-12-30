@@ -3,6 +3,7 @@
 //! harnesses loaded from `~/.config/gentrail/harnesses.json`.
 
 use crate::report::{ProjectMetrics, Report};
+use crate::scope::Scope;
 use crate::usage::{Response, Tokens};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -342,7 +343,8 @@ impl HarnessSpec {
 
     /// Scan custom harness JSONL sessions using its declarative `FieldMap`,
     /// merging tool call / error / token / subagent / model counts into `report`.
-    pub(crate) fn scan_generic_jsonl(&self, home: &Path, report: &mut Report) {
+    /// A narrower `scope` keeps only the sessions whose folders are all in it.
+    pub(crate) fn scan_generic_jsonl(&self, home: &Path, scope: &Scope, report: &mut Report) {
         const GENERIC_SCAN_DEPTH_MAX: usize = 4;
         const GENERIC_SCAN_FILES_MAX: usize = 4096;
 
@@ -374,6 +376,8 @@ impl HarnessSpec {
             let mut last_model: Option<String> = None;
             let mut file_is_subagent = field_map.is_subagent_path(&path);
             let mut subagent_spawns: u32 = 0;
+            // `None` until a record names a folder.
+            let mut in_scope = matches!(scope, Scope::User).then_some(true);
 
             for line in std::io::BufRead::lines(std::io::BufReader::new(file)) {
                 let Ok(line) = line else {
@@ -383,6 +387,14 @@ impl HarnessSpec {
                     continue;
                 };
                 let record = field_map.project(&val);
+                match scope.admits_directory(record.cwd) {
+                    Ok(None) => {}
+                    Ok(Some(true)) => in_scope = Some(true),
+                    Ok(Some(false)) | Err(_) => {
+                        in_scope = Some(false);
+                        break;
+                    }
+                }
                 if let Some(name) = record
                     .cwd
                     .and_then(|cwd| Path::new(cwd).file_name())
@@ -424,6 +436,17 @@ impl HarnessSpec {
                         ..Response::default()
                     };
                     response.add_to(&mut metrics);
+                }
+            }
+            match in_scope {
+                Some(true) => {}
+                Some(false) => {
+                    report.coverage.outside_scope_files += 1;
+                    continue;
+                }
+                None => {
+                    report.coverage.unsupported_files += 1;
+                    continue;
                 }
             }
             if metrics.usage().tokens.is_none() {
