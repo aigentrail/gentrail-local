@@ -51,6 +51,9 @@ and this project adheres to
   had not approved anything at that point. The terminal UI now says what is
   wrong and sends nothing. A new sign-in also no longer sends an old dismissal
   for a request that came after it.
+- A scan with a review could wait for five minutes and then fail, if the agent
+  wrote a long answer. The scan read the answer only after the agent had ended,
+  and the agent waited for the scan to read it.
 - If the review of a scan failed in the terminal UI, the local suggestions were
   gone and the same agent could start again. They now stay, and a message says
   that the review failed.
