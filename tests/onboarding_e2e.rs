@@ -241,6 +241,13 @@ fn doctor_detects_claude_xdg_hook_and_only_the_reviewer_option_starts_an_agent()
         }
     }
 
+    // The aggregate JSON shows progress only if asked, and is the same with it.
+    let (quiet, _) = scan("exit 1\n", &["--json"])?;
+    let (watched, _) = scan("exit 1\n", &["--json", "--progress"])?;
+    assert!(!String::from_utf8_lossy(&quiet.stderr).contains("gentrail: scan"));
+    assert!(String::from_utf8_lossy(&watched.stderr).contains("gentrail: scanned "));
+    assert_eq!(watched.stdout, quiet.stdout);
+
     // 4. A review that fails keeps the local suggestions and fails the command.
     for agent in ["exit 1\n", "echo 'no suggestions'\n"] {
         let (output, ran) = scan(agent, &["--json", "--reviewer", "pi"])?;
@@ -253,6 +260,23 @@ fn doctor_detects_claude_xdg_hook_and_only_the_reviewer_option_starts_an_agent()
         let (text, _) = scan(agent, &["--text", "--reviewer", "pi"])?;
         assert_eq!(text.status.code(), Some(2));
         assert_eq!(text.stdout, scan(agent, &["--text"])?.0.stdout);
+    }
+
+    // 5. No later command knows the suggestions of a review, so `fix` says why.
+    for (id, says) in [
+        ("llm-fix-xdg-hook", "of a reviewer are not saved"),
+        ("other", "No open recommendation with that ID"),
+    ] {
+        let fix = Command::new(bin)
+            .env("HOME", &home)
+            .env("PATH", &fake_bin)
+            .env_remove("XDG_CONFIG_HOME")
+            .args(["fix", "--dry-run", "--scope", "user"])
+            .args(["--recommendation", id, "--as-of", "2026-02-01T00:00:00Z"])
+            .args(["--home", &home.to_string_lossy()])
+            .output()?;
+        assert!(!fix.status.success());
+        assert!(String::from_utf8_lossy(&fix.stderr).contains(says), "{id}");
     }
 
     let (unknown, ran) = scan("exit 0\n", &["--reviewer", "bogus"])?;

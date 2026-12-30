@@ -220,7 +220,13 @@ pub(crate) fn run_scan(
             // date would keep out those of the scans before it.
             let stored =
                 if end <= chrono::DateTime::<chrono::Utc>::from(std::time::SystemTime::now()) {
-                    scan::analyze_sources(&home, end, &scope, sources).map(|result| result.report)
+                    if progress {
+                        run_analyzed_scan(&home, end, &scope, sources, None, true)
+                            .map(|(result, _)| result)
+                    } else {
+                        scan::analyze_sources(&home, end, &scope, sources)
+                    }
+                    .map(|result| result.report)
                 } else {
                     scan::scan_cached_sources(&home, end, &scope, sources)
                 };
@@ -309,7 +315,11 @@ pub(crate) fn run_fix(
             .recommendations
             .iter()
             .find(|item| item.id == id && item.state == analysis::State::Open)
-            .ok_or("No open recommendation with that ID in this scope.")?;
+            .ok_or(if id.starts_with(engine::llm_scan::ID_PREFIX) {
+                "The suggestions of a reviewer are not saved, so fix cannot find them. It takes the IDs of the local suggestions: gentrail scan --recommendations"
+            } else {
+                "No open recommendation with that ID in this scope."
+            })?;
         let Some(agent) = installed else {
             return write_output(fix::recommendation_prompt(item).as_bytes());
         };

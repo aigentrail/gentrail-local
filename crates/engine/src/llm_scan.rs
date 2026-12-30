@@ -4,12 +4,14 @@
 
 use crate::agent::InstalledAgent;
 use crate::analysis::{Analysis, Recommendation, State};
-use std::io::Write;
+use std::io::{Read, Write};
 use std::path::Path;
 use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
+/// The IDs of the suggestions that an agent wrote start with this.
+pub const ID_PREFIX: &str = "llm-";
 const LLM_SCAN_TIMEOUT: Duration = Duration::from_secs(300);
 
 #[derive(serde::Deserialize)]
@@ -212,7 +214,7 @@ pub(crate) fn parse_recommendations(raw: &str) -> Result<Vec<Recommendation>, St
             _ => "",
         };
         recs.push(Recommendation {
-            id: format!("llm-{}", clean_id.trim_matches('-')),
+            id: format!("{ID_PREFIX}{}", clean_id.trim_matches('-')),
             title,
             agent: item.agent.trim().to_owned(),
             count: item.count.max(1),
@@ -242,38 +244,65 @@ pub fn enrich_with_harness(
     let prompt = build_evidence_packet(analysis, home);
     let registry = crate::harness::HarnessRegistry::load(home)
         .unwrap_or_else(|_| crate::harness::HarnessRegistry::builtins());
-    let (mut cmd, use_stdin) = if let Some(spec) = registry.get(installed.agent.name()) {
+    let (cmd, use_stdin) = if let Some(spec) = registry.get(installed.agent.name()) {
         spec.invoke_command(&installed.executable, &prompt)
     } else {
         let mut c = Command::new(&installed.executable);
         c.arg(&prompt);
         (c, false)
     };
-    cmd.stdin(if use_stdin {
-        Stdio::piped()
-    } else {
-        Stdio::null()
-    })
-    .stdout(Stdio::piped())
-    .stderr(Stdio::null());
+    let output = harness_output(
+        cmd,
+        use_stdin.then_some(prompt),
+        installed.agent.label(),
+        cancelled,
+    )?;
+    let llm_recs = parse_recommendations(&output)?;
+    let count = llm_recs.len();
+    analysis.recommendations = llm_recs;
+    Ok(count)
+}
 
+/// What the harness writes to stdout until it exits.
+fn harness_output(
+    mut cmd: Command,
+    input: Option<String>,
+    label: &str,
+    cancelled: &AtomicBool,
+) -> Result<String, String> {
     let mut child = cmd
+        .stdin(if input.is_some() {
+            Stdio::piped()
+        } else {
+            Stdio::null()
+        })
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
         .spawn()
-        .map_err(|e| format!("failed to spawn {}: {e}", installed.agent.label()))?;
-    if use_stdin && let Some(mut stdin) = child.stdin.take() {
-        let _ = stdin.write_all(prompt.as_bytes());
+        .map_err(|e| format!("failed to spawn {label}: {e}"))?;
+    // Both pipes hold little. An agent that fills one waits until it is read,
+    // so waiting for its exit first would block both sides.
+    if let Some(input) = input
+        && let Some(mut stdin) = child.stdin.take()
+    {
+        std::thread::spawn(move || stdin.write_all(input.as_bytes()));
     }
+    let mut stdout = child.stdout.take().ok_or("missing harness output")?;
+    let reader = std::thread::spawn(move || {
+        let mut output = Vec::new();
+        stdout.read_to_end(&mut output).map(|_| output)
+    });
 
     let deadline = Instant::now() + LLM_SCAN_TIMEOUT;
-    loop {
+    let status = loop {
         if cancelled.load(Ordering::Relaxed) {
             let _ = child.kill();
             let _ = child.wait();
             return Err("cancelled".into());
         }
         match child.try_wait() {
-            Ok(Some(_)) => break,
-            Ok(None) => {
+            Ok(Some(status)) if reader.is_finished() => break status,
+            Ok(_) => {
                 if Instant::now() >= deadline {
                     let _ = child.kill();
                     let _ = child.wait();
@@ -283,23 +312,16 @@ pub fn enrich_with_harness(
             }
             Err(e) => return Err(format!("wait failed: {e}")),
         }
-    }
+    };
 
-    let output = child
-        .wait_with_output()
-        .map_err(|e| format!("failed to read harness output: {e}"))?;
-    if !output.status.success() {
-        return Err(format!(
-            "{} exited with {}",
-            installed.agent.label(),
-            output.status
-        ));
+    if !status.success() {
+        return Err(format!("{label} exited with {status}"));
     }
-    let stdout = String::from_utf8_lossy(&output.stdout);
-    let llm_recs = parse_recommendations(&stdout)?;
-    let count = llm_recs.len();
-    analysis.recommendations = llm_recs;
-    Ok(count)
+    let output = reader
+        .join()
+        .map_err(|_| "failed to read harness output".to_owned())?
+        .map_err(|e| format!("failed to read harness output: {e}"))?;
+    Ok(String::from_utf8_lossy(&output).into_owned())
 }
 
 #[cfg(test)]
@@ -330,6 +352,24 @@ Here are the findings:
         assert_eq!(recs[0].title, "Fix monitor tool argument schema");
         assert_eq!(recs[0].count, 189);
         assert_eq!(recs[0].sessions, 12);
+        Ok(())
+    }
+
+    #[cfg(unix)]
+    // Regression: an agent that writes more than a pipe holds must be read while
+    // it runs. The scan waited for its exit, and the agent for the reader.
+    #[test]
+    fn long_harness_output_does_not_block_the_scan() -> Result<(), String> {
+        let long = "one line of a prompt or an answer\n".repeat(10_000);
+        let started = Instant::now();
+        let cancelled = std::sync::Arc::new(AtomicBool::new(false));
+        let stop = cancelled.clone();
+        std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_secs(20));
+            stop.store(true, Ordering::Relaxed);
+        });
+        let output = harness_output(Command::new("cat"), Some(long.clone()), "cat", &cancelled);
+        assert!(output? == long, "after {:?}", started.elapsed());
         Ok(())
     }
 }
