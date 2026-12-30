@@ -41,6 +41,11 @@ and this project adheres to
 
 ### Fixed
 
+- `--scope repo` and `--scope dir` leave out the sessions of a custom agent in
+  other folders. A scan added their tokens and cost to those of your folder.
+- `gentrail doctor --scope repo` and `--scope dir` count only the session files
+  of that folder, and say how many belong to other folders. Before, they counted
+  all files, and called every Antigravity session corrupt or oversized.
 - An import after an update reads all files again if the update changed how
   risky commands are named, how compressed or Antigravity files are read, or how
   personal data is found. Before, files without new lines were skipped in this

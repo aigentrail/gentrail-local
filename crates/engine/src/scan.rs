@@ -436,7 +436,7 @@ fn scan_impl(
     }
     if let Ok(registry) = crate::harness::HarnessRegistry::load(&canonical_home) {
         for spec in registry.custom() {
-            spec.scan_generic_jsonl(&canonical_home, &mut analysis.report);
+            spec.scan_generic_jsonl(&canonical_home, scope, &mut analysis.report);
         }
     }
     Ok(analysis)
