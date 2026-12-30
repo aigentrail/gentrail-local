@@ -15,8 +15,7 @@ and this project adheres to
   API credit, so a scan starts one only with this option, never because of the
   reviewer that you chose in the terminal UI. If the review fails, the scan
   prints the local suggestions and exits with code `2`.
-- `gentrail scan --progress` shows on stderr which history is being read, for
-  `--text` and `--recommendations`.
+- `gentrail scan --progress` shows on stderr which history is being read.
 - `gentrail doctor` also checks the hooks that Claude Code, Codex, pi and omp
   have in `~/.config` for temporary paths and debug builds. It looks only at the
   commands of the hooks, so a permission rule with such a path is no longer
@@ -49,6 +48,11 @@ and this project adheres to
   next import also corrects calls that an earlier version sent, for example
   after a skill that you started in omp, if their files are still there. See
   [Workspace sync](docs/guide.md#workspace-sync).
+- `--scope repo` and `--scope dir` leave out the sessions of a custom agent in
+  other folders. A scan added their tokens and cost to those of your folder.
+- `gentrail doctor --scope repo` and `--scope dir` count only the session files
+  of that folder, and say how many belong to other folders. Before, they counted
+  all files, and called every Antigravity session corrupt or oversized.
 - An import after an update reads all files again if the update changed how
   risky commands are named, how compressed or Antigravity files are read, or how
   personal data is found. Before, files without new lines were skipped in this
@@ -58,6 +62,16 @@ and this project adheres to
   had not approved anything at that point. The terminal UI now says what is
   wrong and sends nothing. A new sign-in also no longer sends an old dismissal
   for a request that came after it.
+- A scan with a review could wait for five minutes and then fail, if the agent
+  wrote a long answer. The scan read the answer only after the agent had ended,
+  and the agent waited for the scan to read it.
+- `gentrail fix` said that a suggestion of a reviewer does not exist. It now
+  says that these suggestions are not saved, and which IDs it takes.
+- A scan left out a pi or omp subagent whose first model call failed before it
+  wrote anything, so its failed calls were missing from the count of the model
+  and from the advice about a model that fails often. The next scan reads your
+  sessions again, so the number of sessions and of failed calls can be higher
+  with no new activity. Tokens and spend stay the same.
 - If the review of a scan failed in the terminal UI, the local suggestions were
   gone and the same agent could start again. They now stay, and a message says
   that the review failed.

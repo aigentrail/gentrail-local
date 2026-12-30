@@ -7,6 +7,7 @@ use crate::hooks;
 use crate::session_guard;
 use engine::diagnostics::ConfigDiagnostics;
 use engine::harness::HarnessRegistry;
+use engine::report::{Report, Source};
 use engine::scan;
 use engine::scope::{Mode, Scope};
 use saas::saas::{Connection, guard_controls, live, verify_access};
@@ -457,6 +458,78 @@ fn saas_check(home: &Path, online: bool) -> DoctorCheck {
     }
 }
 
+/// Says how many session files of `scope` a scan can read. Files of other
+/// folders are neither readable nor broken, so they have their own count.
+fn sessions(report: &Report, scope: &Scope, registry_count: usize) -> DoctorCheck {
+    let coverage = &report.coverage;
+    // Antigravity doesn't record a folder, so a narrower scope reads none of its files.
+    let no_folder = match scope {
+        Scope::User => 0,
+        Scope::Repo(_) | Scope::Dir(_) => report
+            .by_agent
+            .get(&Source::Agy)
+            .map_or(0, |agent| agent.coverage.unsupported_files),
+    };
+    let elsewhere = coverage.outside_scope_files;
+    let files = coverage.files.saturating_sub(elsewhere + no_folder);
+    let skipped =
+        coverage.unreadable_entries + coverage.unsupported_files.saturating_sub(no_folder);
+    let mut others = Vec::new();
+    if elsewhere > 0 {
+        others.push(format!("{elsewhere} from other folders"));
+    }
+    if no_folder > 0 {
+        others.push(format!(
+            "{no_folder} from Antigravity, which records no folder"
+        ));
+    }
+    let others = if others.is_empty() {
+        String::new()
+    } else {
+        format!(". Not in this scope: {}", others.join("; "))
+    };
+    let (status, summary, fix_command) = if skipped > 0 {
+        let why = match scope {
+            Scope::User => "corrupt or oversized",
+            Scope::Repo(_) | Scope::Dir(_) => "corrupt, oversized or without a folder",
+        };
+        (
+            CheckStatus::Warn,
+            format!(
+                "{files} session file(s) scanned across {registry_count} configured harnesses, {skipped} skipped ({why}){others}"
+            ),
+            Some("gentrail scan --scope user --json".to_owned()),
+        )
+    } else if files > 0 {
+        (
+            CheckStatus::Ok,
+            format!(
+                "{files} session file(s) readable across {registry_count} configured harnesses{others}"
+            ),
+            None,
+        )
+    } else if others.is_empty() {
+        (
+            CheckStatus::Warn,
+            format!("0 session files found in this scope ({registry_count} harnesses configured)"),
+            Some("gentrail scan --scope user".to_owned()),
+        )
+    } else {
+        // A folder that no agent has worked in yet is not a fault.
+        (
+            CheckStatus::Info,
+            format!("0 session files found in this scope{others}"),
+            None,
+        )
+    };
+    DoctorCheck {
+        id: "sessions",
+        status,
+        summary,
+        fix_command,
+    }
+}
+
 /// Run read-only health checks for `home` and `scope`. Makes zero network calls
 /// unless `online` is true.
 pub fn run(home: &Path, scope: &Scope, online: bool) -> DoctorReport {
@@ -491,41 +564,7 @@ pub fn run(home: &Path, scope: &Scope, online: bool) -> DoctorReport {
         .unwrap_or(0);
     let end = scan::window_end(None).unwrap_or_default();
     match scan::scan_scoped(home, end, scope) {
-        Ok(report) => {
-            let files = report.coverage.files;
-            let skipped = report.coverage.unreadable_entries + report.coverage.unsupported_files;
-            let (status, summary, fix_command) = if skipped > 0 {
-                (
-                    CheckStatus::Warn,
-                    format!(
-                        "{files} session file(s) scanned across {registry_count} configured harnesses, {skipped} skipped (corrupt or oversized)"
-                    ),
-                    Some("gentrail scan --scope user --json".to_owned()),
-                )
-            } else if files == 0 {
-                (
-                    CheckStatus::Warn,
-                    format!(
-                        "0 session files found in this scope ({registry_count} harnesses configured)"
-                    ),
-                    Some("gentrail scan --scope user".to_owned()),
-                )
-            } else {
-                (
-                    CheckStatus::Ok,
-                    format!(
-                        "{files} session file(s) readable across {registry_count} configured harnesses"
-                    ),
-                    None,
-                )
-            };
-            checks.push(DoctorCheck {
-                id: "sessions",
-                status,
-                summary,
-                fix_command,
-            });
-        }
+        Ok(report) => checks.push(sessions(&report, scope, registry_count)),
         Err(err) => {
             checks.push(DoctorCheck {
                 id: "sessions",
