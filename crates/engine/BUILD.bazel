@@ -34,7 +34,6 @@ filegroup(
         "src/compressed.rs",
         "src/harness.rs",
         "src/records.rs",
-        "src/report.rs",
         "src/result_size.rs",
         "src/risk.rs",
         "src/scope.rs",

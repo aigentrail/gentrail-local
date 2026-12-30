@@ -26,7 +26,6 @@ const COLLECTOR_FILES: &[&str] = &[
     "../engine/src/compressed.rs",
     "../engine/src/harness.rs",
     "../engine/src/records.rs",
-    "../engine/src/report.rs",
     "../engine/src/result_size.rs",
     "../engine/src/risk.rs",
     "../engine/src/scope.rs",
@@ -52,9 +51,9 @@ const COLLECTOR_FILES: &[&str] = &[
     "src/saas/upload.rs",
 ];
 
-// Modules that change no record of a call. A new price must not make every
-// computer send its history again.
-const NOT_IN_HASH: &[&str] = &["findings", "model_prices"];
+// Modules that change no record of a call. A new price or a new line in the
+// report of a scan must not make every computer send its history again.
+const NOT_IN_HASH: &[&str] = &["findings", "model_prices", "report"];
 
 fn main() {
     println!("cargo:rerun-if-changed=build.rs");
