@@ -54,6 +54,8 @@ and this project adheres to
 - A scan with a review could wait for five minutes and then fail, if the agent
   wrote a long answer. The scan read the answer only after the agent had ended,
   and the agent waited for the scan to read it.
+- `gentrail fix` said that a suggestion of a reviewer does not exist. It now
+  says that these suggestions are not saved, and which IDs it takes.
 - If the review of a scan failed in the terminal UI, the local suggestions were
   gone and the same agent could start again. They now stay, and a message says
   that the review failed.

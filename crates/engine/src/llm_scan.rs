@@ -10,6 +10,8 @@ use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
+/// The IDs of the suggestions that an agent wrote start with this.
+pub const ID_PREFIX: &str = "llm-";
 const LLM_SCAN_TIMEOUT: Duration = Duration::from_secs(300);
 
 #[derive(serde::Deserialize)]
@@ -212,7 +214,7 @@ pub(crate) fn parse_recommendations(raw: &str) -> Result<Vec<Recommendation>, St
             _ => "",
         };
         recs.push(Recommendation {
-            id: format!("llm-{}", clean_id.trim_matches('-')),
+            id: format!("{ID_PREFIX}{}", clean_id.trim_matches('-')),
             title,
             agent: item.agent.trim().to_owned(),
             count: item.count.max(1),

@@ -309,7 +309,11 @@ pub(crate) fn run_fix(
             .recommendations
             .iter()
             .find(|item| item.id == id && item.state == analysis::State::Open)
-            .ok_or("No open recommendation with that ID in this scope.")?;
+            .ok_or(if id.starts_with(engine::llm_scan::ID_PREFIX) {
+                "The suggestions of a reviewer are not saved, so fix cannot find them. It takes the IDs of the local suggestions: gentrail scan --recommendations"
+            } else {
+                "No open recommendation with that ID in this scope."
+            })?;
         let Some(agent) = installed else {
             return write_output(fix::recommendation_prompt(item).as_bytes());
         };

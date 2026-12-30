@@ -255,6 +255,23 @@ fn doctor_detects_claude_xdg_hook_and_only_the_reviewer_option_starts_an_agent()
         assert_eq!(text.stdout, scan(agent, &["--text"])?.0.stdout);
     }
 
+    // 5. No later command knows the suggestions of a review, so `fix` says why.
+    for (id, says) in [
+        ("llm-fix-xdg-hook", "of a reviewer are not saved"),
+        ("other", "No open recommendation with that ID"),
+    ] {
+        let fix = Command::new(bin)
+            .env("HOME", &home)
+            .env("PATH", &fake_bin)
+            .env_remove("XDG_CONFIG_HOME")
+            .args(["fix", "--dry-run", "--scope", "user"])
+            .args(["--recommendation", id, "--as-of", "2026-02-01T00:00:00Z"])
+            .args(["--home", &home.to_string_lossy()])
+            .output()?;
+        assert!(!fix.status.success());
+        assert!(String::from_utf8_lossy(&fix.stderr).contains(says), "{id}");
+    }
+
     let (unknown, ran) = scan("exit 0\n", &["--reviewer", "bogus"])?;
     assert!(!ran && !unknown.status.success());
     assert!(String::from_utf8_lossy(&unknown.stderr).contains("--reviewer must be"));
