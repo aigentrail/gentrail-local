@@ -15,8 +15,7 @@ and this project adheres to
   API credit, so a scan starts one only with this option, never because of the
   reviewer that you chose in the terminal UI. If the review fails, the scan
   prints the local suggestions and exits with code `2`.
-- `gentrail scan --progress` shows on stderr which history is being read, for
-  `--text` and `--recommendations`.
+- `gentrail scan --progress` shows on stderr which history is being read.
 - `gentrail doctor` also checks the hooks that Claude Code, Codex, pi and omp
   have in `~/.config` for temporary paths and debug builds. It looks only at the
   commands of the hooks, so a permission rule with such a path is no longer
@@ -51,6 +50,11 @@ and this project adheres to
   had not approved anything at that point. The terminal UI now says what is
   wrong and sends nothing. A new sign-in also no longer sends an old dismissal
   for a request that came after it.
+- A scan with a review could wait for five minutes and then fail, if the agent
+  wrote a long answer. The scan read the answer only after the agent had ended,
+  and the agent waited for the scan to read it.
+- `gentrail fix` said that a suggestion of a reviewer does not exist. It now
+  says that these suggestions are not saved, and which IDs it takes.
 - If the review of a scan failed in the terminal UI, the local suggestions were
   gone and the same agent could start again. They now stay, and a message says
   that the review failed.
