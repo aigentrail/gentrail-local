@@ -60,6 +60,11 @@ and this project adheres to
   and the agent waited for the scan to read it.
 - `gentrail fix` said that a suggestion of a reviewer does not exist. It now
   says that these suggestions are not saved, and which IDs it takes.
+- A scan left out a pi or omp subagent whose first model call failed before it
+  wrote anything, so its failed calls were missing from the count of the model
+  and from the advice about a model that fails often. The next scan reads your
+  sessions again, so the number of sessions and of failed calls can be higher
+  with no new activity. Tokens and spend stay the same.
 - If the review of a scan failed in the terminal UI, the local suggestions were
   gone and the same agent could start again. They now stay, and a message says
   that the review failed.

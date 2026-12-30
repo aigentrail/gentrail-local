@@ -939,6 +939,73 @@ fn failed_model_calls_are_counted_by_model_and_apart_from_the_totals() {
     assert_eq!(usage.get("failed_model_calls"), Some(&Value::Null));
 }
 
+// Regression: a session counted only with a task, a tool call or tokens. A subagent
+// has no task of its own, so one whose first model call failed was left out whole.
+#[test]
+fn a_subagent_that_only_failed_counts_with_its_model_calls() {
+    let asked = |id: &str, who: &str| {
+        omp(
+            0,
+            id,
+            json!({"type":"message","message":{"role":"user","attribution":who,"content":"synthetic"}}),
+        )
+    };
+    let answer = |second: u32, id: &str, reason: &str, tokens: u64| {
+        let mut record = omp_answer(second, id, "neon", json!({"input":tokens}));
+        record["message"]["stopReason"] = json!(reason);
+        record
+    };
+    let title = |id: &str| {
+        omp(
+            1,
+            id,
+            json!({"type":"model_usage","purpose":"title","model":"neon","stopReason":"stop",
+                "usage":{"input":7,"output":0}}),
+        )
+    };
+    let sessions = ".omp/agent/sessions/shop";
+    let home = tempfile::tempdir().unwrap();
+    for (name, records) in [
+        (
+            "main.jsonl",
+            vec![asked("ask", "user"), answer(1, "one", "stop", 900)],
+        ),
+        (
+            "main/Failed.jsonl",
+            vec![asked("work", "agent"), answer(1, "two", "error", 0)],
+        ),
+        (
+            "main/Titled.jsonl",
+            vec![asked("more", "agent"), title("title")],
+        ),
+        // The user stopped it before the first token, so nothing happened in it.
+        (
+            "main/Stopped.jsonl",
+            vec![asked("other", "agent"), answer(1, "three", "aborted", 0)],
+        ),
+    ] {
+        write(home.path(), &format!("{sessions}/{name}"), &records);
+    }
+    let report = scan_all_ways(home.path(), END);
+    let usage = report.usage_json();
+    assert_eq!(
+        usage["failed_model_calls"],
+        json!({"calls":3,"failed":1,"by_model":{"neon":{"calls":3,"failed":1}}})
+    );
+    assert_eq!(usage["supporting_requests"]["requests"], 1);
+    let sessions: u32 = report
+        .projects
+        .values()
+        .map(|project| project.sessions)
+        .sum();
+    assert_eq!((sessions, report.omp.tasks), (3, 1));
+    // A failed call without tokens doesn't make the totals incomplete.
+    assert_eq!(
+        (&usage["tokens"], &usage["tokens_complete"]),
+        (&json!(907), &json!(true))
+    );
+}
+
 #[test]
 fn tool_outputs_are_counted_by_size_and_kind_of_tool() {
     let at = "2026-01-10T10:00:00Z";

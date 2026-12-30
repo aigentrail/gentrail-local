@@ -1080,7 +1080,9 @@ impl RecordState {
             .first_ts
             .zip(self.last_ts)
             .map(|(first, last)| (first.timestamp_millis(), last.timestamp_millis()));
-        if self.active || metrics.tool_calls > 0 || counted {
+        // A subagent has no task of its own, so a failed call can be all that it has.
+        let called = !metrics.call_outcomes.is_empty();
+        if self.active || metrics.tool_calls > 0 || counted || called {
             metrics.sessions = 1;
             // Old versions of Antigravity and Codex leave out the counts altogether.
             // The other agents have a record for each response.
