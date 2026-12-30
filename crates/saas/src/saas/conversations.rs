@@ -1,10 +1,10 @@
 //! Import native Antigravity conversations through the same bounded uploader,
 //! redaction, event window and checkpoints as line-based transcripts.
 use super::{
-    CollectContext, CollectedImport, FileFingerprint, HistoryCoverage, Outcome, SessionMeta,
-    SubagentMeta, TokenCounts, ToolResult, attribution::project_attr, build_tool_observation_spans,
-    build_usage_record_span, clean_session_ref, fingerprint_matches, hash_file_head_tail, hex_id,
-    path_key, timestamp_ns,
+    CollectContext, CollectedImport, FileFingerprint, HistoryCoverage, Outcome, Requester,
+    SessionMeta, SubagentMeta, TokenCounts, ToolResult, attribution::project_attr,
+    build_tool_observation_spans, build_usage_record_span, clean_session_ref, fingerprint_matches,
+    hash_file_head_tail, hex_id, path_key, timestamp_ns,
 };
 use engine::{
     agy::{AgyExtractedSession, AgyImportAccumulator},
@@ -392,6 +392,13 @@ pub(super) fn collect(
                                 effective_session_id,
                                 &key,
                                 &hex_id(&format!("{}\0{group}", session.session_id), 16),
+                                usage.prompt.map(|_| {
+                                    if is_subagent {
+                                        Requester::Agent
+                                    } else {
+                                        Requester::Person
+                                    }
+                                }),
                                 &usage.model,
                                 &usage.model,
                                 TokenCounts {

@@ -42,6 +42,13 @@ and this project adheres to
 
 ### Fixed
 
+- Home counted other tasks than a scan of the same sessions. Each model call
+  before the first request was a task of its own, and a message that you wrote
+  to an omp subagent was none. An import and a live report now say who asked for
+  a call: a person, an agent or nobody. The text of the request is not sent. The
+  next import also corrects calls that an earlier version sent, for example
+  after a skill that you started in omp, if their files are still there. See
+  [Workspace sync](docs/guide.md#workspace-sync).
 - An import after an update reads all files again if the update changed how
   risky commands are named, how compressed or Antigravity files are read, or how
   personal data is found. Before, files without new lines were skipped in this

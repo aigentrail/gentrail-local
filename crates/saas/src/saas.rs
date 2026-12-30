@@ -71,7 +71,7 @@ use retry::{Sent, ThrottleState, backoff_delay, batch_encoder, send_batch_with_r
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use spans::{
-    TokenCounts, ToolResult, build_tool_observation_spans, build_usage_record_span,
+    Requester, TokenCounts, ToolResult, build_tool_observation_spans, build_usage_record_span,
     clean_session_ref, parse_timestamp_ns, timestamp_ns, timestamp_value_ns,
     tool_observation_trace_id, usage_span_id_bytes,
 };

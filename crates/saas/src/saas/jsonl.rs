@@ -3,8 +3,8 @@
 use super::attribution::{Lineage, project_attr};
 use super::coverage::Outcome;
 use super::{
-    CollectContext, CollectedImport, FileFingerprint, SessionMeta, SubagentMeta, TokenCounts,
-    ToolResult, build_tool_observation_spans, build_usage_record_span, call_outcomes,
+    CollectContext, CollectedImport, FileFingerprint, Requester, SessionMeta, SubagentMeta,
+    TokenCounts, ToolResult, build_tool_observation_spans, build_usage_record_span, call_outcomes,
     clean_session_ref, coverage, fast_jsonl, file_fingerprint, fingerprint_matches, hex_id,
     live_usage,
     otlp_proto::{self, KeyValue, Span},
@@ -398,7 +398,7 @@ struct JsonlSessionCollector<'a> {
     own_thread: Option<String>,
     has_copies: bool,
     held: Option<HeldUsage>,
-    turn: Option<String>,
+    turn: Option<Turn>,
     /// Each message, with the place of its record in `usage_units` while only an odd
     /// line had it.
     assistant_ids: BTreeMap<String, Option<usize>>,
@@ -597,7 +597,16 @@ impl<'a> JsonlSessionCollector<'a> {
         subagent: &SubagentMeta,
     ) -> Span {
         let key = format!("import:{}#{record_idx}", self.path_text);
-        let group = self.turn.as_deref().unwrap_or(&key);
+        let turn = self.turn.as_ref();
+        let group = turn.map_or("unasked", |turn| &turn.group);
+        let asked_by = turn.map_or(Some(Requester::Nobody), |turn| turn.by);
+        let requested_by = match asked_by {
+            // Its calls are marked as such.
+            _ if self.is_advisor => None,
+            Some(Requester::Person) if self.file_is_subagent => asked_by,
+            _ if subagent.is_subagent => Some(Requester::Agent),
+            _ => asked_by,
+        };
         let turn_id = hex_id(&format!("{}\0{group}", self.raw_session_id), 16);
         build_usage_record_span(
             self.ctx.agent_id,
@@ -605,6 +614,7 @@ impl<'a> JsonlSessionCollector<'a> {
             &self.session.session_id,
             &key,
             &turn_id,
+            requested_by,
             id_model,
             model,
             tokens,
@@ -713,10 +723,12 @@ impl<'a> JsonlSessionCollector<'a> {
             && (self.file_is_subagent || self.is_advisor || !msg.is_from_agent())
             && content.has_text()
         {
-            self.turn = Some(format!("prompt:{record_idx}"));
+            // In the file of a subagent, only omp says that a person wrote it.
+            let from_person = !self.file_is_subagent || msg.names_person();
+            self.turn = Some(Turn::prompt(record_idx, from_person));
         }
         if self.agent == Agent::Omp && rec.is_sent_request() {
-            self.turn = Some(format!("prompt:{record_idx}"));
+            self.turn = Some(Turn::prompt(record_idx, true));
         }
         let at_ns = rec.timestamp_ns(self.fallback_ns);
         let selected = self.window.contains(&at_ns);
@@ -924,7 +936,7 @@ impl<'a> JsonlSessionCollector<'a> {
         .filter(|id| !id.is_empty());
         debug_assert!(!self.is_advisor);
         let subagent = self.update_identity(record_id, rec_subagent, rec_parent_call);
-        observe_turn(&val, record_idx, &mut self.turn);
+        observe_turn(&val, record_idx, !self.file_is_subagent, &mut self.turn);
         let at_ns = parse_timestamp_ns(&val, val.get("message"), self.fallback_ns);
         let selected = self.window.contains(&at_ns);
         self.session.contains_future |= at_ns > *self.window.end();
@@ -1404,6 +1416,7 @@ pub(super) fn process_custom_jsonl_file(
                 &session.session_id,
                 &key,
                 &turn_id,
+                None,
                 model,
                 model,
                 TokenCounts {
@@ -1494,9 +1507,28 @@ fn detect_record_subagent(val: &Value) -> (bool, Option<String>, Option<String>)
     (is_subagent, parent_session, parent_call)
 }
 
+/// A request, and all model calls that answer it.
+struct Turn {
+    group: String,
+    by: Option<Requester>,
+}
+
+impl Turn {
+    fn prompt(index: impl fmt::Display, from_person: bool) -> Self {
+        Self {
+            group: format!("prompt:{index}"),
+            by: Some(if from_person {
+                Requester::Person
+            } else {
+                Requester::Agent
+            }),
+        }
+    }
+}
+
 // A prompt starts a task. A tool result may also have the user role, but it
 // continues the current task. Never use the prompt text for identification.
-fn observe_turn(record: &Value, index: usize, turn: &mut Option<String>) {
+fn observe_turn(record: &Value, index: usize, from_person: bool, turn: &mut Option<Turn>) {
     let payload = &record["payload"];
     let event = record["type"] == "event_msg";
     if event && (payload["type"] == "task_complete" || payload["type"] == "turn_aborted") {
@@ -1506,7 +1538,11 @@ fn observe_turn(record: &Value, index: usize, turn: &mut Option<String>) {
     if (record["type"] == "turn_context" || (event && payload["type"] == "task_started"))
         && let Some(id) = payload["turn_id"].as_str().filter(|s| !s.is_empty())
     {
-        *turn = Some(format!("codex:{id}"));
+        // Codex doesn't say who started it.
+        *turn = Some(Turn {
+            group: format!("codex:{id}"),
+            by: None,
+        });
         return;
     }
     let msg = &record["message"];
@@ -1520,8 +1556,10 @@ fn observe_turn(record: &Value, index: usize, turn: &mut Option<String>) {
     if has_prompt
         || (event
             && payload["type"] == "user_message"
-            && !turn.as_deref().is_some_and(|id| id.starts_with("codex:")))
+            && !turn
+                .as_ref()
+                .is_some_and(|turn| turn.group.starts_with("codex:")))
     {
-        *turn = Some(format!("prompt:{index}"));
+        *turn = Some(Turn::prompt(index, from_person));
     }
 }
