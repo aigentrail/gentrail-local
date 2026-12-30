@@ -285,6 +285,28 @@ fn import_state_path(home: &Path) -> PathBuf {
     home.join(".gentrail").join("history-import-state.json")
 }
 
+/// Binds the checkpoint scope to the compile-time collector hash (rotates
+/// automatically on any parser, redactor, or span-emitter change) and to the
+/// credential/target identity. [`epoch_scope_key`] adds the server's monotonic
+/// trace reset epoch. Neither a key nor the local project path is serialized in
+/// the scope ID.
+fn checkpoint_scope(
+    collector: &str,
+    identity: [&str; 7],
+    org_id: Option<&str>,
+    scope: &Scope,
+) -> String {
+    let mut hash = Sha256::new();
+    for part in [collector].into_iter().chain(identity).chain(org_id) {
+        hash.update((part.len() as u64).to_be_bytes());
+        hash.update(part.as_bytes());
+    }
+    if let Scope::Dir(path) | Scope::Repo(path) = scope {
+        hash.update(path.as_os_str().as_encoded_bytes());
+    }
+    format!("{:x}", hash.finalize())
+}
+
 fn epoch_scope_key(scope_base: &str, epoch: u64) -> String {
     format!("v3:{scope_base}:e{epoch}")
 }
@@ -577,32 +599,20 @@ fn import_target_in_scope(
             serde_json::to_string(&spec.sessions).map_err(|e| format!("encode harness: {e}"))?
         ),
     };
-    // Bind the checkpoint scope to the compile-time collector hash (rotates
-    // automatically on any parser, redactor, or span-emitter change), the
-    // credential/target identity, and the server's monotonic trace reset epoch.
-    // Neither a key nor the local project path is serialized in the scope ID.
-    let mut hash = Sha256::new();
-    for part in [
+    let scope_base = checkpoint_scope(
         COLLECTOR_HASH,
-        &target_identity,
-        &agent_id,
-        &client_name,
-        scope.name(),
-        &conn.as_ref().map(Connection::trace_url).unwrap_or_default(),
-        conn.as_ref().map_or("", |c| c.api_key.as_str()),
-        &format!("{:?}/{}", options.window_days, options.strip_args),
-    ] {
-        hash.update((part.len() as u64).to_be_bytes());
-        hash.update(part.as_bytes());
-    }
-    if let Some(org_id) = conn.as_ref().and_then(|c| c.org_id.as_deref()) {
-        hash.update((org_id.len() as u64).to_be_bytes());
-        hash.update(org_id.as_bytes());
-    }
-    if let Scope::Dir(path) | Scope::Repo(path) = scope {
-        hash.update(path.as_os_str().as_encoded_bytes());
-    }
-    let scope_base = format!("{:x}", hash.finalize());
+        [
+            &target_identity,
+            &agent_id,
+            &client_name,
+            scope.name(),
+            &conn.as_ref().map(Connection::trace_url).unwrap_or_default(),
+            conn.as_ref().map_or("", |c| c.api_key.as_str()),
+            &format!("{:?}/{}", options.window_days, options.strip_args),
+        ],
+        conn.as_ref().and_then(|c| c.org_id.as_deref()),
+        scope,
+    );
     let trace_epoch = if !options.dry_run
         && let Some(c) = conn.as_ref()
     {
@@ -1030,6 +1040,10 @@ mod cursor_invariant_tests {
         );
         assert_eq!(COLLECTOR_HASH.len(), 16);
         assert!(COLLECTOR_HASH.bytes().all(|b| b.is_ascii_hexdigit()));
+
+        let scope = |collector| checkpoint_scope(collector, ["same"; 7], None, &Scope::User);
+        assert_eq!(scope(COLLECTOR_HASH), scope(COLLECTOR_HASH));
+        assert_ne!(scope(COLLECTOR_HASH), scope("0000000000000000"));
     }
 
     // Regression: file_fingerprint must distinguish an in-place rewrite that preserves both byte length and modification timestamp.

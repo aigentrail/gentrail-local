@@ -5,8 +5,10 @@ use std::path::Path;
 // redaction, admission, or OTLP span emission. Editing any of them rotates
 // GENTRAIL_COLLECTOR_HASH at compile time so stale local checkpoints never
 // skip re-importing unchanged files after a parser or emitter fix. A module of
-// the engine that one of these files names must be here or in NOT_IN_HASH.
+// the engine that one of these files names must be here or in NOT_IN_HASH. A
+// module that only another module names isn't checked, so add it by hand.
 const COLLECTOR_FILES: &[&str] = &[
+    "../pii/build.rs",
     "../pii/src/decision.rs",
     "../pii/src/detect.rs",
     "../pii/src/gitleaks_rules.json",
@@ -29,7 +31,9 @@ const COLLECTOR_FILES: &[&str] = &[
     "../engine/src/result_size.rs",
     "../engine/src/risk.rs",
     "../engine/src/scope.rs",
+    "../engine/src/source.rs",
     "../engine/src/sqlite_snapshot.rs",
+    "../engine/src/tokens.rs",
     "../engine/src/usage.rs",
     "src/saas.rs",
     "src/saas/admission.rs",
@@ -51,8 +55,10 @@ const COLLECTOR_FILES: &[&str] = &[
     "src/saas/upload.rs",
 ];
 
-// Modules that change no record of a call. A new price or a new line in the
-// report of a scan must not make every computer send its history again.
+// Modules whose changes must not make every computer send its history again.
+// The import takes only names of `source.rs` from the findings and the report. A
+// price sets the cost of a side request of omp that has no recorded cost, so a
+// finished file keeps the price of its import.
 const NOT_IN_HASH: &[&str] = &["findings", "model_prices", "report"];
 
 fn main() {
@@ -94,10 +100,7 @@ fn main() {
             hasher.update(&(normalized.len() as u64).to_be_bytes());
             hasher.update(&normalized);
             if rel.starts_with("src/") {
-                unlisted.extend(unlisted_modules(
-                    &String::from_utf8_lossy(&raw),
-                    manifest_dir,
-                ));
+                unlisted.extend(unlisted_modules(&String::from_utf8_lossy(&raw)));
             }
         } else {
             // craneLib.buildDepsOnly builds with dummy stub sources.
@@ -124,9 +127,11 @@ fn main() {
     );
 }
 
-/// The modules after `engine::` in this source that have a file but no place in
-/// the lists above. In `engine::{a::B, c}` these are `a` and `c`.
-fn unlisted_modules(source: &str, manifest_dir: &Path) -> Vec<String> {
+/// The modules after `engine::` in this source that have no place in the lists
+/// above. In `engine::{a::B, c}` these are `a` and `c`.
+fn unlisted_modules(source: &str) -> Vec<String> {
+    let code = |line: &'_ str| line.split("//").next().unwrap_or_default().to_owned();
+    let source = source.lines().map(code).collect::<Vec<_>>().join("\n");
     let mut found = Vec::new();
     for (start, prefix) in source.match_indices("engine::") {
         let (mut depth, mut name, mut first) = (0, String::new(), true);
@@ -153,10 +158,11 @@ fn unlisted_modules(source: &str, manifest_dir: &Path) -> Vec<String> {
         }
     }
     found.retain(|name| {
-        let file = format!("../engine/src/{name}.rs");
-        !COLLECTOR_FILES.contains(&file.as_str())
+        // Types and constants at the root of the engine start with a capital.
+        name.starts_with(|c: char| c.is_ascii_lowercase())
+            && name != "self"
+            && !COLLECTOR_FILES.contains(&format!("../engine/src/{name}.rs").as_str())
             && !NOT_IN_HASH.contains(&name.as_str())
-            && manifest_dir.join(&file).is_file()
     });
     found
 }

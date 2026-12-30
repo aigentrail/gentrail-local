@@ -9058,7 +9058,7 @@ fn import_codex(
         .collect()
 }
 
-// Regression: progress that an older version saved belongs to its own readers. After an
+// Integration: progress that an older version saved belongs to its own readers. After an
 // update an import must read the unchanged file again, or a call that the older version
 // could not read stays missing. The IDs stay the same, so the server adds only that call.
 #[test]
