@@ -51,6 +51,11 @@ and this project adheres to
   had not approved anything at that point. The terminal UI now says what is
   wrong and sends nothing. A new sign-in also no longer sends an old dismissal
   for a request that came after it.
+- A scan left out a pi or omp subagent whose first model call failed before it
+  wrote anything, so its failed calls were missing from the count of the model
+  and from the advice about a model that fails often. The next scan reads your
+  sessions again, so the number of sessions and of failed calls can be higher
+  with no new activity. Tokens and spend stay the same.
 - If the review of a scan failed in the terminal UI, the local suggestions were
   gone and the same agent could start again. They now stay, and a message says
   that the review failed.
