@@ -4,22 +4,37 @@ use std::path::Path;
 // Every source file that participates in transcript discovery, parsing,
 // redaction, admission, or OTLP span emission. Editing any of them rotates
 // GENTRAIL_COLLECTOR_HASH at compile time so stale local checkpoints never
-// skip re-importing unchanged files after a parser or emitter fix.
+// skip re-importing unchanged files after a parser or emitter fix. A module of
+// the engine that one of these files names must be here or in NOT_IN_HASH. A
+// module that only another module names isn't checked, so add it by hand.
 const COLLECTOR_FILES: &[&str] = &[
+    "../pii/build.rs",
+    "../pii/src/decision.rs",
     "../pii/src/detect.rs",
     "../pii/src/gitleaks_rules.json",
+    "../pii/src/iban_validator_gen.rs",
     "../pii/src/lib.rs",
+    "../pii/src/normalize.rs",
+    "../pii/src/numbers.rs",
     "../pii/src/sanitize.rs",
     "../pii/src/secrets.rs",
+    "../engine/src/agent.rs",
     "../engine/src/agy.rs",
     "../engine/src/agy_database.rs",
+    "../engine/src/agy_proto.rs",
     "../engine/src/agy_proto_stream.rs",
     "../engine/src/agy_usage.rs",
     "../engine/src/codex_rollout.rs",
+    "../engine/src/compressed.rs",
     "../engine/src/harness.rs",
     "../engine/src/records.rs",
     "../engine/src/result_size.rs",
+    "../engine/src/risk.rs",
+    "../engine/src/scope.rs",
+    "../engine/src/source.rs",
     "../engine/src/sqlite_snapshot.rs",
+    "../engine/src/tokens.rs",
+    "../engine/src/usage.rs",
     "src/saas.rs",
     "src/saas/admission.rs",
     "src/saas/attribution.rs",
@@ -40,6 +55,12 @@ const COLLECTOR_FILES: &[&str] = &[
     "src/saas/upload.rs",
 ];
 
+// Modules whose changes must not make every computer send its history again.
+// The import takes only names of `source.rs` from the findings and the report. A
+// price sets the cost of a side request of omp that has no recorded cost, so a
+// finished file keeps the price of its import.
+const NOT_IN_HASH: &[&str] = &["findings", "model_prices", "report"];
+
 fn main() {
     println!("cargo:rerun-if-changed=build.rs");
     println!("cargo:rerun-if-env-changed=GENTRAIL_ENGINE_ROOT");
@@ -50,6 +71,7 @@ fn main() {
     let pii_root = std::env::var("GENTRAIL_PII_ROOT").ok();
     let mut hasher = Sha256::new();
     let mut complete = true;
+    let mut unlisted = Vec::new();
     for &rel in COLLECTOR_FILES {
         println!("cargo:rerun-if-changed={rel}");
         hasher.update(&(rel.len() as u64).to_be_bytes());
@@ -77,6 +99,9 @@ fn main() {
             hasher.update(b"present:");
             hasher.update(&(normalized.len() as u64).to_be_bytes());
             hasher.update(&normalized);
+            if rel.starts_with("src/") {
+                unlisted.extend(unlisted_modules(&String::from_utf8_lossy(&raw)));
+            }
         } else {
             // craneLib.buildDepsOnly builds with dummy stub sources.
             complete = false;
@@ -94,6 +119,52 @@ fn main() {
         "cargo:rustc-env=GENTRAIL_COLLECTOR_COMPLETE={}",
         if complete { "1" } else { "0" }
     );
+    unlisted.sort();
+    unlisted.dedup();
+    println!(
+        "cargo:rustc-env=GENTRAIL_COLLECTOR_UNLISTED={}",
+        unlisted.join(" ")
+    );
+}
+
+/// The modules after `engine::` in this source that have no place in the lists
+/// above. In `engine::{a::B, c}` these are `a` and `c`.
+fn unlisted_modules(source: &str) -> Vec<String> {
+    let code = |line: &'_ str| line.split("//").next().unwrap_or_default().to_owned();
+    let source = source.lines().map(code).collect::<Vec<_>>().join("\n");
+    let mut found = Vec::new();
+    for (start, prefix) in source.match_indices("engine::") {
+        let (mut depth, mut name, mut first) = (0, String::new(), true);
+        for c in source[start + prefix.len()..].chars() {
+            if c.is_alphanumeric() || c == '_' {
+                if first {
+                    name.push(c);
+                }
+                continue;
+            }
+            if !name.is_empty() {
+                found.push(std::mem::take(&mut name));
+            }
+            match c {
+                '{' => depth += 1,
+                '}' => depth -= 1,
+                _ => {}
+            }
+            // A name of the list starts after its brace or a comma.
+            first = depth == 1 && (c == '{' || c == ',' || first && c.is_whitespace());
+            if depth <= 0 {
+                break;
+            }
+        }
+    }
+    found.retain(|name| {
+        // Types and constants at the root of the engine start with a capital.
+        name.starts_with(|c: char| c.is_ascii_lowercase())
+            && name != "self"
+            && !COLLECTOR_FILES.contains(&format!("../engine/src/{name}.rs").as_str())
+            && !NOT_IN_HASH.contains(&name.as_str())
+    });
+    found
 }
 
 // Minimal self-contained SHA-256 (FIPS 180-4) so build.rs adds zero build-deps.

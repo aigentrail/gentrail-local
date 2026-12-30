@@ -42,6 +42,10 @@ and this project adheres to
 
 ### Fixed
 
+- An import after an update reads all files again if the update changed how
+  risky commands are named, how compressed or Antigravity files are read, or how
+  personal data is found. Before, files without new lines were skipped in this
+  case, so their older calls kept what the earlier version had sent.
 - Reviewing a suggestion from your workspace no longer tells the workspace that
   the change failed, if your instruction file is a link or cannot be read. You
   had not approved anything at that point. The terminal UI now says what is
