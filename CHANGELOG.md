@@ -15,8 +15,7 @@ and this project adheres to
   API credit, so a scan starts one only with this option, never because of the
   reviewer that you chose in the terminal UI. If the review fails, the scan
   prints the local suggestions and exits with code `2`.
-- `gentrail scan --progress` shows on stderr which history is being read, for
-  `--text` and `--recommendations`.
+- `gentrail scan --progress` shows on stderr which history is being read.
 - `gentrail doctor` also checks the hooks that Claude Code, Codex, pi and omp
   have in `~/.config` for temporary paths and debug builds. It looks only at the
   commands of the hooks, so a permission rule with such a path is no longer

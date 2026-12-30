@@ -241,6 +241,13 @@ fn doctor_detects_claude_xdg_hook_and_only_the_reviewer_option_starts_an_agent()
         }
     }
 
+    // The aggregate JSON shows progress only if asked, and is the same with it.
+    let (quiet, _) = scan("exit 1\n", &["--json"])?;
+    let (watched, _) = scan("exit 1\n", &["--json", "--progress"])?;
+    assert!(!String::from_utf8_lossy(&quiet.stderr).contains("gentrail: scan"));
+    assert!(String::from_utf8_lossy(&watched.stderr).contains("gentrail: scanned "));
+    assert_eq!(watched.stdout, quiet.stdout);
+
     // 4. A review that fails keeps the local suggestions and fails the command.
     for agent in ["exit 1\n", "echo 'no suggestions'\n"] {
         let (output, ran) = scan(agent, &["--json", "--reviewer", "pi"])?;

@@ -220,7 +220,13 @@ pub(crate) fn run_scan(
             // date would keep out those of the scans before it.
             let stored =
                 if end <= chrono::DateTime::<chrono::Utc>::from(std::time::SystemTime::now()) {
-                    scan::analyze_sources(&home, end, &scope, sources).map(|result| result.report)
+                    if progress {
+                        run_analyzed_scan(&home, end, &scope, sources, None, true)
+                            .map(|(result, _)| result)
+                    } else {
+                        scan::analyze_sources(&home, end, &scope, sources)
+                    }
+                    .map(|result| result.report)
                 } else {
                     scan::scan_cached_sources(&home, end, &scope, sources)
                 };
