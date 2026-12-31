@@ -548,6 +548,18 @@ pub(crate) struct StreamUserInput {
     pub query: ByteRange,
     pub user_response: ByteRange,
     pub text_items: Vec<ByteRange>,
+    /// Whether it has an image (field 9), or an item that is not text.
+    pub has_attachment: bool,
+}
+
+impl StreamUserInput {
+    /// Whether nobody sent anything.
+    pub(crate) fn is_empty(&self) -> bool {
+        self.query.is_empty()
+            && self.user_response.is_empty()
+            && self.text_items.is_empty()
+            && !self.has_attachment
+    }
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -811,6 +823,7 @@ fn decode_user_input_into<S: BlobSource + ?Sized>(
                             let opaque = reader.read_len_range(range.end)?;
                             reader.pos = opaque.end;
                             has_item_text = false;
+                            out.has_attachment = true;
                         }
                         (1 | 2, _) => return Err(WireError::InvalidWireType),
                         (f, wt) => reader.skip_field(f, wt, range.end, depth + 1)?,
@@ -819,6 +832,11 @@ fn decode_user_input_into<S: BlobSource + ?Sized>(
                 if has_item_text && !item_text.is_empty() {
                     out.text_items.push(item_text);
                 }
+            }
+            (9, 2) => {
+                let image = reader.read_len_range(limit)?;
+                reader.pos = image.end;
+                out.has_attachment = true;
             }
             (1..=3, _) => return Err(WireError::InvalidWireType),
             (f, wt) => reader.skip_field(f, wt, limit, depth)?,

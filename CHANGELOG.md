@@ -48,6 +48,10 @@ and this project adheres to
   next import also corrects calls that an earlier version sent, for example
   after a skill that you started in omp, if their files are still there. See
   [Workspace sync](docs/guide.md#workspace-sync).
+- A scan did not count a request to Antigravity that has only an image, or only
+  a mention of a file. Home counted it if its token use was recorded. The next
+  scan reads your sessions again, so the number of tasks can be higher with no
+  new activity.
 - `--scope repo` and `--scope dir` leave out the sessions of a custom agent in
   other folders. A scan added their tokens and cost to those of your folder.
 - `gentrail doctor --scope repo` and `--scope dir` count only the session files

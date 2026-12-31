@@ -9,7 +9,7 @@ use std::path::Path;
 use std::sync::LazyLock;
 use std::time::SystemTime;
 
-const ANALYSIS_VERSION: &str = "analysis-v53";
+const ANALYSIS_VERSION: &str = "analysis-v54";
 
 /// What the stored results of a session depend on beside its file: how it is read,
 /// and the prices behind its cost.
