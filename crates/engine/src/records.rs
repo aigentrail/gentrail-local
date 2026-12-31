@@ -1996,7 +1996,20 @@ impl RecordState {
         timestamp: DateTime<Utc>,
         counts: &mut Counts,
     ) {
+        // A prompt can be only an image.
+        if text.trim().is_empty() {
+            self.begin_request();
+            self.repeats.new_request();
+        }
         self.observe_prompt(text, true, timestamp, counts);
+    }
+
+    fn begin_request(&mut self) {
+        self.sequence.break_chain();
+        self.turn_calls = 0;
+        self.turn_errors = 0;
+        self.last_failed_tool = None;
+        self.same_tool_failures = 0;
     }
 
     fn observe_prompt(
@@ -2007,11 +2020,7 @@ impl RecordState {
         counts: &mut Counts,
     ) {
         if !text.trim().is_empty() {
-            self.sequence.break_chain();
-            self.turn_calls = 0;
-            self.turn_errors = 0;
-            self.last_failed_tool = None;
-            self.same_tool_failures = 0;
+            self.begin_request();
         }
         if crate::frustration::is_internal_advisor_message(text) {
             return;

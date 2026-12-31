@@ -256,10 +256,7 @@ fn record_stream_inner<S: BlobSource + ?Sized>(
     match (step.kind, step.body) {
         // The main agent writes the input of a subagent.
         (14, StreamBody::UserInput(body)) if !state.is_agy_subagent() => {
-            if !body.query.is_empty()
-                || !body.user_response.is_empty()
-                || !body.text_items.is_empty()
-            {
+            if !body.is_empty() {
                 counts.tasks += 1;
                 // Prompt signatures keep at most 140 chars after redaction; 16 KiB is ample.
                 const PROMPT_PREVIEW_MAX: usize = 16 * 1024;
@@ -1048,6 +1045,86 @@ mod tests {
             u64::from(!stdout.is_empty() || !stderr.is_empty())
         );
         assert_eq!(state.unresolved_calls(), 0);
+    }
+
+    /// A field of a message in the wire format, with a short value.
+    fn field(number: u8, value: &[u8]) -> Vec<u8> {
+        let mut bytes = vec![number << 3 | 2, u8::try_from(value.len()).unwrap()];
+        bytes.extend_from_slice(value);
+        bytes
+    }
+
+    /// A step on the second day of the window. `input` is what a person sent.
+    fn user_step(input: &[u8]) -> Vec<u8> {
+        let day = "2026-05-02T00:00:00Z".parse::<DateTime<Utc>>().unwrap();
+        let mut bytes = Step {
+            kind: 14,
+            status: 3,
+            metadata: Some(proto::Metadata {
+                created_at: Some(proto::Timestamp {
+                    seconds: day.timestamp(),
+                    nanos: 0,
+                }),
+                ..Default::default()
+            }),
+            body: None,
+        }
+        .encode_to_vec();
+        bytes.extend_from_slice(&[0x9a, 0x01, u8::try_from(input.len()).unwrap()]);
+        bytes.extend_from_slice(input);
+        bytes
+    }
+
+    // Exhaustive: Each kind of input alone, none, an unknown field, and all together.
+    #[test]
+    fn a_prompt_can_be_only_an_image_or_a_mention() {
+        let image = field(9, &field(1, b"image/png"));
+        let mention = field(3, &field(2, &field(1, b"file")));
+        let text = field(3, &field(1, b"synthetic"));
+        for (input, tasks) in [
+            (Vec::new(), 0),
+            // An item without anything in it.
+            (field(3, b""), 0),
+            // A field that has another meaning.
+            (field(10, b"model"), 0),
+            (image.clone(), 1),
+            ([image.clone(), image.clone()].concat(), 1),
+            (mention.clone(), 1),
+            (text.clone(), 1),
+            ([text, mention, image].concat(), 1),
+        ] {
+            let mut state = RecordState::default();
+            let mut report = report();
+            record_proto(&user_step(&input), &mut state, &mut report).unwrap();
+            assert_eq!(report.agy.tasks, tasks, "{input:?}");
+            assert_eq!(report.coverage, Coverage::default());
+        }
+    }
+
+    // Regression: The JSON form has no images, so the comparison of both forms misses this.
+    #[test]
+    fn an_image_starts_a_request_like_text() {
+        let image = field(9, &field(1, b"image/png"));
+        let text = field(3, &field(1, b"synthetic"));
+        for (between, turns) in [(None, 1), (Some(image), 0), (Some(text), 0)] {
+            let mut state = RecordState::default();
+            let mut report = report();
+            for call in 0..3 {
+                if let Some(input) = between.as_ref().filter(|_| call == 2) {
+                    record_proto(&user_step(input), &mut state, &mut report).unwrap();
+                }
+                let line = serde_json::json!({
+                    "type":21,"status":7,
+                    "metadata":{"createdAt":"2026-05-02T00:00:00Z","toolCall":{
+                        "id":format!("call-{call}"),"name":"bash","argumentsJson":"{\"command\":\"make\"}"}},
+                    "runCommand":{"exitCode":1,"stdout":"synthetic failure"}
+                });
+                let line = serde_json::to_vec(&line).unwrap();
+                record_json(&line, &mut state, &mut report).unwrap();
+            }
+            assert_eq!(report.agy.failed_tool_calls, 3);
+            assert_eq!(report.agy.turns_with_three_plus_errors, turns);
+        }
     }
 
     #[hegel::test]
