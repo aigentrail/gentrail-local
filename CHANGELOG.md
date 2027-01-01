@@ -41,6 +41,21 @@ and this project adheres to
 
 ### Fixed
 
+- Home kept an old percentage after you reached a plan limit of Codex, because
+  Codex calls no hook at the end of a turn that failed. A connected hook now
+  also runs when a Codex session ends and reports the limit. Updating Gentrail
+  does not change installed hooks, so run the command that
+  `gentrail hooks status` prints, then trust the new hook in Codex. See
+  [Plan limits](docs/guide.md#plan-limits).
+- Home showed plan limits of Codex as old while you worked, because Gentrail
+  sent them only if they changed. It now also sends unchanged limits every half
+  hour. Two limits that Codex recorded in the same second no longer hide each
+  other.
+- Installing a hook again no longer moves it behind your own hooks in the same
+  file. Codex trusts hooks by position, so it asked again for yours too.
+- `gentrail plan-limits status` says what is missing if an agent sent nothing:
+  an earlier version of a hook, hooks that Codex doesn't trust, or the status
+  line for Claude Code.
 - Home counted other tasks than a scan of the same sessions. Each model call
   before the first request was a task of its own, and a message that you wrote
   to an omp subagent was none. An import and a live report now say who asked for

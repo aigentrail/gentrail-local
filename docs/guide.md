@@ -867,8 +867,9 @@ work only on your machine, even with saved credentials. `gentrail doctor`,
 with such a hook and print the command that updates it in its current mode. They
 do the same for connected `omp` and `pi` hooks from v0.8.12 and earlier, which
 work but don't report token usage, for connected Claude Code and Codex hooks
-that can't alert on an [expensive task](#workspace-controls), and for hooks from
-an earlier nightly build that can miss the last response of a one-shot run.
+that can't alert on an [expensive task](#workspace-controls), for connected
+Codex hooks that can miss a reached [plan limit](#plan-limits), and for hooks
+from an earlier nightly build that can miss the last response of a one-shot run.
 Restart the agent afterwards. An omp or pi session that is already open keeps
 the old extension.
 
@@ -991,20 +992,28 @@ organization, and admins don't get it.
 **When it is sent:**
 
 - Codex: when a connected hook runs, and at the end of a `history-import`,
-  `saas sync` or `gentrail setup --import yes` that includes Codex.
+  `saas sync` or `gentrail setup --import yes` that includes Codex. Once your
+  plan is used up, Codex calls no hook until you quit it, so a reached limit is
+  sent then. That needs Codex 0.145 or later. If you close the terminal window
+  instead, Codex calls no hook and nothing is sent.
 - Claude Code: when it updates the status line, after you turned on the one
   below. Its history files don't have the limits, so an import sends nothing.
 
-While you work, Gentrail sends the limits only if they changed, and at most once
-a minute for each agent. A separate process does this, so your agent doesn't
-wait for the network. If the server doesn't answer, refuses the limits or
-doesn't know this feature, your agent shows nothing and works as before. On
-Windows, only an import sends limits for now.
+While you work, Gentrail sends the limits if they changed, and unchanged limits
+of Codex every half hour. It sends at most once a minute for each agent, apart
+from a limit that was reached when a Codex session ends. A separate process does
+this, so your agent doesn't wait for the network. If the server doesn't answer,
+refuses the limits or doesn't know this feature, your agent shows nothing and
+works as before. On Windows, only an import sends limits for now.
 
 **To stop sending,** run `gentrail plan-limits off`. It applies to all agents on
 this computer, and scans still show the limits. `gentrail plan-limits on` starts
 again, and `gentrail plan-limits status` shows when each agent last sent them.
 Limits that were already sent stay on your Home.
+
+**If Home shows an old report,** `gentrail plan-limits status` also says what is
+missing on this computer: a hook from an earlier version, hooks that Codex
+doesn't trust yet, or the status line for Claude Code.
 
 ### Status line for Claude Code
 

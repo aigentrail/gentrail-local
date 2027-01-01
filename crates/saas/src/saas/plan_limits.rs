@@ -38,6 +38,9 @@ pub const LIVE: bool = cfg!(unix);
 const PATIENCE: Duration = Duration::from_millis(if cfg!(debug_assertions) { 3_000 } else { 100 });
 /// Live reports of one agent are at least this far apart.
 const INTERVAL_SECONDS: u64 = 60;
+/// An unchanged limit is sent again after this, because Home says from when the
+/// report is and shows one from an hour ago as old.
+const REFRESH: chrono::Duration = chrono::Duration::minutes(30);
 /// A separate process waits for a live report, so an agent never does.
 const LIVE_TIMEOUT: Duration = Duration::from_secs(5);
 /// The import itself waits for this one.
@@ -106,16 +109,49 @@ pub fn delivery(home: &Path, agent: Agent) -> Delivery {
     if !Connection::saved(home, agent.name()) {
         return Delivery::NotConnected;
     }
+    let state = reported(home, agent);
+    match (state.no_owner, state.sent_at) {
+        (true, _) => Delivery::NeedsSignIn,
+        (false, Some(at)) => Delivery::Sent(at),
+        _ => Delivery::NothingYet,
+    }
+}
+
+fn reported(home: &Path, agent: Agent) -> Reported {
     let path = state_file(home, agent);
     let state = path
         .is_file()
         .then(|| StateFile::<Reported>::open(&path))
         .flatten();
-    match state.map(|state| (state.value.no_owner, state.value.sent_at)) {
-        Some((true, _)) => Delivery::NeedsSignIn,
-        Some((false, Some(at))) => Delivery::Sent(at),
-        _ => Delivery::NothingYet,
-    }
+    state.map_or_else(Reported::default, |mut state| {
+        std::mem::take(&mut state.value)
+    })
+}
+
+/// Limits that Codex recorded and the server doesn't have.
+pub struct Unsent {
+    pub recorded_at: DateTime<Utc>,
+    /// A hook has tried to send something since then.
+    pub tried: bool,
+    /// Working hooks would have sent them by now.
+    pub overdue: bool,
+}
+
+/// Compares the last sessions of Codex with what was sent.
+pub fn unsent_codex(home: &Path) -> Option<Unsent> {
+    let state = reported(home, Agent::Codex);
+    let last = state.sent.iter().map(|sent| sent.recorded_at).max();
+    let since = last.map_or(SystemTime::UNIX_EPOCH, SystemTime::from);
+    let newest = newest_codex(home, &Scope::User, since)?
+        .into_iter()
+        .filter(|limit| acceptable(limit) && !state.sent.iter().any(|sent| covers(sent, limit)))
+        .map(|limit| limit.recorded_at)
+        .max()?;
+    Some(Unsent {
+        recorded_at: newest,
+        tried: i64::try_from(state.tried_at).is_ok_and(|at| at > 0 && at >= newest.timestamp()),
+        overdue: last.is_none_or(|last| newest - last >= REFRESH),
+    })
 }
 
 /// Another account has not received anything yet.
@@ -127,12 +163,15 @@ pub(super) fn forget(home: &Path, agent: Agent) {
 pub fn after_hook(home: &Path, event: Vec<u8>) {
     #[derive(Deserialize)]
     struct Event {
+        #[serde(default)]
+        hook_event_name: String,
         transcript_path: PathBuf,
     }
     let home = home.to_owned();
     within_patience(move || {
-        offer(&home, Agent::Codex, || {
-            let event: Event = serde_json::from_slice(&event).ok()?;
+        let event: Event = serde_json::from_slice(&event).ok()?;
+        let last = event.hook_event_name == "SessionEnd";
+        offer(&home, Agent::Codex, last, || {
             let file = event.transcript_path.canonicalize().ok()?;
             let (_, path) = live_usage::as_listed(&home, Agent::Codex, &file)?;
             // The last record is the newest one.
@@ -149,7 +188,7 @@ pub fn after_status(home: &Path, status: Value) {
     let home = home.to_owned();
     within_patience(move || {
         let limit = record_claude(&home, &status, SystemTime::now().into())?;
-        offer(&home, Agent::Claude, || Some(vec![limit]))
+        offer(&home, Agent::Claude, false, || Some(vec![limit]))
     });
 }
 
@@ -166,19 +205,33 @@ fn within_patience(work: impl FnOnce() -> Option<()> + Send + 'static) {
     }
 }
 
-fn offer(home: &Path, agent: Agent, find: impl FnOnce() -> Option<Vec<PlanLimit>>) -> Option<()> {
+/// `last` says that nothing comes after this. Then a limit that was just reached
+/// can't wait for the next report.
+fn offer(
+    home: &Path,
+    agent: Agent,
+    last: bool,
+    find: impl FnOnce() -> Option<Vec<PlanLimit>>,
+) -> Option<()> {
     if !LIVE || !Connection::saved(home, agent.name()) || !enabled(home) {
         return None;
     }
     let mut state = StateFile::<Reported>::open(&state_file(home, agent))?;
     let now = unix_now_secs();
     let age = now.checked_sub(state.value.tried_at);
-    if age.is_some_and(|age| age < INTERVAL_SECONDS) {
+    let early = age.is_some_and(|age| age < INTERVAL_SECONDS);
+    if early && !last {
         return None;
     }
     let mut limits = find()?;
     limits.retain(|limit| {
-        acceptable(limit) && !state.value.sent.iter().any(|sent| same(sent, limit))
+        let sent = |known: &PlanLimit| match early {
+            true => known.limit == limit.limit && newly_reached(known, limit).next().is_none(),
+            false => covers(known, limit),
+        };
+        acceptable(limit)
+            && !(early && reached(limit).next().is_none())
+            && !state.value.sent.iter().any(sent)
     });
     if limits.is_empty() {
         return None;
@@ -203,9 +256,26 @@ fn acceptable(limit: &PlanLimit) -> bool {
         })
 }
 
-/// Whether a limit says the same as before, apart from when it was recorded.
-fn same(sent: &PlanLimit, limit: &PlanLimit) -> bool {
+/// Whether a limit says the same as the sent one, and not much later.
+fn covers(sent: &PlanLimit, limit: &PlanLimit) -> bool {
     (&sent.limit, &sent.plan, &sent.windows) == (&limit.limit, &limit.plan, &limit.windows)
+        && limit.recorded_at < sent.recorded_at + REFRESH
+}
+
+/// The length and the reset of each window that is used up.
+fn reached(limit: &PlanLimit) -> impl Iterator<Item = (Option<u64>, Option<DateTime<Utc>>)> {
+    limit
+        .windows
+        .iter()
+        .filter(|window| window.used_basis_points >= 10_000)
+        .map(|window| (window.window_minutes, window.resets_at))
+}
+
+fn newly_reached(
+    sent: &PlanLimit,
+    limit: &PlanLimit,
+) -> impl Iterator<Item = (Option<u64>, Option<DateTime<Utc>>)> {
+    reached(limit).filter(|window| !reached(sent).any(|known| known == *window))
 }
 
 /// Starts a process that outlives this one, in a group of its own so that an
@@ -339,7 +409,8 @@ fn deliver(
 }
 
 fn body(agent: Agent, limits: &[PlanLimit]) -> Value {
-    let time = |at: DateTime<Utc>| at.to_rfc3339_opts(SecondsFormat::Secs, true);
+    // The server keeps the newest record, and two can be from the same second.
+    let time = |at: DateTime<Utc>| at.to_rfc3339_opts(SecondsFormat::AutoSi, true);
     let window = |window: &LimitWindow| {
         // A whole number stays one, as in `12` and not `12.0`.
         let used = match (window.used_basis_points, window.used_basis_points % 100) {

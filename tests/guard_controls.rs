@@ -929,6 +929,23 @@ fn only_a_connected_hook_is_told_when_a_task_ends() -> TestResult {
         assert_eq!(status()?[0]["state"], "configured");
         assert_eq!(status()?[0].get("outdated"), None);
 
+        // Only Codex needs the end of a session, and allows it 3 seconds.
+        let end = installed()?["hooks"].get("SessionEnd").cloned();
+        assert_eq!(end.is_some(), agent == "codex" && cfg!(unix));
+        if let Some(end) = end {
+            assert_eq!(end[0]["hooks"][0]["timeout"], 3);
+            let mut earlier = installed()?;
+            earlier["hooks"]
+                .as_object_mut()
+                .ok_or("hooks")?
+                .remove("SessionEnd");
+            fs::write(&settings, earlier.to_string())?;
+            assert_eq!(status()?[0]["state"], "configured");
+            assert_eq!(status()?[0]["outdated"], true);
+            run(&["hooks", "install", "--agent", agent])?;
+            assert!(installed()?["hooks"].get("SessionEnd").is_some());
+        }
+
         // An earlier release installed no Stop hook.
         let mut earlier = installed()?;
         earlier["hooks"]
@@ -942,6 +959,56 @@ fn only_a_connected_hook_is_told_when_a_task_ends() -> TestResult {
         assert!(installed()?["hooks"].get("Stop").is_some());
         run(&["hooks", "uninstall", "--agent", agent])?;
         assert!(installed()?.get("hooks").is_none());
+    }
+    Ok(())
+}
+
+/// Contract: Codex trusts a hook by its position. So installing again leaves
+/// every hook of the person where it is, in the same group and in later ones.
+#[test]
+fn installing_again_moves_no_hook_of_the_person() -> TestResult {
+    let home = Home::new(repeat("off"))?;
+    for (agent, file) in [
+        ("claude", ".claude/settings.json"),
+        ("codex", ".codex/hooks.json"),
+    ] {
+        let settings = home.path.join(file);
+        let install = |mode: &str| -> Result<Value, Box<dyn Error>> {
+            let output = home
+                .command()
+                .args(["hooks", "install", "--agent", agent, "--mode", mode])
+                .arg("--home")
+                .arg(&home.path)
+                .output()?;
+            assert!(
+                output.status.success(),
+                "{}",
+                String::from_utf8_lossy(&output.stderr)
+            );
+            Ok(serde_json::from_slice(&fs::read(&settings)?)?)
+        };
+        let mut shared = install("enforce")?;
+        let own = json!({"type": "command", "command": "true"});
+        let groups = shared["hooks"]["PreToolUse"]
+            .as_array_mut()
+            .ok_or("groups")?;
+        groups[0]["hooks"]
+            .as_array_mut()
+            .ok_or("handlers")?
+            .push(own.clone());
+        groups.push(json!({"matcher": "*", "hooks": [own]}));
+        fs::write(&settings, shared.to_string())?;
+        assert_eq!(install("enforce")?, shared);
+
+        let mut observed = install("observe")?;
+        let ours = &mut observed["hooks"]["PreToolUse"][0]["hooks"][0];
+        let before = &shared["hooks"]["PreToolUse"][0]["hooks"][0];
+        assert_ne!(ours, before);
+        *ours = before.clone();
+        assert_eq!(
+            observed["hooks"]["PreToolUse"],
+            shared["hooks"]["PreToolUse"]
+        );
     }
     Ok(())
 }

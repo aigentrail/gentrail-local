@@ -232,6 +232,10 @@ fn run_checked(
         }
         return Ok(Outcome::Allow);
     }
+    // Nor is the end of a session, which only reports plan limits.
+    if event_name == Some(crate::hooks::SESSION_END) {
+        return Ok(Outcome::Allow);
+    }
     if let Some(event_name @ ("PostToolUse" | "PostToolUseFailure")) = event_name {
         if let Some(raw_json) = raw_json.as_ref()
             && let Some(tool_name) = raw_json["tool_name"].as_str()
