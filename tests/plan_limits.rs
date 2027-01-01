@@ -137,6 +137,10 @@ fn answer(
         answer = r#"{"decision":"ALLOW"}"#;
     } else if head.starts_with("post /v1/traces ") {
         status = 200;
+    } else if head.starts_with("get /api/v1/access ") {
+        status = 200;
+        answer =
+            r#"{"agent_id":"gentrail-codex","organization_id":"org","permissions":["decide"]}"#;
     }
     let mut stream = reader.into_inner();
     let length = if status == 204 { 0 } else { answer.len() };
@@ -306,9 +310,14 @@ mod codex {
         let mut command = isolated(support::gentrail_bin(), home);
         command.args(["hook", "--agent", "codex", "--scope", "user"]);
         command.args(["--mode", "enforce", "--home"]).arg(home);
-        let input = json!({"hook_event_name":event,"session_id":"synthetic-session",
-            "tool_use_id":"synthetic-call","tool_name":"shell","tool_input":{"command":"true"},
-            "tool_response":"done","transcript_path":transcript});
+        let mut input = json!({"hook_event_name":event,"session_id":"synthetic-session",
+            "transcript_path":transcript});
+        if event != "SessionEnd" {
+            input["tool_use_id"] = json!("synthetic-call");
+            input["tool_name"] = json!("shell");
+            input["tool_input"] = json!({"command":"true"});
+            input["tool_response"] = json!("done");
+        }
         run(command, input.to_string().as_bytes())
     }
 
@@ -319,8 +328,12 @@ mod codex {
     }
 
     fn contract(used: Value) -> Value {
+        contract_at("2026-12-26T04:00:00.250Z", used)
+    }
+
+    fn contract_at(time: &str, used: Value) -> Value {
         json!({"agent":"codex","limits":[{"limit":"codex","plan":"pro",
-            "recorded_at":"2026-12-26T04:00:00Z","windows":[
+            "recorded_at":time,"windows":[
                 {"window_minutes":300,"used_percent":used,"resets_at":"2026-12-26T06:10:00Z"},
                 {"window_minutes":10_080,"used_percent":12,"resets_at":"2026-12-30T00:00:00Z"}]}]})
     }
@@ -354,13 +367,195 @@ mod codex {
         assert_eq!(server.reports().len(), 1);
         a_minute_passes(home.path(), "codex");
         quiet(&hook(home.path(), "PostToolUse", &path));
-        assert_eq!(server.wait_for(2)[1], contract(json!(43)));
+        let first = contract_at("2026-12-26T04:00:00Z", json!(43));
+        assert_eq!(server.wait_for(2)[1], first);
         wait_until_answered(home.path(), "codex");
 
         // Another account has none of this yet.
         server.connect(home.path(), Agent::Codex);
         quiet(&hook(home.path(), "PreToolUse", &path));
-        assert_eq!(server.wait_for(3)[2], contract(json!(43)));
+        assert_eq!(server.wait_for(3)[2], first);
+    }
+
+    /// Contract: Home says from when a report is, so a limit that stays the same
+    /// for half an hour is sent again with its new time.
+    #[test]
+    fn an_unchanged_limit_is_confirmed_every_half_hour() {
+        let server = Server::start(Reply::Status(204));
+        let home = new_home();
+        server.connect(home.path(), Agent::Codex);
+        let path = session(home.path(), json!(42.5));
+        quiet(&hook(home.path(), "PostToolUse", &path));
+        server.wait_for(1);
+        wait_until_noted(home.path(), "codex");
+        for (time, sent) in [
+            ("2026-12-26T04:30:00.249Z", false),
+            ("2026-12-26T04:30:00.250Z", true),
+        ] {
+            append(
+                home.path(),
+                "rollout-synthetic",
+                &[count(time, "codex", json!(42.5))],
+            );
+            a_minute_passes(home.path(), "codex");
+            quiet(&hook(home.path(), "PostToolUse", &path));
+            if sent {
+                assert_eq!(server.wait_for(2)[1], contract_at(time, json!(42.5)));
+            } else {
+                assert_eq!(server.reports().len(), 1);
+            }
+        }
+    }
+
+    /// Contract: after the plan is used up, Codex calls only the hook at the end
+    /// of the session. That one reports the reached limit without waiting for the
+    /// minute, once, and any other change still waits.
+    #[test]
+    fn the_end_of_a_session_reports_a_reached_limit_at_once() {
+        let server = Server::start(Reply::Status(204));
+        let home = new_home();
+        server.connect(home.path(), Agent::Codex);
+        let path = session(home.path(), json!(98));
+        quiet(&hook(home.path(), "PostToolUse", &path));
+        server.wait_for(1);
+        wait_until_noted(home.path(), "codex");
+        let used = |used: Value| {
+            let record = count("2026-12-26T04:00:00.500Z", "codex", used);
+            append(home.path(), "rollout-synthetic", &[record]);
+        };
+        let just_now = || {
+            change_state(home.path(), "codex", |state| {
+                let now = std::time::UNIX_EPOCH.elapsed().unwrap().as_secs();
+                state["tried_at"] = json!(now);
+            });
+        };
+
+        just_now();
+        used(json!(99.99));
+        quiet(&hook(home.path(), "SessionEnd", &path));
+        used(json!(100));
+        quiet(&hook(home.path(), "PostToolUse", &path));
+        assert_eq!(server.reports().len(), 1);
+        quiet(&hook(home.path(), "SessionEnd", &path));
+        let time = "2026-12-26T04:00:00.500Z";
+        assert_eq!(server.wait_for(2)[1], contract_at(time, json!(100)));
+        wait_until(|| {
+            state(home.path(), "codex")["sent"][0]["windows"][0]["used_basis_points"] == 10_000
+        });
+
+        // The next sessions are refused as well.
+        just_now();
+        used(json!(101));
+        quiet(&hook(home.path(), "SessionEnd", &path));
+        assert_eq!(server.reports().len(), 2);
+
+        // A limit of the window after that is another one.
+        change_state(home.path(), "codex", |state| {
+            state["sent"][0]["windows"][0]["resets_at"] = json!("2026-12-26T01:10:00Z");
+        });
+        quiet(&hook(home.path(), "SessionEnd", &path));
+        assert_eq!(server.wait_for(3)[2], contract_at(time, json!(101)));
+        wait_until_answered(home.path(), "codex");
+
+        // After the minute the end of a session is like any other hook.
+        a_minute_passes(home.path(), "codex");
+        used(json!(3));
+        quiet(&hook(home.path(), "SessionEnd", &path));
+        assert_eq!(server.wait_for(4)[3], contract_at(time, json!(3)));
+    }
+
+    /// Contract: the status says what stops an agent from sending its limits, and
+    /// nothing of that after a person turned it off.
+    #[test]
+    fn the_status_says_why_codex_sent_nothing() {
+        let server = Server::start(Reply::Status(204));
+        let home = new_home();
+        server.connect(home.path(), Agent::Codex);
+        let status = || text(home.path(), &["plan-limits", "status"]);
+        assert!(status().contains("have no connected hook"), "{}", status());
+        text(
+            home.path(),
+            &[
+                "setup",
+                "--agent",
+                "codex",
+                "--mode",
+                "observe",
+                "--import",
+                "no",
+                "--url",
+                &server.url,
+            ],
+        );
+        // Nothing is wrong before Codex ran.
+        assert!(
+            status().contains("nothing sent yet\n  Claude Code"),
+            "{}",
+            status()
+        );
+        let path = session(home.path(), json!(42.5));
+        let missed = "It recorded newer limits at 2026-12-26T04:00:00Z that are not sent yet.";
+        assert!(status().contains(missed), "{}", status());
+        assert!(
+            status().contains("or it doesn't trust them. In Codex, type /hooks"),
+            "{}",
+            status()
+        );
+        *server.reply.lock().unwrap() = Reply::Status(500);
+        quiet(&hook(home.path(), "PostToolUse", &path));
+        server.wait_for(1);
+        wait_until_answered(home.path(), "codex");
+        assert!(
+            status().contains("The last try to send them failed."),
+            "{}",
+            status()
+        );
+        *server.reply.lock().unwrap() = Reply::Status(204);
+        a_minute_passes(home.path(), "codex");
+        quiet(&hook(home.path(), "PostToolUse", &path));
+        wait_until_noted(home.path(), "codex");
+        let healthy = status();
+        assert!(!healthy.contains("recorded newer"), "{healthy}");
+        assert!(!healthy.contains("trust"), "{healthy}");
+        let settings = home.path().join(".codex/hooks.json");
+        let installed: Value = serde_json::from_slice(&fs::read(&settings).unwrap()).unwrap();
+        for (missing, problem) in [
+            (
+                &["SessionEnd"][..],
+                "can miss that you reached a plan limit",
+            ),
+            (
+                &["Stop", "SessionEnd"][..],
+                "can't alert on an expensive task",
+            ),
+        ] {
+            let mut earlier = installed.clone();
+            for event in missing {
+                earlier["hooks"].as_object_mut().unwrap().remove(*event);
+            }
+            fs::write(&settings, earlier.to_string()).unwrap();
+            let status = status();
+            assert!(status.contains(problem), "{status}");
+            let fix = "fix: gentrail setup --agent codex --mode observe --import no";
+            assert!(status.contains(fix), "{status}");
+        }
+        let mut edited = installed.clone();
+        edited["hooks"]["SessionEnd"][0]["hooks"][0]["timeout"] = json!(2);
+        fs::write(&settings, edited.to_string()).unwrap();
+        assert!(status().contains("was edited by hand"), "{}", status());
+
+        // Nobody has to add a hook that reports only what is turned off.
+        let mut earlier = installed;
+        earlier["hooks"]
+            .as_object_mut()
+            .unwrap()
+            .remove("SessionEnd");
+        fs::write(&settings, earlier.to_string()).unwrap();
+        let hooks = || text(home.path(), &["hooks", "status", "--agent", "codex"]);
+        assert!(hooks().contains("\"outdated\": true"), "{}", hooks());
+        let off = text(home.path(), &["plan-limits", "off"]);
+        assert!(!off.contains("fix:"), "{off}");
+        assert!(!hooks().contains("outdated"), "{}", hooks());
     }
 
     #[test]
@@ -822,6 +1017,25 @@ mod claude {
         let status = text(home.path(), &["plan-limits", "status"]);
         assert!(
             status.contains("Claude Code: connected, nothing sent yet"),
+            "{status}"
+        );
+        // Without the status line there is nothing to send.
+        assert!(status.contains("not `claude -p`"), "{status}");
+        text(home.path(), &["status-line", "remove"]);
+        let status = text(home.path(), &["plan-limits", "status"]);
+        assert!(
+            status.contains("fix: gentrail status-line install\n"),
+            "{status}"
+        );
+        // The command must not change another home than the one it is about.
+        let place = home.path().to_str().unwrap();
+        let status = text(home.path(), &["plan-limits", "status", "--home", place]);
+        let fix = format!("fix: gentrail status-line install --home '{place}'\n");
+        assert!(status.contains(&fix), "{status}");
+        fs::write(home.path().join(".claude/settings.json"), "{").unwrap();
+        let status = text(home.path(), &["plan-limits", "status"]);
+        assert!(
+            status.contains("can't be read: invalid agent settings JSON"),
             "{status}"
         );
     }

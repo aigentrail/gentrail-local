@@ -179,7 +179,7 @@ fn guard_controls(
             .filter(|row| row.saas && row.state == hooks::State::Configured)
             .collect();
         let enforcing = live.iter().any(|row| row.mode == Some(Mode::Enforce));
-        let current = live.iter().any(|row| !row.outdated);
+        let current = live.iter().any(|row| row.sees_task_end());
         checks.push(describe_controls(
             agent,
             &controls,

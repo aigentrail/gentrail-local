@@ -6,6 +6,7 @@ use crate::tokenize;
 use gentrail_local::{
     cel::{Condition, Matcher},
     fix, harness, hook, hooks, pii, presidio,
+    saas::plan_limits,
     scope::{Mode, Scope},
     session_guard, status_line,
 };
@@ -275,7 +276,7 @@ pub(crate) fn run_hook(
             .map_err(|_| "cannot read hook input")?;
         let outcome = hook::run_for_agent(&scope, Some(home), mode, agent, &mut event.as_slice());
         let answered = answer_hook(outcome);
-        gentrail_local::saas::plan_limits::after_hook(home, event);
+        plan_limits::after_hook(home, event);
         return answered;
     }
     if agy {
@@ -315,17 +316,18 @@ pub(crate) fn run_plan_limits(
     action: PlanLimitsAction,
     home: Option<PathBuf>,
 ) -> Result<(), String> {
+    let explicit = home.is_some();
     let (home, _) = scan_inputs(home, None)?;
     match action {
         PlanLimitsAction::Send(agent) => {
-            gentrail_local::saas::plan_limits::send(&home, agent, std::io::stdin().lock());
+            plan_limits::send(&home, agent, std::io::stdin().lock());
             Ok(())
         }
         PlanLimitsAction::Switch(enabled) => {
-            gentrail_local::saas::plan_limits::set_enabled(&home, enabled)?;
-            write_output(plan_limits_text(&home).as_bytes())
+            plan_limits::set_enabled(&home, enabled)?;
+            write_output(plan_limits_text(&home, explicit).as_bytes())
         }
-        PlanLimitsAction::Status => write_output(plan_limits_text(&home).as_bytes()),
+        PlanLimitsAction::Status => write_output(plan_limits_text(&home, explicit).as_bytes()),
     }
 }
 
@@ -408,7 +410,7 @@ fn status_line_text(
             value(&report.after)
         );
     }
-    use gentrail_local::saas::plan_limits::{self, Delivery};
+    use plan_limits::Delivery;
     let sending = match plan_limits::delivery(home, fix::Agent::Claude) {
         _ if !plan_limits::LIVE => {
             "Nothing is sent, because Gentrail can't do that on Windows yet."
@@ -467,16 +469,21 @@ fn status_line_text(
     }
 }
 
-fn plan_limits_text(home: &Path) -> String {
-    use gentrail_local::saas::plan_limits::{self, Delivery};
+fn plan_limits_text(home: &Path, explicit: bool) -> String {
+    use plan_limits::Delivery;
+    let sending = plan_limits::LIVE && plan_limits::enabled(home);
     let mut text = if plan_limits::enabled(home) {
         "Plan limits of connected agents are sent to your own Gentrail Home. To stop that, run `gentrail plan-limits off`.\n"
     } else {
         "Plan limits are not sent. To send them again, run `gentrail plan-limits on`.\n"
     }
     .to_owned();
+    if !plan_limits::LIVE {
+        text.push_str("On Windows, only an import sends them, and only those of Codex.\n");
+    }
     for agent in plan_limits::AGENTS {
-        let state = match plan_limits::delivery(home, agent) {
+        let delivery = plan_limits::delivery(home, agent);
+        let state = match delivery {
             Delivery::NotConnected => "not connected".to_owned(),
             Delivery::NothingYet => "connected, nothing sent yet".to_owned(),
             Delivery::Sent(at) => format!(
@@ -489,6 +496,86 @@ fn plan_limits_text(home: &Path) -> String {
             ),
         };
         text.push_str(&format!("  {}: {state}\n", agent.label()));
+        if sending && matches!(delivery, Delivery::NothingYet | Delivery::Sent(_)) {
+            let missing = missing_limits(agent, delivery, home, explicit)
+                .unwrap_or_else(|error| format!("Its settings can't be read: {error}"));
+            for line in missing.lines() {
+                text.push_str(&format!("    {}\n", line.trim_start()));
+            }
+        }
     }
     text
+}
+
+/// Why an agent that ran may have sent no plan limits, and what to do about it.
+/// Empty if nothing is wrong.
+fn missing_limits(
+    agent: fix::Agent,
+    delivery: plan_limits::Delivery,
+    home: &Path,
+    explicit: bool,
+) -> Result<String, String> {
+    let hook_home = explicit.then_some(home);
+    let option = match hook_home {
+        Some(home) => format!(" --home {}", hooks::quote(home)?),
+        None => String::new(),
+    };
+    if agent == fix::Agent::Claude {
+        let current = matches!(delivery, plan_limits::Delivery::Sent(at)
+            if chrono::DateTime::<chrono::Utc>::from(std::time::SystemTime::now()) - at < chrono::Duration::hours(1));
+        if current {
+            return Ok(String::new());
+        }
+        let report = status_line::change(hooks::Action::Status, &Scope::User, hook_home, true)?;
+        return Ok(if report.state == hooks::State::Absent {
+            format!(
+                "Claude Code gives them only to its status line, and your user settings don't have Gentrail's.\nfix: gentrail status-line install{option}"
+            )
+        } else {
+            "Only an interactive session sends them, not `claude -p`.".into()
+        });
+    }
+    let agent = hooks::Agent::Codex;
+    let row = hooks::run(
+        hooks::Action::Status,
+        hooks::Selection::One(agent),
+        &Scope::User,
+        Mode::Observe,
+        hook_home,
+    )?
+    .pop()
+    .ok_or("cannot read its hooks")?;
+    let unsent = plan_limits::unsent_codex(home);
+    let recorded = unsent.as_ref().map_or_else(String::new, |unsent| {
+        let at = unsent
+            .recorded_at
+            .to_rfc3339_opts(chrono::SecondsFormat::Secs, true);
+        format!("It recorded newer limits at {at} that are not sent yet.\n")
+    });
+    if let Some(upgrade) = hooks::upgrade(&row, home, explicit) {
+        return Ok(format!("{recorded}{}", upgrade.render_text()));
+    }
+    let nothing_sent = delivery == plan_limits::Delivery::NothingYet;
+    let reason = match unsent {
+        _ if row.state == hooks::State::Modified => format!(
+            "Its hook in your user settings was edited by hand. Check it with `gentrail hooks status --agent codex{option}`."
+        ),
+        Some(unsent) if unsent.tried => {
+            "The last try to send them failed. The next hook tries again.".into()
+        }
+        Some(_) if !row.saas => no_user_hook(&option),
+        None if !row.saas && nothing_sent => no_user_hook(&option),
+        Some(unsent) if unsent.overdue => format!(
+            "If Codex ran after you installed the hooks, its window was closed before you quit it, or it doesn't trust them. {}",
+            hooks::reload_step(agent)
+        ),
+        _ => String::new(),
+    };
+    Ok(format!("{recorded}{reason}"))
+}
+
+fn no_user_hook(option: &str) -> String {
+    format!(
+        "Your user settings have no connected hook for it. `gentrail doctor{option}` says how to add one."
+    )
 }
