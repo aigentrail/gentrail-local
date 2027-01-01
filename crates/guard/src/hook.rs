@@ -219,7 +219,11 @@ fn run_checked(
         && let (Some(home), Some(agent)) = (home, agent)
     {
         if let Some(raw) = raw_input {
-            let _ = saas::saas::live_usage::report(home, agent, raw);
+            let started = std::time::Instant::now();
+            let found = saas::saas::live_usage::report(home, agent, raw).is_some();
+            if agent == Agent::Omp {
+                saas::saas::plan_limits::after_response(home, started, found);
+            }
         }
         return Ok(Outcome::Allow);
     }

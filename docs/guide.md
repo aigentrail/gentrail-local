@@ -592,17 +592,19 @@ tool, as in `risky_action_tools`. A tool that Gentrail doesn't recognize is
 `unknown`. It leaves out outputs of unknown size, such as images and output that
 Antigravity cut off. It is `null` if no size is known.
 
-`usage.plan_limits` has the plan limits that Codex and Claude Code last
+`usage.plan_limits` has the plan limits that Codex, omp and Claude Code last
 reported: how much of each window was used, how long the window is and when it
-resets. Codex records them in its session files. Claude Code gives them only to
-its status line, so they are missing until you [turn that on](#plan-limits), and
-`plan` is `null` because it doesn't name your plan. An entry describes the
-moment in `recorded_at`, so the part used no longer applies once `resets_at` has
-passed. If you use several accounts, only the newest record of each limit is
-shown, because the agents don't say which account it was. It is `null` if there
-is no such record. That doesn't mean that you use an API key. Credit balances
-and spending limits are left out. A connected agent also
-[sends these limits to your own Home](#plan-limits). `gentrail connect` doesn't.
+resets. Codex records them in its session files, and omp
+[in its database](#plan-limits-of-omp). Claude Code gives them only to its
+status line, so they are missing until you [turn that on](#plan-limits). Only
+Codex names your plan, so `plan` is `null` for the others. An entry describes
+the moment in `recorded_at`, so the part used no longer applies once `resets_at`
+has passed. If you use several accounts, only the newest record of each limit is
+shown, because the agents don't say which account it was. Only omp does, so its
+accounts are numbered. It is `null` if there is no such record. That doesn't
+mean that you use an API key. Credit balances and spending limits are left out.
+A connected agent also [sends these limits to your own Home](#plan-limits).
+`gentrail connect` doesn't.
 
 Rule hooks observe Claude Code, Codex, pi, omp and Antigravity (agy) tool calls
 locally. Choose one agent or use `--agent all` for all five:
@@ -973,13 +975,13 @@ these counts ignores them.
 
 ## Plan limits
 
-Codex and Claude Code can say how much of your plan you have used, for example
-42% of a 5-hour window. `gentrail scan --json` shows it in `usage.plan_limits`.
-If the agent is connected to a workspace, Gentrail also sends it to your own
-Gentrail Home. For this you have to connect by signing in, with
-`gentrail saas login` or `gentrail setup`. An API key that somebody created by
-hand doesn't belong to a person, so the server can't tell whose Home to use and
-keeps nothing. `gentrail plan-limits status` says if that is the case.
+Codex, omp and Claude Code can say how much of your plan you have used, for
+example 42% of a 5-hour window. `gentrail scan --json` shows it in
+`usage.plan_limits`. If the agent is connected to a workspace, Gentrail also
+sends it to your own Gentrail Home. For this you have to connect by signing in,
+with `gentrail saas login` or `gentrail setup`. An API key that somebody created
+by hand doesn't belong to a person, so the server can't tell whose Home to use
+and keeps nothing. `gentrail plan-limits status` says if that is the case.
 
 **What is sent:** the name of the agent, the name of the limit and the plan if
 the agent has one, when it was recorded, and for each window its length, the
@@ -996,15 +998,21 @@ organization, and admins don't get it.
   plan is used up, Codex calls no hook until you quit it, so a reached limit is
   sent then. That needs Codex 0.145 or later. If you close the terminal window
   instead, Codex calls no hook and nothing is sent.
+- omp: after each response, if a connected hook is installed, and at the end of
+  a `history-import`, `saas sync` or `gentrail setup --import yes` that includes
+  omp. omp asks for its limits every few minutes, so a report can be that old.
+  After a response that failed, Gentrail waits some seconds for the new ones. If
+  omp takes longer to ask, the next response sends them.
 - Claude Code: when it updates the status line, after you turned on the one
   below. Its history files don't have the limits, so an import sends nothing.
 
 While you work, Gentrail sends the limits if they changed, and unchanged limits
-of Codex every half hour. It sends at most once a minute for each agent, apart
-from a limit that was reached when a Codex session ends. A separate process does
-this, so your agent doesn't wait for the network. If the server doesn't answer,
-refuses the limits or doesn't know this feature, your agent shows nothing and
-works as before. On Windows, only an import sends limits for now.
+of Codex and omp every half hour. It sends at most once a minute for each agent,
+apart from a limit that was just reached in omp or when a Codex session ends. A
+separate process does this, so your agent doesn't wait for the network. If the
+server doesn't answer, refuses the limits or doesn't know this feature, your
+agent shows nothing and works as before. On Windows, only an import sends limits
+for now.
 
 **To stop sending,** run `gentrail plan-limits off`. It applies to all agents on
 this computer, and scans still show the limits. `gentrail plan-limits on` starts
@@ -1013,7 +1021,26 @@ Limits that were already sent stay on your Home.
 
 **If Home shows an old report,** `gentrail plan-limits status` also says what is
 missing on this computer: a hook from an earlier version, hooks that Codex
-doesn't trust yet, or the status line for Claude Code.
+doesn't trust yet, an omp session that hasn't loaded its hook, or the status
+line for Claude Code.
+
+### Plan limits of omp
+
+omp uses the plans of several providers. It keeps how much of them you have used
+in `~/.omp/agent/agent.db`, for each account. Gentrail reads only that table,
+and only from the default folder. The same file has your logins, which Gentrail
+never reads or copies. What you see and send are the limits of these plans:
+
+- `openai-codex`, `anthropic`, `cursor` and `google-ai-ultra`.
+- A limit for some models only, such as `anthropic.opus` or `cursor.auto`.
+- If you use several accounts of a provider at the same time, the later ones
+  have a number, as in `anthropic.account-2`. Nothing says whose account it is.
+  An account that omp stopped asking about is left out, on your Home after two
+  hours.
+
+Spending limits, credits and the limits of other providers are left out. omp
+doesn't record the name of your plan. If it gets its logins from an omp auth
+broker, its own table stays as it was, so there are no new limits.
 
 ### Status line for Claude Code
 
@@ -1181,9 +1208,9 @@ Gentrail runs offline by default. These actions have separate opt-in boundaries:
   sensitive data. Use `--strip-args` on `history-import` or `saas sync` to omit
   arguments and the kinds of risky commands. Hosted setup installs hooks.
   History upload during setup requires `--import yes`. Use `--import no` to skip
-  the history scan. Omitting the flag previews history locally. For Codex and
-  Claude Code it also sends how much of your plan limits is used, which only you
-  can see. `gentrail plan-limits off` [stops that](#plan-limits).
+  the history scan. Omitting the flag previews history locally. For Codex, omp
+  and Claude Code it also sends how much of your plan limits is used, which only
+  you can see. `gentrail plan-limits off` [stops that](#plan-limits).
 - **Summary upload:** `gentrail connect` saves and previews aggregate JSON
   locally. Upload requires an explicit HTTPS endpoint and confirmation, or
   `--yes`. `gentrail connect --dry-run --output summary.json` writes a preview

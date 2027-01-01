@@ -704,10 +704,10 @@ fn import_target_in_scope(
         .map(ProjectNames::as_str);
     report.elapsed_ms = started.elapsed().as_millis() as u64;
     if !options.dry_run
-        && matches!(target, CollectTarget::Builtin(Agent::Codex))
+        && let CollectTarget::Builtin(agent) = target
         && let Some(conn) = &conn
     {
-        plan_limits::after_import(home, conn, scope, cutoff.unwrap_or(UNIX_EPOCH));
+        plan_limits::after_import(home, conn, agent, scope, cutoff.unwrap_or(UNIX_EPOCH));
     }
     Ok(report)
 }

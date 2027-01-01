@@ -11,7 +11,8 @@ use chrono::{DateTime, Datelike, SecondsFormat, Utc};
 use engine::{
     agent::Agent,
     plan_limits::{
-        StateFile, codex_newest, create_private_folder, folder, keep_newest, record_claude,
+        LIMITS_MAX, StateFile, codex_newest, create_private_folder, folder, keep_newest, omp,
+        record_claude,
     },
     report::{LimitWindow, PlanLimit, Source},
     scope::Scope,
@@ -22,15 +23,15 @@ use std::{
     fs,
     io::{BufRead, BufReader, Read},
     path::{Path, PathBuf},
-    time::{Duration, SystemTime},
+    time::{Duration, Instant, SystemTime},
 };
 
 /// The agents that report plan limits.
-pub const AGENTS: [Agent; 2] = [Agent::Codex, Agent::Claude];
+pub const AGENTS: [Agent; 3] = [Agent::Codex, Agent::Claude, Agent::Omp];
 
 /// Whether hooks and status lines can report. A process that they start on
 /// Windows would keep the pipes of the agent open, and the agent could wait for
-/// them. An import still sends the limits of Codex there.
+/// them. An import still sends the limits of Codex and omp there.
 pub const LIVE: bool = cfg!(unix);
 
 /// How long a live report can keep a finished hook or a status line. Tests need
@@ -41,6 +42,10 @@ const INTERVAL_SECONDS: u64 = 60;
 /// An unchanged limit is sent again after this, because Home says from when the
 /// report is and shows one from an hour ago as old.
 const REFRESH: chrono::Duration = chrono::Duration::minutes(30);
+/// How long after a failed response omp can take to record its limits.
+const OMP_WAIT: Duration = Duration::from_secs(10);
+/// omp asks for its limits every few minutes, so older ones are not from now.
+const OMP_AGE_MAX: chrono::Duration = chrono::Duration::days(1);
 /// A separate process waits for a live report, so an agent never does.
 const LIVE_TIMEOUT: Duration = Duration::from_secs(5);
 /// The import itself waits for this one.
@@ -49,7 +54,8 @@ const IMPORT_TIMEOUT: Duration = Duration::from_secs(3);
 const IMPORT_FILES: usize = 20;
 const HEADER_BYTES_MAX: u64 = 1 << 20;
 const REPORT_BYTES_MAX: u64 = 16 * 1024;
-const LIMITS_MAX: usize = 8;
+/// The server takes this many limits at once.
+const REPORT_LIMITS_MAX: usize = 8;
 const WINDOWS_MAX: usize = 4;
 
 /// The server refuses a record from further in the future, in case a clock is off.
@@ -62,6 +68,8 @@ struct Reported {
     tried_at: u64,
     sent_at: Option<DateTime<Utc>>,
     sent: Vec<PlanLimit>,
+    /// What the last live reports had, also if the server refused them.
+    tried: Vec<PlanLimit>,
     /// The server doesn't know whose key it is.
     no_owner: bool,
 }
@@ -128,21 +136,26 @@ fn reported(home: &Path, agent: Agent) -> Reported {
     })
 }
 
-/// Limits that Codex recorded and the server doesn't have.
+/// Limits that an agent recorded and the server doesn't have.
 pub struct Unsent {
     pub recorded_at: DateTime<Utc>,
     /// A hook has tried to send something since then.
     pub tried: bool,
-    /// Working hooks would have sent them by now.
+    /// Working hooks would have sent them by now. omp also records limits while
+    /// it waits for its user, so there this is only a guess.
     pub overdue: bool,
 }
 
-/// Compares the last sessions of Codex with what was sent.
-pub fn unsent_codex(home: &Path) -> Option<Unsent> {
-    let state = reported(home, Agent::Codex);
+/// Compares what an agent recorded itself with what was sent.
+pub fn unsent(home: &Path, agent: Agent) -> Option<Unsent> {
+    let state = reported(home, agent);
     let last = state.sent.iter().map(|sent| sent.recorded_at).max();
-    let since = last.map_or(SystemTime::UNIX_EPOCH, SystemTime::from);
-    let newest = newest_codex(home, &Scope::User, since)?
+    let since = last.unwrap_or_default();
+    let since = match agent {
+        Agent::Omp => since.max(omp_since()),
+        _ => since,
+    };
+    let newest = newest(home, agent, &Scope::User, since.into())?
         .into_iter()
         .filter(|limit| acceptable(limit) && !state.sent.iter().any(|sent| covers(sent, limit)))
         .map(|limit| limit.recorded_at)
@@ -183,6 +196,21 @@ pub fn after_hook(home: &Path, event: Vec<u8>) {
     });
 }
 
+/// Reports what omp recorded, once it has a response. This runs in a process that
+/// omp doesn't wait for, and any response can be the last one. `found` says that
+/// the response has usage. One without can mean that a limit was reached. Then omp
+/// asks for its limits again, which takes it some seconds.
+pub fn after_response(home: &Path, started: Instant, found: bool) {
+    if !found && LIVE && Connection::saved(home, Agent::Omp.name()) && enabled(home) {
+        std::thread::sleep(OMP_WAIT.saturating_sub(started.elapsed()));
+    }
+    offer(home, Agent::Omp, true, || Some(omp(home, omp_since())));
+}
+
+fn omp_since() -> DateTime<Utc> {
+    DateTime::<Utc>::from(SystemTime::now()) - OMP_AGE_MAX
+}
+
 /// Keeps and reports what Claude Code handed to its status line command.
 pub fn after_status(home: &Path, status: Value) {
     let home = home.to_owned();
@@ -205,7 +233,7 @@ fn within_patience(work: impl FnOnce() -> Option<()> + Send + 'static) {
     }
 }
 
-/// `last` says that nothing comes after this. Then a limit that was just reached
+/// `last` says that nothing may come after this. Then a limit that was just reached
 /// can't wait for the next report.
 fn offer(
     home: &Path,
@@ -224,19 +252,19 @@ fn offer(
         return None;
     }
     let mut limits = find()?;
+    let Reported { sent, tried, .. } = &state.value;
     limits.retain(|limit| {
-        let sent = |known: &PlanLimit| match early {
-            true => known.limit == limit.limit && newly_reached(known, limit).next().is_none(),
-            false => covers(known, limit),
-        };
         acceptable(limit)
-            && !(early && reached(limit).next().is_none())
-            && !state.value.sent.iter().any(sent)
+            && match early {
+                true => newly_reached(sent.iter().chain(tried), limit),
+                false => !sent.iter().any(|sent| covers(sent, limit)),
+            }
     });
     if limits.is_empty() {
         return None;
     }
     state.value.tried_at = now;
+    keep(&mut state.value.tried, &limits);
     state.save()?;
     send_detached(home, agent, &limits)
 }
@@ -258,24 +286,41 @@ fn acceptable(limit: &PlanLimit) -> bool {
 
 /// Whether a limit says the same as the sent one, and not much later.
 fn covers(sent: &PlanLimit, limit: &PlanLimit) -> bool {
-    (&sent.limit, &sent.plan, &sent.windows) == (&limit.limit, &limit.plan, &limit.windows)
+    let same = |(known, window): (&LimitWindow, &LimitWindow)| {
+        known.used_basis_points == window.used_basis_points && same_window(known, window)
+    };
+    (&sent.limit, &sent.plan) == (&limit.limit, &limit.plan)
+        && sent.windows.len() == limit.windows.len()
+        && sent.windows.iter().zip(&limit.windows).all(same)
         && limit.recorded_at < sent.recorded_at + REFRESH
 }
 
-/// The length and the reset of each window that is used up.
-fn reached(limit: &PlanLimit) -> impl Iterator<Item = (Option<u64>, Option<DateTime<Utc>>)> {
-    limit
-        .windows
-        .iter()
-        .filter(|window| window.used_basis_points >= 10_000)
-        .map(|window| (window.window_minutes, window.resets_at))
+/// A provider can give the time until the reset, and then the reset itself moves
+/// by some seconds with each answer.
+fn same_window(known: &LimitWindow, window: &LimitWindow) -> bool {
+    known.window_minutes == window.window_minutes
+        && match (known.resets_at, window.resets_at) {
+            (Some(known), Some(reset)) => (known - reset).abs() < chrono::Duration::minutes(1),
+            (known, reset) => known == reset,
+        }
 }
 
-fn newly_reached(
-    sent: &PlanLimit,
-    limit: &PlanLimit,
-) -> impl Iterator<Item = (Option<u64>, Option<DateTime<Utc>>)> {
-    reached(limit).filter(|window| !reached(sent).any(|known| known == *window))
+/// Whether a window is used up that isn't in any known state of the limit.
+fn newly_reached<'a>(known: impl Iterator<Item = &'a PlanLimit>, limit: &PlanLimit) -> bool {
+    let reached = |window: &&LimitWindow| window.used_basis_points >= 10_000;
+    let known: Vec<_> = known
+        .filter(|known| known.limit == limit.limit)
+        .flat_map(|known| known.windows.iter().filter(reached))
+        .collect();
+    let mut windows = limit.windows.iter().filter(reached);
+    windows.any(|window| !known.iter().any(|known| same_window(known, window)))
+}
+
+/// Puts the new state of each limit first, and leaves the other limits.
+fn keep(known: &mut Vec<PlanLimit>, limits: &[PlanLimit]) {
+    known.retain(|known| !limits.iter().any(|limit| limit.limit == known.limit));
+    known.splice(0..0, limits.iter().cloned());
+    known.truncate(LIMITS_MAX);
 }
 
 /// Starts a process that outlives this one, in a group of its own so that an
@@ -318,12 +363,28 @@ pub fn send(home: &Path, agent: Agent, input: impl Read) -> Option<()> {
     deliver(home, &conn, agent, limits, LIVE_TIMEOUT)
 }
 
-/// Reports the newest limits in the Codex sessions that an import covers.
-pub(super) fn after_import(home: &Path, conn: &Connection, scope: &Scope, since: SystemTime) {
+/// Reports the newest limits that the agent recorded in the time of an import.
+pub(super) fn after_import(
+    home: &Path,
+    conn: &Connection,
+    agent: Agent,
+    scope: &Scope,
+    since: SystemTime,
+) {
     if enabled(home)
-        && let Some(limits) = newest_codex(home, scope, since)
+        && let Some(limits) = newest(home, agent, scope, since)
     {
-        deliver(home, conn, Agent::Codex, limits, IMPORT_TIMEOUT);
+        deliver(home, conn, agent, limits, IMPORT_TIMEOUT);
+    }
+}
+
+/// `None` for an agent that doesn't record limits itself. Those of omp don't say
+/// where they are from, so they are the same for each scope.
+fn newest(home: &Path, agent: Agent, scope: &Scope, since: SystemTime) -> Option<Vec<PlanLimit>> {
+    match agent {
+        Agent::Codex => newest_codex(home, scope, since),
+        Agent::Omp => Some(omp(home, since.into())),
+        _ => None,
     }
 }
 
@@ -382,10 +443,21 @@ fn deliver(
     limits.retain(acceptable);
     limits.sort_by_key(|limit| std::cmp::Reverse(limit.recorded_at));
     limits.truncate(LIMITS_MAX);
-    if limits.is_empty() {
-        return None;
+    for limits in limits.chunks(REPORT_LIMITS_MAX) {
+        post(home, conn, agent, limits, timeout)?;
     }
-    let body = serde_json::to_vec(&body(agent, &limits)).ok()?;
+    Some(())
+}
+
+/// `None` if the server didn't keep the limits.
+fn post(
+    home: &Path,
+    conn: &Connection,
+    agent: Agent,
+    limits: &[PlanLimit],
+    timeout: Duration,
+) -> Option<()> {
+    let body = serde_json::to_vec(&body(agent, limits)).ok()?;
     let response = http_with_timeout(timeout)
         .post(&conn.plan_limits_url())
         .header("Content-Type", "application/json")
@@ -398,13 +470,11 @@ fn deliver(
     reported.no_owner = response.status().as_u16() == 403;
     // An older server answers 404. Anything but 204 means that nothing was kept.
     if response.status().as_u16() != 204 {
-        return state.save();
+        let _ = state.save();
+        return None;
     }
     reported.sent_at = Some(SystemTime::now().into());
-    let sent = |known: &PlanLimit| limits.iter().any(|limit| limit.limit == known.limit);
-    reported.sent.retain(|known| !sent(known));
-    reported.sent.splice(0..0, limits);
-    reported.sent.truncate(LIMITS_MAX);
+    keep(&mut reported.sent, limits);
     state.save()
 }
 

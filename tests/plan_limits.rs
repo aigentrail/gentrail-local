@@ -1,4 +1,4 @@
-//! Plan limits of Codex and Claude Code: what a scan shows, what is sent and
+//! Plan limits of Codex, omp and Claude Code: what a scan shows, what is sent and
 //! when, and the Claude Code status line that Gentrail can run.
 #![cfg(unix)]
 #![allow(clippy::unwrap_used)]
@@ -15,7 +15,10 @@ use std::{
     net::TcpListener,
     path::{Path, PathBuf},
     process::{Command, Output, Stdio},
-    sync::{Arc, Mutex},
+    sync::{
+        Arc, Mutex,
+        atomic::{AtomicI64, Ordering},
+    },
     thread,
     time::{Duration, Instant},
 };
@@ -37,6 +40,7 @@ struct Server {
     reply: Arc<Mutex<Reply>>,
     /// The home that is connected to it.
     home: Arc<Mutex<PathBuf>>,
+    agent: Arc<Mutex<&'static str>>,
 }
 
 impl Server {
@@ -46,11 +50,12 @@ impl Server {
         let reports = Arc::new(Mutex::new(Vec::new()));
         let reply = Arc::new(Mutex::new(reply));
         let home = Arc::new(Mutex::new(PathBuf::new()));
-        let shared = (reports.clone(), reply.clone(), home.clone());
+        let agent = Arc::new(Mutex::new(""));
+        let shared = (reports.clone(), reply.clone(), home.clone(), agent.clone());
         thread::spawn(move || {
             for stream in listener.incoming().flatten() {
-                let (reports, reply, home) = shared.clone();
-                thread::spawn(move || answer(stream, &reports, &reply, &home));
+                let (reports, reply, home, agent) = shared.clone();
+                thread::spawn(move || answer(stream, &reports, &reply, &home, &agent));
             }
         });
         Self {
@@ -58,6 +63,7 @@ impl Server {
             reports,
             reply,
             home,
+            agent,
         }
     }
 
@@ -76,6 +82,7 @@ impl Server {
 
     fn connect(&self, home: &Path, agent: Agent) {
         *self.home.lock().unwrap() = home.to_owned();
+        *self.agent.lock().unwrap() = agent.name();
         connect(&self.url, home, agent);
     }
 }
@@ -99,6 +106,7 @@ fn answer(
     reports: &Mutex<Vec<String>>,
     reply: &Mutex<Reply>,
     home: &Mutex<PathBuf>,
+    agent: &Mutex<&str>,
 ) {
     let mut reader = BufReader::new(stream);
     let (mut head, mut length) = (String::new(), 0);
@@ -115,7 +123,7 @@ fn answer(
     let mut body = vec![0; length];
     reader.read_exact(&mut body).unwrap();
     let mut status = 404;
-    let mut answer = "{}";
+    let mut answer = "{}".to_owned();
     if head.starts_with("post /api/v1/plan-limits ") {
         assert!(head.contains(&format!("authorization: bearer {KEY}\r\n")));
         assert!(head.contains("content-type: application/json\r\n"));
@@ -134,13 +142,14 @@ fn answer(
         }
     } else if head.starts_with("post /api/v1/decide ") {
         status = 200;
-        answer = r#"{"decision":"ALLOW"}"#;
+        answer = r#"{"decision":"ALLOW"}"#.into();
     } else if head.starts_with("post /v1/traces ") {
         status = 200;
     } else if head.starts_with("get /api/v1/access ") {
         status = 200;
+        let agent = format!("gentrail-{}", agent.lock().unwrap());
         answer =
-            r#"{"agent_id":"gentrail-codex","organization_id":"org","permissions":["decide"]}"#;
+            json!({"agent_id":agent,"organization_id":"org","permissions":["decide"]}).to_string();
     }
     let mut stream = reader.into_inner();
     let length = if status == 204 { 0 } else { answer.len() };
@@ -452,6 +461,7 @@ mod codex {
         // A limit of the window after that is another one.
         change_state(home.path(), "codex", |state| {
             state["sent"][0]["windows"][0]["resets_at"] = json!("2026-12-26T01:10:00Z");
+            state["tried"] = state["sent"].clone();
         });
         quiet(&hook(home.path(), "SessionEnd", &path));
         assert_eq!(server.wait_for(3)[2], contract_at(time, json!(101)));
@@ -750,6 +760,326 @@ mod codex {
         *server.reply.lock().unwrap() = Reply::Status(404);
         import("user", &[]);
         assert_eq!(server.reports().len(), 3);
+    }
+}
+
+mod omp {
+    use super::*;
+
+    const HOUR: i64 = 3_600_000;
+
+    fn now() -> i64 {
+        let now: chrono::DateTime<chrono::Utc> = std::time::SystemTime::now().into();
+        now.timestamp_millis()
+    }
+
+    fn time(milliseconds: i64) -> String {
+        chrono::DateTime::from_timestamp_millis(milliseconds)
+            .unwrap()
+            .to_rfc3339_opts(chrono::SecondsFormat::AutoSi, true)
+    }
+
+    fn database(home: &Path) -> rusqlite::Connection {
+        let folder = home.join(".omp/agent");
+        fs::create_dir_all(&folder).unwrap();
+        let database = rusqlite::Connection::open(folder.join("agent.db")).unwrap();
+        database
+            .execute_batch(
+                "PRAGMA journal_mode=WAL;
+                CREATE TABLE IF NOT EXISTS auth_credentials (data TEXT);
+                INSERT INTO auth_credentials VALUES ('synthetic-login');
+                CREATE TABLE IF NOT EXISTS usage_history (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT, recorded_at INTEGER NOT NULL,
+                    provider TEXT NOT NULL, account_key TEXT NOT NULL, email TEXT,
+                    account_id TEXT, limit_id TEXT NOT NULL, label TEXT NOT NULL,
+                    window_label TEXT, used_fraction REAL, status TEXT, resets_at INTEGER);",
+            )
+            .unwrap();
+        database
+    }
+
+    /// Both windows end a whole number of seconds after the epoch.
+    fn record(home: &Path, recorded_at: i64, five: f64) {
+        let database = database(home);
+        for (id, label, used) in [
+            ("openai-codex:primary", "5 hours", five),
+            ("openai-codex:secondary", "7 days", 0.12),
+            ("openai-codex:spend-cap", "Monthly", 0.77),
+        ] {
+            database
+                .execute(
+                    "INSERT INTO usage_history (recorded_at, provider, account_key, email,
+                        account_id, limit_id, label, window_label, used_fraction, resets_at)
+                    VALUES (?1, 'openai-codex', 'oauth|synthetic-account', 'synthetic@example.com',
+                        'synthetic-account', ?2, ?3, ?3, ?4, 1900000000123)",
+                    rusqlite::params![recorded_at, id, label, used],
+                )
+                .unwrap();
+        }
+    }
+
+    fn contract(recorded_at: i64, used: Value) -> Value {
+        json!({"agent":"omp","limits":[{"limit":"openai-codex","plan":null,
+            "recorded_at":time(recorded_at),"windows":[
+                {"window_minutes":300,"used_percent":used,"resets_at":"2030-03-17T17:46:40Z"},
+                {"window_minutes":10_080,"used_percent":12,"resets_at":"2030-03-17T17:46:40Z"}]}]})
+    }
+
+    /// Runs the command as the installed connected extension does after a response.
+    fn respond(home: &Path, agent: &str) {
+        let output = responding(home, agent, "stop", 12)
+            .wait_with_output()
+            .unwrap();
+        let shown = [&output.stdout[..], &output.stderr].concat();
+        assert_eq!((output.status.code(), &shown[..]), (Some(0), &b""[..]));
+    }
+
+    fn responding(home: &Path, agent: &str, reason: &str, tokens: u64) -> std::process::Child {
+        static RESPONSES: AtomicI64 = AtomicI64::new(1_800_000_000_000);
+        let timestamp = RESPONSES.fetch_add(1, Ordering::Relaxed);
+        let session = home.join(format!(".{agent}/agent/sessions/synthetic/session.jsonl"));
+        fs::create_dir_all(session.parent().unwrap()).unwrap();
+        let start = json!({"type":"session","version":3,"id":"session",
+            "timestamp":"2027-01-15T08:00:00Z","cwd":home});
+        let response = json!({"type":"message","id":timestamp.to_string(),
+            "timestamp":"2027-01-15T08:00:01Z","message":{"role":"assistant",
+                "provider":"openai-codex","model":"synthetic","stopReason":reason,
+                "timestamp":timestamp,"content":[],"usage":{"input":tokens,"output":0,
+                    "cacheRead":0,"cacheWrite":0,"totalTokens":tokens}}});
+        fs::write(&session, format!("{start}\n{response}\n")).unwrap();
+        let event = json!({"hook_event_name":"MessageEnd","session_file":session,
+            "timestamp":timestamp});
+        let mut command = isolated(support::gentrail_bin(), home);
+        command.args(["hook", "--agent", agent, "--scope", "user"]);
+        command.args(["--mode", "enforce", "--home"]).arg(home);
+        command.env("GENTRAIL_HOOK_EVENT", event.to_string());
+        command
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped());
+        command.spawn().unwrap()
+    }
+
+    /// Contract: after a response, the limits that omp recorded are sent if they
+    /// changed, at most once a minute. A limit that was just reached doesn't wait,
+    /// because omp stops then. Nothing says whose account it is.
+    #[test]
+    fn a_response_reports_changed_limits_and_a_reached_one_at_once() {
+        let server = Server::start(Reply::Status(204));
+        let home = new_home();
+        server.connect(home.path(), Agent::Omp);
+        respond(home.path(), "omp");
+        assert_eq!(state(home.path(), "omp")["tried_at"], Value::Null);
+
+        let start = now() - HOUR;
+        record(home.path(), start, 0.425);
+        respond(home.path(), "omp");
+        assert_eq!(server.wait_for(1), [contract(start, json!(42.5))]);
+        wait_until_noted(home.path(), "omp");
+
+        record(home.path(), start + 1, 0.99);
+        respond(home.path(), "omp");
+        record(home.path(), start + 2, 1.0);
+        respond(home.path(), "omp");
+        assert_eq!(server.wait_for(2)[1], contract(start + 2, json!(100)));
+        wait_until_answered(home.path(), "omp");
+        // The same again waits, also after a minute.
+        record(home.path(), start + 3, 1.0);
+        respond(home.path(), "omp");
+        a_minute_passes(home.path(), "omp");
+        respond(home.path(), "omp");
+        record(home.path(), start + 4, 0.0);
+        respond(home.path(), "omp");
+        assert_eq!(server.wait_for(3)[2], contract(start + 4, json!(0)));
+        wait_until_answered(home.path(), "omp");
+        for private in ["synthetic", "example", "77"] {
+            let reports = json!(server.reports()).to_string();
+            assert!(!reports.contains(private), "{reports}");
+        }
+    }
+
+    /// Contract: omp asks for its limits again after a refused request, so a
+    /// reached limit is only there some seconds after the response.
+    #[test]
+    fn a_limit_that_a_failed_response_reached_is_reported() {
+        let server = Server::start(Reply::Status(204));
+        let home = new_home();
+        server.connect(home.path(), Agent::Omp);
+        let start = now() - HOUR;
+        record(home.path(), start, 0.97);
+        respond(home.path(), "omp");
+        server.wait_for(1);
+        wait_until_noted(home.path(), "omp");
+        // A limit that is only new waits for the minute.
+        database(home.path())
+            .execute(
+                "INSERT INTO usage_history (recorded_at, provider, account_key, limit_id, label,
+                    window_label, used_fraction)
+                VALUES (?1, 'cursor', 'oauth', 'cursor:usd:individual-auto', '', 'Monthly', 0.5)",
+                [start],
+            )
+            .unwrap();
+        let mut failed = responding(home.path(), "omp", "error", 0);
+        thread::sleep(Duration::from_secs(4));
+        record(home.path(), start + 1, 1.0);
+        assert!(failed.wait().unwrap().success());
+        assert_eq!(server.wait_for(2)[1], contract(start + 1, json!(100)));
+    }
+
+    #[test]
+    fn nothing_is_sent_without_a_connection_or_when_turned_off_or_old() {
+        let server = Server::start(Reply::Status(204));
+        let home = new_home();
+        record(home.path(), now() - 25 * HOUR, 0.1);
+        respond(home.path(), "omp");
+        server.connect(home.path(), Agent::Omp);
+        server.connect(home.path(), Agent::Pi);
+        respond(home.path(), "omp");
+        record(home.path(), now(), 0.2);
+        respond(home.path(), "pi");
+        text(home.path(), &["plan-limits", "off"]);
+        respond(home.path(), "omp");
+        text(home.path(), &["history-import", "--agent", "omp", "--all"]);
+        for agent in ["omp", "pi"] {
+            assert_eq!(state(home.path(), agent)["tried_at"], Value::Null);
+        }
+        assert!(server.reports().is_empty());
+        text(home.path(), &["plan-limits", "on"]);
+        respond(home.path(), "omp");
+        server.wait_for(1);
+    }
+
+    #[test]
+    fn an_import_reports_the_limits_in_its_time() {
+        let server = Server::start(Reply::Status(204));
+        let home = new_home();
+        server.connect(home.path(), Agent::Omp);
+        let old = now() - 40 * 24 * HOUR;
+        record(home.path(), old, 0.3);
+        let import = |extra: &[&str]| {
+            let arguments = [&["history-import", "--agent", "omp"], extra].concat();
+            let output = text(home.path(), &arguments);
+            assert!(!output.contains("limit"), "{output}");
+        };
+        import(&[]);
+        import(&["--all", "--dry-run"]);
+        assert!(server.reports().is_empty());
+        import(&["--all"]);
+        assert_eq!(server.reports(), [contract(old, json!(30))]);
+        // An older server doesn't change the result.
+        *server.reply.lock().unwrap() = Reply::Status(400);
+        import(&["--all"]);
+        assert_eq!(server.reports().len(), 2);
+    }
+
+    /// Contract: the status says what stops omp from sending its limits.
+    #[test]
+    fn the_status_says_why_omp_sent_nothing() {
+        let server = Server::start(Reply::Status(204));
+        let home = new_home();
+        let status = || text(home.path(), &["plan-limits", "status"]);
+        assert!(status().contains("  omp: not connected\n"), "{}", status());
+        server.connect(home.path(), Agent::Omp);
+        assert!(status().contains("have no connected hook"), "{}", status());
+        text(
+            home.path(),
+            &[
+                "setup",
+                "--agent",
+                "omp",
+                "--mode",
+                "observe",
+                "--import",
+                "no",
+                "--url",
+                &server.url,
+            ],
+        );
+        assert!(
+            status().contains("Its own records have none from the last day."),
+            "{}",
+            status()
+        );
+        record(home.path(), now() - 25 * HOUR, 0.1);
+        assert!(status().contains("none from the last day"), "{}", status());
+        record(home.path(), now(), 0.1);
+        assert!(
+            status().contains("that are not sent yet.\n    The next response in omp sends them."),
+            "{}",
+            status()
+        );
+        assert!(status().contains("Restart omp"), "{}", status());
+        respond(home.path(), "omp");
+        wait_until_noted(home.path(), "omp");
+        let healthy = status();
+        assert!(healthy.contains("  omp: last sent "), "{healthy}");
+        assert!(!healthy.contains("recorded"), "{healthy}");
+    }
+
+    /// Contract: a server that refuses a reached limit gets it once a minute, not
+    /// after each response.
+    #[test]
+    fn a_refused_report_waits_for_the_next_minute() {
+        let server = Server::start(Reply::Status(403));
+        let home = new_home();
+        server.connect(home.path(), Agent::Omp);
+        record(home.path(), now(), 1.0);
+        for _ in 0..3 {
+            respond(home.path(), "omp");
+            wait_until(|| state(home.path(), "omp")["no_owner"] == true);
+        }
+        thread::sleep(Duration::from_secs(1));
+        assert_eq!(server.reports().len(), 1);
+    }
+
+    /// Contract: the server takes eight limits at once, so more go in parts.
+    #[test]
+    fn more_than_eight_limits_are_all_sent() {
+        let server = Server::start(Reply::Status(204));
+        let home = new_home();
+        server.connect(home.path(), Agent::Omp);
+        let database = database(home.path());
+        for account in 0..5 {
+            for id in ["anthropic:5h", "anthropic:7d:opus"] {
+                database
+                    .execute(
+                        "INSERT INTO usage_history (recorded_at, provider, account_key,
+                            limit_id, label, window_label, used_fraction)
+                        VALUES (?1, 'anthropic', ?2, ?3, '5 Hour', '5 Hour', 0.5)",
+                        rusqlite::params![now(), format!("oauth|account:{account}"), id],
+                    )
+                    .unwrap();
+            }
+        }
+        respond(home.path(), "omp");
+        let sent: Vec<usize> = server
+            .wait_for(2)
+            .iter()
+            .map(|report| report["limits"].as_array().unwrap().len())
+            .collect();
+        assert_eq!(sent, [8, 2]);
+    }
+
+    #[test]
+    fn a_scan_shows_the_limits_of_omp() {
+        let home = new_home();
+        let scan = |extra: &[&str]| -> Value {
+            let arguments = [&["scan", "--json"], extra].concat();
+            let mut report: Value = serde_json::from_str(&text(home.path(), &arguments)).unwrap();
+            report["usage"]["plan_limits"].take()
+        };
+        assert_eq!(scan(&[]), Value::Null);
+        // Also right after omp recorded them.
+        let recorded_at = now();
+        record(home.path(), recorded_at, 0.425);
+        let limits = scan(&["--agent", "omp"]);
+        let mut expected = contract(recorded_at, json!(42.5))["limits"][0].take();
+        expected["agent"] = json!("omp");
+        expected["windows"][1]["used_percent"] = json!(12.0);
+        assert_eq!(limits, json!([expected]));
+        assert_eq!(scan(&[]), limits);
+        assert_eq!(scan(&["--agent", "claude"]), Value::Null);
+        assert_eq!(scan(&["--as-of", "2026-01-31T00:00:00Z"]), Value::Null);
     }
 }
 
