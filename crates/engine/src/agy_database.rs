@@ -326,6 +326,29 @@ fn open_database(path: &Path) -> Result<OpenedDatabase, String> {
     })
 }
 
+/// Reads the database of another program where it is. Gives up if that needs a
+/// copy, because a copy would also hold what the caller doesn't ask for.
+pub(crate) fn read_in_place<T>(
+    path: &Path,
+    read: impl FnOnce(&Connection) -> rusqlite::Result<T>,
+) -> Option<T> {
+    open_regular_file(path).ok()?;
+    if has_open_journal(path).ok()? {
+        return None;
+    }
+    let size = |suffix| match fs::symlink_metadata(sibling_path(path, suffix)) {
+        Ok(meta) if meta.is_file() => Some(Some(meta.len())),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => Some(None),
+        _ => None,
+    };
+    let (connection, _watchdog) = match (size("-wal")?, size("-shm")?) {
+        (None | Some(0), _) => open_immutable_file(path).ok()?,
+        (Some(_), Some(_)) => try_open_live_wal(path, HOOK_BUSY_WAIT)?,
+        (Some(_), None) => return None,
+    };
+    read(&connection).ok()
+}
+
 fn has_regular_table(
     connection: &Connection,
     watchdog: &AtomicU32,

@@ -267,7 +267,7 @@ pub(crate) fn run_hook(
     agent: Option<fix::Agent>,
 ) -> Result<ExitCode, String> {
     let home = home.or_else(hooks::user_home);
-    // Only this agent's session file has plan limits.
+    // Of the agents that wait for this, only Codex has plan limits in its session file.
     if let (Some(fix::Agent::Codex), Some(home), false) = (agent, &home, agy) {
         let mut event = Vec::new();
         std::io::stdin()
@@ -479,7 +479,7 @@ fn plan_limits_text(home: &Path, explicit: bool) -> String {
     }
     .to_owned();
     if !plan_limits::LIVE {
-        text.push_str("On Windows, only an import sends them, and only those of Codex.\n");
+        text.push_str("On Windows, only an import sends them, and not those of Claude Code.\n");
     }
     for agent in plan_limits::AGENTS {
         let delivery = plan_limits::delivery(home, agent);
@@ -535,7 +535,9 @@ fn missing_limits(
             "Only an interactive session sends them, not `claude -p`.".into()
         });
     }
-    let agent = hooks::Agent::Codex;
+    let unsent = plan_limits::unsent(home, agent);
+    let is_omp = agent == fix::Agent::Omp;
+    let agent = hooks::Agent::parse(agent.name())?;
     let row = hooks::run(
         hooks::Action::Status,
         hooks::Selection::One(agent),
@@ -545,7 +547,6 @@ fn missing_limits(
     )?
     .pop()
     .ok_or("cannot read its hooks")?;
-    let unsent = plan_limits::unsent_codex(home);
     let recorded = unsent.as_ref().map_or_else(String::new, |unsent| {
         let at = unsent
             .recorded_at
@@ -558,17 +559,25 @@ fn missing_limits(
     let nothing_sent = delivery == plan_limits::Delivery::NothingYet;
     let reason = match unsent {
         _ if row.state == hooks::State::Modified => format!(
-            "Its hook in your user settings was edited by hand. Check it with `gentrail hooks status --agent codex{option}`."
+            "Its hook in your user settings was edited by hand. Check it with `gentrail hooks status --agent {}{option}`.",
+            agent.name()
         ),
         Some(unsent) if unsent.tried => {
             "The last try to send them failed. The next hook tries again.".into()
         }
         Some(_) if !row.saas => no_user_hook(&option),
         None if !row.saas && nothing_sent => no_user_hook(&option),
-        Some(unsent) if unsent.overdue => format!(
-            "If Codex ran after you installed the hooks, its window was closed before you quit it, or it doesn't trust them. {}",
-            hooks::reload_step(agent)
-        ),
+        None if nothing_sent && is_omp => {
+            "Its own records have none from the last day. It adds them while it runs with a plan of OpenAI, Anthropic, Cursor or Google AI Ultra.".into()
+        }
+        Some(unsent) if unsent.overdue => {
+            let why = if is_omp {
+                "The next response in omp sends them. If omp has responded since then, it hasn't loaded the hook."
+            } else {
+                "If Codex ran after you installed the hooks, its window was closed before you quit it, or it doesn't trust them."
+            };
+            format!("{why} {}", hooks::reload_step(agent))
+        }
         _ => String::new(),
     };
     Ok(format!("{recorded}{reason}"))

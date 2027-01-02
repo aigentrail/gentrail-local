@@ -14,7 +14,7 @@ use crate::transcript_files::{
 };
 use cap_fs_ext::DirExt;
 use cap_std::fs::Dir;
-use chrono::{DateTime, Datelike, Duration, Timelike, Utc};
+use chrono::{DateTime, Datelike, Duration, SubsecRound, Timelike, Utc};
 use std::ffi::OsString;
 use std::io::{self, BufRead, BufReader, Read, Seek, SeekFrom};
 use std::path::Path;
@@ -348,11 +348,19 @@ fn scan_impl(
             crate::report::AgentDetail {
                 coverage: c.clone(),
                 diagnostics: report.diagnostics.clone(),
-                plan_limit: (source == Source::Claude)
-                    .then(|| crate::plan_limits::claude(&canonical_home))
-                    .flatten()
-                    // Both are whole seconds, and this one can be from just now.
-                    .filter(|limit| (report.window_start..=end).contains(&limit.recorded_at)),
+                plan_limits: match source {
+                    Source::Claude => crate::plan_limits::claude(&canonical_home)
+                        .into_iter()
+                        .collect(),
+                    Source::Omp => crate::plan_limits::omp(&canonical_home, report.window_start),
+                    _ => Vec::new(),
+                }
+                .into_iter()
+                // The end is a whole second, and a limit can be from just now.
+                .filter(|limit| {
+                    (report.window_start..=end).contains(&limit.recorded_at.trunc_subsecs(0))
+                })
+                .collect(),
             },
         );
         diagnostics.merge(std::mem::take(&mut report.diagnostics));

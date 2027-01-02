@@ -3,7 +3,7 @@
 use crate::agent::{Approvals, Denial, Diagnostics, RiskPattern, ToolClass};
 use crate::model_prices::{self, ModelPrice};
 use crate::report::{
-    AGENT_COUNT, CallOutcomes, Counts, Coverage, LARGE_OUTPUT_CHARACTERS, OutputSizes, PlanLimit,
+    AGENT_COUNT, AgentDetail, CallOutcomes, Counts, Coverage, LARGE_OUTPUT_CHARACTERS, OutputSizes,
     ProjectMetrics, Report, Source, SupportingUsage, format_count,
 };
 use crate::savings::{Savings, SavingsRow};
@@ -14,6 +14,7 @@ pub use crate::tokens::{Tokens, usd};
 pub(crate) use crate::tokens::{UNKNOWN_MODEL, short_list, usd_number};
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value, json};
+use std::collections::BTreeMap;
 
 /// One model response, from one or more log records.
 #[derive(Clone, Default, Debug, Serialize, Deserialize)]
@@ -244,16 +245,16 @@ impl ProjectMetrics {
     }
 
     /// Null when no plan limit was recorded. That doesn't mean that there is none.
-    fn plan_limits_json(&self, claude: Option<&PlanLimit>) -> Value {
-        if self.plan_limits.is_empty() && claude.is_none() {
-            return Value::Null;
-        }
+    fn plan_limits_json(&self, by_agent: &BTreeMap<Source, AgentDetail>) -> Value {
         let codex = self
             .plan_limits
             .values()
             .map(|limit| (Source::Codex, limit));
-        let claude = claude.map(|limit| (Source::Claude, limit));
-        let limits = codex.chain(claude).map(|(source, limit)| {
+        let others = by_agent.iter().flat_map(|(source, detail)| {
+            let limits = detail.plan_limits.iter();
+            limits.map(|limit| (*source, limit))
+        });
+        let limits = codex.chain(others).map(|(source, limit)| {
             let windows = limit.windows.iter().map(|window| {
                 json!({
                     "window_minutes": window.window_minutes,
@@ -269,7 +270,10 @@ impl ProjectMetrics {
                 "windows": windows.collect::<Vec<_>>(),
             })
         });
-        Value::Array(limits.collect())
+        match limits.collect::<Vec<_>>() {
+            limits if limits.is_empty() => Value::Null,
+            limits => Value::Array(limits),
+        }
     }
 
     /// Null when no output has a known size.
@@ -528,9 +532,7 @@ impl Report {
         json["supporting_requests"] = metrics.supporting_json();
         json["failed_model_calls"] = metrics.failed_calls_json();
         json["tool_output_sizes"] = metrics.output_sizes_json();
-        let claude = self.by_agent.get(&Source::Claude);
-        json["plan_limits"] =
-            metrics.plan_limits_json(claude.and_then(|detail| detail.plan_limit.as_ref()));
+        json["plan_limits"] = metrics.plan_limits_json(&self.by_agent);
         json
     }
 

@@ -10,6 +10,13 @@ and this project adheres to
 
 ### Added
 
+- Plan limits of omp: a scan shows them in `usage.plan_limits`, and a connected
+  omp sends them to your own Home, as Codex and Claude Code do. They cover plans
+  of OpenAI, Anthropic, Cursor and Google AI Ultra, with the part used and the
+  reset of each window. Gentrail reads them from the database that omp keeps,
+  and never its logins. No account, e-mail address or spending amount is sent.
+  `gentrail plan-limits off` stops it. See
+  [Plan limits of omp](docs/guide.md#plan-limits-of-omp).
 - `gentrail scan --reviewer NAME` asks an agent for its suggestions, as the
   terminal UI can. The agent can read your session logs and uses your plan or
   API credit, so a scan starts one only with this option, never because of the
